@@ -145,8 +145,9 @@ async fn a_malformed_request_gets_the_http_librarys_own_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_does_not_read_is_cut_off_and_frees_its_slot() {
     let dir = tempfile::tempdir().unwrap();
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
     let mut o = opts(dir.path());
-    o.api_write_timeout = Duration::from_secs(3);
+    o.api_write_timeout = WRITE_TIMEOUT;
     let server = Server::start(o).await.unwrap();
     let api = server.api_addr();
     // About 30 MB of JSON, to clients whose receive buffers are tiny: the
@@ -155,6 +156,7 @@ async fn a_client_that_does_not_read_is_cut_off_and_frees_its_slot() {
 
     let id = "42".repeat(16);
     let target = format!("/api/v1/traces/{id}");
+    let before_readers = std::time::Instant::now();
     let mut readers = Vec::new();
     for _ in 0..64 {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
@@ -185,28 +187,27 @@ async fn a_client_that_does_not_read_is_cut_off_and_frees_its_slot() {
     }
 
     // A query waits for a slot, and gets one when the readers are cut off.
-    let began = std::time::Instant::now();
-    let waiter = tokio::task::spawn_blocking(move || {
+    // No reader can be cut off before the write timeout has passed since it
+    // was sent, so the first byte of the answer cannot come earlier than that
+    // after the first reader connected. Measured from there, not from here: on
+    // a slow machine much of the timeout has already passed by now.
+    let (waiter, first_byte) = tokio::task::spawn_blocking(move || {
         let mut s = send(api, "/api/v1/tokens?from=0&to=9000000000000000000");
-        s.set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        let mut one = [0u8; 1];
-        assert!(
-            s.read(&mut one).is_err(),
-            "answered while every slot was held"
-        );
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut raw = Vec::new();
+        let mut raw = vec![0u8; 1];
+        let got = s.read(&mut raw).unwrap_or(0);
+        let first_byte = std::time::Instant::now();
+        raw.truncate(got);
         let _ = s.read_to_end(&mut raw);
-        String::from_utf8_lossy(&raw).into_owned()
+        (String::from_utf8_lossy(&raw).into_owned(), first_byte)
     })
     .await
     .unwrap();
     assert!(waiter.starts_with("HTTP/1.1 200"), "{waiter:?}");
+    let waited = first_byte.duration_since(before_readers);
     assert!(
-        began.elapsed() > Duration::from_secs(1),
-        "{:?}",
-        began.elapsed()
+        waited >= WRITE_TIMEOUT,
+        "answered after {waited:?}, while every slot was held"
     );
 
     // The readers' timers all started within moments of each other. Once
