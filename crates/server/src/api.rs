@@ -1199,7 +1199,13 @@ mod tests {
             fine.ends_with("0\r\n\r\n"),
             "a good reply ends with the last chunk: {fine:?}"
         );
-        assert!(broken.starts_with("HTTP/1.1 200"), "{broken}");
+        // The connection is reset, and a reset can drop what the client had
+        // received but not yet read, headers included: the client may see a
+        // partial reply or nothing. Never a complete one.
+        assert!(
+            broken.is_empty() || broken.starts_with("HTTP/1.1 200"),
+            "{broken:?}"
+        );
         assert!(
             !broken.ends_with("0\r\n\r\n"),
             "the failed reply ended like a complete one: {broken:?}"
