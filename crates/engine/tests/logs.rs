@@ -13,6 +13,9 @@ use nwdb_engine::{LogKey, LogQuery, Stage};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
+/// The keys a snapshot showed at a stage.
+type Seen = Vec<(Stage, Vec<LogKey>)>;
+
 fn key(time_ns: i64, arrival: u64, seq: u32) -> LogKey {
     LogKey {
         time_ns,
@@ -155,7 +158,7 @@ impl World {
 
     fn check(&self, what: &str) {
         let mut want = self.logs.clone();
-        want.sort_by(|a, b| b.0.cmp(&a.0));
+        want.sort_by_key(|r| std::cmp::Reverse(r.0));
         assert_eq!(
             page_all_logs(&self.e().snapshot(), &all_logs()),
             want,
@@ -253,7 +256,7 @@ fn a_failed_flush_keeps_the_logs() {
 #[test]
 fn a_snapshot_during_a_flush_sees_each_log_row_once() {
     let dir = tempfile::tempdir().unwrap();
-    let seen: Arc<Mutex<Vec<(Stage, Vec<LogKey>)>>> = Arc::default();
+    let seen: Arc<Mutex<Seen>> = Arc::default();
     let engine: Arc<Mutex<Option<nwdb_engine::Engine>>> = Arc::default();
     let mut o = opts(dir.path());
     let (s2, e2) = (seen.clone(), engine.clone());
@@ -311,7 +314,7 @@ impl LogModel {
             .filter(|(k, r)| self.matches(q, k, r))
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v.sort_by_key(|r| std::cmp::Reverse(r.0));
         v
     }
 
@@ -440,7 +443,7 @@ fn list_logs_agrees_with_a_model() {
 fn limit_and_max_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let e = open(opts(dir.path()));
-    let mut rows: Vec<TLog> = (0..5).map(|i| TLog::new(i)).collect();
+    let mut rows: Vec<TLog> = (0..5).map(TLog::new).collect();
     for r in &mut rows {
         r.service = None;
         r.body = vec![b'b'; 10];
