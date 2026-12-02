@@ -17,8 +17,9 @@ engine.shutdown()?;
 
 1. A door calls `ingest(tag, record, batches, on_durable)`: the bytes in its
    own wire format, a one-byte tag naming the format, and the already-decoded
-   span batches. The engine checks the tag has a decoder, the batches have the
-   span schema, and that the buffer and the log have room (`Unavailable`
+   batches, of the span table or of the log table. The engine checks the tag
+   has a decoder, the batches have the schema of one of the two tables, and
+   that the buffer and the log have room (`Unavailable`
    otherwise, nothing changed), then appends `[tag] + record` to the log.
 2. The log's thread syncs a group of records and runs each record's callback in
    log order. The callback only pushes the result onto a queue.
@@ -115,49 +116,37 @@ tag are registered as for spans; the engine knows no log tag.
   after a restart, and the key is unique.
 - The rows go to their own buffer, active and frozen like the others. They are
   visible to queries when `on_durable` is called, never before. Their memory
-  (`get_array_memory_size` of the batches, as for spans) counts in admission
-  with the other buffers (`Unavailable` over `max_buffered_bytes`, the same
-  rule) and in `buffered_bytes`. They do not move the flush trigger or the age
-  clock: see the interim rule below.
+  (`get_array_memory_size` of the batches, as for spans) is counted with the
+  span and annotation buffers: in admission (`Unavailable` over
+  `max_buffered_bytes`, the same rule), in `buffered_bytes`, in the size
+  trigger of the flusher and in its age clock, so a buffer that holds only log
+  rows is flushed like one that holds only spans.
 - `Snapshot::list_logs(&LogQuery)` and `Engine::list_logs` (see Reads).
 - Statistics: `logs_buffered` (rows in the active and frozen buffers);
-  `log_parts`, `log_bytes` and `log_rows` exist and are 0.
+  `log_parts`, `log_bytes` and `log_rows` (live log parts, their bytes on
+  disk, their rows).
 
-**Interim flush rule (replaced when log parts are written).** Log parts do not
-exist yet, so a flush writes span and annotation parts as it always did and
-leaves the log rows in the buffer; they stay buffered until the process ends.
-For the rows to survive every trim and every restart the flush does this:
+**A log record in a flush.** A flush writes the frozen log rows as log parts
+after the span and annotation parts, and commits all of them in the one
+manifest edit that moves `wal_flushed_lsn`; so a log record is in the buffer
+or in a part, the log is trimmed as for any record, and replay has one rule
+(everything after `wal_flushed_lsn`). See The flush.
 
-- Before the manifest commit it writes the file `<data_dir>/log-hold` (the log
-  position of the oldest buffered log record; temporary file, sync, rename,
-  directory sync). The file is never removed and never raised. A crash after
-  the file and before the commit leaves a file that holds the log back for no
-  reason, which does no harm.
-- The manifest's `wal_flushed_lsn` still moves to the position of the flush,
-  because a record is one table: everything at or below it that is not a log
-  record is in a part, and replay must not read it again.
-- Trimming the log keeps the files from `min(wal_flushed_lsn + 1, hold)`.
-  Start-up opens the log with the same position (and so removes nothing
-  below it), checks and replays from it. A record at or below
-  `wal_flushed_lsn` is applied only if it is a log record; a span or
-  annotation record there is in a part and is skipped. So no log record is
-  lost and no span row is read twice, whatever was flushed in between.
-- `accept_lost_log` with a hold: if the log ends below the hold, the held
-  records are gone with it; the log restarts above `wal_flushed_lsn` as
-  without a hold.
-
-The flush freezes the log rows with the others and puts them back at the
-publish step or after a failed flush (`thaw_logs` in `flush.rs`, the same spot
-as the hold), so a snapshot sees each row once.
+**What a log part is.** The rows of one window, in key order
+`(time_ns, arrival, seq)`, in the files of `nwdb_segment::LogPartWriter` (see
+that crate's README, "Logs: the part"): `logs.parquet`, `logs.idx` (the trace
+index), the piece store and the text index. The window of a row is
+`window_start(time_ns, window_ns)` and depends on nothing else: a row with a
+trace id goes by its own time, not by the window of the trace's spans. Parts
+hold at most 10,000,000 rows, which is what keeps `text` answerable.
 
 ## Directory layout
 
 ```
 <data_dir>/            exclusively locked (flock on the directory itself) for the life of the engine
 <data_dir>/manifest/   numbered manifest files
-<data_dir>/parts/      one directory per part, of spans or of annotations (and <id>.tmp while being written)
+<data_dir>/parts/      one directory per part, of spans, annotations or logs (and <id>.tmp while being written)
 <data_dir>/wal/        log files
-<data_dir>/log-hold    only once log rows were buffered: the log position the log is kept from (see Logs)
 ```
 
 ## Start-up
@@ -182,7 +171,10 @@ finishes before the next.
    Otherwise load the manifest state, and open every live part by its kind: a
    span part through `PartReader` after its format version is checked, an
    annotation part through `AnnotationReader` after
-   `check_annotation_format_version`. Any failure (another format version, a
+   `check_annotation_format_version`, a log part through `LogPartReader` with
+   the part's metadata after `check_log_format_version` (so a log part of
+   another format version is refused with the version message, before any file
+   of it is looked at). Any failure (another format version, a
    truncated or missing file) stops start-up with the directory unchanged.
 3. Open the log with `min_next_lsn = wal_flushed_lsn + 1` (position 0 for a
    database with no manifest yet). The log first removes files wholly below
@@ -200,7 +192,8 @@ finishes before the next.
 4. Check the records to be replayed. Read every record from
    `wal_flushed_lsn + 1` once and check exactly what the replay would refuse:
    not empty, a known tag (a registered decoder's, or the annotation tag),
-   decodes, decodes to the span table (for an annotation record: it decodes),
+   decodes, decodes to the span table or to the log table, one table for the
+   whole record (for an annotation record: it decodes),
    numbers contiguous, the count as
    expected. Each record's batches are dropped at
    once, so one record's worth of memory is held. Any failure is `Corrupt` and
@@ -248,10 +241,11 @@ failure, not a refusal, and the next start continues from where it stopped.
 | callers | `flush()` runs on the calling thread, serialised with the flusher by a gate; it checks the closing state after taking the gate. `run_maintenance()` runs one pass on the calling thread, serialised with the thread |
 
 One mutex (`Core`) holds the visible state and counters, and is held only to
-move pointers, never across I/O. A snapshot is eight `Arc` clones taken under
-it (the part list, the split map, the buffers of spans and of annotations,
-each an active and a frozen one, and the annotation part list with its window
-index; the frozen ones only while a flush runs). The only blocking calls in the log's callback path are the queue's short
+move pointers, never across I/O. A snapshot is a dozen `Arc` clones taken under
+it (the part list, the split map, the buffers of spans, of annotations and of
+log rows, each an active and a frozen one, the annotation part list with its
+window index, and the log part list; the frozen ones only while a flush
+runs). The only blocking calls in the log's callback path are the queue's short
 lock; the log is never called from a callback.
 
 Three more mutexes order the long operations: the flush gate (one flush at a
@@ -303,15 +297,15 @@ for queries or for a flush's writing of parts.
 `do_flush` (one at a time):
 
 1. **Freeze.** Under the core lock, refuse (fatal) if a frozen buffer (of
-   spans or of annotations) is already present, then move the whole active
-   buffer, spans and annotations together, to the frozen slots (they stay
+   spans, annotations or log rows) is already present, then move the whole
+   active buffer, spans, annotations and log rows together, to the frozen slots (they stay
    visible to queries) and record `applied_lsn`. Because requests enter the
    buffers in log order under the same lock, every log position up to
    `applied_lsn` is in a frozen buffer or in a part, and the position is
-   always a contiguous prefix. There is nothing to flush only when both active
-   buffers are empty and `applied_lsn` equals `flushed_lsn`; a buffer that
-   holds only annotations is flushed like any other, by size, by age or on
-   demand.
+   always a contiguous prefix. There is nothing to flush only when all
+   three active buffers are empty and `applied_lsn` equals `flushed_lsn`; a
+   buffer that holds only annotations, or only log rows, is flushed like any
+   other, by size, by age or on demand.
 2. **Group.** Sort the frozen rows by trace and span id, drop duplicate
    `(trace, span)` pairs (the row with the smallest `arrival` stays, then the
    first in batch order), order each trace's spans by
@@ -352,7 +346,8 @@ for queries or for a flush's writing of parts.
    counts nothing twice. The list the decision is based on is read together
    with the engine's retention epoch (see step 4).
 3. **Write parts.** Reserve fresh part ids from the manifest, one per window
-   of spans and one per window of annotations, in one reservation. For each window
+   of spans, one per window of annotations and one per log part (see below),
+   in one reservation. For each window
    write one part through `PartWriter` in `parts/<id>.tmp`, which syncs and
    renames it to `parts/<id>`. Open a `PartReader` for it. The part writer is
    given `EngineOptions::splitter` and `EngineOptions::dedup_window_bytes`:
@@ -368,8 +363,16 @@ for queries or for a flush's writing of parts.
    the span parts, one annotation part per window that received annotations
    is written through `AnnotationWriter` (records in identity order, no
    splitter: annotations are small) and opened with `AnnotationReader`.
-   `Stage::PartWritten` is called once per part of either kind, span parts
-   first.
+   Last come the log parts: the frozen log rows are sorted by
+   `(time_ns, arrival, seq)` (a key is unique), cut where
+   `window_start(time_ns, window_ns)` changes and at 10,000,000 rows, and each
+   cut is written through `LogPartWriter` (it refuses rows out of order or out
+   of its window, and the engine never offers them) and opened with
+   `LogPartReader`. The sort holds 32 bytes per row (the key and the place of
+   the row in the buffer), not a copy of the text; the rows of a part are
+   gathered from the buffer into batches of the batch limits, one batch at a
+   time. `Stage::PartWritten` is called once per part of any kind: span parts
+   first, then annotation parts, then log parts.
 4. **Commit.** Take the publish gate. A flush that carries annotations then
    compares the retention epoch with the one it read in step 2. The epoch is a
    counter that a replacement by retention increments, in the step that
@@ -392,17 +395,19 @@ for queries or for a flush's writing of parts.
    flushed into an expired window, and retention that has nothing left to
    remove does not move the epoch. Under the gate, then, the windows are the
    ones decided from the list the commit extends. Then one manifest commit adds all the
-   parts, span parts and annotation parts, and sets `wal_flushed_lsn` to the
-   frozen position. The gate is taken only now, after the long work of step 3.
+   parts, span, annotation and log parts, and sets `wal_flushed_lsn` to the
+   frozen position. A log part needs no epoch check: its window depends only on
+   its own rows. The gate is taken only now, after the long work of step 3.
    A flush that carries only annotations commits too, even when every
    annotation was dropped (the commit then only moves `wal_flushed_lsn`), and
    rotates and trims the log as after any flush.
 5. **Publish.** Build the new part list and split map (outside the core lock,
    in memory, from the list the last replacement left; see Replacing parts),
    then under the core lock replace the part list and the
-   split map, the annotation part list and its window index, and clear both
-   frozen buffers in one step, so a snapshot sees the data, annotations
-   included, exactly once and its map matches its parts. Then release the
+   split map, the annotation part list and its window index and the log part
+   list, and clear all three frozen buffers in one step, so a snapshot sees
+   the data, annotations and log rows included, exactly once and its map
+   matches its parts. Then release the
    publish gate.
 6. **Rotate and trim.** `Wal::rotate` starts a new log file at the current
    write position (nothing happens if the newest file holds no records), then
@@ -450,10 +455,10 @@ that commit returned. A record is therefore always in the log or in live
 parts, and replaying from `wal_flushed_lsn + 1` never replays something already
 in a part.
 
-A non-`Fatal` error in steps 2 to 4 puts the frozen buffers, spans and
-annotations, back in front of the active ones (nothing is lost, and the
-annotations keep their order), removes the parts this attempt wrote, of either
-kind, and the retry uses fresh ids. `Fatal` from the log, the manifest or a part writer
+A non-`Fatal` error in steps 2 to 4 puts the frozen buffers, spans,
+annotations and log rows, back in front of the active ones (nothing is lost,
+and the annotations and log rows keep their order), removes the parts this
+attempt wrote, of every kind, and the retry uses fresh ids. `Fatal` from the log, the manifest or a part writer
 puts the engine in the fatal state: ingest and flush return `Fatal`, pending
 callbacks get `Fatal`, reads keep working on what is visible, nothing is
 retried. A restart recovers from the log and the manifest.
@@ -955,24 +960,69 @@ does not block, and is not blocked by, ingest or flush.
 
 - `list_logs(&LogQuery { from_ns, to_ns, service, severity_min, trace_id,
   text, before, limit, max_bytes })` returns a `LogPage { batches, next,
-  searched_through_lsn }`: the buffered log rows (the frozen and the active
-  buffer) newest first, that is in descending `LogKey { time_ns, arrival, seq
-  }`. `time_ns` is in `[from_ns, to_ns)` (an empty range is an empty page, as
-  for `list_traces`); `before` keeps the keys strictly below it; `service` is
-  an exact match on `service_name`; `severity_min` keeps `severity_number >=
-  n` and drops 0; `trace_id` is exact. `limit` is 1 to 1000
+  searched_through_lsn }`: the log rows of the live log parts and of the
+  buffers (the frozen and the active one) newest first, that is in descending
+  `LogKey { time_ns, arrival, seq }`, one total order over both. A snapshot
+  sees each acknowledged row exactly once, in a part or in a buffer, never both
+  and never neither, whatever flushes run. `time_ns` is in `[from_ns, to_ns)`
+  (an empty range is an empty page, as for `list_traces`); `before` keeps the
+  keys strictly below it; `service` is an exact match on `service_name`;
+  `severity_min` keeps `severity_number >= n` and drops 0; `trace_id` is
+  exact; `text` is a text query over the parts (below). `limit` is 1 to 1000
   (`InvalidArgument` otherwise). The page also stops before the record that
   would take its values (body, attributes, `severity_text`, `event_name`,
-  origin texts and blobs, as stored) past `max_bytes`, but holds one record at
-  least. `next` is the key of the last record when more match below it, so
-  paging with `before = next` returns every match once. Batches are built with
-  the batch limits. Memory: the keys of the `limit` best rows and the page;
-  the values of a row that is not returned are not read. With `text` set the
-  buffer is not searched (as for spans: it would answer differently once
-  flushed): the page is empty and `searched_through_lsn` is the position the
-  search covered, the manifest's position, or the one before the oldest
-  buffered log record if that is lower (while log parts do not exist the
-  buffered records at or below the manifest's position are not in any part).
+  origin texts and blobs) past `max_bytes`, but holds one record at least.
+  `next` is the key of the last record when more match below it, so paging with
+  `before = next` returns every match once. Batches are built with the batch
+  limits. `list_logs_with_stats` also returns the `LogListStats` counters.
+  - *Early stop.* The parts are taken in descending order of their newest
+    `time_ns`. The walk holds the best `limit + 1` candidates (one more than
+    the page, so it knows whether more match). Once they are held and the next
+    part's newest time is below the time of the worst held key, no row of that
+    part or of a later one can enter: the rest are counted in
+    `parts_skipped_early`. The test is strict, because rows of an equal time can
+    still have a greater key. Within a part rows are in key order, so its row
+    groups (16,384 rows at most) are taken newest first, each from its newest
+    row, and the part is dropped at the first row below the worst held key or
+    below `from_ns`. A part or a row group wholly above `before` is ruled out
+    by its bounds and not read (`parts_out_of_range`; groups through the
+    statistics of `time_ns`).
+  - *No value for a row that is not returned.* `service`, `severity_min`, the
+    time range and `before` are decided on the key columns of the rows walked
+    (`time_ns`, `arrival`, `seq`, and the filter's own column), read a row
+    group at a time. The values (body, attributes and the rest) are read last.
+  - *`trace_id`* asks each part's trace index for the trace's newest `limit + 1`
+    rows (`trace_rows`), and for twice as many again while the other filters
+    reject them all and older rows exist, then reads the key columns of those
+    rows only: `trace_probes` counts the asks and no row group is walked. The
+    buffer is scanned as before.
+  - *`text`* is searched in the parts only, as for spans (the buffer would
+    answer differently once flushed): `search_counted` for each part under one
+    budget for the whole call (`SearchLimits::max_confirm_bytes`, each part gets
+    what the earlier ones left), the key columns of the matching rows read in
+    ranges (rows closer than 64 are read together), and the other filters
+    applied to them. `searched_through_lsn` is the position of the last flush
+    (`flushed_lsn`): every log row at or below it is in a part and was
+    searched. It is `None` without `text`.
+  - *The page cap* is decided before a value is read. The sizes of the
+    candidates come first: the rebuilt size from the stored ropes in a part
+    (`LogPartReader::value_bytes`, no piece read: the lengths of the texts and
+    blobs of the row and four bytes for each of its seven origin columns, an
+    origin value counted once for each run of consecutive rows read together),
+    and the stored size in the buffer (each value of the row, origin values
+    included, counted for every row). The page is cut at `limit` or before the
+    record that passes `max_bytes`, and only then are the values of the rows
+    kept read, in ranges of consecutive rows of a part (a gap is never read: it
+    would read values of rows that are not returned, so a page of scattered
+    rows costs one read each). `value_bytes_read` is the sum of the sizes of
+    the rows read from parts, `piece_blocks_loaded` the piece blocks the parts
+    of the snapshot decompressed during the call.
+  - *Memory* of one call: the keys of `limit + 1` candidates, the row numbers
+    of one part's search matches or trace rows, the key columns of one row
+    group, and the page twice (the values read, and the batches built from
+    them); never a part's or the buffer's text. A test measures the peak with
+    a counting allocator over parts of 256 KiB bodies and finds it the same
+    for 20 and for 200 records stored.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
@@ -1210,11 +1260,21 @@ lists of the parts a flush writes have the budgets
 
 ## Known limits
 
-- Interim: log rows are never written into parts yet. They stay in memory
-  until the process ends, the log is kept from the oldest of them, and a
-  restart reads that part of the log again (see Logs). Flushes do not free
-  their memory, so admission refuses new requests once the buffers pass
-  `max_buffered_bytes`; log rows are not searchable.
+- Log parts are not merged and not removed by retention yet. As of this
+  commit the compaction policy is never given a log part (`next_merge` leaves
+  them out, so the maintenance thread does not fail on them), and the
+  replacement that retention uses does not know the list of log parts: a log
+  part stays until a later change adds both. Until then every flush adds one
+  part for each window of log rows, the number of log parts only grows, and
+  `windows_with_many_parts` does not count them. A merge or retention that is
+  asked to touch a log part returns an error (`merge_one`); nothing asks.
+- A page of log records of rows that are far apart in a part (a selective
+  filter) reads each returned row on its own, so it costs a read of a piece
+  block per row (`piece_blocks_loaded`).
+- The two measures of a log record's values (the buffer's and a part's, see
+  Reads) differ, so a record near the byte bound may be in the page when it is
+  in the buffer and not when it is in a part; the order and the paging are the
+  same.
 - `list_traces` combines the per-trace summaries of every part (and of the
   buffers) that holds the trace (`TraceSummary::merge`, crates/core/src/summary.rs),
   whatever copy of a span each was built from. A span stored in two parts, or in
@@ -1321,6 +1381,15 @@ from `FlushFrozen` to `Trimmed` through the stage hook. Two kinds of test run it
   exactly once, queries work, and a new record is accepted and flushed. The
   start-up stages are run on a directory with leftovers and a log to replay,
   with a buffer small enough that the replay flushes.
+
+`tests/crash_logs.rs` runs the child with `NWDB_LOGS=with`: it ingests a log
+record of two rows for each span record, in windows that depend on the id (and
+now and then far in the future), aborts at each stage of a flush that writes
+log parts (`PartWritten` after the first part, in the middle and after many
+parts) and of a start-up that replays log records, and under SIGKILL, and
+checks that every acknowledged log row is shown once after the restart, that
+no part of a flush that did not commit is live afterwards, and that no
+directory is left over.
 
 `tests/crash_annotations.rs` runs the child with `NWDB_ANNOTATE`: it annotates
 the traces it ingests (or, alone, traces that are already stored), aborts at

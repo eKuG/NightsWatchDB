@@ -41,7 +41,7 @@ fn big(id: u64) -> TSpan {
 }
 
 #[test]
-fn after_a_flush_the_log_holds_only_a_small_file() {
+fn after_a_flush_the_log_keeps_only_a_small_file() {
     let dir = tempfile::tempdir().unwrap();
     let e = open(opts(dir.path()));
     for id in 0..500 {

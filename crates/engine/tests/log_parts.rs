@@ -804,3 +804,42 @@ fn a_trace_list_uses_the_trace_index() {
     assert_eq!(all.len(), 200);
     e.shutdown().unwrap();
 }
+
+/// In one part of several row groups, a newest-first list reads the newest
+/// group only, and a `before` inside an older group reads that group only: the
+/// groups above it are ruled out by their statistics.
+#[test]
+fn a_list_reads_only_the_row_groups_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    // 40,000 rows in one window: groups of 16,384, 16,384 and 7,232 rows.
+    let rows: Vec<TLog> = (0..40_000).map(|i| TLog::new(i / 41)).collect();
+    ingest_logs(&e, &rows, 0).unwrap();
+    e.flush().unwrap();
+    assert_eq!(e.stats().log_parts, 1);
+    let model = LogModel {
+        rows: rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| (key(r.time, 1, i as u32), r))
+            .collect(),
+    };
+    let snap = e.snapshot();
+    let q = LogQuery {
+        limit: 10,
+        ..all_logs()
+    };
+    let st = stats_of(&snap, &q, &model);
+    assert_eq!((st.parts_read, st.row_groups_read), (1, 1), "{st:?}");
+    assert_eq!(st.key_rows_read, 40_000 - 2 * 16_384, "{st:?}");
+
+    let q = LogQuery {
+        limit: 10,
+        before: Some(model.rows[20_000].0),
+        ..all_logs()
+    };
+    let st = stats_of(&snap, &q, &model);
+    assert_eq!((st.parts_read, st.row_groups_read), (1, 1), "{st:?}");
+    assert_eq!(st.key_rows_read, 16_384, "{st:?}");
+    e.shutdown().unwrap();
+}
