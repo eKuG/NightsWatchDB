@@ -161,9 +161,18 @@ fn every_open_stage_leaves_a_recoverable_directory() {
 #[test]
 fn every_replace_stage_leaves_a_recoverable_directory() {
     // The base: eight flushes, so parts of several windows, and a log with
-    // the records after the last flush.
+    // the records after the last flush. A window of the child holds 100
+    // records. With the child's own small buffer a flush can hold as few as
+    // two records when flushes are quick, and all eight parts then lie in the
+    // first window; a buffer of 600 KiB makes every flush hold at least 16
+    // records (one record counts about 37 KB), so the eight flushes always
+    // reach the second window.
     let base = tempfile::tempdir().unwrap();
-    let acked_before: BTreeSet<u64> = crash_at(base.path(), 0, "Trimmed", 8).into_iter().collect();
+    let mut base_env = abort_env("Trimmed", 8);
+    base_env.push(("NWDB_BUFFER_BYTES", (600 * 1024).to_string()));
+    let run = run_child(base.path(), 0, 0, &base_env, None);
+    run.assert_aborted_at("Trimmed");
+    let acked_before: BTreeSet<u64> = run.acked.into_iter().collect();
     let (state, _) = disk_state(base.path());
     let mut parts: Vec<_> = state.parts.iter().collect();
     parts.sort_by_key(|p| p.window_start_ns);
