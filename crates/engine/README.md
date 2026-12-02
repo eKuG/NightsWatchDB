@@ -1046,17 +1046,25 @@ does not block, and is not blocked by, ingest or flush.
     time range and `before` are decided on the key columns of the rows walked
     (`time_ns`, `arrival`, `seq`, and the filter's own column), read a row
     group at a time. The values (body, attributes and the rest) are read last.
+    A plain walk costs one read of the key columns for each row group walked.
   - *`trace_id`* asks each part's trace index for the trace's newest `limit + 1`
     rows (`trace_rows`), and for twice as many again while the other filters
     reject them all and older rows exist, then reads the key columns of those
-    rows only: `trace_probes` counts the asks and no row group is walked. The
+    rows only, in one read for the rows of a part (chunks taken from the newest
+    if there are more than the page can use): `trace_probes` counts the asks and
+    no row group is walked. A part that holds no row of the trace costs the one
+    block of its index (`index_blocks_read`) and no read of its table. The
     buffer is scanned as before.
   - *`text`* is searched in the parts only, as for spans (the buffer would
     answer differently once flushed): `search_counted` for each part under one
     budget for the whole call (`SearchLimits::max_confirm_bytes`, each part gets
-    what the earlier ones left), the key columns of the matching rows read in
-    ranges (rows closer than 64 are read together), and the other filters
-    applied to them. `searched_through_lsn` is the position of the last flush
+    what the earlier ones left). The matches come back ascending by row, which
+    is key order, so the newest are at the end: the key columns are read for
+    chunks of them taken from the end (four times the places the page still
+    lacks, each chunk at least twice the one before), the other filters are
+    applied to each, and an older chunk is read only while the page is not
+    full. The key rows read are about the page, not the matches
+    (`key_rows_read`, `key_reads`). `searched_through_lsn` is the position of the last flush
     (`flushed_lsn`): every log row at or below it is in a part and was
     searched. It is `None` without `text`.
   - *The page cap* is decided before a value is read. The sizes of the
@@ -1065,16 +1073,18 @@ does not block, and is not blocked by, ingest or flush.
     seven origin columns, with the origin counted for every row, whatever rows
     are next to it. In the buffer that is the stored size of the row; in a part
     it is `LogPartReader::value_bytes` (the rebuilt size from the stored
-    ropes, no piece read) asked for one row at a time, because for a run of
-    consecutive rows it counts an origin value once, on the first row. A page
+    ropes, no piece read), which measures each row alone, so the size of a row
+    does not depend on which rows are asked for with it. A page
     is therefore cut at the same record wherever the records are, and a record
     that moves from the buffer to a part by a flush or from a part to another
-    by a merge keeps its size. The page is cut at `limit` or before the
-    record that passes `max_bytes`, and only then are the values of the rows
-    kept read, in ranges of consecutive rows of a part (a gap is never read: it
-    would read values of rows that are not returned, so a page of scattered
-    rows costs one read each). `value_bytes_read` is the sum of the sizes of
-    the rows read from parts, `piece_blocks_loaded` the piece blocks the parts
+    by a merge keeps its size. The candidates of a part are sized in one call
+    (`size_reads`). The page is cut at `limit` or before the record that passes
+    `max_bytes`, and only then are the values of the rows kept read, in one
+    call for each part (`LogPartReader::read_selected`, `value_reads`): each
+    page of the table is decoded once and only the rows kept are rebuilt,
+    however far apart they are (`value_rows_read`). `value_bytes_read` is the
+    sum of the sizes of the rows read from parts, `piece_blocks_loaded` the
+    piece blocks the parts
     of the snapshot decompressed during the call.
   - *Memory* of one call: the keys of `limit + 1` candidates, the row numbers
     of one part's search matches or trace rows, the key columns of one row

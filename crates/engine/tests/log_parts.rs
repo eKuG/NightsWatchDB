@@ -781,10 +781,9 @@ fn a_trace_list_uses_the_trace_index() {
     assert_eq!(st.parts_read, 2, "{st:?}");
     assert_eq!(st.parts_skipped_early, 38, "{st:?}");
     assert!(st.key_rows_read < 100, "{st:?}");
-    // The five rows returned are ten rows apart, so each is read on its own
-    // (a gap would read the values of rows that are not returned), and each
-    // read takes the one block of the part.
-    assert_eq!(st.piece_blocks_loaded, 5, "{st:?}");
+    // The five rows returned are ten rows apart and are read in one call,
+    // which takes the one block of the part once.
+    assert_eq!(st.piece_blocks_loaded, 1, "{st:?}");
 
     // A filter that rejects the newest rows makes it ask for more of them.
     let q = LogQuery {

@@ -81,8 +81,8 @@ const ORIGIN_KEY_BYTES: u64 = 28;
 /// them, which is the measure of a page: its strings and binaries, the keys
 /// to its origin and the values of its origin, whatever rows come before or
 /// after it. A row of a part is measured by
-/// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes)
-/// one row at a time, so that it comes to the same.
+/// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes),
+/// which measures each row alone, so that it comes to the same.
 fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
     let r = c.record(row);
     let o = c.origin(row);
@@ -119,8 +119,23 @@ pub struct LogListStats {
     pub row_groups_read: u64,
     /// Rows whose key columns were read.
     pub key_rows_read: u64,
+    /// Calls that read key columns of a part: one for each row group walked
+    /// and one for each chunk of a sparse set of rows (a trace's rows, a
+    /// search's matches).
+    pub key_reads: u64,
+    /// Calls that sized the candidate rows of a part: one for each part that
+    /// holds a candidate.
+    pub size_reads: u64,
+    /// Calls that read the values of the rows kept from a part: one for each
+    /// part that contributes to the page.
+    pub value_reads: u64,
+    /// Rows whose values were read from parts for the page.
+    pub value_rows_read: u64,
     /// Lookups of the trace index of a part, for `trace_id`.
     pub trace_probes: u64,
+    /// Blocks of the trace indexes of all the snapshot's parts that were
+    /// read meanwhile (counted like `piece_blocks_loaded`).
+    pub index_blocks_read: u64,
     /// Blocks of the piece stores of all the snapshot's parts that were read
     /// and decompressed meanwhile: the counters belong to the parts, so
     /// another reader of the same parts shows in them.
@@ -168,13 +183,6 @@ impl Held {
         self.rows.insert(key, loc);
     }
 }
-
-/// Rows of a listed set closer than this are read in one range, the rows
-/// between them read and dropped.
-const GAP_ROWS: u32 = 64;
-
-/// The longest range read in one call for a listed set.
-const RANGE_ROWS: u32 = 16_384;
 
 /// The key columns of one batch read from a part, as far as the query needs
 /// them.
@@ -286,9 +294,11 @@ impl Snapshot {
     /// returned. `trace_id` asks each part's trace index for the trace's
     /// newest rows (as many as the page can still take, more if the other
     /// filters reject them) and reads the key columns of those rows only.
-    /// `text` reads the key columns of the rows each part's search matched.
-    /// The values of the rows returned are read last, once the page is cut,
-    /// in ranges of consecutive rows. Memory is the keys of the `limit` + 1
+    /// `text` reads the key columns of the rows each part's search matched,
+    /// in chunks taken from the newest, and only while the page is not full.
+    /// The candidates of a part are sized in one call, and the values of the
+    /// rows returned are read last, once the page is cut, in one call for each
+    /// part, whatever the distance between the rows. Memory is the keys of the `limit` + 1
     /// best candidates, the row numbers of one part's matches or trace rows,
     /// the key columns of one group, and the page.
     ///
@@ -329,6 +339,7 @@ impl Snapshot {
             return Ok((empty, stats));
         }
         let loaded_before = piece_blocks_loaded(self);
+        let index_before = index_blocks_read(self);
 
         let buffers: Vec<&RecordBatch> = self
             .vis
@@ -410,33 +421,34 @@ impl Snapshot {
                 scan_rows(self, query, part, &rows, &mut held, &mut stats)?;
             } else if let Some(trace) = query.trace_id {
                 // The newest rows of the trace, and more of them while the
-                // filters leave too few and older rows exist.
+                // filters leave too few and older rows exist. Each round
+                // offers only the rows the one before did not return.
                 let mut last = query.limit + 1;
+                let mut seen = 0;
                 loop {
                     stats.trace_probes += 1;
                     let rows = reader.trace_rows(trace, last)?;
-                    let done = scan_rows(self, query, part, &rows, &mut held, &mut stats)?;
+                    let fresh = &rows[..rows.len() - seen];
+                    let done = scan_rows(self, query, part, fresh, &mut held, &mut stats)?;
                     if done || rows.len() < last {
                         break;
                     }
+                    seen = rows.len();
                     last = last.saturating_mul(2);
                 }
             } else {
                 for (range, _) in reader.groups_rev(query.from_ns, newest)? {
                     stats.row_groups_read += 1;
-                    let rows = Run {
-                        first: range.start,
-                        count: range.end - range.start,
-                        wanted: None,
-                    };
-                    if scan_run(self, query, part, rows, &mut held, &mut stats)? {
+                    let (first, count) = (range.start, range.end - range.start);
+                    if scan_group(self, query, part, first, count, &mut held, &mut stats)? {
                         break;
                     }
                 }
             }
         }
 
-        // The candidates, newest first, and the size of each.
+        // The candidates, newest first, and the size of each: the rows of a
+        // part are sized in one call.
         let candidates: Vec<(LogKey, Loc)> = held.rows.into_iter().rev().collect();
         let mut sizes = vec![0u64; candidates.len()];
         let mut by_part: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
@@ -448,11 +460,13 @@ impl Snapshot {
                 Loc::Part { part, row } => by_part.entry(part).or_default().push((row, n)),
             }
         }
-        for (part, rows) in by_part {
-            // One row at a time: a run of consecutive rows would count their
-            // shared origin once, and a buffered row counts it always.
-            for (row, n) in rows {
-                sizes[n] = parts[part as usize].reader.value_bytes(&[row])?[0];
+        for (part, mut rows) in by_part {
+            rows.sort_unstable();
+            let asked: Vec<u32> = rows.iter().map(|r| r.0).collect();
+            stats.size_reads += 1;
+            let got = parts[part as usize].reader.value_bytes(&asked)?;
+            for ((_, n), size) in rows.into_iter().zip(got) {
+                sizes[n] = size;
             }
         }
 
@@ -467,13 +481,15 @@ impl Snapshot {
             taken += 1;
         }
         if taken == 0 {
-            return Ok((empty, with_loaded(stats, self, loaded_before)));
+            return Ok((
+                empty,
+                with_loaded(stats, self, (loaded_before, index_before)),
+            ));
         }
         let next = (taken < candidates.len()).then(|| candidates[taken - 1].0);
         let kept = &candidates[..taken];
 
-        // Only now are values read: the rows kept, in ranges of consecutive
-        // rows of a part.
+        // Only now are values read: the rows kept, one call for each part.
         let mut wanted: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for (n, (_, loc)) in kept.iter().enumerate() {
             if let Loc::Part { part, row } = *loc {
@@ -485,27 +501,18 @@ impl Snapshot {
         let mut at: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
         for (part, mut rows) in wanted {
             rows.sort_unstable();
-            let mut i = 0;
-            while i < rows.len() {
-                let mut j = i + 1;
-                while j < rows.len() && rows[j] == rows[j - 1] + 1 {
-                    j += 1;
+            stats.value_reads += 1;
+            stats.value_rows_read += rows.len() as u64;
+            let batches = parts[part as usize].reader.read_selected(&rows, None)?;
+            let mut rows = rows.into_iter();
+            for b in batches {
+                for r in 0..b.num_rows() {
+                    let row = rows.next().ok_or_else(|| {
+                        Error::corrupt("a log part returned more rows than were asked for")
+                    })?;
+                    at.insert((part, row), (fetched.len(), r));
                 }
-                let first = rows[i];
-                let batches = parts[part as usize].reader.read_rows(
-                    u64::from(first),
-                    (j - i) as u64,
-                    None,
-                )?;
-                let mut row = first;
-                for b in batches {
-                    for r in 0..b.num_rows() {
-                        at.insert((part, row), (fetched.len(), r));
-                        row += 1;
-                    }
-                    fetched.push(b);
-                }
-                i = j;
+                fetched.push(b);
             }
         }
         let read_cols = fetched
@@ -540,7 +547,10 @@ impl Snapshot {
             next,
             searched_through_lsn,
         };
-        Ok((page, with_loaded(stats, self, loaded_before)))
+        Ok((
+            page,
+            with_loaded(stats, self, (loaded_before, index_before)),
+        ))
     }
 }
 
@@ -553,61 +563,23 @@ fn piece_blocks_loaded(snap: &Snapshot) -> u64 {
         .sum()
 }
 
-fn with_loaded(mut stats: LogListStats, snap: &Snapshot, before: u64) -> LogListStats {
-    stats.piece_blocks_loaded = piece_blocks_loaded(snap).saturating_sub(before);
+/// Blocks of the trace indexes read so far by all log parts of the snapshot.
+fn index_blocks_read(snap: &Snapshot) -> u64 {
+    snap.vis
+        .log_parts
+        .iter()
+        .map(|p| p.reader.index_blocks_read())
+        .sum()
+}
+
+fn with_loaded(mut stats: LogListStats, snap: &Snapshot, before: (u64, u64)) -> LogListStats {
+    stats.piece_blocks_loaded = piece_blocks_loaded(snap).saturating_sub(before.0);
+    stats.index_blocks_read = index_blocks_read(snap).saturating_sub(before.1);
     stats
 }
 
-/// Rows `first..first + count` of a part, of which only those in `wanted`
-/// (ascending) matter, if it is given.
-struct Run<'a> {
-    first: u64,
-    count: u64,
-    wanted: Option<&'a [u32]>,
-}
-
-/// Reads the key columns of `rows` of a part (ascending) and offers the rows
-/// that pass every filter to `held`, newest first, in ranges of rows that lie
-/// close together. Returns true once nothing older in the part can enter.
-fn scan_rows(
-    snap: &Snapshot,
-    q: &LogQuery,
-    part: u32,
-    rows: &[u32],
-    held: &mut Held,
-    stats: &mut LogListStats,
-) -> Result<bool> {
-    let mut hi = rows.len();
-    while hi > 0 {
-        let last = rows[hi - 1];
-        let mut lo = hi - 1;
-        while lo > 0 && rows[lo] - rows[lo - 1] <= GAP_ROWS && last - rows[lo - 1] < RANGE_ROWS {
-            lo -= 1;
-        }
-        let run = Run {
-            first: u64::from(rows[lo]),
-            count: u64::from(last - rows[lo]) + 1,
-            wanted: Some(&rows[lo..hi]),
-        };
-        if scan_run(snap, q, part, run, held, stats)? {
-            return Ok(true);
-        }
-        hi = lo;
-    }
-    Ok(false)
-}
-
-/// Reads the key columns of a run of a part and offers its rows to `held`
-/// from the newest down. Returns true when a row shows that no older row of
-/// the part can enter: it is below `from_ns` or below the worst held key.
-fn scan_run(
-    snap: &Snapshot,
-    q: &LogQuery,
-    part: u32,
-    run: Run<'_>,
-    held: &mut Held,
-    stats: &mut LogListStats,
-) -> Result<bool> {
+/// The columns the filters of the query need besides the key.
+fn key_projection(q: &LogQuery) -> Vec<&'static str> {
     let mut projection = vec![col::TIME_NS, col::ARRIVAL, col::SEQ];
     if q.severity_min.is_some() {
         projection.push(col::SEVERITY_NUMBER);
@@ -618,28 +590,81 @@ fn scan_run(
     if q.text.is_some() && q.trace_id.is_some() {
         projection.push(col::TRACE_ID);
     }
+    projection
+}
+
+/// Offers the rows of a part (ascending) to `held` from the newest, reading
+/// their key columns in chunks taken from the end: a chunk is four times the
+/// places the page still lacks, and doubles while the page is not full. The
+/// rows come in key order, so the newest are at the end and the older ones
+/// are never read once the page is full of better ones. Returns true once
+/// nothing older in the part can enter.
+fn scan_rows(
+    snap: &Snapshot,
+    q: &LogQuery,
+    part: u32,
+    rows: &[u32],
+    held: &mut Held,
+    stats: &mut LogListStats,
+) -> Result<bool> {
+    let projection = key_projection(q);
     let reader = &snap.vis.log_parts[part as usize].reader;
-    let batches = reader.read_rows(run.first, run.count, Some(&projection))?;
-    stats.key_rows_read += run.count;
-    let mut next = run.first;
-    let starts: Vec<u64> = batches
-        .iter()
-        .map(|b| {
-            let s = next;
-            next += b.num_rows() as u64;
-            s
-        })
-        .collect();
-    for (batch, &start) in batches.iter().zip(&starts).rev() {
+    let (mut hi, mut grown) = (rows.len(), 0);
+    while hi > 0 {
+        let lack = if held.rows.len() < held.cap {
+            held.cap - held.rows.len()
+        } else {
+            held.cap
+        };
+        grown = (4 * lack).max(grown * 2);
+        let lo = hi.saturating_sub(grown);
+        let chunk = &rows[lo..hi];
+        let batches = reader.read_selected(chunk, Some(&projection))?;
+        stats.key_reads += 1;
+        stats.key_rows_read += chunk.len() as u64;
+        if offer(q, part, &batches, |i| chunk[i], held)? {
+            return Ok(true);
+        }
+        hi = lo;
+    }
+    Ok(false)
+}
+
+/// Reads the key columns of rows `first..first + count` of a part and offers
+/// them to `held` from the newest down. Returns true when a row shows that no
+/// older row of the part can enter.
+fn scan_group(
+    snap: &Snapshot,
+    q: &LogQuery,
+    part: u32,
+    first: u64,
+    count: u64,
+    held: &mut Held,
+    stats: &mut LogListStats,
+) -> Result<bool> {
+    let reader = &snap.vis.log_parts[part as usize].reader;
+    let batches = reader.read_rows(first, count, Some(&key_projection(q)))?;
+    stats.key_reads += 1;
+    stats.key_rows_read += count;
+    offer(q, part, &batches, |i| (first + i as u64) as u32, held)
+}
+
+/// Offers the rows of `batches` (the `i`th of them in all is row `row_at(i)`
+/// of the part) from the last to the first. Returns true when a row shows that
+/// no older row of the part can enter: it is below `from_ns` or below the
+/// worst held key.
+fn offer(
+    q: &LogQuery,
+    part: u32,
+    batches: &[RecordBatch],
+    row_at: impl Fn(usize) -> u32,
+    held: &mut Held,
+) -> Result<bool> {
+    let mut end: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    for batch in batches.iter().rev() {
+        let start = end - batch.num_rows();
         let cols = KeyColumns::new(batch, q)?;
         for r in (0..batch.num_rows()).rev() {
-            let row = start + r as u64;
-            if run
-                .wanted
-                .is_some_and(|w| w.binary_search(&(row as u32)).is_err())
-            {
-                continue;
-            }
             let key = LogKey {
                 time_ns: cols.time_ns.value(r),
                 arrival: cols.arrival.value(r),
@@ -654,11 +679,17 @@ fn scan_run(
             if cols.keeps(r, q)? {
                 let loc = Loc::Part {
                     part,
-                    row: row as u32,
+                    row: row_at(start + r),
                 };
                 held.insert(key, loc);
+                // The page is full and this row is its worst: nothing older
+                // in the part can enter.
+                if held.worst() == Some(key) {
+                    return Ok(true);
+                }
             }
         }
+        end = start;
     }
     Ok(false)
 }
