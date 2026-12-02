@@ -788,11 +788,14 @@ its own "quiet". The size of an annotation part is its file size from `PartMeta.
   ones from being joined) and a
   window with fewer than two left is skipped, nothing is attempted and nothing
   is retried. A window with more rows than the cap stays in several parts.
-  `windows_with_many_parts` does not count a window of log parts of which no
-  two can be joined under the row cap and the piece ceiling (the two parts with
-  the fewest rows, and the two with the fewest pieces, decide it): the counter
-  is what a script waits on, and nothing more will happen to such a window. It
-  does count a window of span parts held back by the piece ceiling, as before.
+  `windows_with_many_parts` counts a window of log parts only if the policy
+  itself finds a merge for it, with quiet time and back-off ignored (the
+  counter calls the same function that chooses the merge): a window in which no
+  two parts can be joined under the row cap, the piece ceiling and the byte cap
+  is not counted, because nothing more will happen to it and the counter is
+  what a script waits on. It does count a window of span parts held back by the
+  piece ceiling, and one of annotation parts, as before: a test pins that for
+  spans, and the rule for them is unchanged.
   The segment crate refuses a merge past either limit before it writes
   anything (`InvalidArgument`), which the policy makes unreachable; if one were
   refused, it fails like any merge (below): the window backs off.
@@ -959,8 +962,8 @@ record of the identity was in the same window) since the engine opened;
 `windows_with_many_parts` (pairs of a window and a kind of part with more than
 one live part, so `0` means every window is settled, for span, annotation and
 log parts alike: a script that waits for it waits for all three; a window of
-log parts stuck at the row cap or the piece ceiling is not counted, see
-Compaction); `merging` (a merge is being written or
+log parts for which the policy finds no merge, because of the row cap, the
+piece ceiling or the byte cap, is not counted, see Compaction); `merging` (a merge is being written or
 replaced); `last_compaction_error`. `Engine::run_maintenance()` runs a pass,
 merges included. `CompactionOptions::background` false (a test facility) keeps
 the thread from merging so a test decides when.

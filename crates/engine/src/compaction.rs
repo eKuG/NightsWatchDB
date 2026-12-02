@@ -273,17 +273,19 @@ fn window_plan<'a>(
     None
 }
 
-/// Whether a window of log parts, given as `(rows, pieces)` of each, still
-/// has two parts that a merge may take together under the row cap and the
-/// piece ceiling. Any pair adds up to at least the two smallest, so those
-/// decide.
-pub(crate) fn can_merge_more(parts: &[(u64, u64)], max_rows: u64, max_pieces: u64) -> bool {
-    let two_smallest = |value: fn(&(u64, u64)) -> u64| {
-        let mut v: Vec<u64> = parts.iter().map(value).collect();
-        v.sort_unstable();
-        v.iter().take(2).sum::<u64>()
-    };
-    parts.len() > 1 && two_smallest(|p| p.0) <= max_rows && two_smallest(|p| p.1) <= max_pieces
+/// Whether a window of parts, in any order, has a merge the policy would
+/// choose for it if it had been quiet for long enough and were not backing
+/// off. It asks the policy itself, so what is counted as not settled and what
+/// a maintenance pass can do cannot disagree.
+pub(crate) fn can_merge_more(
+    opts: &CompactionOptions,
+    parts: &[PartInfo],
+    max_pieces: u64,
+    max_rows: u64,
+) -> bool {
+    let mut sorted: Vec<&PartInfo> = parts.iter().collect();
+    sorted.sort_by_key(|p| (p.size_bytes, p.id));
+    sorted.len() > 1 && window_plan(opts, &sorted, true, max_pieces, max_rows).is_some()
 }
 
 /// The first (smallest) run of at least `min_parts` parts, in size order, whose
@@ -750,11 +752,34 @@ mod tests {
 
     #[test]
     fn a_window_stuck_at_a_cap_is_not_one_that_can_merge() {
-        assert!(!can_merge_more(&[], 100, 100));
-        assert!(!can_merge_more(&[(1, 1)], 100, 100));
-        assert!(can_merge_more(&[(50, 5), (50, 5), (90, 9)], 100, 100));
-        assert!(!can_merge_more(&[(51, 5), (50, 5), (90, 9)], 100, 100));
-        assert!(!can_merge_more(&[(5, 51), (5, 50), (9, 90)], 100, 100));
+        let o = CompactionOptions::default();
+        // (rows, pieces) of each part, all of one size on disk.
+        let can = |shape: &[(u64, u64)], max_rows, max_pieces| {
+            let parts: Vec<PartInfo> = shape
+                .iter()
+                .enumerate()
+                .map(|(i, &(rows, pieces))| PartInfo {
+                    pieces,
+                    ..log(i as u64 + 1, 0, 10, rows, 0)
+                })
+                .collect();
+            can_merge_more(&o, &parts, max_pieces, max_rows)
+        };
+        assert!(!can(&[], 100, 100));
+        assert!(!can(&[(1, 1)], 100, 100));
+        assert!(can(&[(50, 5), (50, 5), (90, 9)], 100, 100));
+        assert!(!can(&[(51, 5), (50, 5), (90, 9)], 100, 100));
+        assert!(!can(&[(5, 51), (5, 50), (9, 90)], 100, 100));
+        // The two parts of fewest rows and the two of fewest pieces are
+        // different pairs, and no pair fits both.
+        assert!(!can(&[(1, 40), (1, 40), (10, 10), (10, 10)], 10, 50));
+        // The byte cap counts too.
+        let big = PartInfo {
+            size_bytes: o.max_input_bytes,
+            ..log(1, 0, 0, 1, 0)
+        };
+        let big2 = PartInfo { id: 2, ..big };
+        assert!(!can_merge_more(&o, &[big, big2], u64::MAX, u64::MAX));
     }
 
     #[test]
