@@ -27,6 +27,7 @@ mod index;
 mod merge;
 mod reader;
 mod search;
+mod spill;
 mod text;
 mod writer;
 

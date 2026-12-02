@@ -7,6 +7,7 @@
 //! merge has them exactly as a flushed part does.
 
 use crate::index::FileChecksum;
+use crate::spill::SpillSort;
 use crate::writer::{Digest, SharedFile};
 use crate::{TEXT_INDEX_FILE, TEXT_ROWS_FILE};
 use nwdb_core::{Error, Result};
@@ -14,10 +15,7 @@ use nwdb_payload::json_search_text;
 use nwdb_textindex::{
     IdListMeta, IdListWriter, IndexBuilder, IndexMeta, IndexOptions, IndexReader,
 };
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,9 +28,6 @@ pub const DEFAULT_TEXT_INDEX_BUDGET_BYTES: usize = 32 << 20;
 ///
 /// [`WriterOptions::row_list_budget_bytes`]: crate::WriterOptions::row_list_budget_bytes
 pub const DEFAULT_ROW_LIST_BUDGET_BYTES: usize = 32 << 20;
-
-/// Bytes of one pair as held in memory and in a run.
-const PAIR_BYTES: usize = 8;
 
 /// What the writer learned while finishing the two files.
 pub(crate) struct TextFinished {
@@ -50,7 +45,7 @@ pub(crate) struct TextWriter {
     index_file: Arc<File>,
     index_digest: Arc<Digest>,
     rows_path: PathBuf,
-    pairs: RowPairs,
+    pairs: SpillSort<u64>,
 }
 
 impl TextWriter {
@@ -68,7 +63,7 @@ impl TextWriter {
             index_file,
             index_digest,
             rows_path: dir.join(TEXT_ROWS_FILE),
-            pairs: RowPairs::new(dir, row_list_budget),
+            pairs: SpillSort::new(dir, TEXT_ROWS_FILE, row_list_budget),
         })
     }
 
@@ -91,7 +86,11 @@ impl TextWriter {
         })?;
         pieces.sort_unstable();
         pieces.dedup();
-        self.pairs.add(row, pieces)
+        self.pairs.add(
+            pieces
+                .iter()
+                .map(|&p| (u64::from(p) << 32) | u64::from(row)),
+        )
     }
 
     /// Writes both files; `pieces` is the number of pieces the store holds.
@@ -107,7 +106,7 @@ impl TextWriter {
         let rows_file = Arc::new(File::create_new(&self.rows_path)?);
         let digest = Arc::new(Digest::default());
         let out = SharedFile::new(rows_file.clone(), digest.clone());
-        let rows_meta = self.pairs.finish(pieces, out)?;
+        let rows_meta = write_lists(self.pairs, pieces, out)?;
         rows_file.sync_all()?;
         let index_footer = IndexReader::open(self.index_file.try_clone()?)?.footer_crc();
         Ok(TextFinished {
@@ -119,142 +118,31 @@ impl TextWriter {
     }
 }
 
-/// `(piece, row)` pairs, collected in bounded memory: a full buffer is sorted
-/// and written to a run file, and the runs are merged when the part ends. A
-/// pair is `piece << 32 | row`, so the natural order of the numbers is the
-/// order the lists need.
-struct RowPairs {
-    dir: PathBuf,
-    cap: usize,
-    budget: usize,
-    buf: Vec<u64>,
-    runs: Vec<PathBuf>,
-}
-
-impl RowPairs {
-    fn new(dir: &Path, budget_bytes: usize) -> Self {
-        Self {
-            dir: dir.to_path_buf(),
-            cap: (budget_bytes / PAIR_BYTES).max(1),
-            budget: budget_bytes,
-            buf: Vec::new(),
-            runs: Vec::new(),
+/// Writes `text.rows` from the sorted `(piece, row)` pairs, a pair being
+/// `piece << 32 | row`.
+fn write_lists(pairs: SpillSort<u64>, pieces: u64, out: SharedFile) -> Result<IdListMeta> {
+    let mut lists = Lists {
+        writer: IdListWriter::new(out),
+        next_key: 0,
+        pieces,
+    };
+    let (mut current, mut list) = (None::<u32>, Vec::<u32>::new());
+    pairs.finish(|v| {
+        let (piece, row) = ((v >> 32) as u32, v as u32);
+        if current != Some(piece) {
+            if let Some(c) = current {
+                lists.push(c, &list)?;
+            }
+            current = Some(piece);
+            list.clear();
         }
-    }
-
-    /// All pairs of one row go in together, so a row's pairs are never split
-    /// between runs.
-    fn add(&mut self, row: u32, pieces: &[u32]) -> Result<()> {
-        if !self.buf.is_empty() && self.buf.len() + pieces.len() > self.cap {
-            self.spill()?;
-        }
-        // Grow by doubling but never past the cap, so the vector's spare room
-        // cannot double the budget.
-        let need = self.buf.len() + pieces.len();
-        if self.buf.capacity() < need {
-            let want = (self.buf.capacity() * 2).max(1024).min(self.cap).max(need);
-            self.buf.reserve_exact(want - self.buf.len());
-        }
-        self.buf.extend(
-            pieces
-                .iter()
-                .map(|&p| (u64::from(p) << 32) | u64::from(row)),
-        );
+        list.push(row);
         Ok(())
+    })?;
+    if let Some(c) = current {
+        lists.push(c, &list)?;
     }
-
-    fn spill(&mut self) -> Result<()> {
-        self.buf.sort_unstable();
-        self.buf.dedup();
-        let path = self
-            .dir
-            .join(format!("{TEXT_ROWS_FILE}.run{}", self.runs.len()));
-        let mut out = BufWriter::with_capacity(1 << 16, File::create_new(&path)?);
-        self.runs.push(path);
-        for pair in &self.buf {
-            out.write_all(&pair.to_le_bytes())?;
-        }
-        out.flush()?;
-        self.buf.clear();
-        // A run is only read back by the merge in this process, so it needs
-        // no sync.
-        Ok(())
-    }
-
-    fn finish(mut self, pieces: u64, out: SharedFile) -> Result<IdListMeta> {
-        self.buf.sort_unstable();
-        self.buf.dedup();
-        // One read buffer per run, sharing the budget the pair buffer had.
-        let per_run = (self.budget / (self.runs.len() + 1)).clamp(4 << 10, 64 << 10);
-        let mut sources: Vec<Source> =
-            vec![Source::Memory(std::mem::take(&mut self.buf).into_iter())];
-        for path in &self.runs {
-            sources.push(Source::Run(BufReader::with_capacity(
-                per_run,
-                File::open(path)?,
-            )));
-        }
-        let mut lists = Lists {
-            writer: IdListWriter::new(out),
-            next_key: 0,
-            pieces,
-        };
-        let mut heap = BinaryHeap::new();
-        for (i, s) in sources.iter_mut().enumerate() {
-            if let Some(v) = s.next()? {
-                heap.push(Reverse((v, i)));
-            }
-        }
-        let (mut current, mut list, mut last) = (None::<u32>, Vec::<u32>::new(), None::<u64>);
-        while let Some(Reverse((v, i))) = heap.pop() {
-            if let Some(n) = sources[i].next()? {
-                heap.push(Reverse((n, i)));
-            }
-            if last == Some(v) {
-                continue;
-            }
-            last = Some(v);
-            let (piece, row) = ((v >> 32) as u32, v as u32);
-            if current != Some(piece) {
-                if let Some(c) = current {
-                    lists.push(c, &list)?;
-                }
-                current = Some(piece);
-                list.clear();
-            }
-            list.push(row);
-        }
-        if let Some(c) = current {
-            lists.push(c, &list)?;
-        }
-        let meta = lists.finish()?;
-        drop(sources);
-        for path in &self.runs {
-            std::fs::remove_file(path)?;
-        }
-        Ok(meta)
-    }
-}
-
-enum Source {
-    Memory(std::vec::IntoIter<u64>),
-    Run(BufReader<File>),
-}
-
-impl Source {
-    fn next(&mut self) -> Result<Option<u64>> {
-        match self {
-            Source::Memory(it) => Ok(it.next()),
-            Source::Run(r) => {
-                let mut b = [0u8; PAIR_BYTES];
-                match r.read_exact(&mut b) {
-                    Ok(()) => Ok(Some(u64::from_le_bytes(b))),
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
-                    Err(e) => Err(e.into()),
-                }
-            }
-        }
-    }
+    lists.finish()
 }
 
 /// Pushes the lists of the pieces in key order, filling the pieces that no row
