@@ -266,6 +266,56 @@ async fn rejected_records_are_counted_in_the_reply_and_the_rest_is_stored() {
     server.shutdown().await.unwrap();
 }
 
+/// A record whose filing time does not fit a signed 64-bit number would be
+/// stored as a negative time, in the far past, and deleted by the next
+/// retention pass after it was acknowledged: it is refused in the reply, and
+/// the rest of the request is stored. The largest time that fits is accepted,
+/// and a time that is not the filing time may be anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_filed_past_the_year_2262_is_rejected_in_the_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(opts(dir.path())).await.unwrap();
+    let addr = server.otlp_grpc_addr();
+    let max = i64::MAX as u64;
+    let observed_only = |observed| LogRecord {
+        observed_time_unix_nano: observed,
+        ..record(0, "observed")
+    };
+    let r = export_logs(
+        addr,
+        &logs_request(vec![
+            record(10, "a"),
+            record(max + 1, "past"),
+            record(max, "largest"),
+            observed_only(u64::MAX),
+            // The observed time is not the filing time here: stored as sent.
+            LogRecord {
+                observed_time_unix_nano: u64::MAX,
+                ..record(20, "b")
+            },
+            record(u64::MAX, "past too"),
+        ]),
+    )
+    .await;
+    assert_eq!(r.code, OK, "{}", r.message);
+    let want = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 3,
+            error_message: "record 2 of the request: its time is past the year 2262".into(),
+        }),
+    };
+    assert_eq!(r.body, want.encode_to_vec());
+    assert_eq!(
+        stored(server.engine()),
+        vec![
+            (10, body_bytes("a")),
+            (20, body_bytes("b")),
+            (i64::MAX, body_bytes("largest"))
+        ]
+    );
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retried_request_is_stored_again() {
     let dir = tempfile::tempdir().unwrap();

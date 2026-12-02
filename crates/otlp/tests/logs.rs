@@ -123,8 +123,20 @@ fn refusal(r: &RefRecord) -> Option<&'static str> {
         Some("span_id is not 8 bytes")
     } else if r.time_unix_nano == 0 && r.observed_time_unix_nano == 0 {
         Some("time_unix_nano and observed_time_unix_nano are both zero")
+    } else if filing_time(r) > i64::MAX as u64 {
+        Some("its time is past the year 2262")
     } else {
         None
+    }
+}
+
+/// The time a record is filed under: the time it states, else the time it
+/// was observed.
+fn filing_time(r: &RefRecord) -> u64 {
+    if r.time_unix_nano != 0 {
+        r.time_unix_nano
+    } else {
+        r.observed_time_unix_nano
     }
 }
 
@@ -136,12 +148,7 @@ fn check_row(
     schema_urls: (&str, &str),
     want: &RefRecord,
 ) {
-    let filed = if want.time_unix_nano != 0 {
-        want.time_unix_nano
-    } else {
-        want.observed_time_unix_nano
-    };
-    assert_eq!(got.time_ns, filed as i64);
+    assert_eq!(got.time_ns, filing_time(want) as i64);
     assert_eq!(got.time_unix_nano, want.time_unix_nano as i64);
     assert_eq!(
         got.observed_time_unix_nano,
@@ -335,16 +342,28 @@ fn the_time_rule() {
         // Both zero on the wire, spelled out: rejected.
         record(&[timed(0), f64f(11, 0)]),
         record(&[]),
-        record(&[timed(u64::MAX)]),
+        // The largest time that fits a signed number is filed as it is.
+        record(&[timed(i64::MAX as u64)]),
+        // A time that is not the filing time is stored as sent, whatever it is.
+        record(&[timed(3), f64f(11, u64::MAX)]),
     ]);
     let (b, s) = stats_of(&req);
-    assert_eq!((s.rows, s.rejected), (4, 2));
+    assert_eq!((s.rows, s.rejected), (5, 2));
     let r = rows(&b);
     let times: Vec<_> = r
         .iter()
         .map(|r| (r.time_ns, r.time_unix_nano, r.observed_time_unix_nano))
         .collect();
-    assert_eq!(times, [(5, 5, 9), (9, 0, 9), (7, 7, 0), (-1, -1, 0)]);
+    assert_eq!(
+        times,
+        [
+            (5, 5, 9),
+            (9, 0, 9),
+            (7, 7, 0),
+            (i64::MAX, i64::MAX, 0),
+            (3, 3, -1)
+        ]
+    );
 }
 
 #[test]
@@ -355,6 +374,21 @@ fn every_rejection_is_counted_with_its_reason_and_the_rest_is_kept() {
             "no time",
             record(&[ld(3, b"x")]),
             "record 2 of the request: time_unix_nano and observed_time_unix_nano are both zero",
+        ),
+        (
+            "time past the year 2262",
+            record(&[timed(1 << 63)]),
+            "record 2 of the request: its time is past the year 2262",
+        ),
+        (
+            "largest time and one more",
+            record(&[timed(i64::MAX as u64 + 1), f64f(11, 5)]),
+            "record 2 of the request: its time is past the year 2262",
+        ),
+        (
+            "observed time past the year 2262, no time",
+            record(&[f64f(11, u64::MAX)]),
+            "record 2 of the request: its time is past the year 2262",
         ),
         (
             "short trace id",

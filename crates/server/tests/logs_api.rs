@@ -499,8 +499,7 @@ async fn paging_over_equal_times_returns_every_record_once() {
 }
 
 /// A record's `key` as `before` excludes that record and gives the next older
-/// one; so does a time that does not fit a signed number, which is stored as
-/// the same 64 bits and printed as an unsigned number.
+/// one; so does a time near the largest the door accepts, i64::MAX.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_as_before_excludes_its_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -522,32 +521,34 @@ async fn a_key_as_before_excludes_its_record() {
         assert_eq!(ids(&rest), ids(&all[i + 1..]), "before {k}");
     }
 
-    // Times from 2^63 up are negative as stored; the listing reaches them with
-    // a `from` that low, and the cursor carries the unsigned form.
-    let big = u64::MAX - 1;
+    // The door files no record above i64::MAX, the largest time it accepts;
+    // that one is listed and its cursor round-trips.
+    let top = i64::MAX as u64;
     send(
         &server,
         "svc",
         vec![
-            record(big, 9, "b0"),
-            record(big - 4, 9, "b1"),
-            record(big - 8, 9, "b2"),
+            record(top, 9, "top"),
+            record(top - 4, 9, "b1"),
+            record(top - 8, 9, "b2"),
         ],
     )
     .await;
     logs_common::flush(&server).await;
-    let q = format!("from={}&to=0", i64::MIN);
+    let q = format!("from={}&to={}", top - 100, i64::MAX);
     let all = logs(&get(&server, &format!("/api/v1/logs?{q}&limit=3")).await);
-    let big_ids: Vec<String> = ids(&all);
-    assert!(big_ids.iter().any(|i| i == "b0"), "{big_ids:?}");
-    let b0 = all.iter().find(|l| id(l) == "b0").unwrap();
-    assert!(b0["key"].as_str().unwrap().starts_with(&format!("{big}.")));
-    assert_eq!(b0["time_ns"], big);
-    let k = b0["key"].as_str().unwrap();
+    assert_eq!(ids(&all), ["top", "b1", "b2"]);
+    assert_eq!(all[0]["time_ns"], top);
+    let k = all[0]["key"].as_str().unwrap();
+    assert!(k.starts_with(&format!("{top}.")), "{k}");
     let rest = logs(&get(&server, &format!("/api/v1/logs?{q}&before={k}&limit=1000")).await);
-    let rest = ids(&rest);
-    assert!(rest.starts_with(&["b1".into(), "b2".into()]), "{rest:?}");
-    assert!(!rest.contains(&"b0".into()));
+    assert_eq!(ids(&rest), ["b1", "b2"]);
+    // A page of two ends in a cursor that gives the third.
+    let page = get(&server, &format!("/api/v1/logs?{q}&limit=2")).await;
+    assert_eq!(ids(&logs(&page)), ["top", "b1"]);
+    let next = page.json()["next"].as_str().unwrap().to_owned();
+    let rest = logs(&get(&server, &format!("/api/v1/logs?{q}&before={next}&limit=2")).await);
+    assert_eq!(ids(&rest), ["b2"]);
     server.shutdown().await.unwrap();
 }
 

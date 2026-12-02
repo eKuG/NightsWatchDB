@@ -303,6 +303,13 @@ request is decoded, when:
 - `trace_id` is neither empty nor 16 bytes: `trace_id is not 16 bytes`;
 - `span_id` is neither empty nor 8 bytes: `span_id is not 8 bytes`;
 - both times are zero: `time_unix_nano and observed_time_unix_nano are both zero`;
+- the time it is filed under (`time_unix_nano`, else `observed_time_unix_nano`)
+  is above 9,223,372,036,854,775,807 ns, the largest signed 64-bit number
+  (11 April 2262): `its time is past the year 2262`. The table stores times as
+  signed numbers, so such a time would be negative, in the far past, and
+  retention would delete the record after it was acknowledged. The largest
+  signed time is accepted, and the time that is not the filing time is stored
+  as sent, whatever it is;
 - its resource or scope (or a schema URL) is over the origin limit: the same
   two sentences as for spans.
 

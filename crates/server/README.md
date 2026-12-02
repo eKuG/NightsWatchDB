@@ -266,8 +266,12 @@ For each call:
    the reason; senders do not retry those. For logs it is an empty
    `ExportLogsServiceResponse`, or one with `partial_success` carrying
    `rejected_log_records` and an `error_message` such as `record 2 of the
-   request: time_unix_nano and observed_time_unix_nano are both zero` (the
-   first reason); the other records of the request are stored.
+   request: time_unix_nano and observed_time_unix_nano are both zero`, or
+   `record 2 of the request: its time is past the year 2262` (the time the
+   record is filed under does not fit a signed 64-bit number of nanoseconds;
+   the largest one that does is accepted), or an id of the wrong length or an
+   origin over its limit (the first reason); the other records of
+   the request are stored.
    **A sender's retry stores the records again.** A log record has no
    identity, so a request whose outcome the sender did not learn (and that it
    therefore sends again) is stored twice. The door never fails once the record
@@ -726,7 +730,7 @@ listing with `trace_id` (the trace view does not show logs).
 
 | Parameter | Meaning |
 |---|---|
-| `from`, `to` | As for `/api/v1/traces`: Unix nanoseconds, `from` inclusive and `to` exclusive, on the record's filing time (`time_ns`: its `time_unix_nano`, or its `observed_time_unix_nano` when that is 0). `to` defaults to now and `from` to an hour before `to`, so a listing without them shows the last hour; pass `from` for older records. A time from 2^63 on is stored as a negative number, so it lies below every `from` of 0 or more. |
+| `from`, `to` | As for `/api/v1/traces`: Unix nanoseconds, `from` inclusive and `to` exclusive, on the record's filing time (`time_ns`: its `time_unix_nano`, or its `observed_time_unix_nano` when that is 0). `to` defaults to now and `from` to an hour before `to`, so a listing without them shows the last hour; pass `from` for older records. The door refuses a record whose filing time is above 2^63 - 1, so none is stored as a negative time. |
 | `limit` | 1 to 1000, default 20. Bad: 400 `` `limit` must be 1 to 1000 ``. |
 | `service` | Exact match on `service_name`. |
 | `severity_min` | A number 1 to 24, or `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` in any letter case (1, 5, 9, 13, 17, 21): records with at least that `severity_number`. Records with 0 are excluded when it is given. |

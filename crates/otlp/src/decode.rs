@@ -139,7 +139,7 @@ impl LogDecoder {
     /// damaged input is handled as in [`TraceDecoder::decode`]. A record is
     /// skipped, and the rest decoded, when its trace id is not 16 bytes or
     /// empty, its span id is not 8 bytes or empty, both its times are zero,
-    /// or its resource or scope is over the origin limit. Replay of the
+    /// the time it is filed under is above `i64::MAX`, or its resource or scope is over the origin limit. Replay of the
     /// write-ahead log uses this call, and it skips exactly the records that
     /// [`decode_with_stats`](Self::decode_with_stats) counts as rejected.
     pub fn decode(&self, request: &[u8]) -> Result<Vec<RecordBatch>> {
@@ -896,6 +896,13 @@ fn log_record(
         stats.reject(LogBatchBuilder::NOUN, NO_TIME);
         return Ok(());
     }
+    // The time is stored as a signed number: a larger one would be a negative
+    // time, in the far past, and retention would delete the record after it
+    // was acknowledged.
+    if filed > i64::MAX as u64 {
+        stats.reject(LogBatchBuilder::NOUN, TIME_TOO_LATE);
+        return Ok(());
+    }
 
     let keys = OriginKeys::combine(
         &current_keys(builder, &mut resource.keys, &resource.origin),
@@ -929,6 +936,7 @@ fn log_record(
 }
 
 const NO_TIME: &str = "time_unix_nano and observed_time_unix_nano are both zero";
+const TIME_TOO_LATE: &str = "its time is past the year 2262";
 
 #[cfg(test)]
 mod tests {
