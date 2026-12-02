@@ -20,6 +20,8 @@ contiguous read.
 - Every part carries a full-text index of its pieces and, for each piece, the
   rows that refer to it; `PartReader::search` answers a text query with the
   rows that match (see [Text search](#text-search)).
+- `LogPartWriter` and `LogPartReader` do the same for log records, in a part of
+  six files with its own trace index (see [Logs: the part](#logs-the-part)).
 
 ## Files of a part
 
@@ -910,3 +912,220 @@ and merging, never in place.
 `PartMeta.format_version`. A reader that finds another version returns `Corrupt`
 naming the version found and the one understood, before it looks at anything else
 in the footer, and never guesses at the rest of the file.
+
+## Logs: the part
+
+A log part holds the log records of one time window. It is written by
+`LogPartWriter` and read by `LogPartReader`, siblings of `PartWriter` and
+`PartReader` that share the table writer, the piece store, the text files and
+their search, and the blocks of the trace index with them
+(`src/rows.rs`, `src/blocks.rs`, `src/spill.rs`, `src/search.rs`,
+`src/reader.rs`). `PartMeta.kind` is `Logs`. The code is in `src/logs/`.
+
+### Files
+
+A log part directory holds exactly these six files.
+
+| File | What it is |
+|---|---|
+| `logs.parquet` | the log table, `nwdb_core::log_schema()`, one row per record |
+| `logs.idx` | the trace index: `(trace id, row)` blocks, the block table and a footer that binds every other file to the part |
+| `pieces.blk`, `pieces.idx` | the piece store, as in a span part |
+| `text.idx`, `text.rows` | the text index and the lists of rows of each piece, as in a span part; the rows are rows of `logs.parquet` |
+
+### `logs.parquet`
+
+The columns, in order:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `time_ns` | `Int64` | the time the record is filed and sorted by |
+| `time_unix_nano` | `Int64` | as sent |
+| `observed_time_unix_nano` | `Int64` | as sent |
+| `severity_number` | `Int32` | as sent |
+| `severity_text` | `Utf8`, nullable | |
+| `body` | `LargeBinary` rope, nullable | the serialized `AnyValue`, no length prefix; null if the record had none |
+| `attrs` | `LargeBinary` rope | length-prefixed `KeyValue` messages, as in the span table |
+| `dropped_attributes_count` | `UInt32` | |
+| `flags` | `UInt32` | |
+| `trace_id` | `FixedSizeBinary(16)`, nullable | |
+| `span_id` | `FixedSizeBinary(8)`, nullable | |
+| `event_name` | `Utf8`, nullable | |
+| the seven origin columns | dictionary | as in the span table |
+| `arrival` | `UInt64` | the number of the log record the row arrived in |
+| `seq` | `UInt32` | the row's position in that log record |
+
+Rows are in strictly increasing order of `(time_ns, arrival, seq)` and every
+`time_ns` lies in the part's window, `window_start_ns <= time_ns <
+window_start_ns + window_ns`. The writer refuses anything else, so a reader may
+rely on both, and the Parquet statistics of `time_ns` give each row group's range
+of times.
+
+The Parquet settings are those of the span table, chosen by column name; a log
+column that has a span counterpart is set as it is. `body` is set as `attrs`: no
+statistics, no dictionary, zstd level 6. `time_ns` is set as `start_ns`: page
+statistics, delta binary packed, no dictionary. `time_unix_nano`,
+`observed_time_unix_nano` and `seq` are delta binary packed without a dictionary,
+`arrival` is as for spans, `trace_id` and `span_id` are plain. Row groups and
+pages are as for spans.
+
+### `logs.idx`
+
+All integers little-endian.
+
+```
+blocks:  back to back from offset 0: each a zstd level-3 frame of 20-byte records,
+         trace_id[16] | row u32, strictly increasing by (trace_id bytes, row) across
+         the file; a block closes once it holds 16,384 bytes or more, so it has at
+         most 16,400; its ulen is at most 32 KiB, a limit the reader enforces
+table:   B entries of 36 bytes, the table of the annotation part:
+         first_trace_id[16] | offset u64 | clen u32 | ulen u32 | crc32c(compressed bytes) u32
+         (B may be 0)
+footer:  156 bytes
+   0  magic "NWLG"                 4  version u32 = 1            8  part_id u64
+  16  window_start_ns i64         24  window_ns i64             32  rows u64
+  40  traces u64                  48  entries u64               56  blocks B u64
+  64  min_time_ns i64             72  max_time_ns i64
+  80  logs.parquet | 92 pieces.blk | 104 pieces.idx | 116 text.idx | 128 text.rows
+      each: length u64, crc32c u32 (pieces.idx: of every byte but its last four, as in
+      traces.idx)
+ 140  footer checksum of text.idx u32          144  footer checksum of text.rows u32
+ 148  crc32c(block table) u32                  152  crc32c(footer[0..152]) u32
+```
+
+`entries` is the number of rows that have a trace id, one record each, and
+`traces` the number of distinct trace ids among them. Rows with no trace id are
+in no block, so a part of such rows has none (a file of just the footer). `rows`,
+`traces`, `min_time_ns` (the first row's) and `max_time_ns` (the last's) are those
+of the `PartMeta`. A trace can span several blocks, and then several consecutive
+blocks have it as first key. The footer is the one place that holds the lengths
+and checksums of the other five files, as `traces.idx` does for a span part; the
+footer checksums of `text.idx` and `text.rows` cover their directory and group
+index, which hold the checksum of every segment and group (see `traces.idx`).
+
+**`PartMeta`.** `rows` is the number of rows, `traces` the number of distinct
+non-null trace ids, `min_start_ns` and `max_end_ns` the smallest and largest
+`time_ns`, `files` the six files with their lengths, `payload` the totals of the
+piece store, `format_version` `LOG_FORMAT_VERSION`.
+
+### The writer
+
+`LogPartWriter::create(parts_dir, part_id, window_start_ns, window_ns, options)`
+makes `<id>.tmp`. `write` takes batches with the log schema and refuses with
+`InvalidArgument`, before anything of the batch is written and with the writer
+still usable: a batch with a row whose `time_ns` is outside the window, a row
+whose key is not greater than the one before it (across batches as well), a batch
+that would take the part past 10,000,000 rows, and a batch of another schema. An
+empty batch is nothing. `finish(level)` sorts the `(trace id, row)` pairs, writes
+the blocks, the table and the footer, syncs, renames the directory into place and
+returns the `PartMeta`; a part of no rows is refused, a failure before the rename
+leaves nothing behind, and one after it is `Fatal` (the part may or may not be
+durable: do not reuse its id). A writer dropped without `finish` removes its
+temporary directory.
+
+The caller must hand over rows in order and inside the window; the writer does not
+sort and does not split. A flush sorts its rows by `(time_ns, arrival, seq)`, cuts
+them at window boundaries and at 10,000,000 rows, and writes each cut as a part.
+
+**`min_piece_bytes`.** Log parts are written with `min_piece_bytes` of 1: the
+writer sets it whatever `WriterOptions` says, so that a body such as `timeout` is a
+piece and is searchable. Every other option is used as given, and the splitter
+decides what is cut (`RawColumn::Body` is the body column's). The 10,000,000-row cap
+is a constant (`MAX_LOG_PART_ROWS`), not an option. It keeps a part searchable: a
+search with a negation, or a leaf of more rows than `SearchLimits::max_leaf_rows`, is
+refused on a part of more rows than that limit, 10 million by default.
+
+**Memory.** What a span writer holds for its table, piece store and text files, plus
+the pairs of `(trace id, row)` of the rows that have a trace id, 20 bytes each, within
+`row_list_budget_bytes` (the option of the text row lists, used once for each); the
+rest is in run files in the temporary directory, merged at `finish`, so the files do
+not depend on the budget. It does not grow with the number of rows.
+
+### The reader
+
+`LogPartReader::open(part_dir, meta)` checks, in this order, each as `Corrupt` naming
+the file (a missing file as well):
+
+1. `logs.idx` ends in a footer, and the footer starts with the magic;
+2. the version, through `check_log_format_version`, before any checksum: a part of
+   another version is refused as such, whatever else is wrong with it;
+3. the footer's checksum;
+4. `part_id`, `window_start_ns` and `window_ns` are those of the `PartMeta`: the file of
+   another part, even of equal length and rows, is refused;
+5. the file's length is `meta.files["logs.idx"]`, and the table the footer declares
+   (36 x B plus 156) fits in it; both are decided before anything sized by the file's
+   content is allocated;
+6. the blocks, the table and the footer add up to the file (the `clen` sum plus
+   36 x B plus 156);
+7. the table's checksum;
+8. blocks are contiguous from offset 0;
+9. first keys do not decrease;
+10. every `ulen` is 1 to 32 KiB and every `clen` 1 to 64 KiB;
+11. the footer's rows, traces, `min_time_ns` and `max_time_ns` are the `PartMeta`'s;
+    entries are at most rows and traces at most entries; every `ulen` is a multiple of
+    20 and they add up to 20 x entries (these two come from the table alone, no block
+    is read);
+12. the length of each other file is the one the footer records, before the file is
+    read; `pieces.idx` has the checksum the footer records (it holds the checksum of
+    every piece block); `text.idx` and `text.rows` have the footer checksums recorded
+    and as many documents and lists as the part has pieces; `logs.parquet` has the log
+    schema and as many rows as the `PartMeta`.
+
+**Read checks**, for every block of `logs.idx` read: the CRC of the compressed bytes;
+decompression into exactly `ulen` bytes (the buffer is sized by the table, never by
+what the frame says); whole records; the records increase strictly inside the block
+and the block ends before the next one starts (or starts after the one before it
+ends); every row is below the part's row count; the first record's trace id is the
+table's. Every row `trace_rows` returns is then read from `logs.parquet` with its
+`trace_id`, and a row that holds another trace is `Corrupt` naming `logs.idx`.
+
+**`verify`** re-reads `logs.parquet`, `pieces.blk` and `pieces.idx` against the lengths
+and CRC-32Cs of the footer, every piece block, both text files in full, every rope of
+every row (each must be well formed, name pieces that exist, rebuild to the checksum it
+carries, and together refer to the bytes the store records), and every block of
+`logs.idx` with its checks, the order of its records across the file, and its entry and
+trace counts against the footer. It reads the handles the reader holds open.
+
+**Reading.**
+
+- `groups_rev(from_ns, to_ns)` lists the row groups whose `time_ns` statistics overlap
+  the inclusive range, newest first, each as its row range and the largest `time_ns`
+  its statistics allow (`i64::MAX` if it has none); a group without statistics is kept.
+  It reads no data page and no block. The caller reads rows with `read_rows` and filters
+  them.
+- `read_rows(first, count, projection)` returns the rows with `body` and `attrs`
+  rebuilt, in batches within `BatchLimits::DEFAULT`; `read_rows_stored` returns the two
+  columns as stored (ropes) and reads no piece.
+- `value_bytes(rows)` returns, for strictly ascending rows, what each takes once
+  rebuilt, in the measure of `BatchLimits`: the lengths of the strings and binaries, 4
+  bytes for each origin key, and the origin values once for each batch the Parquet
+  reader returns for a run of consecutive rows, on its first row. It works on the ropes
+  and the piece lengths, so it reads no piece.
+- `trace_rows(trace, last)` returns the last `last` rows of a trace in ascending order,
+  which are its newest. It binary-searches the table, reads the trace's blocks from the
+  last and stops when it has `last` rows. Rows with no trace id are never listed. A
+  trace in no block reads at most one block.
+- `search_counted(query, limits)` is the search of a span part over the pieces of `body`
+  and `attrs`, with rows of `logs.parquet`; see [Text search](#text-search).
+
+**Memory.** An open reader holds the files, the Parquet footer and offset index of
+`logs.parquet`, the length of each piece, the directories of the text files, and the
+block table of `logs.idx`: 36 bytes per block, about 0.04 bytes per row that has a trace
+id. It holds nothing per row. `trace_rows` holds one compressed and one decompressed
+block and the rows it returns (4 bytes each, and 16 more while it checks them), so its
+memory is bounded by `last`. Tests pin these: an open reader of 60,000 rows is no larger
+than one of 2,000 rows by more than the growth of the table and of the page index, and a
+lookup of the newest 10 rows of a trace of 60,000 holds a small fraction of what the
+lookup of all of them does.
+
+**Limits.** 10,000,000 rows per part; `max_pieces` per part; a body or an attribute up
+to the size of the request that carried it; at most 32 KiB uncompressed per block of
+`logs.idx`.
+
+**Format version.** `LOG_FORMAT_VERSION` = 1, in the footer and in
+`PartMeta.format_version`. A reader that finds another version returns `Corrupt` naming
+the version found and the one it reads, before it looks at anything else in the footer,
+and does not guess at the rest of the file. It must be raised on any change to the
+columns of `logs.parquet`, their types, order or encodings, the meaning of the raw
+encodings in them, the layout of `logs.idx`, or the formats of the shared files
+(`pieces.*`, `text.*`) as a log part uses them. There is no migration.
