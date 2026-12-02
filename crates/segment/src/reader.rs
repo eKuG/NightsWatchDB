@@ -30,7 +30,7 @@
 //! error.
 
 use crate::index::{self, FileChecksum, FileChecksums, INDEX_FILE, TraceEntry};
-use crate::search::TextFiles;
+use crate::search::{TextFiles, TextRecord};
 use crate::writer::row_value_bytes;
 use crate::{PIECES_BLK, PIECES_IDX, SPANS_FILE, SUMMARY_FILE};
 use arrow_array::cast::AsArray;
@@ -177,28 +177,28 @@ fn compact_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
 /// The raw columns, which are stored as ropes.
 const RAW_NAMES: [&str; 3] = [col::ATTRS, col::EVENTS, col::LINKS];
 
-fn rope_error(e: RopeError) -> Error {
+fn rope_error(file: &str, e: RopeError) -> Error {
     match e {
         RopeError::Malformed(what) => Error::corrupt_in(
-            SPANS_FILE,
+            file,
             format!("a stored value is malformed ({what}): the file is damaged"),
         ),
-        RopeError::Checksum => value_checksum_error(),
-        RopeError::Length => value_length_error(),
+        RopeError::Checksum => value_checksum_error(file),
+        RopeError::Length => value_length_error(file),
         RopeError::Piece(e) => e,
     }
 }
 
-fn value_length_error() -> Error {
+fn value_length_error(file: &str) -> Error {
     Error::corrupt_in(
-        SPANS_FILE,
+        file,
         "a stored value does not add up to the length it carries: the file is damaged",
     )
 }
 
-fn value_checksum_error() -> Error {
+fn value_checksum_error(file: &str) -> Error {
     Error::corrupt_in(
-        SPANS_FILE,
+        file,
         "a stored value does not rebuild to the checksum it carries: the file or the piece \
          store is damaged",
     )
@@ -221,39 +221,39 @@ struct RopeSize {
 /// of all. The bytes it refers to are also refused if they add up to more than
 /// the store records for the whole part. A damaged or doctored rope must not
 /// decide how much is allocated.
-fn rope_size(store: &PieceReader, rope: &[u8]) -> Result<RopeSize> {
+fn rope_size(file: &str, store: &PieceReader, rope: &[u8]) -> Result<RopeSize> {
     let limit = store.totals().logical_bytes;
-    let recorded = rope::recorded_len(rope).map_err(rope_error)?;
+    let recorded = rope::recorded_len(rope).map_err(|e| rope_error(file, e))?;
     let mut size = RopeSize {
         inline: 0,
         refs: 0,
         count: 0,
     };
     for segment in rope::segments(rope) {
-        match segment.map_err(rope_error)? {
+        match segment.map_err(|e| rope_error(file, e))? {
             Segment::Inline(b) => size.inline += b.len() as u64,
             Segment::Piece(id) => {
                 size.refs = size
                     .refs
                     .checked_add(store.piece_len(id)?)
                     .filter(|&refs| refs <= limit)
-                    .ok_or_else(|| too_many_references(limit))?;
+                    .ok_or_else(|| too_many_references(file, limit))?;
                 size.count += 1;
             }
         }
         if recorded.is_some_and(|n| size.inline + size.refs > n) {
-            return Err(value_length_error());
+            return Err(value_length_error(file));
         }
     }
     if recorded.is_some_and(|n| size.inline + size.refs != n) {
-        return Err(value_length_error());
+        return Err(value_length_error(file));
     }
     Ok(size)
 }
 
-fn too_many_references(limit: u64) -> Error {
+fn too_many_references(file: &str, limit: u64) -> Error {
     Error::corrupt_in(
-        SPANS_FILE,
+        file,
         format!(
             "stored values refer to more bytes of pieces than the whole part does ({limit}): the \
              file is damaged"
@@ -278,19 +278,19 @@ struct Rebuilt {
     values: Vec<u8>,
 }
 
-fn unrepresentable() -> Error {
+fn unrepresentable(file: &str) -> Error {
     Error::corrupt_in(
-        SPANS_FILE,
+        file,
         "the stored values rebuild to more bytes than a batch can hold: the file is damaged",
     )
 }
 
 /// `n` zeroed bytes, or an error if they cannot be had: an absurd size that
 /// a damaged file asks for must not abort the process.
-fn allocate(n: u64) -> Result<Vec<u8>> {
+fn allocate(file: &str, n: u64) -> Result<Vec<u8>> {
     let refused = || {
         Error::corrupt_in(
-            SPANS_FILE,
+            file,
             format!(
                 "a stored value of {n} bytes cannot be allocated: the file is damaged, or the \
                  machine is out of memory"
@@ -315,7 +315,7 @@ fn allocate(n: u64) -> Result<Vec<u8>> {
 /// hold them. Last, every value that has references is checked against the
 /// checksum its rope carries: a reference damaged to name another piece
 /// cannot return that piece's text.
-fn rebuild(store: &PieceReader, part: &RecordBatch) -> Result<RecordBatch> {
+fn rebuild(file: &str, store: &PieceReader, part: &RecordBatch) -> Result<RecordBatch> {
     let schema = part.schema();
     let limit = store.totals().logical_bytes;
 
@@ -331,18 +331,18 @@ fn rebuild(store: &PieceReader, part: &RecordBatch) -> Result<RecordBatch> {
         let mut total = 0u64;
         for row in 0..ropes.len() {
             if !ropes.is_null(row) {
-                let size = rope_size(store, ropes.value(row))?;
+                let size = rope_size(file, store, ropes.value(row))?;
                 refs = refs
                     .checked_add(size.refs)
                     .filter(|&r| r <= limit)
-                    .ok_or_else(|| too_many_references(limit))?;
+                    .ok_or_else(|| too_many_references(file, limit))?;
                 copy_count += size.count;
                 total = total
                     .checked_add(size.inline)
                     .and_then(|t| t.checked_add(size.refs))
-                    .ok_or_else(unrepresentable)?;
+                    .ok_or_else(|| unrepresentable(file))?;
             }
-            offsets.push(i64::try_from(total).map_err(|_| unrepresentable())?);
+            offsets.push(i64::try_from(total).map_err(|_| unrepresentable(file))?);
         }
         columns.push(Rebuilt {
             at,
@@ -352,19 +352,19 @@ fn rebuild(store: &PieceReader, part: &RecordBatch) -> Result<RecordBatch> {
     }
     for column in &mut columns {
         let total = column.offsets.last().copied().unwrap_or(0);
-        column.values = allocate(total as u64)?;
+        column.values = allocate(file, total as u64)?;
     }
     let mut copies: Vec<Copy> = Vec::new();
     copies
         .try_reserve_exact(copy_count)
-        .map_err(|_| unrepresentable())?;
+        .map_err(|_| unrepresentable(file))?;
 
     for (c, column) in columns.iter_mut().enumerate() {
         let ropes = part.column(column.at).as_binary::<i64>();
         for row in (0..ropes.len()).filter(|&r| !ropes.is_null(r)) {
             let mut pos = column.offsets[row] as usize;
             for segment in rope::segments(ropes.value(row)) {
-                match segment.map_err(rope_error)? {
+                match segment.map_err(|e| rope_error(file, e))? {
                     Segment::Inline(b) => {
                         column.values[pos..pos + b.len()].copy_from_slice(b);
                         pos += b.len();
@@ -398,7 +398,7 @@ fn rebuild(store: &PieceReader, part: &RecordBatch) -> Result<RecordBatch> {
                 let value =
                     &column.values[column.offsets[row] as usize..column.offsets[row + 1] as usize];
                 if crc32c::crc32c(value) != want {
-                    return Err(value_checksum_error());
+                    return Err(value_checksum_error(file));
                 }
             }
         }
@@ -464,7 +464,7 @@ impl Pending {
         let range = self.ranges.pop_front()?;
         let part = self.stored.slice(range.start, range.len());
         Some(match &table.store {
-            Some(store) if self.rebuild => rebuild(store, &part),
+            Some(store) if self.rebuild => rebuild(table.name, store, &part),
             _ => Ok(part),
         })
     }
@@ -580,11 +580,11 @@ impl Table {
                     continue;
                 }
                 let rope_bytes = column.value(row);
-                let size = rope_size(store, rope_bytes)?;
+                let size = rope_size(self.name, store, rope_bytes)?;
                 batch_refs = batch_refs
                     .checked_add(size.refs)
                     .filter(|&refs| refs <= limit)
-                    .ok_or_else(|| too_many_references(limit))?;
+                    .ok_or_else(|| too_many_references(self.name, limit))?;
                 *w = w
                     .saturating_sub(rope_bytes.len() as u64)
                     .saturating_add(size.inline)
@@ -847,7 +847,7 @@ impl Table {
         let recorded = store.totals().logical_bytes;
         if refs != recorded {
             return Err(Error::corrupt_in(
-                SPANS_FILE,
+                self.name,
                 format!(
                     "the stored values refer to {refs} bytes of pieces but {PIECES_IDX} records \
                      {recorded}"
@@ -1105,7 +1105,18 @@ impl PartReader {
             checksums.pieces_idx,
         )?);
         spans.store = Some(store.clone());
-        let text = TextFiles::open(dir, &checksums, store.totals().pieces)?;
+        let text = TextFiles::open(
+            dir,
+            &TextRecord {
+                index: checksums.text_index,
+                rows: checksums.text_rows,
+                index_footer: checksums.text_index_footer,
+                rows_footer: checksums.text_rows_footer,
+                recorded_by: INDEX_FILE,
+                table: SPANS_FILE,
+            },
+            store.totals().pieces,
+        )?;
 
         check_ranges(&entries, spans.rows())?;
         if summary.rows() != entries.len() as u64 {
@@ -1630,7 +1641,7 @@ mod tests {
         value.extend_from_slice(&random(1, PIECE));
         let mut good = Vec::new();
         rope::encode_cut(&value, &[300..300 + PIECE], &[0], &mut good);
-        let size = rope_size(&store, &good).unwrap();
+        let size = rope_size(SPANS_FILE, &store, &good).unwrap();
         assert_eq!((size.inline, size.refs, size.count), (300, PIECE as u64, 1));
 
         let mut as_references = 0;
@@ -1643,7 +1654,7 @@ mod tests {
                     .iter()
                     .filter(|s| matches!(s, Ok(Segment::Piece(_))))
                     .count();
-                match rope_size(&store, &bad) {
+                match rope_size(SPANS_FILE, &store, &bad) {
                     Ok(size) => assert_eq!(
                         size.inline + size.refs,
                         value.len() as u64,
@@ -1676,13 +1687,28 @@ mod tests {
         // batch, and the undamaged batch is rebuilt.
         let mut ropes = vec![good.clone(); SPANS - 1];
         let part = batch_of("attrs", &ropes);
-        let rebuilt = rebuild(&store, &part).unwrap();
+        let rebuilt = rebuild(SPANS_FILE, &store, &part).unwrap();
         assert_eq!(rebuilt.column(0).as_binary::<i64>().value(7), &value[..]);
         let mut bad = good.clone();
         bad[8] ^= 0x40;
         ropes[100] = bad;
-        let m = message(rebuild(&store, &batch_of("attrs", &ropes)).unwrap_err());
+        let m = message(rebuild(SPANS_FILE, &store, &batch_of("attrs", &ropes)).unwrap_err());
         assert!(m.contains("length it carries"), "{m}");
+    }
+
+    /// The errors of a damaged rope name the file the table was read from.
+    #[test]
+    fn rope_errors_name_the_file_they_were_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = store_of(tmp.path(), &[random(1, 100)], 1);
+        let mut rope = Vec::new();
+        rope::encode_cut(&random(2, 300), &[100..200], &[0], &mut rope);
+        // One byte short: the value no longer adds up to its recorded length.
+        let short = &rope[..rope.len() - 1];
+        for file in [SPANS_FILE, "logs.parquet"] {
+            let m = message(rope_size(file, &store, short).err().unwrap());
+            assert!(m.starts_with(file), "{m}");
+        }
     }
 
     /// Every single-bit flip of a rope with references, in each of the three
@@ -1706,14 +1732,19 @@ mod tests {
         let mut good = Vec::new();
         rope::encode_cut(&value, &cuts, &[0, 1, 2, 3], &mut good);
         for name in RAW_NAMES {
-            let ok = rebuild(&store, &batch_of(name, std::slice::from_ref(&good))).unwrap();
+            let ok = rebuild(
+                SPANS_FILE,
+                &store,
+                &batch_of(name, std::slice::from_ref(&good)),
+            )
+            .unwrap();
             assert_eq!(ok.column(0).as_binary::<i64>().value(0), &value[..]);
             let mut refused = 0;
             for at in 0..good.len() {
                 for bit in 0..8 {
                     let mut bad = good.clone();
                     bad[at] ^= 1 << bit;
-                    match rebuild(&store, &batch_of(name, &[bad])) {
+                    match rebuild(SPANS_FILE, &store, &batch_of(name, &[bad])) {
                         Err(e) => {
                             message(e);
                             refused += 1;

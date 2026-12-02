@@ -12,10 +12,11 @@
 //! values the splitter does not cut, and anything stored after the part held
 //! [`WriterOptions::max_pieces`](crate::WriterOptions::max_pieces) pieces).
 
-use crate::index::{FileChecksum, FileChecksums};
+use crate::index::FileChecksum;
 use crate::reader::{PartReader, check_sum, file_checksum};
 use crate::{TEXT_INDEX_FILE, TEXT_ROWS_FILE};
 use nwdb_core::{Error, Result};
+use nwdb_payload::PieceReader;
 use nwdb_textindex::{
     IdListReader, IndexReader, Leaf, Query, contains_token, evaluate, phrase_candidates,
     phrase_matches,
@@ -68,13 +69,30 @@ pub struct TextStats {
     pub row_list_ids: u64,
 }
 
-/// The two text files of an open part.
+/// What the part's index file recorded about the two text files, and the
+/// names its error messages use.
+pub(crate) struct TextRecord {
+    pub index: FileChecksum,
+    pub rows: FileChecksum,
+    /// The footer checksums of the two files.
+    pub index_footer: u32,
+    pub rows_footer: u32,
+    /// The file that recorded the lengths and checksums, as `traces.idx`.
+    pub recorded_by: &'static str,
+    /// The part's main table, whose rows `text.rows` names, as `spans.parquet`.
+    pub table: &'static str,
+}
+
+/// The two text files of an open part. Searching them needs the part's piece
+/// store and the row count of its main table, which the caller passes, so any
+/// kind of part can use them.
 pub(crate) struct TextFiles {
     index: IndexReader<File>,
     rows: IdListReader<File>,
     index_file: File,
     rows_file: File,
     checksums: (FileChecksum, FileChecksum),
+    table: &'static str,
 }
 
 /// A library error that names no file gets the file's name; a short read of a
@@ -95,30 +113,26 @@ fn named(file: &str, e: Error) -> Error {
 
 /// Refuses a file whose footer checksum is not the one `traces.idx` recorded:
 /// it is not the file this part wrote, whatever its length.
-fn check_footer(file: &str, found: u32, recorded: u32) -> Result<()> {
+fn check_footer(file: &str, recorded_by: &str, found: u32, recorded: u32) -> Result<()> {
     if found != recorded {
         return Err(Error::corrupt_in(
             file,
             format!(
-                "footer checksum is {found:#010x} but {} recorded {recorded:#010x}: not the \
-                 file this part wrote",
-                crate::INDEX_FILE
+                "footer checksum is {found:#010x} but {recorded_by} recorded {recorded:#010x}: \
+                 not the file this part wrote"
             ),
         ));
     }
     Ok(())
 }
 
-fn open_file(dir: &Path, name: &str, recorded_len: u64) -> Result<File> {
+fn open_file(dir: &Path, name: &str, recorded_by: &str, recorded_len: u64) -> Result<File> {
     let file = File::open(dir.join(name)).map_err(|e| Error::part_file_open(name, e))?;
     let len = file.metadata()?.len();
     if len != recorded_len {
         return Err(Error::corrupt_in(
             name,
-            format!(
-                "file has {len} bytes but {} recorded {recorded_len}",
-                crate::INDEX_FILE
-            ),
+            format!("file has {len} bytes but {recorded_by} recorded {recorded_len}"),
         ));
     }
     Ok(file)
@@ -132,19 +146,16 @@ impl TextFiles {
     /// segment or a group is checked against those when it is read, so every
     /// later read is bound to `traces.idx` without reading the files now. The
     /// whole-file checksums are not read here; see [`PartReader::verify`].
-    pub(crate) fn open(dir: &Path, sums: &FileChecksums, pieces: u64) -> Result<Self> {
-        let index_file = open_file(dir, TEXT_INDEX_FILE, sums.text_index.len)?;
-        let rows_file = open_file(dir, TEXT_ROWS_FILE, sums.text_rows.len)?;
+    pub(crate) fn open(dir: &Path, sums: &TextRecord, pieces: u64) -> Result<Self> {
+        let by = sums.recorded_by;
+        let index_file = open_file(dir, TEXT_INDEX_FILE, by, sums.index.len)?;
+        let rows_file = open_file(dir, TEXT_ROWS_FILE, by, sums.rows.len)?;
         let index =
             IndexReader::open(index_file.try_clone()?).map_err(|e| named(TEXT_INDEX_FILE, e))?;
         let rows =
             IdListReader::open(rows_file.try_clone()?).map_err(|e| named(TEXT_ROWS_FILE, e))?;
-        check_footer(TEXT_INDEX_FILE, index.footer_crc(), sums.text_index_footer)?;
-        check_footer(
-            TEXT_ROWS_FILE,
-            rows.meta().footer_crc,
-            sums.text_rows_footer,
-        )?;
+        check_footer(TEXT_INDEX_FILE, by, index.footer_crc(), sums.index_footer)?;
+        check_footer(TEXT_ROWS_FILE, by, rows.meta().footer_crc, sums.rows_footer)?;
         // Both files are made for exactly this part's pieces.
         if index.doc_count() != pieces {
             return Err(Error::corrupt_in(
@@ -169,7 +180,8 @@ impl TextFiles {
             rows,
             index_file,
             rows_file,
-            checksums: (sums.text_index, sums.text_rows),
+            checksums: (sums.index, sums.rows),
+            table: sums.table,
         })
     }
 }
@@ -188,48 +200,13 @@ fn needs_universe(q: &Query) -> bool {
 impl PartReader {
     /// Counts describing the part's text files.
     pub fn text_stats(&self) -> TextStats {
-        let t = &self.text;
-        let m = t.index.meta();
-        TextStats {
-            index_bytes: m.index_bytes,
-            row_list_bytes: t.rows.meta().bytes,
-            text_bytes: m.text_bytes,
-            pieces: t.index.doc_count(),
-            terms: m.terms,
-            row_list_ids: t.rows.meta().ids,
-        }
+        self.text.stats()
     }
 
-    /// Checks `text.idx` and `text.rows` in full: the length and CRC-32C of
-    /// both against `traces.idx`, and every segment of the index. Part of
+    /// Checks `text.idx` and `text.rows` in full; part of
     /// [`verify`](Self::verify).
     pub(crate) fn verify_text(&self) -> Result<()> {
-        let t = &self.text;
-        for (name, file, want) in [
-            (TEXT_INDEX_FILE, &t.index_file, t.checksums.0),
-            (TEXT_ROWS_FILE, &t.rows_file, t.checksums.1),
-        ] {
-            let now = file_checksum(name, file, want.len)?;
-            check_sum(name, want.len, now, want)?;
-        }
-        t.index.verify().map_err(|e| named(TEXT_INDEX_FILE, e))?;
-        // The CRC-32C above covers every list of `text.rows`, so the lists are
-        // as the writer made them. A row number outside the part is refused
-        // when a search reads it.
-        Ok(())
-    }
-
-    /// Refuses piece ids that the part's pieces do not have: `text.idx` names
-    /// a document the piece store has no piece for.
-    fn check_pieces(&self, pieces: &[u32]) -> Result<()> {
-        let count = self.text.rows.keys();
-        if let Some(&bad) = pieces.iter().find(|&&p| u64::from(p) >= count) {
-            return Err(Error::corrupt_in(
-                TEXT_INDEX_FILE,
-                format!("document {bad} but the part has {count} pieces"),
-            ));
-        }
-        Ok(())
+        self.text.verify()
     }
 
     /// The ascending rows whose text matches `query`.
@@ -257,8 +234,66 @@ impl PartReader {
     /// them. A caller that searches several parts subtracts this from the
     /// limit it gives the next part.
     pub fn search_counted(&self, query: &Query, limits: &SearchLimits) -> Result<(Vec<u32>, u64)> {
+        self.text
+            .search_counted(self.piece_store(), self.row_count(), query, limits)
+    }
+}
+
+impl TextFiles {
+    /// Counts describing the text files.
+    pub(crate) fn stats(&self) -> TextStats {
+        let m = self.index.meta();
+        TextStats {
+            index_bytes: m.index_bytes,
+            row_list_bytes: self.rows.meta().bytes,
+            text_bytes: m.text_bytes,
+            pieces: self.index.doc_count(),
+            terms: m.terms,
+            row_list_ids: self.rows.meta().ids,
+        }
+    }
+
+    /// Checks `text.idx` and `text.rows` in full: the length and CRC-32C of
+    /// both against the record, and every segment of the index.
+    pub(crate) fn verify(&self) -> Result<()> {
+        for (name, file, want) in [
+            (TEXT_INDEX_FILE, &self.index_file, self.checksums.0),
+            (TEXT_ROWS_FILE, &self.rows_file, self.checksums.1),
+        ] {
+            let now = file_checksum(name, file, want.len)?;
+            check_sum(name, want.len, now, want)?;
+        }
+        self.index.verify().map_err(|e| named(TEXT_INDEX_FILE, e))?;
+        // The CRC-32C above covers every list of `text.rows`, so the lists are
+        // as the writer made them. A row number outside the part is refused
+        // when a search reads it.
+        Ok(())
+    }
+
+    /// Refuses piece ids that the part's pieces do not have: `text.idx` names
+    /// a document the piece store has no piece for.
+    fn check_pieces(&self, pieces: &[u32]) -> Result<()> {
+        let count = self.rows.keys();
+        if let Some(&bad) = pieces.iter().find(|&&p| u64::from(p) >= count) {
+            return Err(Error::corrupt_in(
+                TEXT_INDEX_FILE,
+                format!("document {bad} but the part has {count} pieces"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`PartReader::search_counted`] over the part's piece store and the
+    /// number of rows of its main table.
+    pub(crate) fn search_counted(
+        &self,
+        store: &PieceReader,
+        row_count: u64,
+        query: &Query,
+        limits: &SearchLimits,
+    ) -> Result<(Vec<u32>, u64)> {
         let universe: Vec<u32> = if needs_universe(query) {
-            let rows = self.row_count();
+            let rows = row_count;
             if rows > limits.max_leaf_rows as u64 {
                 return Err(Error::invalid_argument(format!(
                     "the query has a negation or an empty AND, which covers all {rows} rows of \
@@ -267,7 +302,7 @@ impl PartReader {
                 )));
             }
             let rows = u32::try_from(rows).map_err(|_| {
-                Error::corrupt_in(crate::SPANS_FILE, "more rows than the text lists can name")
+                Error::corrupt_in(self.table, "more rows than the text lists can name")
             })?;
             (0..rows).collect()
         } else {
@@ -275,8 +310,8 @@ impl PartReader {
         };
         let mut confirm_spent = 0u64;
         let rows = evaluate(query, &universe, |leaf| {
-            let pieces = self.leaf_pieces(leaf, limits, &mut confirm_spent)?;
-            self.pieces_to_rows(&pieces, leaf, limits)
+            let pieces = self.leaf_pieces(store, leaf, limits, &mut confirm_spent)?;
+            self.pieces_to_rows(row_count, &pieces, leaf, limits)
         })?;
         Ok((rows, confirm_spent))
     }
@@ -284,11 +319,12 @@ impl PartReader {
     /// The pieces that match one leaf, ascending.
     fn leaf_pieces(
         &self,
+        store: &PieceReader,
         leaf: &Leaf<'_>,
         limits: &SearchLimits,
         confirm_spent: &mut u64,
     ) -> Result<Vec<u32>> {
-        let index = &self.text.index;
+        let index = &self.index;
         let named_index = |e| named(TEXT_INDEX_FILE, e);
         match *leaf {
             Leaf::Term(token) => {
@@ -296,7 +332,7 @@ impl PartReader {
                 if found.exact {
                     Ok(found.ids.into())
                 } else {
-                    self.confirm(found.ids.into(), limits, confirm_spent, |text| {
+                    self.confirm(store, found.ids.into(), limits, confirm_spent, |text| {
                         contains_token(text, token.as_bytes())
                     })
                 }
@@ -315,7 +351,7 @@ impl PartReader {
                 if found.exact {
                     Ok(found.ids.into())
                 } else {
-                    self.confirm(found.ids.into(), limits, confirm_spent, |text| {
+                    self.confirm(store, found.ids.into(), limits, confirm_spent, |text| {
                         phrase_matches(text, tokens)
                     })
                 }
@@ -327,13 +363,13 @@ impl PartReader {
     /// block, after the bytes to be read have been checked against the limit.
     fn confirm(
         &self,
+        store: &PieceReader,
         candidates: Vec<u32>,
         limits: &SearchLimits,
         spent: &mut u64,
         holds: impl Fn(&[u8]) -> bool,
     ) -> Result<Vec<u32>> {
         self.check_pieces(&candidates)?;
-        let store = self.piece_store();
         let mut total = *spent;
         for &id in &candidates {
             total = total.saturating_add(store.piece_len(id)?);
@@ -367,6 +403,7 @@ impl PartReader {
     /// about twice the limit however many pieces there are.
     fn pieces_to_rows(
         &self,
+        row_count: u64,
         pieces: &[u32],
         leaf: &Leaf<'_>,
         limits: &SearchLimits,
@@ -379,10 +416,8 @@ impl PartReader {
                 describe(leaf)
             ))
         };
-        let row_count = self.row_count();
         let mut rows: Vec<u32> = Vec::new();
-        self.text
-            .rows
+        self.rows
             .for_each(pieces.iter().copied(), |piece, list| {
                 let n = list.id_count()?;
                 // The ids of one list are distinct, so a list over the limit is
