@@ -1,30 +1,23 @@
 //! Writing one part.
 
 use crate::index::{self, FileChecksum, FileChecksums, INDEX_FILE, TraceEntry};
-use crate::text::{
-    DEFAULT_ROW_LIST_BUDGET_BYTES, DEFAULT_TEXT_INDEX_BUDGET_BYTES, TextFinished, TextWriter,
-};
+use crate::rows::{RowsWriter, new_parquet_writer};
+use crate::text::{DEFAULT_ROW_LIST_BUDGET_BYTES, DEFAULT_TEXT_INDEX_BUDGET_BYTES};
 use crate::{PIECES_BLK, PIECES_IDX, SPANS_FILE, SUMMARY_FILE, TEXT_INDEX_FILE, TEXT_ROWS_FILE};
-use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::DataType;
 use nwdb_core::{
     Error, PartMeta, PayloadSplitter, RawColumn, Result, SpanColumns, SummaryBatchBuilder,
-    SummaryBuilder, TraceId, TraceSummary, col, part_dir_name, span_schema, summary_schema,
+    SummaryBuilder, TraceId, TraceSummary, col, span_schema, summary_schema,
 };
-use nwdb_payload::{MAX_PIECE_BYTES, PieceObserver, PieceWriter, PieceWriterOptions, rope};
-use parquet::arrow::ArrowWriter;
-use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::schema::types::ColumnPath;
-use std::collections::{BTreeMap, HashSet};
+use nwdb_payload::PieceObserver;
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Version of the part's file formats, recorded in [`PartMeta`] and in the
@@ -69,26 +62,8 @@ pub fn check_format_version(found: u32) -> nwdb_core::Result<()> {
     )))
 }
 
-const ZSTD_LEVEL: i32 = 3;
-/// `attrs` is most of the bytes of a part and is long text with many repeats:
-/// from level 6 on zstd finds them, and a part is 4 to 5 bytes per span
-/// smaller than at level 3. Every other column gains almost nothing from a
-/// higher level, so only this one pays the time.
-const ATTRS_ZSTD_LEVEL: i32 = 6;
-/// Size at which a data page is closed. Parquet's default, stated here
-/// because the read path relies on pages being small enough to skip.
-const DATA_PAGE_BYTES: usize = 1 << 20;
-/// Data pages also close at this many rows, so a lookup of one trace does not
-/// have to decode a page of tens of thousands of unrelated small rows.
-const DATA_PAGE_ROWS: usize = 4_096;
-/// The Parquet writer checks its page limits between groups of this many
-/// values. It is small so that, together with the writer's own byte-aware
-/// splitting of large values, one 1 MiB value never drags hundreds of others
-/// into the same page.
-const WRITE_BATCH_VALUES: usize = 256;
 /// Rows per batch handed to the summary writer.
 const SUMMARY_BATCH_ROWS: usize = 8_192;
-const IO_BUFFER: usize = 1 << 20;
 
 /// Tuning of how a part is written. The defaults are the production values;
 /// smaller ones exist so tests can produce many row groups cheaply.
@@ -179,7 +154,7 @@ impl Default for WriterOptions {
 }
 
 impl WriterOptions {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.row_group_rows == 0
             || self.row_group_bytes == 0
             || self.summary_row_group_rows == 0
@@ -192,151 +167,6 @@ impl WriterOptions {
         }
         Ok(())
     }
-}
-
-/// Writer settings. `spans` selects the span table, whose five raw binary
-/// columns get no statistics (nothing prunes by them) and, except `resource`
-/// and `scope`, no dictionary: `attrs`, `events` and `links` are close to
-/// unique per row, so a dictionary is wasted work, while `resource` and
-/// `scope` repeat heavily.
-fn parquet_props(row_group_rows: usize, spans: bool) -> WriterProperties {
-    let mut builder = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(ZSTD_LEVEL).expect("level is within zstd's range"),
-        ))
-        // Chunk statistics are what row group pruning reads. Page statistics
-        // (the column index) are kept only for `start_ns`, below: nothing
-        // prunes pages by another column and the index costs about a quarter
-        // of a byte per span.
-        .set_statistics_enabled(EnabledStatistics::Chunk)
-        .set_column_statistics_enabled(ColumnPath::from("start_ns"), EnabledStatistics::Page)
-        // The offset index is on by default; stated so a change of default
-        // cannot silently disable page skipping.
-        .set_offset_index_disabled(false)
-        .set_bloom_filter_enabled(false)
-        .set_max_row_group_row_count(Some(row_group_rows))
-        .set_data_page_size_limit(DATA_PAGE_BYTES)
-        .set_dictionary_page_size_limit(DATA_PAGE_BYTES)
-        .set_data_page_row_count_limit(DATA_PAGE_ROWS)
-        .set_write_batch_size(WRITE_BATCH_VALUES);
-    if spans {
-        for name in ["resource", "scope", "attrs", "events", "links"] {
-            builder = builder
-                .set_column_statistics_enabled(ColumnPath::from(name), EnabledStatistics::None);
-        }
-        for name in ["attrs", "events", "links"] {
-            builder = builder.set_column_dictionary_enabled(ColumnPath::from(name), false);
-        }
-        for name in ["resource", "scope"] {
-            builder = builder.set_column_dictionary_enabled(ColumnPath::from(name), true);
-        }
-        builder = builder.set_column_compression(
-            ColumnPath::from("attrs"),
-            Compression::ZSTD(
-                ZstdLevel::try_new(ATTRS_ZSTD_LEVEL).expect("level is within zstd's range"),
-            ),
-        );
-    }
-    // Encodings by column, for both files (the summary has some of the same
-    // columns). Ids are random bytes and a dictionary only adds its keys.
-    // Timestamps and token counts are numbers of which only the low bytes
-    // vary: the delta of a sorted value, or the bytes split by position so
-    // that zstd sees the constant ones together, is far smaller than
-    // dictionary keys over thousands of distinct values.
-    for name in ["trace_id", "span_id", "parent_span_id"] {
-        builder = builder
-            .set_column_dictionary_enabled(ColumnPath::from(name), false)
-            .set_column_encoding(ColumnPath::from(name), Encoding::PLAIN);
-    }
-    builder = builder
-        .set_column_dictionary_enabled(ColumnPath::from("start_ns"), false)
-        .set_column_encoding(ColumnPath::from("start_ns"), Encoding::DELTA_BINARY_PACKED);
-    for name in ["end_ns", "input_tokens", "output_tokens"] {
-        builder = builder
-            .set_column_dictionary_enabled(ColumnPath::from(name), false)
-            .set_column_encoding(ColumnPath::from(name), Encoding::BYTE_STREAM_SPLIT);
-    }
-    // Rows of one trace mostly arrived in the same log record, so the deltas
-    // are mostly zero.
-    builder = builder
-        .set_column_dictionary_enabled(ColumnPath::from("arrival"), false)
-        .set_column_encoding(ColumnPath::from("arrival"), Encoding::DELTA_BINARY_PACKED);
-    builder.build()
-}
-
-/// Length and CRC-32C of everything written to a file so far.
-#[derive(Default)]
-pub(crate) struct Digest {
-    crc: AtomicU32,
-    len: AtomicU64,
-}
-
-impl Digest {
-    // Only the thread that owns the writer updates it, so plain load and
-    // store suffice.
-    fn add(&self, bytes: &[u8]) {
-        let crc = crc32c::crc32c_append(self.crc.load(Ordering::Relaxed), bytes);
-        self.crc.store(crc, Ordering::Relaxed);
-        self.len.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn get(&self) -> FileChecksum {
-        FileChecksum {
-            len: self.len.load(Ordering::Relaxed),
-            crc32c: self.crc.load(Ordering::Relaxed),
-        }
-    }
-}
-
-/// A file shared between the Parquet writer, which owns it for writing, and
-/// the part writer, which syncs it after the Parquet writer has finished. It
-/// digests every byte that reaches the file.
-pub(crate) struct SharedFile {
-    file: Arc<File>,
-    digest: Arc<Digest>,
-}
-
-impl SharedFile {
-    pub(crate) fn new(file: Arc<File>, digest: Arc<Digest>) -> Self {
-        Self { file, digest }
-    }
-}
-
-impl Write for SharedFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = (&*self.file).write(buf)?;
-        self.digest.add(&buf[..n]);
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        (&*self.file).flush()
-    }
-}
-
-type FileWriter = ArrowWriter<BufWriter<SharedFile>>;
-
-fn new_parquet_writer(
-    path: &Path,
-    schema: SchemaRef,
-    rows: usize,
-    spans: bool,
-) -> Result<(FileWriter, Arc<File>, Arc<Digest>)> {
-    let file = Arc::new(File::create_new(path)?);
-    let digest = Arc::new(Digest::default());
-    let sink = BufWriter::with_capacity(
-        IO_BUFFER,
-        SharedFile {
-            file: file.clone(),
-            digest: digest.clone(),
-        },
-    );
-    let writer = ArrowWriter::try_new(sink, schema, Some(parquet_props(rows, spans)))
-        .map_err(Error::other)?;
-    Ok((writer, file, digest))
-}
-
-fn group_is_full(options: &WriterOptions, rows: usize, bytes: u64) -> bool {
-    rows >= options.row_group_rows || bytes >= options.row_group_bytes as u64
 }
 
 /// The trace whose spans are currently arriving.
@@ -364,22 +194,11 @@ struct Current {
 ///
 /// Dropping a writer that was not finished removes the temporary directory.
 pub struct PartWriter {
-    tmp_dir: PathBuf,
-    final_dir: PathBuf,
     part_id: u64,
     window_start_ns: i64,
     window_ns: i64,
-    options: WriterOptions,
 
-    spans: Option<FileWriter>,
-    sink: Option<PayloadSink>,
-    spans_file: Arc<File>,
-    spans_digest: Arc<Digest>,
-    /// Rows and value bytes in the span row group being filled.
-    group_rows: usize,
-    group_bytes: u64,
-    /// Rows accepted so far.
-    rows: u64,
+    out: RowsWriter,
 
     entries: Vec<TraceEntry>,
     /// Ids of traces that have ended, to reject a trace that comes back.
@@ -388,9 +207,6 @@ pub struct PartWriter {
     summarizer: SummaryBuilder,
     summaries: Vec<TraceSummary>,
 
-    /// Set when a failure left the files in an unknown state.
-    broken: bool,
-    committed: bool,
     level: u8,
 }
 
@@ -424,61 +240,24 @@ impl PartWriter {
                 "window_ns must be positive, got {window_ns}"
             )));
         }
-        let parts_dir = parts_dir.as_ref();
-        let name = part_dir_name(part_id);
-        let final_dir = parts_dir.join(&name);
-        let tmp_dir = parts_dir.join(format!("{name}.tmp"));
-        for dir in [&final_dir, &tmp_dir] {
-            if dir.exists() {
-                return Err(Error::invalid_argument(format!(
-                    "part directory {} already exists",
-                    dir.display()
-                )));
-            }
-        }
-        create_dir_all_synced(parts_dir)?;
-        fs::create_dir(&tmp_dir)?;
-
-        let (spans, spans_file, spans_digest) = match new_parquet_writer(
-            &tmp_dir.join(SPANS_FILE),
+        let out = RowsWriter::create(
+            parts_dir.as_ref(),
+            part_id,
+            options,
+            SPANS_FILE,
             span_schema(),
-            options.row_group_rows,
-            true,
-        ) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
-            }
-        };
-        let sink = match PayloadSink::create(&tmp_dir, &options) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
-            }
-        };
+            &SPAN_RAW_COLUMNS,
+        )?;
         Ok(Self {
-            tmp_dir,
-            final_dir,
             part_id,
             window_start_ns,
             window_ns,
-            options,
-            spans: Some(spans),
-            sink: Some(sink),
-            spans_file,
-            spans_digest,
-            group_rows: 0,
-            group_bytes: 0,
-            rows: 0,
+            out,
             entries: Vec::new(),
             finished: HashSet::new(),
             current: None,
             summarizer: SummaryBuilder::new(),
             summaries: Vec::new(),
-            broken: false,
-            committed: false,
             level: 0,
         })
     }
@@ -507,7 +286,7 @@ impl PartWriter {
     /// into ropes. Everything else, the contiguity rules, the summary and the
     /// row groups, is the same for both.
     fn write_batch(&mut self, batch: &RecordBatch, raw: bool) -> Result<()> {
-        self.check_usable()?;
+        self.out.check_usable()?;
         let columns = SpanColumns::try_new(batch)?;
         if columns.is_empty() {
             return Ok(());
@@ -524,7 +303,7 @@ impl PartWriter {
             {
                 self.end_current_trace();
             }
-            let first_row = self.rows + range.start as u64;
+            let first_row = self.out.rows() + range.start as u64;
             let current = self.current.get_or_insert(Current {
                 trace_id: *trace_id,
                 first_row,
@@ -537,13 +316,7 @@ impl PartWriter {
                     .expect("the run holds one trace");
             }
         }
-        self.rows += batch.num_rows() as u64;
-
-        let written = self.write_rows(batch, raw);
-        if written.is_err() {
-            self.broken = true;
-        }
-        written
+        self.out.write_rows(batch, raw)
     }
 
     /// Splits a batch into runs of equal trace id and checks the contiguity
@@ -588,53 +361,6 @@ impl PartWriter {
         Ok(runs)
     }
 
-    /// Hands rows to the Parquet writer in pieces that close each row group
-    /// at the row or byte bound.
-    fn write_rows(&mut self, batch: &RecordBatch, raw: bool) -> Result<()> {
-        // The raw columns become ropes first, so that the row group bound
-        // counts what is stored.
-        let stored = if raw {
-            self.sink.as_mut().expect("writer is open").store(batch)?
-        } else {
-            batch.clone()
-        };
-        let batch = &stored;
-        let first_row = self.rows - batch.num_rows() as u64;
-        self.sink
-            .as_mut()
-            .expect("writer is open")
-            .note_rows(batch, first_row)?;
-        let row_bytes = row_value_bytes(batch);
-        let options = self.options.clone();
-        let spans = self.spans.as_mut().expect("writer is open");
-        let mut start = 0;
-        while start < row_bytes.len() {
-            let mut end = start;
-            // At least one row per piece, so a row larger than the byte
-            // bound still makes progress and forms a group by itself.
-            loop {
-                self.group_bytes += row_bytes[end];
-                self.group_rows += 1;
-                end += 1;
-                if end == row_bytes.len()
-                    || group_is_full(&options, self.group_rows, self.group_bytes)
-                {
-                    break;
-                }
-            }
-            spans
-                .write(&batch.slice(start, end - start))
-                .map_err(Error::other)?;
-            if group_is_full(&options, self.group_rows, self.group_bytes) {
-                spans.flush().map_err(Error::other)?;
-                self.group_rows = 0;
-                self.group_bytes = 0;
-            }
-            start = end;
-        }
-        Ok(())
-    }
-
     fn end_current_trace(&mut self) {
         let Some(current) = self.current.take() else {
             return;
@@ -667,27 +393,14 @@ impl PartWriter {
     /// observer. The use is not counted; see
     /// [`add_references`](Self::add_references).
     pub(crate) fn intern_piece(&mut self, bytes: &[u8]) -> Result<Option<u32>> {
-        self.sink.as_mut().expect("writer is open").intern(bytes)
+        self.out.intern_piece(bytes)
     }
 
     /// Counts `bytes` more bytes of references to pieces, for ropes written
     /// with [`write_stored`](Self::write_stored). Every reference in every row
     /// written must be counted once, or `verify` finds the part inconsistent.
     pub(crate) fn add_references(&mut self, bytes: u64) {
-        self.sink
-            .as_mut()
-            .expect("writer is open")
-            .pieces
-            .add_references(bytes);
-    }
-
-    fn check_usable(&self) -> Result<()> {
-        if self.broken {
-            return Err(Error::invalid_argument(
-                "writer is unusable after an earlier write failed",
-            ));
-        }
-        Ok(())
+        self.out.add_references(bytes);
     }
 
     /// Writes the summary and the index, makes the part durable and moves it
@@ -700,64 +413,42 @@ impl PartWriter {
     /// may not be durable and the result is [`Error::Fatal`]: the caller must
     /// not reuse the id and should restart.
     pub fn finish(mut self) -> Result<PartMeta> {
-        self.check_usable()?;
+        self.out.check_usable()?;
         self.end_current_trace();
-        if self.rows == 0 {
+        if self.out.rows() == 0 {
             return Err(Error::invalid_argument(
                 "a part must contain at least one row",
             ));
         }
 
-        let spans = self.spans.take().expect("writer is open");
-        spans.close().map_err(Error::other)?;
-        self.spans_file.sync_all()?;
-
-        let PayloadSink { pieces, text, .. } = self.sink.take().expect("writer is open");
-        let store = pieces.finish()?;
-        let TextFinished {
-            index: text_index_sum,
-            rows: text_rows_sum,
-            index_footer: text_index_footer,
-            rows_footer: text_rows_footer,
-        } = text.finish(store.totals.pieces)?;
-        let spans_sum = self.spans_digest.get();
+        let done = self.out.finish_rows()?;
         let summary_sum = self.write_summary()?;
-        let (blk_sum, idx_sum) = (store.blocks, store.index);
-        for (name, sum) in [
-            (SPANS_FILE, spans_sum),
+        self.out.check_lengths(&[
+            (SPANS_FILE, done.table),
             (SUMMARY_FILE, summary_sum),
-            (PIECES_BLK, blk_sum),
-            (PIECES_IDX, idx_sum),
-            (TEXT_INDEX_FILE, text_index_sum),
-            (TEXT_ROWS_FILE, text_rows_sum),
-        ] {
-            let on_disk = fs::metadata(self.tmp_dir.join(name))?.len();
-            if on_disk != sum.len {
-                return Err(Error::other(format!(
-                    "{name} has {on_disk} bytes on disk but {} were written",
-                    sum.len
-                )));
-            }
-        }
+            (PIECES_BLK, done.pieces_blk),
+            (PIECES_IDX, done.pieces_idx),
+            (TEXT_INDEX_FILE, done.text.index),
+            (TEXT_ROWS_FILE, done.text.rows),
+        ])?;
 
         self.entries.sort_by_key(|e| e.trace_id);
         let checksums = FileChecksums {
-            spans: spans_sum,
+            spans: done.table,
             summary: summary_sum,
-            pieces_blk: blk_sum,
-            pieces_idx: idx_sum,
-            text_index: text_index_sum,
-            text_rows: text_rows_sum,
-            text_index_footer,
-            text_rows_footer,
+            pieces_blk: done.pieces_blk,
+            pieces_idx: done.pieces_idx,
+            text_index: done.text.index,
+            text_rows: done.text.rows,
+            text_index_footer: done.text.index_footer,
+            text_rows_footer: done.text.rows_footer,
         };
         write_synced(
-            &self.tmp_dir.join(INDEX_FILE),
+            &self.out.tmp_dir().join(INDEX_FILE),
             &index::encode(&self.entries, checksums),
         )?;
 
-        let mut files = BTreeMap::new();
-        for name in [
+        let files = self.out.commit(&[
             SPANS_FILE,
             INDEX_FILE,
             SUMMARY_FILE,
@@ -765,32 +456,14 @@ impl PartWriter {
             PIECES_IDX,
             TEXT_INDEX_FILE,
             TEXT_ROWS_FILE,
-        ] {
-            files.insert(
-                name.to_string(),
-                fs::metadata(self.tmp_dir.join(name))?.len(),
-            );
-        }
-        sync_dir(&self.tmp_dir)?;
-        fs::rename(&self.tmp_dir, &self.final_dir)?;
-        self.committed = true;
-        // The rename has happened: from here on the part may exist, so a
-        // failure must not look like one that left nothing behind.
-        sync_after_rename(parent_of(&self.final_dir)).map_err(|e| {
-            Error::fatal(format!(
-                "part {} was renamed into place but syncing {} failed ({e}); it may or may not \
-                 be durable: do not reuse the part id and restart",
-                self.part_id,
-                parent_of(&self.final_dir).display()
-            ))
-        })?;
+        ])?;
 
         Ok(PartMeta {
             part_id: self.part_id,
             level: self.level,
             window_start_ns: self.window_start_ns,
             window_ns: self.window_ns,
-            rows: self.rows,
+            rows: self.out.rows(),
             traces: self.entries.len() as u64,
             min_start_ns: self
                 .entries
@@ -809,7 +482,7 @@ impl PartWriter {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
             format_version: FORMAT_VERSION,
-            payload: store.totals,
+            payload: done.totals,
             kind: nwdb_core::PartKind::Spans,
         })
     }
@@ -818,10 +491,9 @@ impl PartWriter {
     fn write_summary(&mut self) -> Result<FileChecksum> {
         self.summaries.sort_by_key(|s| (s.start_ns, s.trace_id));
         let (mut writer, file, digest) = new_parquet_writer(
-            &self.tmp_dir.join(SUMMARY_FILE),
+            &self.out.tmp_dir().join(SUMMARY_FILE),
             summary_schema(),
-            self.options.summary_row_group_rows,
-            false,
+            self.out.options().summary_row_group_rows,
         )?;
         let mut builder = SummaryBatchBuilder::new();
         for summary in &self.summaries {
@@ -839,167 +511,12 @@ impl PartWriter {
     }
 }
 
-impl Drop for PartWriter {
-    fn drop(&mut self) {
-        if !self.committed {
-            // Best effort: the directory may already be gone.
-            let _ = fs::remove_dir_all(&self.tmp_dir);
-        }
-    }
-}
-
-/// The three raw columns, in schema terms.
-const RAW_COLUMNS: [(&str, RawColumn); 3] = [
+/// The raw columns of the span table, in schema terms.
+pub(crate) const SPAN_RAW_COLUMNS: [(&str, RawColumn); 3] = [
     (col::ATTRS, RawColumn::Attrs),
     (col::EVENTS, RawColumn::Events),
     (col::LINKS, RawColumn::Links),
 ];
-
-/// Turns the raw columns of a batch into ropes, storing the cut-out pieces.
-struct PayloadSink {
-    splitter: Option<Arc<dyn PayloadSplitter>>,
-    observer: Option<Arc<dyn PieceObserver>>,
-    min_piece_bytes: usize,
-    max_pieces: u64,
-    pieces: PieceWriter,
-    /// The text index and the lists of rows of each piece. Every piece enters
-    /// the part through `intern` and every rope is written by `write_rows`, so
-    /// they are fed from there for flushes and merges alike.
-    text: TextWriter,
-    cuts: Vec<Range<usize>>,
-    ids: Vec<u32>,
-    rope: Vec<u8>,
-    row_pieces: Vec<u32>,
-}
-
-impl PayloadSink {
-    fn create(dir: &Path, options: &WriterOptions) -> Result<Self> {
-        Ok(Self {
-            splitter: options.splitter.clone(),
-            observer: options.piece_observer.clone(),
-            min_piece_bytes: options.min_piece_bytes,
-            max_pieces: options.max_pieces as u64,
-            pieces: PieceWriter::create(
-                dir,
-                PieceWriterOptions {
-                    block_bytes: options.piece_block_bytes,
-                    dedup_window_bytes: options.dedup_window_bytes,
-                },
-            )?,
-            text: TextWriter::create(
-                dir,
-                options.text_index_budget_bytes,
-                options.row_list_budget_bytes,
-            )?,
-            cuts: Vec::new(),
-            ids: Vec::new(),
-            rope: Vec::new(),
-            row_pieces: Vec::new(),
-        })
-    }
-
-    /// Notes the pieces every row of a batch of ropes refers to, `first_row`
-    /// being the part's row number of the batch's first row.
-    fn note_rows(&mut self, batch: &RecordBatch, first_row: u64) -> Result<()> {
-        let schema = batch.schema();
-        let mut columns = Vec::with_capacity(RAW_COLUMNS.len());
-        for (name, _) in RAW_COLUMNS {
-            let at = schema.index_of(name).map_err(Error::other)?;
-            columns.push(batch.column(at).as_binary::<i64>());
-        }
-        for row in 0..batch.num_rows() {
-            self.row_pieces.clear();
-            for column in &columns {
-                if column.is_null(row) {
-                    continue;
-                }
-                for id in rope::piece_ids(column.value(row)) {
-                    self.row_pieces
-                        .push(id.map_err(|e| Error::other(format!("a rope is malformed: {e:?}")))?);
-                }
-            }
-            self.text
-                .add_row(first_row + row as u64, &mut self.row_pieces)?;
-        }
-        Ok(())
-    }
-
-    /// The batch with `attrs`, `events` and `links` replaced by their ropes.
-    fn store(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let schema = batch.schema();
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        for (name, raw) in RAW_COLUMNS {
-            let at = schema.index_of(name).map_err(Error::other)?;
-            let source = batch.column(at).as_binary::<i64>();
-            let mut out = LargeBinaryBuilder::with_capacity(source.len(), 0);
-            for row in 0..source.len() {
-                if source.is_null(row) {
-                    out.append_null();
-                    continue;
-                }
-                self.rope.clear();
-                self.encode(raw, source.value(row))?;
-                out.append_value(&self.rope);
-            }
-            columns[at] = Arc::new(out.finish());
-        }
-        Ok(RecordBatch::try_new(schema, columns)?)
-    }
-
-    /// The id of the piece that holds `bytes`, stored now if the part may
-    /// still take a new piece (the observer hears of it) and has no such piece;
-    /// `None` when it may not and has none. The use is not counted.
-    fn intern(&mut self, bytes: &[u8]) -> Result<Option<u32>> {
-        if self.pieces.piece_count() >= self.max_pieces {
-            return Ok(self.pieces.find_unreferenced(bytes));
-        }
-        let added = self.pieces.add_piece_unreferenced(bytes)?;
-        if added.new {
-            self.text.add_piece(added.id, bytes)?;
-            if let Some(observer) = &self.observer {
-                observer.piece_stored(added.id, bytes);
-            }
-        }
-        Ok(Some(added.id))
-    }
-
-    /// Appends the rope of one value to `self.rope`. A splitter whose ranges
-    /// break the contract gets its value stored whole; a cut that is too short
-    /// to be worth a piece, or that would make a new piece in a part that
-    /// already holds the most it may, stays inline.
-    fn encode(&mut self, raw: RawColumn, value: &[u8]) -> Result<()> {
-        self.cuts.clear();
-        if let Some(splitter) = &self.splitter
-            && !value.is_empty()
-        {
-            splitter.cuts(raw, value, &mut self.cuts);
-            if !rope::cuts_are_valid(value.len(), &self.cuts)
-                || self.cuts.iter().any(|c| c.len() > MAX_PIECE_BYTES)
-            {
-                self.cuts.clear();
-            }
-        }
-        self.ids.clear();
-        let mut kept = 0;
-        for i in 0..self.cuts.len() {
-            let cut = self.cuts[i].clone();
-            if cut.len() < self.min_piece_bytes {
-                continue;
-            }
-            let bytes = &value[cut.clone()];
-            let Some(id) = self.intern(bytes)? else {
-                continue;
-            };
-            self.pieces.add_references(bytes.len() as u64);
-            self.cuts[kept] = cut;
-            self.ids.push(id);
-            kept += 1;
-        }
-        self.cuts.truncate(kept);
-        rope::encode_cut(value, &self.cuts, &self.ids, &mut self.rope);
-        Ok(())
-    }
-}
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = File::create_new(path)?;
@@ -1101,7 +618,7 @@ pub(crate) fn row_value_bytes(batch: &RecordBatch) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nwdb_core::{BatchLimits, SpanBatchBuilder, SpanId, SpanRecord};
+    use nwdb_core::{BatchLimits, SpanBatchBuilder, SpanId, SpanRecord, part_dir_name};
 
     #[test]
     fn a_failure_after_the_rename_is_fatal() {

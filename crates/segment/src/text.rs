@@ -7,8 +7,8 @@
 //! merge has them exactly as a flushed part does.
 
 use crate::index::FileChecksum;
+use crate::rows::{Digest, SharedFile};
 use crate::spill::SpillSort;
-use crate::writer::{Digest, SharedFile};
 use crate::{TEXT_INDEX_FILE, TEXT_ROWS_FILE};
 use nwdb_core::{Error, Result};
 use nwdb_payload::json_search_text;

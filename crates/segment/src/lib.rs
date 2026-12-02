@@ -26,6 +26,7 @@ mod blocks;
 mod index;
 mod merge;
 mod reader;
+mod rows;
 mod search;
 mod spill;
 mod text;
