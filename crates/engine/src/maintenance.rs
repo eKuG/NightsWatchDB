@@ -179,7 +179,7 @@ impl Inner {
     /// published since and from the annotation and log lists as they are
     /// then. So a
     /// window goes whole, whatever a flush publishes while the replacement is
-    /// prepared. A retention replacement that removes parts moves
+    /// prepared. A retention replacement that removes a span part moves
     /// `retention_epoch` in the step that publishes it.
     pub(crate) fn replace_parts_expiring(
         &self,
@@ -287,6 +287,7 @@ impl Inner {
                 return Ok(Replaced::default());
             }
             let removing: HashSet<u64> = remove.iter().copied().collect();
+            let spans_removed = old_parts.iter().any(|p| removing.contains(&p.meta.part_id));
             removed = remove.len() as u64;
             // The last point where nothing has changed yet.
             self.hook_before_commit(Stage::BeforeReplaceCommit)?;
@@ -330,7 +331,9 @@ impl Inner {
                 c.vis.ann_parts = Arc::new(ann);
                 c.vis.ann_windows = ann_windows;
                 c.vis.log_parts = Arc::new(logs);
-                if expire_before.is_some() {
+                // Where an annotation is stored depends only on which span
+                // parts exist, so only removing one of them moves the epoch.
+                if expire_before.is_some() && spans_removed {
                     c.retention_epoch += 1;
                 }
             }

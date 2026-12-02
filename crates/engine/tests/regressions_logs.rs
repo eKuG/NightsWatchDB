@@ -761,6 +761,68 @@ fn removing_only_a_log_part_does_not_fail_a_flush_of_annotations() {
     e.shutdown().unwrap();
 }
 
+/// The reverse of the test above: when the replacement removes a span part as
+/// well as the log part, the epoch moves and the flush of annotations is refused.
+#[test]
+fn removing_a_span_part_and_a_log_part_still_fails_a_flush_of_annotations() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicI64::new(0));
+    let mut o = clocked(dir.path(), &now, 3 * W);
+    let engine: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (engine, armed, now) = (engine.clone(), armed.clone(), now.clone());
+        o.stage_hook = Some(Arc::new(move |stage| {
+            if stage == Stage::AllPartsWritten && armed.swap(false, Ordering::SeqCst) {
+                // The clock passes the end of the log record's window, and a
+                // pass removes its part while this flush is between its
+                // writes and its commit.
+                now.store(7 * W, Ordering::SeqCst);
+                let e = engine.lock().unwrap().clone().unwrap();
+                std::thread::spawn(move || e.run_maintenance())
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            }
+            Ok(())
+        }));
+    }
+    let e = open(o);
+    *engine.lock().unwrap() = Some(e.clone());
+    // A log record in window 2 (expires once the clock is past 6 windows) and
+    // a trace in window 20 (far from expiring).
+    ingest_logs(&e, &[TLog::new(2 * W + 1)], 0).unwrap();
+    ingest(
+        &e,
+        &[
+            TSpan::new(1, 1, 20 * W).root(),
+            TSpan::new(2, 1, 2 * W).root(),
+        ],
+    )
+    .unwrap();
+    e.flush().unwrap();
+    e.run_maintenance().unwrap();
+    assert_eq!((e.stats().parts, e.stats().log_parts), (2, 1));
+
+    annotate(&e, vec![score(1, None, "q", "s", 1.0)]);
+    armed.store(true, Ordering::SeqCst);
+    let flushed = e.flush();
+    let s = e.stats();
+    // The pass removed a span part and the log part: the flush is refused
+    // and retried, as before.
+    let s = e.stats();
+    assert_eq!(
+        (s.retention_parts_removed, s.log_parts, s.parts),
+        (2, 0, 1),
+        "{s:?}"
+    );
+    assert!(matches!(flushed, Err(Error::Unavailable(_))), "{flushed:?}");
+    e.flush().unwrap();
+    assert_eq!(e.stats().annotation_parts, 1);
+    engine.lock().unwrap().take();
+    e.shutdown().unwrap();
+}
+
 /// Shutdown while the maintenance thread is in a merge of log parts, before
 /// the merge has written anything and after its output is written: shutdown
 /// returns, and after a restart every row is there once and no directory is

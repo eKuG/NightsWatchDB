@@ -402,9 +402,12 @@ for queries or for a flush's writing of parts.
 4. **Commit.** Take the publish gate. A flush that carries annotations then
    compares the retention epoch with the one it read in step 2. The epoch is a
    counter that a replacement by retention increments, in the step that
-   publishes it, whenever it removed parts (a merge does not move it: the
-   merged window keeps its content, and the traces in it). If it moved, a
-   replacement removed parts after the decisions of step 2 were made, and
+   publishes it, whenever it removed at least one span part (a merge does not
+   move it: the merged window keeps its content, and the traces in it; a
+   retention replacement that removes only annotation or log parts does not
+   move it either, as where an annotation is stored depends only on which span
+   parts exist). If it moved, a
+   replacement removed span parts after the decisions of step 2 were made, and
    nothing here can tell which decisions it changed (a window the annotation
    was sent to may have lost the trace, or the trace may live on only in a
    window that was not considered), so the flush does not repair them: it
@@ -414,7 +417,7 @@ for queries or for a flush's writing of parts.
    again after its retry delay, and the attempt decides every window again
    from the list as it is then. A flush without annotations does not look at
    the epoch. Retries are bounded: an attempt fails only if a replacement that
-   removed parts was published during it, a pass makes such a replacement
+   removed span parts was published during it, a pass makes such a replacement
    at most once per `maintenance_interval` (and once at its start), and one
    needs expired parts, which it removes: a second failure in a row needs new
    expired parts, from the clock passing another window or from late data
