@@ -153,6 +153,12 @@ fn silently_wrong(f: &Fixture, dir: &Path, meta: &PartMeta) -> Vec<String> {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
+    // A part that `verify` refuses is not silently wrong: what a lookup of it
+    // answers is not relied on once the part is checked, and a lookup cannot
+    // see a row that the index leaves out without reading the table.
+    if r.verify().is_err() {
+        return Vec::new();
+    }
     let mut wrong = Vec::new();
     for t in f.traces() {
         for last in [1, 2, usize::MAX] {
@@ -168,7 +174,6 @@ fn silently_wrong(f: &Fixture, dir: &Path, meta: &PartMeta) -> Vec<String> {
         }
     }
     if !wrong.is_empty() {
-        wrong.push(format!("verify: {:?}", r.verify().err()));
     }
     wrong
 }

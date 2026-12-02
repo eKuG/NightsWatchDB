@@ -39,6 +39,27 @@ const VALUE_COLUMNS: [&str; 11] = [
     col::SCOPE_SCHEMA_URL,
 ];
 
+/// Rows read at a time when `verify` goes over the `trace_id` column.
+const VERIFY_ROWS: u64 = 64 * 1024;
+
+/// A count and an order-independent sum of hashes of `(trace id, row)` pairs.
+#[derive(Default)]
+pub(crate) struct PairDigest {
+    count: u64,
+    sum: u64,
+}
+
+impl PairDigest {
+    fn add(&mut self, trace: &[u8], row: u32) {
+        use std::hash::Hasher;
+        let mut h = std::hash::DefaultHasher::new();
+        h.write(trace);
+        h.write_u32(row);
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(h.finish());
+    }
+}
+
 /// The order of two records of a trace block: the trace id's bytes, then the
 /// row.
 fn key(record: &[u8]) -> (&[u8], u32) {
@@ -287,9 +308,10 @@ impl LogPartReader {
     /// This costs a sequential read of the part and a rebuild of every value,
     /// so [`open`](Self::open) does not do it; compaction and a scrubber should.
     pub fn verify(&self) -> Result<()> {
-        self.verify_files()?;
+        let index = self.verify_files()?;
         self.text.verify()?;
-        self.logs.verify_ropes()
+        self.logs.verify_ropes()?;
+        self.verify_trace_ids(index)
     }
 
     /// The part of [`verify`](Self::verify) that reads the files and rebuilds
@@ -297,7 +319,7 @@ impl LogPartReader {
     /// The checksum of `logs.parquet` covers every rope, so a part that passes
     /// holds the ropes it was written with, which is all a caller that carries
     /// them over unchanged needs to know.
-    pub(crate) fn verify_files(&self) -> Result<()> {
+    pub(crate) fn verify_files(&self) -> Result<PairDigest> {
         self.logs.verify(self.footer.logs)?;
         let (blk, idx) = self.store.file_sums()?;
         for (name, now, recorded) in [
@@ -308,6 +330,41 @@ impl LogPartReader {
         }
         self.store.verify()?;
         self.verify_blocks()
+    }
+
+    /// Compares the `trace_id` column of the table with what the index holds:
+    /// the same rows under the same traces, whatever the order. One batch of
+    /// the column is held at a time.
+    fn verify_trace_ids(&self, index: PairDigest) -> Result<()> {
+        let projection = self.logs.projection(Some(&[col::TRACE_ID]))?;
+        let mut table = PairDigest::default();
+        for group in 0..self.logs.row_group_count() {
+            let range = self.logs.group_range(group);
+            let mut first = range.start;
+            while first < range.end {
+                let count = (range.end - first).min(VERIFY_ROWS);
+                for batch in self
+                    .logs
+                    .read_rows(first, count, projection.as_ref(), false)?
+                {
+                    let ids = batch.column(0).as_fixed_size_binary();
+                    for i in 0..batch.num_rows() {
+                        if !ids.is_null(i) {
+                            table.add(ids.value(i), (first + i as u64) as u32);
+                        }
+                    }
+                    first += batch.num_rows() as u64;
+                }
+            }
+        }
+        if table.count != index.count || table.sum != index.sum {
+            return Err(bad(format!(
+                "the index lists {} rows under traces but the table's trace_id column holds {} \
+                 rows with a trace id, or not the same rows under the same traces",
+                index.count, table.count
+            )));
+        }
+        Ok(())
     }
 
     /// The directory the part was opened from, to name it in an error.
@@ -322,10 +379,11 @@ impl LogPartReader {
     }
 
     /// Reads every block of `logs.idx`.
-    fn verify_blocks(&self) -> Result<()> {
+    fn verify_blocks(&self) -> Result<PairDigest> {
         let (mut comp, mut raw) = (Vec::new(), Vec::new());
         let (mut entries, mut traces) = (0u64, 0u64);
         let mut previous: Option<[u8; RECORD_BYTES]> = None;
+        let mut digest = PairDigest::default();
         for i in 0..self.blocks.len() {
             self.block(i, &mut comp, &mut raw)?;
             if let Some(p) = &previous
@@ -340,6 +398,7 @@ impl LogPartReader {
                     traces += 1;
                 }
                 entries += 1;
+                digest.add(&r[..16], u32_at(r, 16));
                 previous = Some(*r);
             }
         }
@@ -349,7 +408,7 @@ impl LogPartReader {
                 self.footer.entries, self.footer.traces
             )));
         }
-        Ok(())
+        Ok(digest)
     }
 
     /// Loads block `i` into `raw` and checks it: its checksum and length (by
