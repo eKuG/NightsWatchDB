@@ -1039,3 +1039,53 @@ pub fn listed_limit(e: &Engine, f: AnnotationFilter, limit: usize) -> Vec<u128> 
     .map(|s| u128::from_be_bytes(s.trace_id.0))
     .collect()
 }
+
+// A model of the log listing.
+
+#[derive(Clone)]
+pub struct LogModel {
+    /// Every record: its rows and its arrival.
+    pub rows: Vec<(LogKey, TLog)>,
+}
+
+impl LogModel {
+    pub fn matches(&self, q: &LogQuery, k: &LogKey, r: &TLog) -> bool {
+        (q.from_ns..q.to_ns).contains(&k.time_ns)
+            && q.before.is_none_or(|b| *k < b)
+            && q.service
+                .as_ref()
+                .is_none_or(|s| r.service.as_ref() == Some(s))
+            && q.severity_min
+                .is_none_or(|n| r.severity != 0 && r.severity >= n)
+            && q.trace_id
+                .is_none_or(|t| r.trace == Some(u128::from_be_bytes(t.0)))
+    }
+
+    /// Every matching row, newest first.
+    pub fn all(&self, q: &LogQuery) -> Vec<(LogKey, TLog)> {
+        let mut v: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(k, r)| self.matches(q, k, r))
+            .cloned()
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.0));
+        v
+    }
+
+    /// The first page: the rows the limit and the byte bound allow, and
+    /// whether more match.
+    pub fn page(&self, q: &LogQuery) -> (Vec<(LogKey, TLog)>, bool) {
+        let all = self.all(q);
+        let mut taken = 0;
+        let mut bytes = 0u64;
+        for (_, r) in all.iter().take(q.limit) {
+            if taken > 0 && bytes + r.value_bytes() > q.max_bytes {
+                break;
+            }
+            bytes += r.value_bytes();
+            taken += 1;
+        }
+        (all[..taken].to_vec(), taken < all.len())
+    }
+}
