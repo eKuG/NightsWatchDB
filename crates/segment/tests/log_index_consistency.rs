@@ -173,8 +173,7 @@ fn silently_wrong(f: &Fixture, dir: &Path, meta: &PartMeta) -> Vec<String> {
             }
         }
     }
-    if !wrong.is_empty() {
-    }
+    if !wrong.is_empty() {}
     wrong
 }
 
@@ -236,25 +235,46 @@ fn a_row_of_no_trace_listed_under_a_trace_is_refused() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Not a promise either way: what the open makes of metadata that disagrees
-/// with the part on what `logs.idx` does not bind.
+/// Metadata that disagrees with the part on what `logs.idx` does not bind is
+/// refused at open, naming what disagrees.
 #[test]
-fn what_the_open_makes_of_metadata_that_disagrees_on_kind_version_or_other_lengths() {
+fn metadata_that_disagrees_on_kind_version_or_other_lengths_is_refused() {
     let f = fixture();
-    let edits: [(&str, fn(&mut PartMeta)); 4] = [
-        ("kind spans", |m| m.kind = nwdb_core::PartKind::Spans),
-        ("format_version 9", |m| m.format_version = 9),
-        ("logs.parquet one byte longer", |m| {
-            *m.files.get_mut("logs.parquet").unwrap() += 1;
-        }),
-        ("no pieces.blk", |m| {
-            m.files.remove("pieces.blk");
-        }),
+    let edits: [(&str, fn(&mut PartMeta), &str); 4] = [
+        (
+            "kind spans",
+            |m| m.kind = nwdb_core::PartKind::Spans,
+            "not a log part",
+        ),
+        (
+            "format_version 9",
+            |m| m.format_version = 9,
+            "format version 9",
+        ),
+        (
+            "logs.parquet one byte longer",
+            |m| {
+                *m.files.get_mut("logs.parquet").unwrap() += 1;
+            },
+            "logs.parquet",
+        ),
+        (
+            "no pieces.blk",
+            |m| {
+                m.files.remove("pieces.blk");
+            },
+            "pieces.blk",
+        ),
     ];
-    for (what, edit) in edits {
+    for (what, edit, names) in edits {
         let mut meta = f.meta.clone();
         edit(&mut meta);
-        let got = LogPartReader::open(f.dir(), &meta).map(|_| ());
-        eprintln!("metadata with {what}: {got:?}");
+        let err = LogPartReader::open(f.dir(), &meta)
+            .map(|_| ())
+            .expect_err(what);
+        assert!(
+            matches!(err, nwdb_core::Error::Corrupt(_)) && err.to_string().contains(names),
+            "{what}: {err}"
+        );
     }
 }

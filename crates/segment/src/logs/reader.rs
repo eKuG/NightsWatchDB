@@ -10,7 +10,7 @@ use crate::{PIECES_BLK, PIECES_IDX, SearchLimits, TEXT_INDEX_FILE, TEXT_ROWS_FIL
 use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use nwdb_core::{Error, PartMeta, Result, TraceId, col, log_schema};
+use nwdb_core::{Error, PartKind, PartMeta, Result, TraceId, col, log_schema};
 use nwdb_payload::PieceReader;
 use nwdb_textindex::Query;
 use std::fs::{self, File};
@@ -86,7 +86,8 @@ pub struct LogPartReader {
 impl LogPartReader {
     /// Opens the part in `part_dir`, whose metadata is `meta`, and checks, in
     /// this order, each as [`Error::Corrupt`] naming the file (a missing file
-    /// as well):
+    /// as well). First `meta` itself: that its kind is logs and its format
+    /// version the one this build reads. Then:
     ///
     /// 1. `logs.idx` ends in a footer with the magic;
     /// 2. the format version, before anything else is looked at;
@@ -102,7 +103,8 @@ impl LogPartReader {
     /// 11. the footer's row count, trace count and time range are `meta`'s,
     ///     there are no more entries than rows, no more traces than entries,
     ///     and the blocks' lengths are 20 bytes per entry;
-    /// 12. each other file has the length the footer records, `pieces.idx`
+    /// 12. each other file has the length the footer records and `meta.files`
+    ///     lists, `pieces.idx`
     ///     the recorded checksum (which binds every piece block), both text
     ///     files the recorded footer checksums and as many documents and lists
     ///     as the part has pieces, and `logs.parquet` the checksum the footer
@@ -114,6 +116,13 @@ impl LogPartReader {
     /// [`verify`](Self::verify) for the rest.
     pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self> {
         let dir = part_dir.as_ref();
+        if meta.kind != PartKind::Logs {
+            return Err(Error::corrupt(format!(
+                "the part's metadata is of a {:?} part, not a log part",
+                meta.kind
+            )));
+        }
+        check_log_format_version(meta.format_version)?;
         let file = File::open(dir.join(LOG_INDEX_FILE))
             .map_err(|e| Error::part_file_open(LOG_INDEX_FILE, e))?;
         let len = file.metadata()?.len();
@@ -209,6 +218,15 @@ impl LogPartReader {
                 return Err(Error::corrupt_in(
                     name,
                     format!("file has {on_disk} bytes but {LOG_INDEX_FILE} recorded {recorded}"),
+                ));
+            }
+            if meta.files.get(name) != Some(&recorded) {
+                return Err(Error::corrupt_in(
+                    name,
+                    format!(
+                        "file has {recorded} bytes but the part's metadata says {:?}",
+                        meta.files.get(name)
+                    ),
                 ));
             }
         }
