@@ -22,6 +22,7 @@
 //! described in the crate's `README.md`.
 
 mod annotation;
+mod blocks;
 mod index;
 mod merge;
 mod reader;

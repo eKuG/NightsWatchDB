@@ -2,6 +2,7 @@
 //! cursor.
 
 use super::*;
+use crate::blocks::ENTRY_BYTES;
 use crate::writer::FAIL_SYNC_AFTER_RENAME;
 
 fn rec(trace: u128, comment_len: usize) -> Annotation {
@@ -58,16 +59,16 @@ fn a_reader_holds_the_table_and_a_cursor_one_block_of_each_kind() {
     let m_big = write(tmp.path(), 1, &big);
     let r_big = AnnotationReader::open(tmp.path().join(part_dir_name(1)), &m_big).unwrap();
     // Tiny records of 44 bytes; a block closes at 373 of them.
-    let n = (r_big.blocks() - 1) * 373 + 1;
+    let n = (r_big.blocks.len() - 1) * 373 + 1;
     let small: Vec<_> = (1..=n as u128).map(|t| rec(t, 0)).collect();
     let m_small = write(tmp.path(), 2, &small);
     let r_small = AnnotationReader::open(tmp.path().join(part_dir_name(2)), &m_small).unwrap();
-    assert!(r_big.blocks() >= 4);
-    assert_eq!(r_big.blocks(), r_small.blocks());
+    assert!(r_big.blocks.len() >= 4);
+    assert_eq!(r_big.blocks.len(), r_small.blocks.len());
     // The same block count, and so the same 36 bytes a block.
     for r in [&r_big, &r_small] {
-        assert_eq!(r.table.len(), ENTRY_BYTES * r.blocks());
-        assert_eq!(r.table.capacity(), r.table.len());
+        assert_eq!(r.blocks.table.len(), ENTRY_BYTES * r.blocks.len());
+        assert_eq!(r.blocks.table.capacity(), r.blocks.table.len());
         assert_eq!(r.blocks_read(), 0);
     }
     assert!(r_big.meta.rows < r_small.meta.rows / 10);
