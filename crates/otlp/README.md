@@ -312,40 +312,37 @@ the first of: origin size, trace id, span id, time. `decode` skips exactly the
 same records, so replay gives the same rows. A request of only rejected
 records is not an error.
 
-### `count_log_records` and the charge
+### Memory of decoding a logs request
 
-`count_log_records(request)` walks the three levels without allocating and
-returns the number of `LogRecord` entries. For a request that decodes it is
-`rows + rejected`. Damaged framing is `Error::Corrupt`; the walk does not look
-inside a record, so a request with a damaged field inside a record can be
-counted and then refused by the decoder.
+`tests/logs_memory.rs` measures the heap `LogDecoder::decode` holds at its
+peak with the default batch limits, with a counting allocator, as the heap
+alive at the peak above what was alive before decoding, the batches included.
+The interning tables and the builders' buffers, which double as they grow, are
+alive at the same time as the finished batches.
 
-`LOG_ROW_CHARGE` is the memory to charge per record beyond 16 times the size
-of the request: `16 * len + records * LOG_ROW_CHARGE + 64 KiB` is never below
-the peak heap of `LogDecoder::decode` with the default batch limits. It is
-measured by `tests/logs_memory.rs` with a counting allocator, as the heap alive
-at the peak above what was alive before decoding, the batches included:
+| Shape | Records | Request | Peak heap | Peak per request byte |
+|---|---|---|---|---|
+| records with only a time | 100,000 | 1.10 MB | 14.9 MB | 13.5 |
+| the same, each in a resource of its own (no attributes) | 100,000 | 1.50 MB | 14.9 MB | 9.9 |
+| each in a resource of its own with `service.name` | 100,000 | 4.59 MB | 20.6 MB | 4.5 |
+| each in a scope of its own | 100,000 | 2.79 MB | 19.2 MB | 6.9 |
+| each in a resource and a scope of its own | 100,000 | 6.08 MB | 24.8 MB | 4.1 |
+| ordinary records (body, attribute, ids) | 100,000 | 10.99 MB | 20.8 MB | 1.9 |
+| records with only a time, just past a power of two | 1,025 | 11 KB | 250 KB | 22.1 |
+| the same | 2,049 | 22.5 KB | 482 KB | 21.4 |
+| the same | 4,097 | 45 KB | 948 KB | 21.0 |
+| no time (all rejected) | 100,000 | 0.20 MB | 17 KB | 0.1 |
 
-| Shape (100,000 records) | Request | Peak heap | Peak per request byte |
-|---|---|---|---|
-| records with only a time | 1.10 MB | 14.9 MB | 13.5 |
-| the same, each in a resource of its own (no attributes) | 1.50 MB | 14.9 MB | 9.9 |
-| each in a resource of its own with `service.name` | 4.59 MB | 20.6 MB | 4.5 |
-| each in a scope of its own | 2.79 MB | 19.2 MB | 6.9 |
-| each in a resource and a scope of its own | 6.08 MB | 24.8 MB | 4.1 |
-| ordinary records (body, attribute, ids) | 10.99 MB | 20.8 MB | 1.9 |
-| no time (all rejected) | 0.20 MB | 17 KB | 0.1 |
-
-The same shapes were measured at 1, 10, 63, 65, 1,000, 8,192 and 8,193 records.
-The worst peak per request byte is 13.5, for records with only a time: the
-smallest record that is stored is 11 bytes (a 9-byte time and 2 bytes of
-framing), and a row of the log table costs about 150 bytes while its batch is
-being built, so 16 times the request already covers it, by at least 27 bytes
-per record. A record without a time costs nothing, and a request cannot make a
-record smaller than that. The measured amount needed beyond `16 * len + 64 KiB`
-is 0 in every shape, so the constant is a margin, not a fit: 64 bytes per
-record. The test `decoding_logs_never_needs_more_than_the_charge` fails if a
-change to the table or the builder makes the peak exceed the charge.
+The same shapes were measured at 1, 10, 63, 65, 1,000, 1,025, 2,049, 4,097,
+8,192 and 8,193 records. The worst peak per request byte is 22.1, for records
+with only a time at 1,025 records, just past the point where the builders'
+buffers double: the smallest record that is stored is 11 bytes (a 9-byte time
+and 2 bytes of framing), a row of the log table costs about 150 bytes while
+its batch is being built, and a buffer just doubled is half empty. With more
+records than a batch holds the figure falls again (8,192: 11.6), because a
+finished batch is not doubled. The test fails if the peak for any of these
+shapes exceeds 24 bytes per request byte plus 64 KiB. The charge the server
+takes for decoding a logs request, and its test, are in the server crate.
 
 ### What is searchable
 

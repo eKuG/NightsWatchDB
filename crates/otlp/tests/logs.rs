@@ -1,5 +1,5 @@
 //! The logs decoder against the reference protobuf implementation, its
-//! rejections and limits, damaged input, `count_log_records`, the splitter on
+//! rejections and limits, damaged input, the splitter on
 //! bodies and the JSON of a body.
 
 mod common;
@@ -7,9 +7,7 @@ mod common;
 use arrow_array::RecordBatch;
 use common::*;
 use nwdb_core::{BatchLimits, Error, LogColumns, LogRecord, PayloadSplitter, RawColumn};
-use nwdb_otlp::{
-    DecodeStats, LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, count_log_records, write_any_value,
-};
+use nwdb_otlp::{DecodeStats, LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, write_any_value};
 use nwdb_payload::rope;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
@@ -245,7 +243,6 @@ fn random_requests_match_the_reference_types() {
         }
         assert_eq!(got.len(), at, "seed {seed}");
         assert_eq!((stats.rows, stats.rejected), (kept, refused), "seed {seed}");
-        assert_eq!(count_log_records(&bytes).unwrap(), kept + refused);
         assert_eq!(
             stats.resources,
             req.resource_logs.len() as u64,
@@ -314,11 +311,6 @@ fn simple(records: &[Vec<u8>]) -> Vec<u8> {
 fn stats_of(req: &[u8]) -> (Vec<RecordBatch>, DecodeStats) {
     let (b, s) = decoder().decode_with_stats(req).unwrap();
     assert_eq!(decoder().decode(req).unwrap(), b);
-    assert_eq!(
-        count_log_records(req).unwrap(),
-        s.rows + s.rejected,
-        "count and rows disagree"
-    );
     (b, s)
 }
 
@@ -430,7 +422,6 @@ fn an_origin_over_the_limit_rejects_its_records_only() {
         Some("record 1 of the request: its resource or resource schema URL is over the size limit")
     );
     assert_eq!(d.decode(&req).unwrap(), b);
-    assert_eq!(count_log_records(&req).unwrap(), 5);
     assert_eq!(rows(&b)[0].time_ns, 1);
 }
 
@@ -578,7 +569,6 @@ fn a_damaged_record_fails_the_whole_request() {
 // ---- damaged input ----
 
 fn check_never_panics(input: &[u8]) {
-    let counted = count_log_records(input);
     let plain = decoder().decode(input);
     let with = decoder().decode_with_stats(input);
     match (plain, with) {
@@ -589,10 +579,6 @@ fn check_never_panics(input: &[u8]) {
                 rows(&a).len() as u64,
                 s.rows,
                 "rows in the batches and in the stats"
-            );
-            assert_eq!(
-                counted.expect("a request that decodes is counted"),
-                s.rows + s.rejected
             );
         }
         (Err(Error::Corrupt(_)), Err(Error::Corrupt(_))) => {}
@@ -666,24 +652,6 @@ fn deep_nesting_is_stored_as_sent_and_never_overflows() {
     write_any_value(&mut out, &deep).unwrap();
     serde_json::from_slice::<serde_json::Value>(&out).unwrap();
     assert!(String::from_utf8(out).unwrap().contains("$unparsed"));
-}
-
-// ---- count_log_records ----
-
-#[test]
-fn count_agrees_with_the_decoder_and_reports_damage() {
-    assert_eq!(count_log_records(&[]).unwrap(), 0);
-    let req = simple(&[record(&[timed(1)]), record(&[]), record(&[timed(2)])]);
-    assert_eq!(count_log_records(&req).unwrap(), 3);
-    // Spans of other requests are not records: unknown fields do not count.
-    let mut with_unknown = req.clone();
-    with_unknown.extend(ld(2, &[1, 2, 3]));
-    assert_eq!(count_log_records(&with_unknown).unwrap(), 3);
-    assert!(matches!(
-        count_log_records(&req[..req.len() - 1]),
-        Err(Error::Corrupt(_))
-    ));
-    assert!(count_log_records(&[0xff; 12]).is_err());
 }
 
 // ---- the splitter on bodies ----

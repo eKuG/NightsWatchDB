@@ -1,13 +1,17 @@
-//! The heap a logs request needs to decode, counted with a global allocator,
-//! against the charge the door takes for it: `16 * len + records *
-//! LOG_ROW_CHARGE + 64 KiB`. This is the only test in the file because the
-//! allocator counts the whole process.
+//! The heap a logs request needs to decode, counted with a global allocator
+//! (the heap alive at the peak above what was alive before decoding, the
+//! batches included), as bytes per byte of request. The worst shape is
+//! records with only a time, just past a power of two (the builders' buffers
+//! double as they grow). The door's own test, in the server crate, is where
+//! the charge it takes for decoding is checked; this one pins what the
+//! decoder needs. This is the only test in the file because the allocator
+//! counts the whole process.
 
 mod common;
 
 use common::{f64f, kv_bytes, ld, rand_resource};
 use nwdb_core::BatchLimits;
-use nwdb_otlp::{LOG_ROW_CHARGE, LogDecoder, count_log_records};
+use nwdb_otlp::LogDecoder;
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value};
 use prost::Message;
@@ -17,6 +21,9 @@ static ALLOC: Counting = Counting;
 
 const N: usize = 100_000;
 const SLACK: usize = 64 * 1024;
+/// Heap growth allowed per byte of request, besides `SLACK`. The worst shape
+/// measured (1,025 records with only a time) needs 22.1.
+const PER_BYTE: usize = 24;
 
 fn timed() -> Vec<u8> {
     f64f(1, 1_700_000_000_000_000_000)
@@ -139,31 +146,30 @@ fn shapes(n: usize) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 #[test]
-fn decoding_logs_never_needs_more_than_the_charge() {
+fn decoding_logs_stays_within_its_heap_bound() {
     let decoder = LogDecoder::new(BatchLimits::DEFAULT);
     let mut worst = 0f64;
-    for n in [1, 10, 63, 65, 1_000, 8_192, 8_193, N] {
+    for n in [1, 10, 63, 65, 1_000, 1_025, 2_049, 4_097, 8_192, 8_193, N] {
         for (what, req) in shapes(n) {
             let base = live();
             reset_peak();
             let batches = decoder.decode(&req).unwrap();
             let used = (peak() - base) as usize;
             drop(batches);
-            let records = count_log_records(&req).unwrap() as usize;
-            let beyond = used.saturating_sub(16 * req.len() + SLACK);
-            worst = worst.max(beyond as f64 / records as f64);
+            let per_byte = used as f64 / req.len() as f64;
+            if n >= 1_000 {
+                worst = worst.max(per_byte);
+            }
             eprintln!(
-                "{what}, {records} records: {} request bytes, peak heap {used} bytes ({:.1} per request byte, {:.1} per record), {beyond} beyond 16x + 64 KiB",
+                "{what}, {n} records: {} request bytes, peak heap {used} bytes ({per_byte:.1} per request byte)",
                 req.len(),
-                used as f64 / req.len() as f64,
-                used as f64 / records as f64,
             );
-            let charge = 16 * req.len() + records * LOG_ROW_CHARGE + SLACK;
             assert!(
-                used <= charge,
-                "{what}: decoding needed {used} bytes, the charge is {charge}"
+                used <= PER_BYTE * req.len() + SLACK,
+                "{what}, {n} records: decoding needed {used} bytes for a request of {} bytes",
+                req.len()
             );
         }
     }
-    eprintln!("worst bytes per record beyond 16x + 64 KiB: {worst:.1}");
+    eprintln!("worst peak heap per request byte (1,000 records and more): {worst:.1}");
 }

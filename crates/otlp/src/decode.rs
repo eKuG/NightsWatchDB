@@ -930,41 +930,6 @@ fn log_record(
 
 const NO_TIME: &str = "time_unix_nano and observed_time_unix_nano are both zero";
 
-/// Bytes of decoding memory to charge for each log record, on top of 16 times
-/// the size of the request: with `count_log_records`, `16 * len + records *
-/// LOG_ROW_CHARGE + 64 KiB` is never below the peak heap of
-/// [`LogDecoder::decode`]. The figure is measured; see the README.
-pub const LOG_ROW_CHARGE: usize = 64;
-
-/// The number of `LogRecord` messages in a serialized
-/// `ExportLogsServiceRequest`, found without allocating.
-///
-/// For a request that [`LogDecoder::decode_with_stats`] accepts, this is
-/// `rows + rejected` of its stats, so a caller can charge for the rows before
-/// decoding. Damaged framing is [`nwdb_core::Error::Corrupt`], as for the
-/// decoder. The walk does not look inside a record, so a request with a
-/// damaged field inside one can be counted and then refused by the decoder.
-pub fn count_log_records(request: &[u8]) -> Result<u64> {
-    Ok(count_in(request, 1, |resource| {
-        count_in(resource, 2, |scope| count_in(scope, 2, |_| Ok(1)))
-    })?)
-}
-
-/// Adds up `each` over the length-delimited fields numbered `field` of a
-/// message.
-fn count_in(msg: &[u8], field: u32, each: impl Fn(&[u8]) -> R<u64>) -> R<u64> {
-    let mut n = 0;
-    let mut c = Cur::new(msg);
-    while let Some((f, w)) = c.next_field()? {
-        if f == field {
-            n += each(c.expect_len(w)?)?;
-        } else {
-            c.skip(w)?;
-        }
-    }
-    Ok(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

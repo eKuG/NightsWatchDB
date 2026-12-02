@@ -81,8 +81,8 @@ mod walk;
 mod wire;
 
 pub use decode::{
-    DEFAULT_MAX_ORIGIN_BYTES, DecodeStats, LOG_ROW_CHARGE, LogDecoder, RECORD_TAG_OTLP_LOGS,
-    RECORD_TAG_OTLP_TRACES, TraceDecoder, count_log_records,
+    DEFAULT_MAX_ORIGIN_BYTES, DecodeStats, LogDecoder, RECORD_TAG_OTLP_LOGS,
+    RECORD_TAG_OTLP_TRACES, TraceDecoder,
 };
 pub use encode::encode_spans;
 pub use splitter::{
