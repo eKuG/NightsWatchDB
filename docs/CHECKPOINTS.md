@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [████████░░░░░░░░]  8 of 16 checkpoints
+Progress  [█████████░░░░░░░]  9 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -18,7 +18,7 @@ Progress  [████████░░░░░░░░]  8 of 16 checkpoint
 | 5 | Text index over distinct pieces; search | done |
 | 6 | Compaction, retention, late spans | done |
 | 7 | Scores and annotations | done |
-| 8 | Logs | |
+| 8 | Logs | done |
 | 9 | Metrics | |
 | 10 | SQL and a Postgres-compatible endpoint | |
 | 11 | OTel-Arrow door | |
@@ -583,3 +583,200 @@ Known limits at this checkpoint:
   only partly found (see the benchmark page).
 - The fixes of the second pass had removal checks but no further independent
   examination.
+
+
+## Checkpoint 8: logs
+
+Logs are the second signal. A log record is stored like a span is, in
+immutable time-windowed parts beside the span parts, and can be listed and
+searched over HTTP.
+
+- **Door.** OTLP gRPC `LogsService/Export` on the same port as traces, with
+  the same framing, compression, limits and deadlines. The reply comes after
+  the record is in the log and synced. A record that cannot be stored (an id of
+  the wrong length, no time at all, a time past the year 2262, a resource or
+  scope over the limit) is skipped and counted in the reply's partial success,
+  and the rest of the request is stored. A trace request sent to the logs path
+  is refused as `INVALID_ARGUMENT` and nothing is stored. The memory a request
+  may take while it is decoded is charged to the same budget, at 28 times its
+  size for logs (16 for traces), because a log record can be as small as 11
+  bytes and the decoder's buffers double as they grow.
+- **The record.** Every field of an OTLP log record is kept as sent: both
+  times, severity number and text, body (any value), attributes, trace and span
+  id, flags, event name, dropped-attribute count, and the resource and scope,
+  stored once per batch as for spans. An empty or all-zero trace or span id is
+  stored as none.
+- **Filing time and order.** A record is filed by its own `time_unix_nano`, or
+  by `observed_time_unix_nano` when that is zero, and by nothing else: not by
+  the window of its trace. Rows are ordered by that time, then by the number of
+  the log record they arrived in, then by their place in it, so the order is
+  the same after a flush, a merge or a restart.
+- **Log parts.** One part holds the records of one window and has six files:
+  `logs.parquet` (the table), `logs.idx` (the trace index), and the piece store
+  and text index in the formats the span parts use. A part holds at most
+  10,000,000 rows; a window with more stays in several parts. The manifest is
+  format version 3 (versions 1 and 2 are still read).
+- **The trace index.** `logs.idx` finds the newest rows of one trace id by a
+  binary search over a table of its blocks and reads only the blocks it needs.
+  Rows without a trace id are not in it.
+- **Search.** Bodies and long values go through the piece store and text index
+  like span text. A body that is a string or bytes value is searchable
+  whatever its length. Inside an array or key-value list in a body the values
+  of 8 bytes or more are searchable. Attribute values are searchable from 256
+  bytes or under a content key such as `gen_ai.input.messages`. Not
+  searchable: keys, shorter values inside a body, short attribute values,
+  severity text, event name, service name.
+- **Flush, merge, retention.** The buffer holds log rows beside spans and
+  annotations and counts toward the same byte limit; a flush writes log parts
+  in the same manifest edit as the others. Parts of a window are merged into
+  one in key order, never past the row cap, and nothing is dropped or
+  de-duplicated. A part is removed with its window, like a span part. A late
+  record is acknowledged, listed while it is in the buffer, written into a part
+  of its window and removed by the next retention pass. A future record is kept
+  until its window has ended and the retention has passed after that.
+- **Reading.** `GET /api/v1/logs` lists records newest first, with filters on
+  time range, service, minimum severity (a number or a name), trace id and a
+  text query in the grammar of `/api/v1/search`. A page is at most 1,000
+  records (20 by default) and at most 4 MiB of values plus one record; the
+  reply carries a cursor `<time_ns>.<arrival>.<seq>`, and paging with it
+  returns every record once. The time range defaults to the last hour. Without
+  a text query a record is listed as soon as it is acknowledged; a text query
+  searches flushed records only and says up to which log position it looked
+  (`searched_through_lsn`).
+- **A trace's logs are a listing, not part of the trace view.** They are the
+  listing with `trace_id`. A log is filed by its own time, so a trace and its
+  logs can expire at different times, and the trace view promises nothing about
+  them.
+
+Not built: OTLP/HTTP, live tail, patterns, metrics from logs, ascending order,
+de-duplication of retried records, a text query over the memory buffer, and
+SQL.
+
+How it was tested: the table, the part files and the merge against truncation
+and against every byte of the five files set to three other values; random
+walks of ingest, flush, restart, merge and expiry (220 steps, with failing
+flushes) against a model; the process aborted at every stage of a flush, of a
+merge of log parts and of a retention step, with every acknowledged record
+required exactly once afterwards; counting-allocator bounds on decoding every
+shape of request, on a page, on an open part, on a merge and on a search; work
+counters that pin how many reads a page takes, each shown to fail on the logic
+it replaced; and the end-to-end run, which now sends logs and checks them from
+memory, after `kill -9` and after a clean stop. The suite has TEST_TOTAL tests.
+
+Three independent examinations found thirteen defects, each proven with a
+failing test before it was fixed:
+
+- **A record could be accepted and then never listed or kept.** A record at
+  exactly the largest signed time was stored and never listed, because the end
+  of a range is exclusive. A time above the largest signed time wrapped to a
+  negative number, so the record was filed in the far past and deleted by
+  retention after it had been acknowledged. The first is fixed by an end of the
+  largest time meaning no end; the second by refusing such a record at the
+  door, with a reason in the reply.
+- **Maintenance did the wrong thing for logs.** A window that could have been
+  merged under the row cap never was, because the policy dropped the largest
+  candidate by size and not by rows; the counter that scripts wait on counted a
+  window in which no two parts could be joined; and a retention pass that
+  removed only log parts made the next annotation flush fail, stalling the
+  flusher for a second each time (a late log made it constant).
+- **Memory was larger than stated.** The buffer's count was 15 to 20% below
+  the heap for small requests (spans too, an older defect); 190 bytes per
+  column are now added. A 16 MiB body made of one-letter strings took 225 MiB at
+  flush because every one was cut into a piece; with the final rule it takes
+  97 MiB stored inline, 105 MiB as 8-byte strings and 33 MiB as one string. A
+  page held up to three times its values, because the page's buffers doubled;
+  they are now reserved exactly (a page of 4.19 MB held 8.40 MB from the
+  buffer and 12.60 MB from a part, and now holds 4.20 and 8.40). A listing for
+  a trace held 20 bytes for every row of the trace, and a text query held its
+  matches while the page stayed empty; the trace is now walked in windows of at
+  most 16,384 rows (400,000 rows all rejected: 8.7 MB, now 0.61 MB) and what a
+  text query holds is bounded and stated. Small zstd requests took up to 3.69
+  times their charge at the door, because the decompressor's own memory was not
+  in it (traces too, an older defect); the charge now includes it, and they
+  take 0.71 to 0.80 of it.
+- **Damage and versions were not always seen.** One damaged byte in the footer
+  of the Parquet file silently hid a row group from a range read, because the
+  footer was not checksummed at open: `logs.idx` now records the checksum of
+  the Parquet tail and the open checks it (span parts have the same older
+  weakness and are not changed). `verify` passed an index that left out a row
+  or filed it under another trace; it now compares a count and an
+  order-independent sum of hashes of every (trace, row) between index and
+  table. A manifest with a kind the reader does not know was reported as
+  invalid JSON before its version was looked at; the version is now read
+  first. The previous build still does this with a version 3 manifest.
+- A request with the method `HEAD` was answered 200 and ran the query, on
+  every read route; every method but `GET` is now a 405.
+
+A second, independent pass over the fixes: SECOND_PASS
+
+The first benchmark found what the tests had not: log queries were slow, 4 to
+89 ms at the median, because a page sized and read each candidate row on its
+own. Rows are now sized in one pass and read in one pass per part, the keys of
+a text query are read from its newest matches only, and the tests that pin the
+number of reads fail on the old logic. In the engine, with 40 parts of 50,000
+rows and a limit of 100 (release build, median): newest 4.49 to 0.32 ms, one
+service 24.6 to 0.37, errors 43.5 to 1.39, one trace 19.3 to 0.84, a word 20.2
+to 1.23, a phrase 25.3 to 6.09, the tenth page 9.15 to 0.44. What is left in a
+word or phrase search is the confirmation of about 16,000 candidate pieces;
+confirming newest first and stopping when the page is full would fix it and is
+not built.
+
+BENCHMARK_SUMMARY
+
+Storage against the wire and against general compression, on the benchmark
+dataset `l1` (5,060,388 log records, mostly plain service logs, with 30,000
+spans beside them): the requests are 697.6 MB on the wire, 137.9 bytes a
+record. Compressed as one stream they are 115.7 MB with zstd at level 3 (22.9
+bytes a record), 85.7 MB at level 19 (16.9) and 116.7 MB with gzip at level 6
+(23.1); zstd at level 3 request by request gives 119.6 MB (23.6). The log parts
+hold 169.5 MB, 33.5 bytes a record: 4.12 times smaller than the wire and about
+1.46 times the size of the zstd-3 stream. The store is larger than a compressed
+copy of the requests because it also holds a text index, a trace index and
+columns that can be read one at a time. There is no baseline of another system
+for logs yet, so none of these figures is a comparison with one.
+
+What was cut, and why: a record count in the door's charge, because a factor
+per signal covers every shape measured and a count would be a second rule to
+keep right; logs inside the trace view, because a log is filed by its own time
+(see above); a text query over the memory buffer, because it would answer
+differently once flushed; de-duplication of retried records, because a log
+record has no identity and a retry cannot be told from a second record;
+ascending order and protobuf output; pruning of parts by service and by
+severity (a listing with those filters reads the key columns of the rows it
+walks); a baseline against another system, which is not measured yet.
+
+Known limits at this checkpoint:
+
+- There is no baseline for logs yet.
+- A text query holds 4 bytes for each matching row of the part it searches,
+  until the part is done: at most 40 MB, because a leaf of more than 10 million
+  rows is refused. Concurrent searches of common words add up. Span search has
+  the same.
+- A phrase search confirms every candidate piece against its text before the
+  newest are taken, so a word or phrase with many candidates is slower for it.
+- A large value stored inline costs about six times its size while a part is
+  written; a 64 MiB record can take several hundred megabytes at flush, outside
+  the byte budget. Spans have the same (older).
+- Values under 8 bytes inside an array or key-value list in a body are stored
+  inline and are not searchable.
+- A window with more than 10 million rows stays in several parts and is read
+  part by part.
+- A request that the sender retries after a lost reply is stored twice. A log
+  record has no identity.
+- A text query sees only flushed records: at most 30 seconds after arrival, or
+  sooner when the buffer reaches its limit.
+- A listing for a trace with another filter that rejects every row of it reads
+  all of them (about 33 ns a row).
+- `verify`, and not the lookup of a trace's logs, detects a trace index that
+  disagrees with the table; a lookup on such an index (a writer bug or a
+  crafted file) is short until `verify` runs.
+- The previous build cannot open a directory that holds log parts: it reads a
+  version 3 manifest as invalid.
+- The footer statistics of a span part are not checksummed at open, so one
+  damaged byte there can hide a row group from a scan. Older.
+- A span that starts at exactly the largest signed time cannot be listed.
+  Older; logs are fixed.
+- The door's memory charge for logs was measured with the default batch limit
+  (8,192 rows); a program that embeds the server with a row limit of 1 is not
+  covered.
+- No authentication or TLS.
