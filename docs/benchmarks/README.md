@@ -444,3 +444,152 @@ writes one small part per window and flush before merging catches up; the run
 writes its annotations within two seconds, so they land in one flush. Many
 writers at once, annotations with comments, and traces with thousands of
 annotations were not measured.
+
+### Results at checkpoint 8
+
+Run on 2026-12-02 with the `small` profile (2 CPUs, 4 GB) on the same machine,
+nothing else running, commit `4d067b2`. Checkpoint 8 adds logs: the same door,
+parts of their own, and `GET /api/v1/logs`. Three runs are reported: a new
+dataset `l1` for logs, and `d1` and `d2` again to show what the shared code
+did to traces. The files are in [server/](server/).
+
+`l1` is `tracegen --no-content --spans 30000 --seed 1 --window 24h
+--logs-per-span 2 --service-logs 5000000`: 30,194 spans with two logs each
+that carry their trace and span ids, and 5,000,000 plain service logs, over 24
+hours, sent with gzip in 2,531 requests. The harness runs its log queries after
+the trace queries, newest first, limit 100, over the whole range, 200 per kind
+after 20 warm-up, one request at a time, on the restarted server.
+
+**Logs (`l1`): 5,060,388 records, 697.6 MB of OTLP requests before compression.**
+
+| Ingest | |
+|---|---|
+| Records sent / rejected | 5,060,388 / 0, and the server holds 5,060,388 |
+| Records a second over the whole load | 173,248 (the 30,194 spans share the wall time of 29.209 s) |
+| Server peak memory during the load | 889.0 MiB |
+| Server peak memory after the log queries (since the last start) | 65.5 MiB |
+| Clean restart / after `kill -9` | 107.5 ms / 108.8 ms |
+
+| Storage | Bytes | Bytes a record | Against the log parts |
+|---|---|---|---|
+| Requests on the wire, uncompressed protobuf | 697.6 MB | 137.9 | parts are 4.12 times smaller |
+| Requests, zstd level 3, whole stream | 115.7 MB | 22.9 | parts are 1.46 times larger |
+| Requests, zstd level 19, whole stream | 85.7 MB | 16.9 | parts are 1.98 times larger |
+| Requests, zstd level 3, each request on its own | 119.6 MB | 23.6 | parts are 1.42 times larger |
+| Requests, gzip level 6, whole stream | 116.7 MB | 23.1 | parts are 1.45 times larger |
+| **Log parts of the server** (99 parts) | **169.5 MB** | **33.5** | |
+
+The four compressed rows were measured once, outside the server, on the same
+generated stream. A breakdown of a log part by file was not measured.
+
+| Log query (newest 100 unless said) | Before the listing was reworked, p50 ms | p50 ms | p99 ms |
+|---|---|---|---|
+| The newest 100 logs | 3.758 | 0.454 | 0.615 |
+| The newest 100 of one service | 3.772 | 0.452 | 0.584 |
+| The newest 100 with severity ERROR or above | 39.152 | 1.638 | 1.824 |
+| The logs of one trace | 70.759 | 4.026 | 5.536 |
+| A word (`get`) | 47.182 | 9.701 | 10.12 |
+| A phrase (`"mistral large"`) | 88.529 | 9.658 | 10.4 |
+| The tenth page of 100, paged with the cursor | 14.989 | 1.183 | 1.574 |
+
+"Before" is the first run of this dataset, commit `ebccf57`, the same machine
+and method. It found log queries slow because a page sized and read each
+candidate row on its own; rows are now sized in one pass and read in one pass
+per part. The result sizes are the same in both runs (20,000 records over the
+200 requests, 12,400 for the trace query). The first run peaked at 126.0 MiB
+after the log queries, against 65.5 MiB now. Both are one run each.
+
+**Traces beside checkpoint 7 (commit `dc59a28`).** The checkpoint changed
+shared code (the part writer, the merge policy, the search functions), so `d1`
+and `d2` were run again with the same method.
+
+| | `d1` checkpoint 7 | `d1` now | `d2` checkpoint 7 | `d2` now |
+|---|---|---|---|---|
+| Spans a second during the load | 960 | 984 | 38,990 | 39,670 |
+| Server CPU for the load | 25.04 s | 24.57 s | 45.09 s, 4.51 per million spans | 47.03 s, 4.70 per million spans |
+| Server peak memory during the load | 901.8 MiB | 930.2 MiB | 1,158.4 MiB | 1,141.1 MiB |
+| Volume, bytes | 88,073,284 | 88,073,326 | 431,495,903 | 431,488,917 |
+| Parts after the restart | 61 | 61 | 95 | 95 |
+| Restart after a clean stop / after `kill -9` | 77.4 / 163.6 ms | 82.6 / 125.3 ms | 142.3 / 135.1 ms | 128.6 / 136.2 ms |
+
+The volume is the same to within 7 KB on both. The ingest rate is 2.5% higher
+on `d1` and 1.7% higher on `d2`, the CPU per million spans on `d2` is 4.2%
+higher, and the peak memory differs by 3.1% and 1.5% in opposite directions:
+none of that is more than what two runs of the same code differ by.
+
+Of the 25 query rows of each dataset (the queries of checkpoints 4 to 7 and the
+annotation queries, p50), 24 on `d1` and 22 on `d2` are within 10% of
+checkpoint 7, and 20 and 21 within 5%: the listings, the token totals, the
+searches (except one) and opening a trace on `d1` did not move beyond
+run-to-run noise. The ones that moved by more than 10% are these, with both
+figures:
+
+| Row | Checkpoint 7 p50 | Now p50 |
+|---|---|---|
+| `d2` search `error -import` (`search_not`) | 5.295 ms | 3.117 ms (41% lower) |
+| `d2` open a trace | 0.546 ms | 0.662 ms (21% higher) |
+| `d2` list 50 traces with a `quality` score | 1.819 ms | 1.453 ms (20% lower) |
+| `d1` write of annotations, 500 a request | 2.002 ms | 3.295 ms (65% higher; two requests only) |
+
+One run each cannot tell a change from noise here, with one exception that has
+a reason in the working notes. `search_not` is the row of checkpoint 7 that moved
+without its code changing: 3.075 ms at checkpoint 6, 5.295 ms at checkpoint 7,
+3.117 ms now. The checkpoint 7 text already said that a difference of this
+size in a loop that moves a lot of memory cannot be told from how a build lays
+out memory; this run is consistent with that and does not explain it. The
+`d2` open of a trace was 0.559 ms at checkpoint 6, 0.546 at checkpoint 7 and
+0.662 now, with the 99th percentile at 0.954 ms against 0.868; it may be a
+real 0.1 ms and it may be the machine, and a single run does not say which.
+The listing with a score is faster than before, and no change was made to it
+that explains this; one run cannot say whether it is noise. The annotation write on `d1` is the median of
+two requests. Opening a trace on `d1` is 1.598 ms at the median and 55.1 ms at
+the 99th percentile (1.723 and 59.9 at checkpoint 7). The phrase search on
+`d1` is 1.585 ms: 8% under checkpoint 7 (1.726) and 5% over checkpoint 6
+(1.504), so the 15% that checkpoint 7 reported has gone; its cause was never
+found and nothing here explains the change either way.
+
+**What the numbers say.**
+
+- Log ingest is 173,248 records a second here, with the spans of the run
+  included and the generator making the data while it sends, so this is a floor
+  for the server. A load takes about 890 MiB of memory at its peak, like the
+  trace loads.
+- **The store is larger than the compressed requests.** The log parts hold
+  33.5 bytes a record against 22.9 for the whole request stream compressed
+  with zstd at level 3: 1.46 times as much. This is the fair comparison to
+  make, because a compressed copy is what a plain archive of the requests
+  would cost, and the server pays more than that. It holds more than an archive
+  does: a text index over bodies and long values, an index from trace id to
+  rows, and columns that can be read one at a time. It is 4.12 times smaller
+  than what was received, which is not a comparison with anything but the wire
+  format. How the 169.5 MB divides between those parts of a log part was not
+  measured, so this page cannot say which of them is worth shrinking.
+- **The slow log queries are slow for known reasons.** The listing of one
+  trace's logs takes 4.0 ms because it probes the trace index of every part
+  in the range, 99 parts here, and each probe is a read. A word or a phrase
+  takes 9.7 ms because a search collects every matching row of a part before
+  taking the newest 100, and confirms every candidate piece of a phrase
+  against its text before it takes them; the engine README lists both in its
+  limits. Confirming the newest candidates first and stopping when the page
+  is full would remove the second cost and is not built. Listing newest first, by service, or with a severity
+  filter does not search and takes 0.5 to 1.6 ms.
+- **Memory of a search.** A text query holds 4 bytes for each row that
+  matches in the part it is searching and peaks at about 8 to 12 bytes a match
+  while it collects them: up to 40 MB held and 80 to 120 MB at the peak for a
+  part at the cap of 10 million rows. The log parts of `l1` have about 51,000
+  rows each, so this benchmark did not come near it, and searches of common
+  words that run at the same time add up. The memory measured after the log
+  queries, 65.5 MiB, says nothing about the worst case.
+
+**What this run does not show.**
+
+- **No baseline of another system exists for logs.** None of the figures above
+  is a comparison with one. A ClickHouse baseline for logs is planned after this
+  checkpoint.
+- **The logs are synthetic.** About 200 message templates with variable fields,
+  five services, two logs for each span carrying trace ids, and five million
+  plain service logs over 24 hours. They repeat more than real logs do, so the
+  bytes a record may well be lower here than on real logs.
+- One run of each dataset, on a laptop. Concurrent queries, searches for rare
+  words over many parts, large result sets and logs with large bodies were not
+  measured.
