@@ -821,8 +821,14 @@ from a part, the text it is read from, which is of the same size. Measured
 `limit=1000` give a page of 3 records, 3.1 MB of reply, and a heap peak of 4.9
 MB from the buffer and 7.5 MB from a part; one record of 32 MiB gives a 33.6 MB
 reply and a peak of 34.6 MB from the buffer and 67 MB from a part (twice the
-record: the page and the text it was read from). What matches does not
-matter. At 64 requests at once that is at most 64 pages. `tests/
+record: the page and the text it was read from). How many stored records
+match does not matter for a listing by time, service, severity or `trace_id`
+(a trace is walked in windows of at most 16,384 rows). A search (`q`) is the
+exception: while it runs it holds 4 bytes for every record of the part being
+searched that the words match, and about 10 while it collects them, at most 40
+MB for a part of 10 million rows, even when the page comes back empty
+(`tests/regressions_logs_matches_memory.rs`). At 64 requests at once that is
+at most 64 pages, plus that for each search of a common word. `tests/
 regressions_logs_snapshot.rs` shows that a client that has read nothing but
 the headers does not keep the snapshot: the memory of the buffered rows is
 freed by a flush while it waits.

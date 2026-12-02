@@ -69,7 +69,6 @@ async fn grown(addr: std::net::SocketAddr, target: &'static str) -> (isize, usiz
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "the engine's page builder and trace walk are being changed"]
 async fn a_listing_holds_no_more_than_its_page_and_the_text_it_is_read_from() {
     let dir = tempfile::tempdir().unwrap();
     let mut o = common::opts(dir.path());
