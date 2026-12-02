@@ -32,6 +32,8 @@ mod split;
 #[cfg(test)]
 extern crate self as nwdb_engine;
 #[cfg(test)]
+mod log_regression_tests;
+#[cfg(test)]
 mod log_tests;
 #[cfg(test)]
 mod replace_tests;
