@@ -1,0 +1,42 @@
+{
+ "records_sent_per_generator": 26008,
+ "rejected_reported_to_generator": 0,
+ "rows_in_otel_logs": 3004,
+ "distinct_primary_keys_of_sent_records": 3008,
+ "rows_equal_distinct_keys": false,
+ "collector": {
+  "accepted": 26008,
+  "refused": 0,
+  "exporter_sent": 26008,
+  "exporter_send_failed": 0,
+  "exporter_enqueue_failed": 0,
+  "warn_or_error_log_lines": 266
+ },
+ "wirecount_of_the_generator_output": {
+  "distinct_keys_without_span_id": 4,
+  "distinct_primary_keys": 3008,
+  "distinct_span_id_severity_pairs": 3004,
+  "largest_number_of_records_sharing_one_key": 15979,
+  "records": 26008,
+  "records_per_severity_number": {
+   "13": 1573,
+   "17": 1170,
+   "5": 1676,
+   "9": 21589
+  },
+  "severities_of_records_without_span_id": [
+   "13",
+   "17",
+   "5",
+   "9"
+  ],
+  "with_span_id": 6008,
+  "without_span_id": 20000
+ },
+ "query_parameters": {
+  "service": "billing-svc",
+  "word": "latest",
+  "phrase": "ledger updated",
+  "trace_id": "1f5800d20d55fe7152d4306c634c564f"
+ }
+}

@@ -1,0 +1,5 @@
+first start on an empty cluster: FAILED
+2026-12-02T16:31:58.739Z	error	graph/graph.go:486	Failed to start component	{"resource": {"service.instance.id": "feb90236-4452-4b40-905b-7dfbbba1c145", "service.name": "otelcol-contrib", "service.version": "0.166.0"}, "error": "no connections were made when creating the session", "type": "Exporter", "id": "cassandra"}
+Error: cannot start pipelines: failed to start "cassandra" exporter: no connections were made when creating the session
+created the keyspace by hand with the exporter's own statement (SimpleStrategy, replication_factor 1)
+second start: ok

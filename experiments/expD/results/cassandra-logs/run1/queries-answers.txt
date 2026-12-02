@@ -1,0 +1,109 @@
+### 1 newest 100
+SELECT * FROM otel.otel_logs ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="ORDER BY is only supported when the partition key is restricted by an EQ or an IN."
+
+### 1 newest 100, ALLOW FILTERING
+SELECT * FROM otel.otel_logs ORDER BY timestamp DESC LIMIT 100 ALLOW FILTERING;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="ORDER BY is only supported when the partition key is restricted by an EQ or an IN."
+
+### 2 one service
+SELECT * FROM otel.otel_logs WHERE resourceattributes['service.name'] = 'billing-svc' ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to
+
+### 2 one service, no ORDER BY, ALLOW FILTERING
+SELECT spanid, severitynumber, timestamp FROM otel.otel_logs WHERE resourceattributes['service.name'] = 'billing-svc' LIMIT 100 ALLOW FILTERING;
+
+ spanid | severitynumber | timestamp
+--------+----------------+-----------
+
+
+(0 rows)
+
+### 3 severity >= 17
+SELECT * FROM otel.otel_logs WHERE severitynumber >= 17 ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="ORDER BY is only supported when the partition key is restricted by an EQ or an IN."
+
+### 3 severity >= 17, no ORDER BY, ALLOW FILTERING
+SELECT spanid, severitynumber, timestamp FROM otel.otel_logs WHERE severitynumber >= 17 LIMIT 100 ALLOW FILTERING;
+
+ spanid           | severitynumber | timestamp
+------------------+----------------+---------------------------------
+ 4792a85b95fc526c |             17 | 2026-01-01 15:32:05.745000+0000
+ 09901f4e2564323c |             17 | 2026-01-01 23:27:03.287000+0000
+ 05e592742548bc63 |             17 | 2026-01-01 00:11:21.218000+0000
+ 4525477723558491 |             17 | 2026-01-01 18:08:27.706000+0000
+ 97fb6de1a161c9c6 |             17 | 2026-01-01 17:17:54.833000+0000
+ cddefd6ba8453657 |             17 | 2026-01-01 20:46:12.428000+0000
+ 6bd060910d2a3b3d |             17 | 2026-01-01 15:31:38.661000+0000
+ 33c25897536b38be |             17 | 2026-01-01 20:47:15.103000+0000
+ 4fee41b239c73226 |             17 | 2026-01-01 15:28:11.475000+0000
+
+### 4 one trace
+SELECT * FROM otel.otel_logs WHERE traceid = '1f5800d20d55fe7152d4306c634c564f' ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="Cannot execute this query as it might involve data filtering and thus may have unpredictable performance. If you want to
+
+### 4 one trace, no ORDER BY, ALLOW FILTERING
+SELECT spanid, severitynumber, timestamp FROM otel.otel_logs WHERE traceid = '1f5800d20d55fe7152d4306c634c564f' LIMIT 100 ALLOW FILTERING;
+
+ spanid           | severitynumber | timestamp
+------------------+----------------+---------------------------------
+ bb3ef114c9c9b755 |              9 | 2026-01-01 00:12:49.999000+0000
+ afbe66dc49de8d6f |              9 | 2026-01-01 00:18:14.333000+0000
+ 05e592742548bc63 |             17 | 2026-01-01 00:11:21.218000+0000
+ e9e6776492e53d5a |              9 | 2026-01-01 00:20:30.090000+0000
+ 2d748b6443e35c68 |              9 | 2026-01-01 00:14:45.229000+0000
+ ebf2a0da121d1469 |              9 | 2026-01-01 00:14:41.351000+0000
+ 0318efdc6669cfdc |              9 | 2026-01-01 00:14:52.472000+0000
+ c3daa851f58aca52 |              9 | 2026-01-01 00:21:33.679000+0000
+ c119fca0a172f22f |              9 | 2026-01-01 00:18:41.482000+0000
+
+### 4 one trace, rows it holds (count)
+SELECT count(*) FROM otel.otel_logs WHERE traceid = '1f5800d20d55fe7152d4306c634c564f' ALLOW FILTERING;
+
+ count
+-------
+   124
+
+(1 rows)
+
+Warnings :
+Aggregation query used without partition key
+
+
+### 5 a word
+SELECT * FROM otel.otel_logs WHERE body LIKE '%latest%' ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="LIKE restriction is only supported on properly indexed columns. body LIKE '%latest%' is not valid."
+
+### 5 a word, no ORDER BY, ALLOW FILTERING
+SELECT * FROM otel.otel_logs WHERE body LIKE '%latest%' LIMIT 100 ALLOW FILTERING;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="LIKE restriction is only supported on properly indexed columns. body LIKE '%latest%' is not valid."
+
+### 5 a word, CONTAINS
+SELECT * FROM otel.otel_logs WHERE body CONTAINS 'latest' LIMIT 100 ALLOW FILTERING;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="Cannot use CONTAINS on non-collection column body"
+
+### 6 a phrase
+SELECT * FROM otel.otel_logs WHERE body LIKE '%ledger updated%' ORDER BY timestamp DESC LIMIT 100;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="LIKE restriction is only supported on properly indexed columns. body LIKE '%ledger updated%' is not valid."
+
+### 6 a phrase, ALLOW FILTERING
+SELECT * FROM otel.otel_logs WHERE body LIKE '%ledger updated%' LIMIT 100 ALLOW FILTERING;
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="LIKE restriction is only supported on properly indexed columns. body LIKE '%ledger updated%' is not valid."
+
+### 7 tenth page (OFFSET)
+SELECT * FROM otel.otel_logs ORDER BY timestamp DESC LIMIT 100 OFFSET 900;
+<stdin>:1:SyntaxException: line 1:63 mismatched input 'OFFSET' expecting EOF (...BY timestamp DESC LIMIT 100 [OFFSET]...)
+
+### 7 tenth page (OFFSET, no ORDER BY)
+SELECT * FROM otel.otel_logs LIMIT 100 OFFSET 900;
+<stdin>:1:SyntaxException: line 1:39 mismatched input 'OFFSET' expecting EOF (...FROM otel.otel_logs LIMIT 100 [OFFSET]...)
+
+### indexes on the table
+SELECT index_name, kind, options FROM system_schema.indexes WHERE keyspace_name = 'otel';
+
+ index_name | kind | options
+------------+------+---------
+
+
+(0 rows)
+

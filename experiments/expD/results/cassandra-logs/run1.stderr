@@ -1,0 +1,8 @@
+== start Cassandra (2 CPUs, 4 GB) and the Collector
+first start on an empty cluster: FAILED
+2026-12-02T16:31:58.739Z	error	graph/graph.go:486	Failed to start component	{"resource": {"service.instance.id": "feb90236-4452-4b40-905b-7dfbbba1c145", "service.name": "otelcol-contrib", "service.version": "0.166.0"}, "error": "no connections were made when creating the session", "type": "Exporter", "id": "cassandra"}
+Error: cannot start pipelines: failed to start "cassandra" exporter: no connections were made when creating the session
+== load: tracegen --no-content --spans 3000 --seed 1 --window 24h --logs-per-span 2 --service-logs 20000
+== schema, rows
+== the seven queries, as CQL
+== done: results/cassandra-logs/run1

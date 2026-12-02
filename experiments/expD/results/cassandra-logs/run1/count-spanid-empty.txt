@@ -1,0 +1,1 @@
+<stdin>:1:InvalidRequest: Error from server: code=2200 [Invalid query] message="Key may not be empty"

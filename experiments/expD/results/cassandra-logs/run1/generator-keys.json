@@ -1,0 +1,1 @@
+{"distinct_keys_without_span_id":4,"distinct_primary_keys":3008,"distinct_span_id_severity_pairs":3004,"largest_number_of_records_sharing_one_key":15979,"records":26008,"records_per_severity_number":{"13":1573,"17":1170,"5":1676,"9":21589},"severities_of_records_without_span_id":["13","17","5","9"],"with_span_id":6008,"without_span_id":20000}

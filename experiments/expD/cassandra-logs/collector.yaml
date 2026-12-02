@@ -1,0 +1,36 @@
+# otelcol-contrib 0.166.0: OTLP gRPC in, Cassandra exporter out, logs pipeline only.
+# The exporter creates its own keyspace and table (there is no option to turn that off) and nothing
+# is changed in them. The exporter's own defaults are used for everything (keyspace otel, logs table
+# otel_logs, SimpleStrategy with replication factor 1, LZ4Compressor, timeout 10s, port 9042);
+# only the address of the Cassandra node is set.
+# The generator sends traces as well as logs and aborts on a rejected span, so the Collector also has a
+# traces pipeline into the same exporter (table otel_spans). Only logs are reported.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  cassandra:
+    dsn: cassandra
+
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [cassandra]
+    traces:
+      receivers: [otlp]
+      exporters: [cassandra]

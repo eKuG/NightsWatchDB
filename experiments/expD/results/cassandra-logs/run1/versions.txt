@@ -1,0 +1,5 @@
+run run1 2026-12-02T16:30:59Z
+docker 29.9.3
+gen flags: --no-content --spans 3000 --seed 1 --window 24h --logs-per-span 2 --service-logs 20000
+cassandra: cassandra@sha256:2f273c245a9252da83fae68a926036c4ed7988c69a847c7b6e73e8f802eada31 (5.0.9)
+collector: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f

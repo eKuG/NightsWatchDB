@@ -1,0 +1,269 @@
+{
+  "elapsed_seconds": 36.785,
+  "encoded_bytes": 1098550,
+  "logs": {
+    "by_service": {
+      "assistant-api": 250,
+      "auth-gateway": 3970,
+      "billing-svc": 4075,
+      "checkout-api": 4018,
+      "code-review-agent": 740,
+      "data-agent": 654,
+      "docs-qa": 842,
+      "inventory-worker": 3923,
+      "onboarding-bot": 20,
+      "ops-agent": 1702,
+      "orders-svc": 4014,
+      "research-worker": 158,
+      "sales-copilot": 358,
+      "search-gateway": 278,
+      "support-bot": 184,
+      "ticket-triage": 162,
+      "workflow-runner": 660
+    },
+    "by_severity": {
+      "DEBUG": 1676,
+      "ERROR": 1170,
+      "INFO": 21589,
+      "WARN": 1573
+    },
+    "error_records": 1170,
+    "records": 26008,
+    "rejected": 0,
+    "requests": 14,
+    "sample_phrase": {
+      "records": 29,
+      "text": "ledger updated"
+    },
+    "sample_traces": [
+      {
+        "logs": 4,
+        "trace_id": "e0cb9be709df61cace697560442c007e"
+      },
+      {
+        "logs": 248,
+        "trace_id": "1f5800d20d55fe7152d4306c634c564f"
+      },
+      {
+        "logs": 6,
+        "trace_id": "09a755120e9baec6d251fdc01c3e12fd"
+      },
+      {
+        "logs": 102,
+        "trace_id": "0205d7fef000c597f4af51be452410f5"
+      },
+      {
+        "logs": 224,
+        "trace_id": "1fb58cfa5f50848ebf37556bf5221c38"
+      }
+    ],
+    "sample_words": [
+      {
+        "records": 628,
+        "text": "auth"
+      },
+      {
+        "records": 176,
+        "text": "latest"
+      },
+      {
+        "records": 76,
+        "text": "validation"
+      }
+    ],
+    "wire_bytes": 3348273,
+    "with_trace_id": 6008,
+    "zero_time_unix_nano": 409
+  },
+  "mb_per_second": 0,
+  "overall": {
+    "bytes_by_class": {
+      "input_messages": 0,
+      "other": 1087400,
+      "output_messages": 0,
+      "system_instructions": 0,
+      "tool_arguments_results": 0,
+      "tool_definitions": 0
+    },
+    "bytes_per_trace": {
+      "max": 49714,
+      "p50": 1376,
+      "p90": 13568,
+      "p99": 48128
+    },
+    "chat_span_payload_bytes": {
+      "max": 116,
+      "p50": 86,
+      "p90": 94,
+      "p99": 106
+    },
+    "payload_bytes_per_span": {
+      "max": 133,
+      "p50": 66,
+      "p90": 98,
+      "p99": 132
+    },
+    "repeated_fraction": 0.9244,
+    "spans_per_trace": {
+      "max": 147,
+      "p50": 3,
+      "p90": 39,
+      "p99": 140
+    },
+    "traces": 192
+  },
+  "profiles": {
+    "chat": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 144065,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 4127,
+        "p50": 3008,
+        "p90": 3904,
+        "p99": 4127
+      },
+      "chat_span_payload_bytes": {
+        "max": 110,
+        "p50": 82,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 132,
+        "p50": 86,
+        "p90": 118,
+        "p99": 132
+      },
+      "repeated_fraction": 0.8038,
+      "spans_per_trace": {
+        "max": 10,
+        "p50": 7,
+        "p90": 9,
+        "p99": 10
+      },
+      "traces": 49
+    },
+    "coding": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 517696,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 48537,
+        "p50": 37888,
+        "p90": 48128,
+        "p99": 48128
+      },
+      "chat_span_payload_bytes": {
+        "max": 116,
+        "p50": 82,
+        "p90": 98,
+        "p99": 110
+      },
+      "payload_bytes_per_span": {
+        "max": 132,
+        "p50": 61,
+        "p90": 94,
+        "p99": 114
+      },
+      "repeated_fraction": 0.9652,
+      "spans_per_trace": {
+        "max": 136,
+        "p50": 114,
+        "p90": 132,
+        "p99": 136
+      },
+      "traces": 16
+    },
+    "simple": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 98615,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 1363,
+        "p50": 1184,
+        "p90": 1312,
+        "p99": 1363
+      },
+      "chat_span_payload_bytes": {
+        "max": 116,
+        "p50": 86,
+        "p90": 94,
+        "p99": 110
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 90,
+        "p90": 126,
+        "p99": 132
+      },
+      "repeated_fraction": 0.3283,
+      "spans_per_trace": {
+        "max": 3,
+        "p50": 3,
+        "p90": 3,
+        "p99": 3
+      },
+      "traces": 94
+    },
+    "task": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 327024,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 49714,
+        "p50": 7552,
+        "p90": 16896,
+        "p99": 49714
+      },
+      "chat_span_payload_bytes": {
+        "max": 110,
+        "p50": 86,
+        "p90": 90,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 59,
+        "p90": 90,
+        "p99": 126
+      },
+      "repeated_fraction": 0.9229,
+      "spans_per_trace": {
+        "max": 147,
+        "p50": 22,
+        "p90": 49,
+        "p99": 147
+      },
+      "traces": 33
+    }
+  },
+  "repeated_across_traces": {
+    "system_instructions": 0.8919,
+    "tool_definitions": 0.8092
+  },
+  "seed": 1,
+  "sessions": 60,
+  "spans": 3004,
+  "traces": 192
+}
