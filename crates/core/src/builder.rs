@@ -1,139 +1,25 @@
-use crate::origin::{ORIGIN_COLUMNS, slot};
+use crate::origin::{KEY_BYTES, ORIGIN_COLUMNS, OriginBuilder};
 use crate::{BatchLimits, Origin, OriginKeys, SpanColumns, SpanRecord, span_schema};
 use arrow_array::builder::{
     FixedSizeBinaryBuilder, Int32Builder, Int64Builder, LargeBinaryBuilder, StringBuilder,
     UInt32Builder, UInt64Builder,
 };
-use arrow_array::types::Int32Type;
-use arrow_array::{ArrayRef, DictionaryArray, RecordBatch};
-use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
+use arrow_array::{ArrayRef, RecordBatch};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // Pre-sizing. An idle builder reserves a few tens of KiB in total (it is not
 // counted in `value_bytes`): room for `PRESIZED_ROWS` rows of fixed-width
 // values and offsets, a few bytes per short string and 64 bytes of `attrs` per
 // row. Arrow's buffers then grow geometrically, so a large value costs a
 // handful of reallocations, not one per value.
-const PRESIZED_ROWS: usize = 64;
-const SHORT_STRING_BYTES: usize = 8;
-const ATTRS_BYTES_PER_ROW: usize = 64;
+pub(crate) const PRESIZED_ROWS: usize = 64;
+pub(crate) const SHORT_STRING_BYTES: usize = 8;
+pub(crate) const ATTRS_BYTES_PER_ROW: usize = 64;
 
 /// Largest number of bytes one `Utf8` column may hold before the builder
 /// reports itself full. Arrow's `Utf8` offsets are 32 bit, so a column cannot
 /// hold 2 GiB; stopping at 1 GiB leaves room for one more value of up to 1 GiB.
-const STRING_COLUMN_LIMIT: usize = 1 << 30;
-
-/// Bytes of the key every row stores for each origin column.
-const KEY_BYTES: usize = std::mem::size_of::<i32>();
-
-/// Numbers the batches of all builders. A batch number is never reused, so
-/// keys made for one batch cannot be mistaken for keys of another batch or
-/// another builder.
-static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
-
-fn next_batch() -> u64 {
-    NEXT_BATCH.fetch_add(1, Ordering::Relaxed)
-}
-
-/// The distinct values of one origin column in the batch being built, each
-/// stored once. Values are found by hashing their content, which is done once
-/// per [`SpanBatchBuilder::intern_origin`] call and not per row.
-#[derive(Default)]
-struct Interner {
-    /// All values, back to back.
-    data: Vec<u8>,
-    /// End of each value in `data`; the key of a value is its position.
-    ends: Vec<usize>,
-    /// Content hash to the newest key with that hash.
-    newest: HashMap<u64, u32>,
-    /// For each key, the previous key with the same hash.
-    older: Vec<Option<u32>>,
-}
-
-impl Interner {
-    fn value(&self, key: u32) -> &[u8] {
-        let key = key as usize;
-        let start = if key == 0 { 0 } else { self.ends[key - 1] };
-        &self.data[start..self.ends[key]]
-    }
-
-    fn intern(&mut self, hasher: &RandomState, value: &[u8]) -> u32 {
-        let hash = hasher.hash_one(value);
-        let mut candidate = self.newest.get(&hash).copied();
-        while let Some(key) = candidate {
-            if self.value(key) == value {
-                return key;
-            }
-            candidate = self.older[key as usize];
-        }
-        // Keys are 32-bit in the table's `Int32` key columns, and a key past
-        // `i32::MAX` would need more than 2^31 distinct values in one batch.
-        let key = i32::try_from(self.ends.len()).expect("a batch has under 2^31 distinct values");
-        let key = key as u32;
-        self.older.push(self.newest.insert(hash, key));
-        self.data.extend_from_slice(value);
-        self.ends.push(self.data.len());
-        key
-    }
-
-    /// Hands out the values in key order and starts over.
-    fn take(&mut self) -> (Vec<u8>, Vec<usize>) {
-        self.newest.clear();
-        self.older.clear();
-        (
-            std::mem::take(&mut self.data),
-            std::mem::take(&mut self.ends),
-        )
-    }
-}
-
-/// One origin column: the key of every row so far, and its dictionary.
-struct OriginColumn {
-    keys: Int32Builder,
-    dict: Interner,
-}
-
-impl OriginColumn {
-    fn new(rows: usize) -> Self {
-        Self {
-            keys: Int32Builder::with_capacity(rows),
-            dict: Interner::default(),
-        }
-    }
-
-    fn finish_with(&mut self, values: ArrayRef) -> ArrayRef {
-        let keys = self.keys.finish();
-        Arc::new(
-            DictionaryArray::<Int32Type>::try_new(keys, values)
-                .expect("every key was handed out by this builder's dictionary"),
-        )
-    }
-
-    fn finish_strings(&mut self) -> ArrayRef {
-        let (data, ends) = self.dict.take();
-        let mut values = StringBuilder::with_capacity(ends.len(), data.len());
-        let mut start = 0;
-        for end in ends {
-            // Each value was a `&str` when it was interned.
-            values.append_value(std::str::from_utf8(&data[start..end]).expect("interned as str"));
-            start = end;
-        }
-        self.finish_with(Arc::new(values.finish()))
-    }
-
-    fn finish_bytes(&mut self) -> ArrayRef {
-        let (data, ends) = self.dict.take();
-        let mut values = LargeBinaryBuilder::with_capacity(ends.len(), data.len());
-        let mut start = 0;
-        for end in ends {
-            values.append_value(&data[start..end]);
-            start = end;
-        }
-        self.finish_with(Arc::new(values.finish()))
-    }
-}
+pub(crate) const STRING_COLUMN_LIMIT: usize = 1 << 30;
 
 /// Accumulates [`SpanRecord`]s into an Arrow batch with the span schema.
 ///
@@ -172,12 +58,6 @@ pub struct SpanBatchBuilder {
     /// Bytes held by the fullest string column other than the origin ones.
     max_string_column: usize,
     string_column_limit: usize,
-    /// Number of the batch being built; see [`OriginKeys`].
-    batch: u64,
-    hasher: RandomState,
-    /// For `append_from`: the keys already interned for a row of a source
-    /// batch, by the source's number and its dictionary keys of the row.
-    copied: HashMap<(usize, [Option<u32>; ORIGIN_COLUMNS]), OriginKeys>,
 
     trace_id: FixedSizeBinaryBuilder,
     span_id: FixedSizeBinaryBuilder,
@@ -190,8 +70,7 @@ pub struct SpanBatchBuilder {
     status_message: StringBuilder,
     trace_state: StringBuilder,
     flags: UInt32Builder,
-    /// The origin columns, in [`Origin`] field order.
-    origin: [OriginColumn; ORIGIN_COLUMNS],
+    origin: OriginBuilder,
     operation: StringBuilder,
     provider: StringBuilder,
     request_model: StringBuilder,
@@ -213,26 +92,16 @@ pub struct SpanBatchBuilder {
     arrival: UInt64Builder,
 }
 
-fn put_str(b: &mut StringBuilder, v: Option<&str>, fullest: &mut usize) -> usize {
+pub(crate) fn put_str(b: &mut StringBuilder, v: Option<&str>, fullest: &mut usize) -> usize {
     b.append_option(v);
     *fullest = (*fullest).max(b.values_slice().len());
     v.map_or(0, str::len)
 }
 
-fn put_bytes(b: &mut LargeBinaryBuilder, v: Option<&[u8]>) -> usize {
+pub(crate) fn put_bytes(b: &mut LargeBinaryBuilder, v: Option<&[u8]>) -> usize {
     b.append_option(v);
     v.map_or(0, <[u8]>::len)
 }
-
-/// Origin columns whose dictionary holds `Utf8` values, which have 32-bit
-/// offsets.
-const STRING_ORIGINS: [usize; 5] = [
-    slot::SERVICE_NAME,
-    slot::RESOURCE_SCHEMA_URL,
-    slot::SCOPE_NAME,
-    slot::SCOPE_VERSION,
-    slot::SCOPE_SCHEMA_URL,
-];
 
 impl SpanBatchBuilder {
     /// Creates an empty builder with the given limits.
@@ -246,9 +115,6 @@ impl SpanBatchBuilder {
             value_bytes: 0,
             max_string_column: 0,
             string_column_limit: STRING_COLUMN_LIMIT,
-            batch: next_batch(),
-            hasher: RandomState::new(),
-            copied: HashMap::new(),
             trace_id: FixedSizeBinaryBuilder::with_capacity(n, 16),
             span_id: FixedSizeBinaryBuilder::with_capacity(n, 8),
             parent_span_id: FixedSizeBinaryBuilder::with_capacity(n, 8),
@@ -260,7 +126,7 @@ impl SpanBatchBuilder {
             status_message: short(),
             trace_state: short(),
             flags: UInt32Builder::with_capacity(n),
-            origin: std::array::from_fn(|_| OriginColumn::new(n)),
+            origin: OriginBuilder::new(n),
             operation: short(),
             provider: short(),
             request_model: short(),
@@ -296,29 +162,13 @@ impl SpanBatchBuilder {
     /// [`value_bytes`](Self::value_bytes) as soon as it is stored, whether or
     /// not a row uses it.
     pub fn intern_origin(&mut self, origin: &Origin<'_>) -> OriginKeys {
-        let values: [Option<&[u8]>; ORIGIN_COLUMNS] = [
-            origin.resource,
-            origin.service_name.map(str::as_bytes),
-            origin.resource_schema_url.map(str::as_bytes),
-            origin.scope,
-            origin.scope_name.map(str::as_bytes),
-            origin.scope_version.map(str::as_bytes),
-            origin.scope_schema_url.map(str::as_bytes),
-        ];
-        let mut keys = [None; ORIGIN_COLUMNS];
-        for ((out, column), value) in keys.iter_mut().zip(&mut self.origin).zip(values) {
-            *out = value.map(|v| column.dict.intern(&self.hasher, v));
-        }
-        OriginKeys {
-            batch: self.batch,
-            keys,
-        }
+        self.origin.intern(origin)
     }
 
     /// True if `keys` were made for the batch being built, that is, no
     /// [`finish`](Self::finish) has happened since.
     pub fn is_current(&self, keys: &OriginKeys) -> bool {
-        keys.batch == self.batch
+        self.origin.is_current(keys)
     }
 
     /// Appends one span with the origin given by `origin`, which must be from
@@ -331,10 +181,7 @@ impl SpanBatchBuilder {
     /// Panics if `origin` is not current, instead of storing keys that point
     /// at the wrong values.
     pub fn append_span(&mut self, r: &SpanRecord<'_>, origin: &OriginKeys) {
-        assert!(
-            self.is_current(origin),
-            "origin keys are from a batch that was already finished, or from another builder"
-        );
+        self.origin.push(origin);
         // The id types fix the lengths, so these appends cannot fail.
         const LEN: &str = "id length is fixed by its type";
         self.trace_id.append_value(r.trace_id.0).expect(LEN);
@@ -359,10 +206,6 @@ impl SpanBatchBuilder {
             .append_value(r.dropped_events_count);
         self.dropped_links_count.append_value(r.dropped_links_count);
         self.arrival.append_value(r.arrival);
-        for (column, key) in self.origin.iter_mut().zip(origin.keys) {
-            // The key was handed out by this batch's dictionary, so it fits.
-            column.keys.append_option(key.map(|k| k as i32));
-        }
 
         let mut bytes = r.name.len() + r.attrs.len() + ORIGIN_COLUMNS * KEY_BYTES;
         bytes += put_str(&mut self.status_message, r.status_message, &mut fullest);
@@ -450,15 +293,9 @@ impl SpanBatchBuilder {
         row: usize,
         record: &SpanRecord<'_>,
     ) {
-        let cache_key = (source, columns.origin_keys(row));
-        let keys = match self.copied.get(&cache_key) {
-            Some(keys) => *keys,
-            None => {
-                let keys = self.intern_origin(&Origin::of(record));
-                self.copied.insert(cache_key, keys);
-                keys
-            }
-        };
+        let keys = self
+            .origin
+            .keys_for(source, columns.origin_keys(row), || Origin::of(record));
         self.append_span(record, &keys);
     }
 
@@ -473,7 +310,7 @@ impl SpanBatchBuilder {
     /// 4-byte key every row holds for each of the seven origin columns.
     /// Other fixed-width columns are not counted.
     pub fn value_bytes(&self) -> usize {
-        self.value_bytes + self.origin.iter().map(|c| c.dict.data.len()).sum::<usize>()
+        self.value_bytes + self.origin.dictionary_bytes()
     }
 
     /// True if no row has been appended.
@@ -485,11 +322,7 @@ impl SpanBatchBuilder {
     /// single string column holds 1 GiB. Callers must check this after every
     /// append and [`finish`](Self::finish) when it is true.
     pub fn is_full(&self) -> bool {
-        let origin_strings = STRING_ORIGINS
-            .iter()
-            .map(|&i| self.origin[i].dict.data.len())
-            .max()
-            .unwrap_or(0);
+        let origin_strings = self.origin.longest_string_dictionary();
         self.rows >= self.limits.max_rows
             || self.value_bytes() >= self.limits.max_bytes
             || self.max_string_column.max(origin_strings) >= self.string_column_limit
@@ -503,8 +336,6 @@ impl SpanBatchBuilder {
         self.rows = 0;
         self.value_bytes = 0;
         self.max_string_column = 0;
-        self.batch = next_batch();
-        self.copied.clear();
         let [
             resource,
             service_name,
@@ -513,7 +344,7 @@ impl SpanBatchBuilder {
             scope_name,
             scope_version,
             scope_schema_url,
-        ] = &mut self.origin;
+        ] = self.origin.finish();
         let columns: Vec<ArrayRef> = vec![
             Arc::new(self.trace_id.finish()),
             Arc::new(self.span_id.finish()),
@@ -526,11 +357,11 @@ impl SpanBatchBuilder {
             Arc::new(self.status_message.finish()),
             Arc::new(self.trace_state.finish()),
             Arc::new(self.flags.finish()),
-            service_name.finish_strings(),
-            scope_name.finish_strings(),
-            scope_version.finish_strings(),
-            resource_schema_url.finish_strings(),
-            scope_schema_url.finish_strings(),
+            service_name,
+            scope_name,
+            scope_version,
+            resource_schema_url,
+            scope_schema_url,
             Arc::new(self.operation.finish()),
             Arc::new(self.provider.finish()),
             Arc::new(self.request_model.finish()),
@@ -543,8 +374,8 @@ impl SpanBatchBuilder {
             Arc::new(self.agent_name.finish()),
             Arc::new(self.tool_name.finish()),
             Arc::new(self.error_type.finish()),
-            resource.finish_bytes(),
-            scope.finish_bytes(),
+            resource,
+            scope,
             Arc::new(self.attrs.finish()),
             Arc::new(self.events.finish()),
             Arc::new(self.links.finish()),
@@ -562,6 +393,7 @@ impl SpanBatchBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::origin::slot;
     use crate::{SpanColumns, SpanId, TraceId};
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
@@ -774,7 +606,7 @@ mod tests {
             });
             assert_eq!(*k, again);
         }
-        assert_eq!(b.origin[slot::SCOPE_NAME].dict.ends.len(), 2000);
+        assert_eq!(b.origin.columns[slot::SCOPE_NAME].dict.ends.len(), 2000);
     }
 
     #[test]
@@ -925,9 +757,9 @@ mod tests {
             out.append_from(&cols, 3, row);
         }
         // Rows use four distinct origin combinations (c, a, none, b).
-        assert_eq!(out.copied.len(), 4);
+        assert_eq!(out.origin.copied.len(), 4);
         let first = out.finish();
-        assert!(out.copied.is_empty());
+        assert!(out.origin.copied.is_empty());
         // After finish the same source is interned again for the new batch.
         for row in 0..cols.len() {
             out.append_from(&cols, 3, row);
