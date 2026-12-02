@@ -1,6 +1,7 @@
 # nwdb-otlp
 
-Converts a serialized OTLP `ExportTraceServiceRequest` into batches of the
+Converts a serialized OTLP `ExportTraceServiceRequest` (and, see Logs below, an
+`ExportLogsServiceRequest`) into batches of the
 span table (`nwdb_core::span_schema()`), and span-table batches back into OTLP
 bytes. It reads the protobuf wire format itself and has no protobuf dependency.
 
@@ -266,13 +267,111 @@ is written:
 - A resource or scope that cannot be read at all is written as an empty
   message.
 
+## Logs
+
+`LogDecoder` converts a serialized `ExportLogsServiceRequest` into batches of
+the log table (`nwdb_core::log_schema()`). It is used like `TraceDecoder`
+(`decode`, `decode_with_stats`, `with_max_origin_bytes`, `RecordDecoder`), is
+registered under `RECORD_TAG_OTLP_LOGS` (2), and shares its walk over request,
+resource and scope with it: the three messages have the same field numbers as
+their trace counterparts, so the code is one generic walk compiled for each
+builder, and the trace decoder's output and error messages are unchanged.
+Wire rules, the stored-once origin columns and the origin size limit are those
+described above. A decoding failure names `resource_logs.scope_logs.log_records`
+and the field.
+
+| Column | Source |
+|---|---|
+| `time_ns` | `time_unix_nano` if not zero, else `observed_time_unix_nano` |
+| `time_unix_nano`, `observed_time_unix_nano` | as sent (unsigned on the wire, the same 64 bits stored) |
+| `severity_number`, `flags`, `dropped_attributes_count` | the fields of the same name |
+| `severity_text`, `event_name` | the fields of the same name (empty is null) |
+| `body` | the serialized `AnyValue` as sent, without a length prefix; null when the record has no `body` field (a `body` that is present and empty is stored as empty) |
+| `trace_id`, `span_id` | 16 and 8 bytes; null when empty or all zero |
+| `attrs` | each `LogRecord` attribute, bytes as received, each preceded by its length as a varint |
+| `arrival`, `seq` | 0; the engine sets them |
+| resource and scope columns | as for spans |
+
+Every known `LogRecord` field is kept; unknown fields are skipped. When a
+field that should occur once occurs more than once, the last occurrence wins.
+
+### Records that are not stored
+
+A record is skipped and counted in `DecodeStats::rejected`, and the rest of the
+request is decoded, when:
+
+- `trace_id` is neither empty nor 16 bytes: `trace_id is not 16 bytes`;
+- `span_id` is neither empty nor 8 bytes: `span_id is not 8 bytes`;
+- both times are zero: `time_unix_nano and observed_time_unix_nano are both zero`;
+- its resource or scope (or a schema URL) is over the origin limit: the same
+  two sentences as for spans.
+
+`DecodeStats::rejected_reason` holds the first reason, as
+`record N of the request: <reason>`. Several rejections of one record report
+the first of: origin size, trace id, span id, time. `decode` skips exactly the
+same records, so replay gives the same rows. A request of only rejected
+records is not an error.
+
+### `count_log_records` and the charge
+
+`count_log_records(request)` walks the three levels without allocating and
+returns the number of `LogRecord` entries. For a request that decodes it is
+`rows + rejected`. Damaged framing is `Error::Corrupt`; the walk does not look
+inside a record, so a request with a damaged field inside a record can be
+counted and then refused by the decoder.
+
+`LOG_ROW_CHARGE` is the memory to charge per record beyond 16 times the size
+of the request: `16 * len + records * LOG_ROW_CHARGE + 64 KiB` is never below
+the peak heap of `LogDecoder::decode` with the default batch limits. It is
+measured by `tests/logs_memory.rs` with a counting allocator, as the heap alive
+at the peak above what was alive before decoding, the batches included:
+
+| Shape (100,000 records) | Request | Peak heap | Peak per request byte |
+|---|---|---|---|
+| records with only a time | 1.10 MB | 14.9 MB | 13.5 |
+| the same, each in a resource of its own (no attributes) | 1.50 MB | 14.9 MB | 9.9 |
+| each in a resource of its own with `service.name` | 4.59 MB | 20.6 MB | 4.5 |
+| each in a scope of its own | 2.79 MB | 19.2 MB | 6.9 |
+| each in a resource and a scope of its own | 6.08 MB | 24.8 MB | 4.1 |
+| ordinary records (body, attribute, ids) | 10.99 MB | 20.8 MB | 1.9 |
+| no time (all rejected) | 0.20 MB | 17 KB | 0.1 |
+
+The same shapes were measured at 1, 10, 63, 65, 1,000, 8,192 and 8,193 records.
+The worst peak per request byte is 13.5, for records with only a time: the
+smallest record that is stored is 11 bytes (a 9-byte time and 2 bytes of
+framing), and a row of the log table costs about 150 bytes while its batch is
+being built, so 16 times the request already covers it, by at least 27 bytes
+per record. A record without a time costs nothing, and a request cannot make a
+record smaller than that. The measured amount needed beyond `16 * len + 64 KiB`
+is 0 in every shape, so the constant is a margin, not a fit: 64 bytes per
+record. The test `decoding_logs_never_needs_more_than_the_charge` fails if a
+change to the table or the builder makes the peak exceed the charge.
+
+### What is searchable
+
+`OtlpSplitter` cuts the `body` column as one `AnyValue` whose every string and
+bytes leaf is content, whatever its length (the writer's minimum piece size
+then decides how short a piece may be), and the `attrs` column as it cuts span
+attributes: values from the splitter's minimum length, and values under a
+content key such as `gen_ai.input.messages`. Keys, short attribute values,
+`severity_text`, `event_name` and the origin columns are not cut.
+
+### JSON of a body
+
+`write_any_value(out, bytes)` writes one serialized `AnyValue` as JSON: a
+string, number, bool, array, object (a key-value list, in stored order), a
+base64 string for bytes, `null` for an empty value. Bytes that cannot be read
+are written as `{"$unparsed": "<base64>"}` as in the other writers, so the
+output always parses; the limits and the replacement of invalid UTF-8 are
+those of the JSON view above.
+
 ## Not handled
 
 - The bodies of `events` and `links`, and attribute values that are not
   promoted, are not looked into when decoding: they are stored as received and
   malformed contents there are not detected. The readers above cope with that.
 - OTLP/JSON and OTLP/HTTP framing, gzip, gRPC: the input is the protobuf body.
-- Metrics and logs.
+- Metrics.
 - `encode_spans` groups on consecutive equal resource bytes and resource
   schema URL, and within those on equal scope bytes and scope schema URL, so
   two `ResourceSpans` or `ScopeSpans` that were adjacent and equal come back
