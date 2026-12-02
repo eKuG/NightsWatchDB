@@ -320,16 +320,32 @@ type kindResult struct {
 	P99    float64 `json:"p99_ms"`
 	Max    float64 `json:"max_ms"`
 	Bytes  int64   `json:"bytes"`
+	// Results is the number of records the log kinds got back, summed over
+	// the measured requests; the other kinds leave it out.
+	Results int64 `json:"results,omitempty"`
 }
 
 // run issues warm+n requests built by req(i) with the given concurrency and
 // measures the last n. Failed requests count as errors and are left out of
 // the percentiles.
 func run(c *client, kind string, warm, n, conc int, req func(i int) (string, url.Values)) kindResult {
+	return runWith(kind, warm, n, conc, nil, func(i int) (time.Duration, []byte, error) {
+		path, q := req(i)
+		t := time.Now()
+		b, err := c.get(path, q)
+		return time.Since(t), b, err
+	})
+}
+
+// runWith is run for a request that does its own timing: do returns the time
+// to count, the last body and the error. If results is set, the records it
+// counts in each good body are added up in Results.
+func runWith(kind string, warm, n, conc int, results func([]byte) int, do func(i int) (time.Duration, []byte, error)) kindResult {
 	type res struct {
-		ms    float64
-		bytes int
-		err   bool
+		ms      float64
+		bytes   int
+		results int
+		err     bool
 	}
 	total := warm + n
 	out := make([]res, total)
@@ -340,10 +356,11 @@ func run(c *client, kind string, warm, n, conc int, req func(i int) (string, url
 		go func() {
 			defer wg.Done()
 			for i := range next {
-				path, q := req(i)
-				t := time.Now()
-				b, err := c.get(path, q)
-				out[i] = res{float64(time.Since(t)) / 1e6, len(b), err != nil}
+				d, b, err := do(i)
+				out[i] = res{ms: float64(d) / 1e6, bytes: len(b), err: err != nil}
+				if err == nil && results != nil {
+					out[i].results = results(b)
+				}
 			}
 		}()
 	}
@@ -356,6 +373,7 @@ func run(c *client, kind string, warm, n, conc int, req func(i int) (string, url
 	var lat []float64
 	for _, x := range out[warm:] {
 		r.Bytes += int64(x.bytes)
+		r.Results += int64(x.results)
 		if x.err {
 			r.Errors++
 		} else {
@@ -612,6 +630,12 @@ func realMain() error {
 	seed := flag.Int64("seed", 1, "seed for choosing trace ids")
 	conc := flag.Int("concurrency", 1, "requests in flight")
 	annotate := flag.Bool("annotate", true, "after the other kinds, write annotations and time the queries that use them (false for a server without annotations)")
+	logs := flag.Bool("logs", false, "also time the log queries of /api/v1/logs (needs -log-word and -log-phrase, or -tracegen-summary)")
+	logSummary := flag.String("tracegen-summary", "", "with -logs: the tracegen summary file (JSON) to take trace ids, words and the phrase from")
+	logService := flag.String("log-service", "", "with -logs: service for logs_service (default: the busiest service among the newest logs)")
+	logTraces := flag.String("log-trace-ids", "", "with -logs: comma-separated trace ids for logs_trace (default: the summary's, else discovered traces)")
+	logWord := flag.String("log-word", "", "with -logs: word for logs_word (default: from the summary)")
+	logPhrase := flag.String("log-phrase", "", "with -logs: phrase for logs_phrase (default: from the summary)")
 	annotateOnly := flag.Bool("annotate-only", false, "run only the annotation phase, with the queries that use the annotations (the second half of a run whose first half was -annotate=false)")
 	wait := flag.String("wait", "", "URL: poll until it answers 200, print the Unix ns of the answer, and exit")
 	elapsed := flag.Bool("elapsed", false, "with two arguments STARTED READY_NS: print the milliseconds between them")
@@ -711,6 +735,24 @@ func realMain() error {
 		add("search_no_hit", search("zqxjkvw"))
 	}
 
+	var lp *logParams
+	if *logs {
+		in, err := logInputs(*logSummary, *logService, *logTraces, *logWord, *logPhrase)
+		if err != nil {
+			return err
+		}
+		if in.Service == "" {
+			if in.Service, err = c.busiestLogService(*from, *to); err != nil {
+				return err
+			}
+		}
+		if len(in.TraceIDs) == 0 {
+			in.TraceIDs = ids[:min(len(ids), 5)]
+		}
+		lp = &in
+		kinds = append(kinds, runLogs(c, in, *from, *to, *warm, *n, *conc)...)
+	}
+
 	var ann *annReport
 	if *annotate || *annotateOnly {
 		items, annotated := buildAnnotations(ids, *seed)
@@ -759,6 +801,10 @@ func realMain() error {
 	fmt.Printf("\"annotation\":%s,\n", aj)
 	pj, _ := json.Marshal(exp)
 	fmt.Printf("\"exp_params\":%s,\n", pj)
+	if lp != nil {
+		lj, _ := json.Marshal(lp)
+		fmt.Printf("\"logs_params\":%s,\n", lj)
+	}
 	fmt.Printf("\"discovered_traces\":%d,\"discovery_ms\":%.1f,\"server_span_count\":%d,\"token_rows_truncated\":%v,\n\"kinds\":[\n", len(ids), discoverMs, spans, truncated)
 	for i, k := range kinds {
 		line, _ := json.Marshal(k)
