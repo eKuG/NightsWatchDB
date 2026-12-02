@@ -5,8 +5,8 @@
 use axum::Router;
 use axum::extract::{Extension, RawQuery, Request, State};
 use axum::http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
@@ -199,6 +199,23 @@ async fn guard(State(g): State<Arc<Guard>>, mut req: Request, next: Next) -> Res
     )
 }
 
+/// `get` routes HEAD to the handler of a GET and runs the whole query. The API
+/// answers 405 to every method but GET (and POST where a path takes one).
+async fn no_head(req: Request, next: Next) -> Response {
+    if req.method() == Method::HEAD {
+        return method_not_allowed();
+    }
+    next.run(req).await
+}
+
+fn method_not_allowed() -> Response {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "the method is not supported on this path",
+    )
+    .into_response()
+}
+
 /// The routes of the API.
 pub(crate) fn router(
     engine: Engine,
@@ -219,13 +236,11 @@ pub(crate) fn router(
         .route("/api/v1/search", get(search))
         .route("/api/v1/logs", get(list_logs));
     write_routes(routes)
+        // Only for a path that exists: a path that does not is a 404 for any
+        // method.
+        .route_layer(from_fn(no_head))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such path") })
-        .method_not_allowed_fallback(|| async {
-            ApiError::new(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "the method is not supported on this path",
-            )
-        })
+        .method_not_allowed_fallback(|| async { method_not_allowed() })
         .with_state(Api {
             engine,
             fatal,

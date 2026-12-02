@@ -381,8 +381,9 @@ client that reads slowly but steadily is not cut off.
 
 **Write requests.** `/api/v1/annotations` takes a POST and every other route a
 GET. A path that takes a POST answers 405 to a GET; a path of the API that
-takes only GET answers 405 to a POST; a path that does not exist answers 404
-whatever the method. A handler of a write path receives the body through
+takes only GET answers 405 to a POST, and 405 to every other method, `HEAD`
+included (`/healthz` too: a health check sends a GET); a path that does not
+exist answers 404 whatever the method. A handler of a write path receives the body through
 `JsonBody` (in `src/api/body.rs`), which applies these rules after the `Host`
 check and after the request has its concurrency slot, so the bodies held in
 memory at one time are at most the limit x 64 slots. The body is handed over as
