@@ -162,10 +162,11 @@ Present when either flag is on:
 | `with_trace_id`, `zero_time_unix_nano`, `error_records` | Records with a trace id, with `time_unix_nano` 0, with severity ERROR |
 | `sample_traces` | Up to 5 `{trace_id, logs}`: the first traces and their exact log counts |
 | `sample_words` | 3 `{text, records}`: words at about the 30th, 60th and 90th percentile of body frequency; `records` is the exact number of records whose body contains the word |
-| `sample_phrase` | One `{text, records}`: two words separated by one space, with the exact number of records containing them |
+| `sample_phrase` | One `{text, records}`: two adjacent words, separated by one space, with the exact number of records containing them |
 
-A word is a run of lowercase letters (3 or more) between non-alphanumeric characters, so counts hold for a
-search that splits on those. There is no zstd size, because the module has no zstd package.
+A word is a run of letters (3 or more, no digits) between non-alphanumeric characters, case folded, so counts hold
+for a search that folds ASCII case and splits on those. A phrase is two words next to each other, whatever
+non-alphanumeric characters separate them. There is no zstd size, because the module has no zstd package.
 
 Example for `--logs-per-span 2 --service-logs 200000` over 30 traces (trimmed):
 

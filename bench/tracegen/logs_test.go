@@ -328,13 +328,14 @@ func TestServiceLogs(t *testing.T) {
 	}
 	count := func(text string, phrase bool) (k uint64) {
 		for _, b := range all {
+			toks := strings.FieldsFunc(strings.ToLower(b), func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') })
 			if phrase {
-				if strings.Contains(" "+b+" ", " "+text+" ") {
+				if strings.Contains(" "+strings.Join(toks, " ")+" ", " "+text+" ") {
 					k++
 				}
 				continue
 			}
-			for _, w := range strings.FieldsFunc(b, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }) {
+			for _, w := range toks {
 				if w == text {
 					k++
 					break
@@ -410,4 +411,25 @@ func mustCreate(t *testing.T) *os.File {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// The server's search folds case and splits on every byte that is not a letter
+// or a digit; the counts of the sample words and phrase must agree with that.
+func TestTallyFollowsSearchTokens(t *testing.T) {
+	l := newLogStats()
+	for _, b := range []string{"Retry scheduled", "retry scheduled", "handled /health/3 ok", "gpt-4o retry-scheduled"} {
+		l.tally(&logRec{body: b})
+	}
+	if l.words["retry"] != 3 || l.words["scheduled"] != 3 {
+		t.Errorf("words: retry %d, scheduled %d, want 3 and 3", l.words["retry"], l.words["scheduled"])
+	}
+	if l.pairs["retry scheduled"] != 3 {
+		t.Errorf("phrase retry scheduled: %d, want 3", l.pairs["retry scheduled"])
+	}
+	if l.pairs["handled health"] != 1 {
+		t.Errorf("phrase handled health: %d, want 1", l.pairs["handled health"])
+	}
+	if l.words["gpt"] != 1 || l.pairs["gpt retry"] != 0 {
+		t.Errorf("gpt %d, gpt retry %d", l.words["gpt"], l.pairs["gpt retry"])
+	}
 }

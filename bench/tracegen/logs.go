@@ -277,8 +277,8 @@ func isWord(w string) bool {
 }
 
 // tally counts the record, and the words and two-word phrases in its body once
-// per record. Words are runs of lowercase letters between non-alphanumerics; a
-// phrase is two such words separated by a single space.
+// per record. Words are runs of letters (3 or more, no digits) between
+// non-alphanumerics, with the case folded.
 func (s *logStats) tally(r *logRec) {
 	s.records++
 	s.sev[r.sev]++
@@ -290,18 +290,22 @@ func (s *logStats) tally(r *logRec) {
 		s.zeroTime++
 	}
 	clear(s.seen)
-	for _, t := range strings.FieldsFunc(r.body, func(c rune) bool {
-		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')
-	}) {
-		if isWord(t) && !s.seen[t] {
+	// The search folds ASCII case and splits on every byte that is not a letter
+	// or a digit, so the words are counted the same way: a phrase is two words
+	// next to each other, whatever separates them.
+	toks := strings.FieldsFunc(strings.ToLower(r.body), func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9')
+	})
+	for i, t := range toks {
+		if !isWord(t) {
+			continue
+		}
+		if !s.seen[t] {
 			s.seen[t] = true
 			s.words[t]++
 		}
-	}
-	f := strings.Fields(r.body)
-	for i := 0; i+1 < len(f); i++ {
-		if isWord(f[i]) && isWord(f[i+1]) {
-			p := f[i] + " " + f[i+1]
+		if i+1 < len(toks) && isWord(toks[i+1]) {
+			p := t + " " + toks[i+1]
 			if !s.seen[" "+p] {
 				s.seen[" "+p] = true
 				s.pairs[p]++
