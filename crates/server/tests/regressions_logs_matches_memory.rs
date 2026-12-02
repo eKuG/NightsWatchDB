@@ -9,9 +9,13 @@
 //! By `trace_id` the cost must not depend on the number of records of the
 //! trace: the heap the larger one grows by must not exceed the smaller one's
 //! by more than a fixed slack. By `q` the search holds the row numbers of
-//! what the word matches in the part (4 bytes a record, about 10 while they
-//! are collected), which the README states: the larger search may cost that
-//! much more and nothing beyond it.
+//! what the word matches in the part: 4 bytes a record held, and about 8 to 12
+//! a record at the peak while they are collected (the decoded ids, the rows and
+//! a growing vector), which the README states: the larger search may cost that
+//! much more and nothing beyond it. The engine's own share is pinned by the
+//! engine test `a_search_adds_nothing_to_the_matches_the_search_layer_holds`
+//! (`crates/engine/tests/log_list_heap.rs`), which compares a listing with the
+//! search alone.
 //!
 //! The allocator counts the whole process, so this is the only test of the
 //! file.

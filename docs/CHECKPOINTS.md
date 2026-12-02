@@ -749,9 +749,10 @@ Known limits at this checkpoint:
 
 - There is no baseline for logs yet.
 - A text query holds 4 bytes for each matching row of the part it searches,
-  until the part is done: at most 40 MB, because a leaf of more than 10 million
-  rows is refused. Concurrent searches of common words add up. Span search has
-  the same.
+  until the part is done: 40 MB at the search limit of 10 million rows (a leaf
+  of more than that is refused). While it collects them it peaks at about two
+  to three times that, 8 to 12 bytes a match (80 to 120 MB at the limit).
+  Concurrent searches of common words add up. Span search has the same.
 - A phrase search confirms every candidate piece against its text before the
   newest are taken, so a word or phrase with many candidates is slower for it.
 - A large value stored inline costs about six times its size while a part is

@@ -824,11 +824,13 @@ reply and a peak of 34.6 MB from the buffer and 67 MB from a part (twice the
 record: the page and the text it was read from). How many stored records
 match does not matter for a listing by time, service, severity or `trace_id`
 (a trace is walked in windows of at most 16,384 rows). A search (`q`) is the
-exception: while it runs it holds 4 bytes for every record of the part being
-searched that the words match, and about 10 while it collects them, at most 40
-MB for a part of 10 million rows, even when the page comes back empty
-(`tests/regressions_logs_matches_memory.rs`). At 64 requests at once that is
-at most 64 pages, plus that for each search of a common word. `tests/
+exception: it holds 4 bytes for every record of the part being searched that
+the words match (40 MB at the search limit of 10 million rows), even when the
+page comes back empty; while it collects them it peaks at about two to three
+times that (8 to 12 bytes a match: the decoded ids, the rows and a growing
+vector; 80 to 120 MB at the limit; `tests/regressions_logs_matches_memory.rs`).
+At 64 requests at once that is at most 64 pages, plus that for each search of a
+common word: concurrent searches of common words add up. `tests/
 regressions_logs_snapshot.rs` shows that a client that has read nothing but
 the headers does not keep the snapshot: the memory of the buffered rows is
 freed by a flush while it waits.

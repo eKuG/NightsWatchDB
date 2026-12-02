@@ -1103,9 +1103,11 @@ does not block, and is not blocked by, ingest or flush.
     the page, not the matches, unless the filters reject them
     (`key_rows_read`, `key_reads`). The search itself returns the row of every
     match in the part before the engine takes the newest: 4 bytes for each
-    match, held until the part is done, at most 10 million matches (the
-    search's `max_leaf_rows`), 40 MB. The engine holds nothing else for the
-    matches. `searched_through_lsn` is the position of the last flush
+    match are held until the part is done, at most 10 million matches (the
+    search's `max_leaf_rows`), 40 MB; while the search collects them it peaks
+    at about two to three times that (8 to 12 bytes a match, 80 to 120 MB at
+    the limit). Concurrent searches of common words add up. The engine holds
+    nothing else for the matches. `searched_through_lsn` is the position of the last flush
     (`flushed_lsn`): every log row at or below it is in a part and was
     searched. It is `None` without `text`.
   - *The page cap* is decided before a value is read. The sizes of the
@@ -1447,12 +1449,13 @@ lists of the parts a flush writes have the budgets
   sources). Batches are byte-bounded, the trace as a whole is not.
 - What a log listing holds depends on what matches in one way, and its time
   in another. A search (`text`) holds 4 bytes for every matching row of the
-  part it is searching, until the part is done: at most 40 MB by the search
-  limit of 10 million rows (`max_leaf_rows`), even when the page is empty
-  because another filter rejects every match (measured with 400,000 matches:
-  the search alone peaks at 4.2 MB, 10.5 bytes a row while it collects them,
-  and the engine adds one chunk of key columns, the same for 50,000 matches);
-  many concurrent searches of common words add up. A listing for a trace
+  part it is searching, until the part is done: 40 MB at the search limit of
+  10 million rows (`max_leaf_rows`), even when the page is empty because
+  another filter rejects every match. While it collects the rows it peaks at
+  about two to three times that, 8 to 12 bytes a match (80 to 120 MB at the
+  limit; measured with 400,000 matches: the search alone peaks at 4.2 MB,
+  10.5 bytes a row, and the engine adds one chunk of key columns, the same for
+  50,000 matches); concurrent searches of common words add up. A listing for a trace
   holds one window of its rows (16,384) however many the trace has, but its
   time is linear in the rows of the trace when the filters reject them
   (about 33 ns a row).
