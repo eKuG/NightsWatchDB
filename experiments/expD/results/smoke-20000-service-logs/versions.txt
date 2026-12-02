@@ -1,0 +1,6 @@
+run smoke 2026-12-02T14:39:42Z
+docker 29.9.3
+14 CPUs, 16787087360 bytes in the VM
+gen flags: --no-content --spans 30000 --seed 1 --window 24h --logs-per-span 2 --service-logs 20000
+clickhouse: clickhouse/clickhouse-server:26.11.7.10@sha256:307d2af270723594bc712088f1dc752c57701966d3d161e3ef64816db9b7ea3e
+collector: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f

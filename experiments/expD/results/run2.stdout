@@ -1,0 +1,50 @@
+{
+ "run": "run2",
+ "gen_flags": "--no-content --spans 30000 --seed 1 --window 24h --logs-per-span 2 --service-logs 5000000",
+ "records": 5060388,
+ "rejected_by_collector_reported_to_generator": 0,
+ "spans": 30194,
+ "generator_elapsed_s": 19.857,
+ "generator_wall_s_from_docker_run_to_exit": 20.693000078201294,
+ "wall_s_to_all_logs_and_spans_in_clickhouse": 23.203999996185303,
+ "wall_s_to_all_logs_in_clickhouse": 22.683000087738037,
+ "records_per_s_over_the_load": 218082.57200620233,
+ "records_per_s_logs_only_wall": 223091.65368012944,
+ "clickhouse_cpu_s_load": {
+  "user": 23.818314,
+  "sys": 0.985108
+ },
+ "clickhouse_cpu_s_load_total": 24.803422,
+ "clickhouse_cpu_s_per_million_records": 4.901486210148313,
+ "clickhouse_peak_memory_bytes_load": 2321334272,
+ "collector_cpu_s_load": {
+  "user": 12.741431,
+  "sys": 0.737073
+ },
+ "settle_wait_s_incl_10s_idle": 11.372999906539917,
+ "clickhouse_cpu_s_settle": {
+  "user": 9.257953,
+  "sys": 0.2961
+ },
+ "collector_cpu_s_settle": {
+  "user": 0.014613,
+  "sys": 0.007779
+ },
+ "optimize_wall_s": 2.625999927520752,
+ "clickhouse_cpu_s_optimize": {
+  "user": 3.946589,
+  "sys": 0.13457
+ },
+ "data_dir_bytes_whole": 498124499,
+ "data_dir_bytes_otel_logs": 488797045,
+ "data_dir_bytes_otel_traces": 2466028,
+ "clickhouse_peak_memory_bytes_since_restart_after_queries": 1347117056,
+ "collector_counts": {
+  "accepted": 5060388,
+  "refused": 0,
+  "send_failed": 0,
+  "enqueue_failed": 0,
+  "sent": 5060388,
+  "warn_or_error_log_lines": 0
+ }
+}

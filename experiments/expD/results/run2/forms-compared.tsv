@@ -1,0 +1,6 @@
+newest: plain order vs primary-key order	identical
+service: plain order vs primary-key order	identical
+errors: plain order vs primary-key order	identical
+page 10: OFFSET 900 vs keyset	DIFFERENT
+word: index vs ILIKE	identical
+phrase: hasPhrase vs tokens+match	identical

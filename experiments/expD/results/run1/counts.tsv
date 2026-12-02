@@ -1,0 +1,18 @@
+all records (count())	5060388	5060388	equal
+records inside the query time range	5060388	5060388	equal
+service sales-copilot	6640	6640	equal
+SeverityNumber >= 17 (error_records)	203641	203641	equal
+SeverityText = 'ERROR' (error_records)	203641	203641	equal
+records with a trace id (with_trace_id)	60388	60388	equal
+trace e0cb9be709df61cace697560442c007e	4	4	equal
+trace 1f5800d20d55fe7152d4306c634c564f	248	248	equal
+trace 09a755120e9baec6d251fdc01c3e12fd	6	6	equal
+trace 0205d7fef000c597f4af51be452410f5	102	102	equal
+trace 1fb58cfa5f50848ebf37556bf5221c38	224	224	equal
+word 'get': hasToken(lower(Body), ...)	2596	2596	equal
+word 'get': hasAllTokens(lower(Body), ...)	2596	2596	equal
+word 'get': Body ILIKE '%get%'	2596	2596	equal
+phrase 'mistral large': hasPhrase(lower(Body), ...)	1722	1722	equal
+phrase 'mistral large': hasAllTokens AND match (adjacent, any separator)	1722	1722	equal
+phrase 'mistral large': hasAllTokens AND position (one space)	1722	0	DIFFERENT
+phrase 'mistral large': Body ILIKE '%mistral large%'	1722	0	DIFFERENT

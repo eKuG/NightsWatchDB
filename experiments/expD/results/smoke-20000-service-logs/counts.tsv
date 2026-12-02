@@ -1,0 +1,18 @@
+all records (count())	80388	80388	equal
+records inside the query time range	80388	80388	equal
+service sales-copilot	6640	6640	equal
+SeverityNumber >= 17 (error_records)	4752	4752	equal
+SeverityText = 'ERROR' (error_records)	4752	4752	equal
+records with a trace id (with_trace_id)	60388	60388	equal
+trace e0cb9be709df61cace697560442c007e	4	4	equal
+trace 1f5800d20d55fe7152d4306c634c564f	248	248	equal
+trace 09a755120e9baec6d251fdc01c3e12fd	6	6	equal
+trace 0205d7fef000c597f4af51be452410f5	102	102	equal
+trace 1fb58cfa5f50848ebf37556bf5221c38	224	224	equal
+word 'order': hasToken(lower(Body), ...)	1093	1093	equal
+word 'order': hasAllTokens(lower(Body), ...)	1093	1093	equal
+word 'order': Body ILIKE '%order%'	1093	1249	DIFFERENT
+phrase 'scheduler request': hasPhrase(lower(Body), ...)	63	63	equal
+phrase 'scheduler request': hasAllTokens AND match (adjacent, any separator)	63	63	equal
+phrase 'scheduler request': hasAllTokens AND position (one space)	63	63	equal
+phrase 'scheduler request': Body ILIKE '%scheduler request%'	63	63	equal

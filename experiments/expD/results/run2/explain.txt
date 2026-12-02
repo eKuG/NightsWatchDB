@@ -1,0 +1,176 @@
+-- word
+Output: Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+
+JoinLazyColumnsStep
+├──Limit (preliminary LIMIT)
+│  │  Limit 100
+│  │  Offset 0
+│  └──Sorting (Sorting for ORDER BY)
+│     │  Sort description: Timestamp DESC
+│     │  Limit 100
+│     └──ReadFromMergeTree (otel.otel_logs)
+│           Read type: Default
+│           Parts: 2 | Granules: 348
+│           Output: Timestamp, _part_offset, _part_starting_offset
+│           Prewhere filter
+│           Prewhere filter column:  Timestamp < \'2026-01-02 01:00:00.000000000\' AND Timestamp >= \'2026-01-01 00:00:00.000000000\' AND __text_index_idx_lower_body_hasToken_e1ff13af9751d211568379f5bd234521 AND __topKFilter(Timestamp)
+│           Indexes:
+│             Min-Max
+│               Keys:
+│                 Timestamp
+│               Condition: and((Timestamp in (-Inf, \'1767315600\')), (Timestamp in [\'1767225600\', +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             Partition
+│               Keys:
+│                 toDate(Timestamp)
+│               Condition: and((toDate(Timestamp) in (-Inf, 20455]), (toDate(Timestamp) in [20454, +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             PrimaryKey
+│               Keys:
+│                 toStartOfFiveMinutes(Timestamp)
+│                 Timestamp
+│               Condition: and(and((toStartOfFiveMinutes(Timestamp) in (-Inf, 1767315600]), (Timestamp in (-Inf, \'1767315600\'))), and((toStartOfFiveMinutes(Timestamp) in [1767225600, +Inf)), (Timestamp in [\'1767225600\', +Inf))))
+│               Parts: 2/2
+│               Granules: 635/635
+│               Search Algorithm: generic exclusion search
+│             Skip
+│               Name: idx_lower_body
+│               Description: text GRANULARITY 100000000
+│               Condition: (mode: All; tokens: ["get"])
+│               Parts: 2/2
+│               Granules: 348/635
+│             Ranges: 212
+└──LazilyReadFromMergeTree
+      Lazily read columns: TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+-- phrase
+Output: Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+
+JoinLazyColumnsStep
+├──Limit (preliminary LIMIT)
+│  │  Limit 100
+│  │  Offset 0
+│  └──Sorting (Sorting for ORDER BY)
+│     │  Sort description: Timestamp DESC
+│     │  Limit 100
+│     └──ReadFromMergeTree (otel.otel_logs)
+│           Read type: Default
+│           Parts: 1 | Granules: 121
+│           Output: Timestamp, Body, _part_offset, _part_starting_offset
+│           Prewhere filter
+│           Prewhere filter column:  Timestamp < \'2026-01-02 01:00:00.000000000\' AND Timestamp >= \'2026-01-01 00:00:00.000000000\' AND hasPhrase(lower(Body), \'mistral large\', \'splitByNonAlpha\') AND __text_index_idx_lower_body_hasPhrase_cc47629ea17d70a74993e63227810980 AND __topKFilter(Timestamp)
+│           Indexes:
+│             Min-Max
+│               Keys:
+│                 Timestamp
+│               Condition: and((Timestamp in (-Inf, \'1767315600\')), (Timestamp in [\'1767225600\', +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             Partition
+│               Keys:
+│                 toDate(Timestamp)
+│               Condition: and((toDate(Timestamp) in (-Inf, 20455]), (toDate(Timestamp) in [20454, +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             PrimaryKey
+│               Keys:
+│                 toStartOfFiveMinutes(Timestamp)
+│                 Timestamp
+│               Condition: and(and((toStartOfFiveMinutes(Timestamp) in (-Inf, 1767315600]), (Timestamp in (-Inf, \'1767315600\'))), and((toStartOfFiveMinutes(Timestamp) in [1767225600, +Inf)), (Timestamp in [\'1767225600\', +Inf))))
+│               Parts: 2/2
+│               Granules: 635/635
+│               Search Algorithm: generic exclusion search
+│             Skip
+│               Name: idx_lower_body
+│               Description: text GRANULARITY 100000000
+│               Condition: (mode: All; tokens: ["large", "mistral"])
+│               Parts: 1/2
+│               Granules: 121/635
+│             Ranges: 100
+└──LazilyReadFromMergeTree
+      Lazily read columns: TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+-- trace
+Output: Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+
+JoinLazyColumnsStep
+├──Limit (preliminary LIMIT)
+│  │  Limit 100
+│  │  Offset 0
+│  └──Sorting (Sorting for ORDER BY)
+│     │  Sort description: Timestamp DESC
+│     │  Limit 100
+│     └──ReadFromMergeTree (otel.otel_logs)
+│           Read type: Default
+│           Parts: 1 | Granules: 1
+│           Output: Timestamp, _part_offset, _part_starting_offset
+│           Prewhere filter
+│           Prewhere filter column:  Timestamp < \'2026-01-02 01:00:00.000000000\' AND Timestamp >= \'2026-01-01 00:00:00.000000000\' AND __text_index_idx_trace_id_equals_9e22c284fe6c011be333403bbb7ce161 AND __topKFilter(Timestamp)
+│           Indexes:
+│             Min-Max
+│               Keys:
+│                 Timestamp
+│               Condition: and((Timestamp in (-Inf, \'1767315600\')), (Timestamp in [\'1767225600\', +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             Partition
+│               Keys:
+│                 toDate(Timestamp)
+│               Condition: and((toDate(Timestamp) in (-Inf, 20455]), (toDate(Timestamp) in [20454, +Inf)))
+│               Parts: 2/2
+│               Granules: 635/635
+│             PrimaryKey
+│               Keys:
+│                 toStartOfFiveMinutes(Timestamp)
+│                 Timestamp
+│               Condition: and(and((toStartOfFiveMinutes(Timestamp) in (-Inf, 1767315600]), (Timestamp in (-Inf, \'1767315600\'))), and((toStartOfFiveMinutes(Timestamp) in [1767225600, +Inf)), (Timestamp in [\'1767225600\', +Inf))))
+│               Parts: 2/2
+│               Granules: 635/635
+│               Search Algorithm: generic exclusion search
+│             Skip
+│               Name: idx_trace_id
+│               Description: text GRANULARITY 100000000
+│               Condition: (mode: All; tokens: ["e0cb9be709df61cace697560442c007e"])
+│               Parts: 1/2
+│               Granules: 1/635
+│             Ranges: 1
+└──LazilyReadFromMergeTree
+      Lazily read columns: TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+-- newest, plain order
+Output: Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+
+JoinLazyColumnsStep
+├──Limit (preliminary LIMIT)
+│  │  Limit 100
+│  │  Offset 0
+│  └──Sorting (Sorting for ORDER BY)
+│     │  Sort description: Timestamp DESC
+│     │  Limit 100
+│     └──ReadFromMergeTree (otel.otel_logs)
+│           Read type: Default
+│           Parts: 2 | Granules: 635
+│           Output: Timestamp, _part_offset, _part_starting_offset
+│           Prewhere filter
+│           Prewhere filter column:  Timestamp < \'2026-01-02 01:00:00.000000000\' AND Timestamp >= \'2026-01-01 00:00:00.000000000\' AND __topKFilter(Timestamp)
+└──LazilyReadFromMergeTree
+      Lazily read columns: TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+-- newest, primary-key order
+Output: Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName
+
+JoinLazyColumnsStep
+├──Limit (preliminary LIMIT)
+│  │  Limit 100
+│  │  Offset 0
+│  └──Sorting (Sorting for ORDER BY)
+│     │  Prefix sort description: toStartOfFiveMinutes(Timestamp) DESC
+│     │  Result sort description: toStartOfFiveMinutes(Timestamp) DESC, Timestamp DESC
+│     │  Limit 100
+│     └──ReadFromMergeTree (otel.otel_logs)
+│           Read type: InReverseOrder
+│           Parts: 2 | Granules: 635
+│           Output: Timestamp, _part_offset, _part_starting_offset
+│           Prewhere filter
+│           Prewhere filter column:  Timestamp < \'2026-01-02 01:00:00.000000000\' AND Timestamp >= \'2026-01-01 00:00:00.000000000\'
+│           Virtual row conversions
+└──LazilyReadFromMergeTree
+      Lazily read columns: TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes, EventName

@@ -1,0 +1,8 @@
+{"kind":"index","name":"idx_log_attr_key","type":"text","data_compressed_bytes":3128,"data_uncompressed_bytes":2914,"marks_bytes":750}
+{"kind":"index","name":"idx_log_attr_value","type":"text","data_compressed_bytes":43853,"data_uncompressed_bytes":43982,"marks_bytes":750}
+{"kind":"index","name":"idx_lower_body","type":"text","data_compressed_bytes":484495,"data_uncompressed_bytes":497701,"marks_bytes":750}
+{"kind":"index","name":"idx_res_attr_key","type":"text","data_compressed_bytes":16889,"data_uncompressed_bytes":16696,"marks_bytes":750}
+{"kind":"index","name":"idx_res_attr_value","type":"text","data_compressed_bytes":74645,"data_uncompressed_bytes":74621,"marks_bytes":750}
+{"kind":"index","name":"idx_scope_attr_key","type":"text","data_compressed_bytes":150,"data_uncompressed_bytes":20,"marks_bytes":750}
+{"kind":"index","name":"idx_scope_attr_value","type":"text","data_compressed_bytes":150,"data_uncompressed_bytes":20,"marks_bytes":750}
+{"kind":"index","name":"idx_trace_id","type":"text","data_compressed_bytes":106212,"data_uncompressed_bytes":105840,"marks_bytes":750}

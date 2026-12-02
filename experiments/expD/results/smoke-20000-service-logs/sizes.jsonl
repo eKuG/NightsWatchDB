@@ -1,0 +1,2 @@
+{"state":"after load, merges idle","parts":5,"rows":80388,"bytes_on_disk":2177071,"data_compressed_bytes":1377871,"data_uncompressed_bytes":19885990,"indices_compressed_bytes":729522,"indices_uncompressed_bytes":741794,"marks_bytes":4952,"primary_key_bytes":583}
+{"state":"after OPTIMIZE FINAL","parts":2,"rows":80388,"bytes_on_disk":2245555,"data_compressed_bytes":1427832,"data_uncompressed_bytes":20018062,"indices_compressed_bytes":784282,"indices_uncompressed_bytes":795730,"marks_bytes":5055,"primary_key_bytes":118}

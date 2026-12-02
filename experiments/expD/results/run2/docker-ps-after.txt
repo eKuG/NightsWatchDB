@@ -1,0 +1,2 @@
+CONTAINER ID   IMAGE                                     COMMAND            CREATED              STATUS          PORTS                          NAMES
+5ceb29c77f75   clickhouse/clickhouse-server:26.11.7.10   "/entrypoint.sh"   About a minute ago   Up 35 seconds   8123/tcp, 9000/tcp, 9009/tcp   nwdb-expd-clickhouse

@@ -1,0 +1,9 @@
+== start ClickHouse (2 CPUs, 4g) and the Collector
+== load: tracegen --no-content --spans 30000 --seed 1 --window 24h --logs-per-span 2 --service-logs 5000000
+== settle: no merge for 10 s in a row
+== OPTIMIZE TABLE ... FINAL (as experiment A did)
+parameters equal the server's: yes
+== counts against the generator
+== restart ClickHouse (the server's queries also run on a restarted server)
+== queries: 20 warm-up, 200 timed, one at a time
+== done: experiments/expD/results/run2
