@@ -303,8 +303,16 @@ impl LogBatchBuilder {
     /// single string column holds 1 GiB. Callers must check this after every
     /// append and [`finish`](Self::finish) when it is true.
     pub fn is_full(&self) -> bool {
+        self.is_full_with(0)
+    }
+
+    /// Like [`is_full`](Self::is_full) for a builder that would hold
+    /// `extra_bytes` more value bytes: for a caller that appends rows without
+    /// their `body` and `attrs` to find where a batch ends, and counts those
+    /// two itself.
+    pub fn is_full_with(&self, extra_bytes: usize) -> bool {
         self.rows >= self.limits.max_rows
-            || self.value_bytes() >= self.limits.max_bytes
+            || self.value_bytes().saturating_add(extra_bytes) >= self.limits.max_bytes
             || self
                 .max_string_column
                 .max(self.origin.longest_string_dictionary())

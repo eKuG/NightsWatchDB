@@ -291,3 +291,111 @@ fn a_search_adds_nothing_to_the_matches_the_search_layer_holds() {
     assert!(extra[1] < 512 * 1024, "{extra:?}");
     assert!(extra[1] < extra[0] + 128 * 1024, "{extra:?}");
 }
+
+/// Ingests one record per element of `sizes` as `(body bytes, attribute
+/// bytes)`, oldest first, each as its own batch, and returns the values of
+/// the rows as a page counts them.
+fn ingest_sized(e: &Engine, sizes: &[(usize, usize)]) -> usize {
+    let mut total = 0;
+    for (i, &(body_len, attrs_len)) in sizes.iter().enumerate() {
+        let body = body(i, body_len);
+        // Lines the splitter cuts, a few hundred bytes of them.
+        let attrs: Vec<u8> = "k=v\n".bytes().cycle().take(attrs_len).collect();
+        let mut b = nwdb_core::LogBatchBuilder::new(nwdb_core::BatchLimits::DEFAULT);
+        b.append(
+            &nwdb_core::LogRecord {
+                time_ns: i as i64,
+                time_unix_nano: i as i64,
+                observed_time_unix_nano: i as i64,
+                severity_number: 9,
+                body: Some(&body),
+                attrs: &attrs,
+                ..nwdb_core::LogRecord::default()
+            },
+            &nwdb_core::Origin::default(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.ingest(LOG_TAG, Vec::new(), vec![b.finish()], move |r| {
+            let _ = tx.send(r);
+        })
+        .unwrap();
+        rx.recv().unwrap().unwrap();
+        total += body_len + attrs_len;
+    }
+    total
+}
+
+/// What listing the one page of `sizes` grows the heap by, and the values it
+/// holds.
+fn sized_page_heap(
+    flushed: bool,
+    limits: Option<nwdb_core::BatchLimits>,
+    sizes: &[(usize, usize)],
+) -> (isize, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    o.window_ns = 1 << 50;
+    o.splitter = Some(Arc::new(Lines));
+    if let Some(l) = limits {
+        o.batch_limits = l;
+    }
+    let e = open(o);
+    let values = ingest_sized(&e, sizes);
+    if flushed {
+        e.flush().unwrap();
+        assert_eq!(e.stats().logs_buffered, 0);
+    }
+    let q = LogQuery {
+        limit: 1000,
+        max_bytes: u64::MAX,
+        ..all_logs()
+    };
+    let (grown, page) = grown_by(&e, &q);
+    assert_eq!(page.len(), sizes.len());
+    e.shutdown().unwrap();
+    (grown, values)
+}
+
+/// One record whose body is a little over 32 MiB and whose attributes are a
+/// few hundred bytes: its values are over the byte bound of a batch, so the reservation
+/// must be the record's own size, not the bound (a buffer reserved for the
+/// bound and then grown by doubling cost twice as much).
+#[test]
+fn one_record_over_the_batch_bound_is_held_once_from_the_buffer() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (grown, values) = sized_page_heap(false, None, &[((32 << 20) + 16, 300)]);
+    eprintln!("over the bound, from the buffer: {grown} for {values}");
+    assert!(grown < values as isize + 2 * MIB, "{grown} for {values}");
+}
+
+#[test]
+fn one_record_over_the_batch_bound_is_held_twice_at_most_from_a_part() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (grown, values) = sized_page_heap(true, None, &[((32 << 20) + 16, 300)]);
+    eprintln!("over the bound, from a part: {grown} for {values}");
+    assert!(
+        grown < 2 * values as isize + 2 * MIB,
+        "{grown} for {values}"
+    );
+}
+
+/// With a byte bound of a batch far below the page bound, the page is several
+/// batches of mixed sizes, and each is reserved for its own rows: no buffer
+/// of any batch grows.
+#[test]
+fn a_page_of_mixed_sizes_over_a_small_batch_bound_holds_its_values_once() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let limits = nwdb_core::BatchLimits {
+        max_bytes: 64 << 10,
+        ..nwdb_core::BatchLimits::DEFAULT
+    };
+    let kib = 1024;
+    // Rows between one and two times the bound of a batch are the ones whose
+    // buffer a reservation of the bound would double.
+    let mut sizes = vec![(200, 100), (1024 * kib, 300), (10 * kib, 50)];
+    sizes.extend((0..20).map(|i| ((70 + 2 * i) * kib, 50 + i)));
+    sizes.extend([(30 * kib, 50), (5 * kib, 50), (100, 100), (20 * kib, 50)]);
+    let (grown, values) = sized_page_heap(false, Some(limits), &sizes);
+    eprintln!("small batch bound, from the buffer: {grown} for {values}");
+    assert!(grown < values as isize + MIB / 4, "{grown} for {values}");
+}

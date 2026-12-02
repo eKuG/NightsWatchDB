@@ -9,7 +9,9 @@ use arrow_array::{
     Array, ArrayAccessor, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
     RecordBatch, StringArray, UInt32Array, UInt64Array,
 };
-use nwdb_core::{Error, LogBatchBuilder, LogColumns, LogReserve, Result, TraceId, col};
+use nwdb_core::{
+    BatchLimits, Error, LogBatchBuilder, LogColumns, LogReserve, Result, TraceId, col,
+};
 use nwdb_segment::SearchLimits;
 use nwdb_textindex::Query;
 
@@ -575,37 +577,19 @@ impl Snapshot {
                 }
             });
         }
-        // A builder for a batch starting at `kept[from]`: it reserves the
-        // values of the rows left, up to the byte bound of a batch, so that no
-        // buffer of the page grows by doubling (a buffer that held one large
-        // value would double to twice its size).
+        // The batches of the page are cut where the builder will cut them,
+        // and each is reserved for exactly its own rows.
         let limits = self.limits;
-        let new_builder = |from: usize| {
-            let cap = limits.max_bytes;
-            let mut r = LogReserve {
-                rows: sources.len() - from,
-                ..LogReserve::default()
-            };
-            for &(c, _, row) in &sources[from..] {
-                let rec = c.record(row);
-                r.body += rec.body.map_or(0, <[u8]>::len);
-                r.attrs += rec.attrs.len();
-                r.severity_text += rec.severity_text.map_or(0, str::len);
-                r.event_name += rec.event_name.map_or(0, str::len);
-            }
-            r.body = r.body.min(cap);
-            r.attrs = r.attrs.min(cap);
-            LogBatchBuilder::with_reserve(limits, &r)
-        };
-
+        let mut plan = batch_reserves(limits, &sources).into_iter();
         let mut out = Vec::new();
-        let mut builder = new_builder(0);
+        let mut builder = LogBatchBuilder::with_reserve(limits, &plan.next().unwrap_or_default());
         for (n, &(source, number, row)) in sources.iter().enumerate() {
             builder.append_from(source, number, row);
             if builder.is_full() {
                 out.push(builder.finish());
                 if n + 1 < sources.len() {
-                    builder = new_builder(n + 1);
+                    builder =
+                        LogBatchBuilder::with_reserve(limits, &plan.next().unwrap_or_default());
                 }
             }
         }
@@ -622,6 +606,40 @@ impl Snapshot {
             with_loaded(stats, self, (loaded_before, index_before)),
         ))
     }
+}
+
+/// What each batch of a page needs reserved: `sources` are the rows of the
+/// page in order, and are cut into batches by the rule of
+/// [`LogBatchBuilder::is_full`] (rows until the limits are reached, and at
+/// least one row, however large). The rows are appended to a builder without
+/// their `body` and `attrs`, which are counted here, so that nothing large is
+/// copied to find the cut and the cut is the builder's own.
+fn batch_reserves(
+    limits: BatchLimits,
+    sources: &[(&LogColumns<'_>, usize, usize)],
+) -> Vec<LogReserve> {
+    let mut probe = LogBatchBuilder::with_reserve(limits, &LogReserve::default());
+    let (mut out, mut cur, mut extra) = (Vec::new(), LogReserve::default(), 0usize);
+    for &(c, number, row) in sources {
+        let rec = c.record(row);
+        let (body, attrs) = (rec.body.map_or(0, <[u8]>::len), rec.attrs.len());
+        probe.append_from_with_raw(c, number, row, None, &[]);
+        cur.rows += 1;
+        cur.body += body;
+        cur.attrs += attrs;
+        cur.severity_text += rec.severity_text.map_or(0, str::len);
+        cur.event_name += rec.event_name.map_or(0, str::len);
+        extra += body + attrs;
+        if probe.is_full_with(extra) {
+            out.push(std::mem::take(&mut cur));
+            probe.finish();
+            extra = 0;
+        }
+    }
+    if cur.rows > 0 {
+        out.push(cur);
+    }
+    out
 }
 
 /// Piece blocks read so far by all log parts of the snapshot.

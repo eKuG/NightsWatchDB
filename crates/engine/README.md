@@ -1119,8 +1119,11 @@ does not block, and is not blocked by, ingest or flush.
     a trace's rows (16,384 at most), one chunk of key columns (4,096 rows at
     most) or one row group of them, and the page: the values read from parts
     (the rows kept, rebuilt) and the batches built from them. The page's
-    buffers are reserved for exactly the values of the rows kept
-    (`LogBatchBuilder::with_reserve`), so a large record is not followed by the
+    buffers are reserved for exactly the values of the rows each batch
+    takes (the page is cut into batches by the rule of the builder's
+    `is_full`, never capped at the batch byte limit, so a record a little over
+    that limit is not reserved for the limit and then doubled;
+    `LogBatchBuilder::with_reserve`), so a large record is not followed by the
     doubling of its buffer: a page whose newest record is 4 MiB less 8 KiB
     and that has 20 small ones holds about once its values from the buffer and
     twice from a part (`tests/log_list_heap.rs`), where it held twice and three
