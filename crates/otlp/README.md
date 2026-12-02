@@ -360,6 +360,11 @@ array or key-value list, at any depth) only values of 8 bytes or more
 (`MIN_BODY_LEAF_BYTES`, the floor span text has through the writer's default
 minimum piece size) are cut and searchable; keys and shorter values are stored
 inline with the rest of the body, returned unchanged, and are not searchable.
+The same floor holds for attributes: under a content key such as
+`gen_ai.input.messages` a leaf nested in an array or key-value list is cut
+only from 8 bytes (a string or bytes value that is the whole value of the
+attribute is cut at any length), in logs, spans, events and links alike (span
+text under 8 bytes stays inline in the writer anyway, so no span part changes).
 Each cut is one value's own bytes. Heap while a part is written, for a 16 MiB
 body: one string (a piece) about 2x (33 MiB); an array of 8-byte strings, the
 smallest leaves that become pieces, about 6.5x (105 MiB, 1,398,101 pieces at
@@ -370,7 +375,10 @@ strings, about 6x (97 MiB; the old rule cut every one-letter string and needed
 the row, the same one span attributes of many short values have.
 The `attrs`
 column is cut as span attributes are: values from the splitter's minimum
-length, and values under a content key such as `gen_ai.input.messages`. Short
+length, and values under a content key such as `gen_ai.input.messages` (nested
+leaves from 8 bytes, as above: an attribute of 16 MiB of one-letter strings
+under that key costs the writer what the same attribute stored inline costs,
+97 MiB, where it cost 218 MiB when every nested leaf was cut). Short
 attribute values, `severity_text`, `event_name` and the origin columns are not
 cut.
 

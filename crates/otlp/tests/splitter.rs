@@ -207,13 +207,11 @@ fn structured_message_values_are_under_their_content_key() {
     ]);
     let got = cuts(&splitter, RawColumn::Attrs, &a);
     let texts = cut_texts(&a, &got);
-    assert_eq!(
-        texts[..4],
-        ["system", "be brief", "user", "hi"],
-        "role and content values under the content key"
-    );
-    assert_eq!(texts.len(), 5);
-    assert_eq!(texts[4], "z".repeat(300));
+    // Role and content values under the content key: the nested leaves that
+    // are 8 bytes or more.
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "be brief");
+    assert_eq!(texts[1], "z".repeat(300));
     assert_rope_round_trip(&a, &got);
 
     // Nested keys are not themselves content keys: a nested attribute named
@@ -418,4 +416,57 @@ fn random_requests_give_valid_cuts_that_rebuild_every_value() {
         let got = cuts(&splitter, RawColumn::Attrs, &col);
         assert_rope_round_trip(&col, &got);
     }
+}
+
+/// The floor on nested leaves holds for attributes as it does for a body:
+/// under a content key a leaf of an array or list is cut from 8 bytes, and a
+/// scalar value of the attribute is cut at any length.
+#[test]
+fn nested_leaves_of_an_attribute_are_cut_from_eight_bytes() {
+    let splitter = OtlpSplitter::default();
+    let (seven, eight) = ("abcdefg", "abcdefgh");
+    let strings = |items: &[&str]| array_of(items.iter().map(|t| any(str_val(t))).collect());
+
+    let a = attrs_col(&[kv(
+        "gen_ai.input.messages",
+        strings(&[seven, "x", "", eight]),
+    )]);
+    let got = cuts(&splitter, RawColumn::Attrs, &a);
+    assert_eq!(cut_texts(&a, &got), [eight]);
+    assert_rope_round_trip(&a, &got);
+
+    let a = attrs_col(&[kv(
+        "gen_ai.prompt",
+        list_of(vec![s("a", seven), s("b", eight)]),
+    )]);
+    assert_eq!(
+        cut_texts(&a, &cuts(&splitter, RawColumn::Attrs, &a)),
+        [eight]
+    );
+
+    // Not under a content key, the splitter's own minimum length decides: a
+    // leaf of 7 or 8 bytes is not cut.
+    let a = attrs_col(&[kv("plain", strings(&[seven, eight]))]);
+    assert!(cuts(&splitter, RawColumn::Attrs, &a).is_empty());
+
+    // A scalar value under a content key is cut whatever its length.
+    for text in ["x", seven, eight] {
+        let a = attrs_col(&[s("gen_ai.completion", text)]);
+        assert_eq!(
+            cut_texts(&a, &cuts(&splitter, RawColumn::Attrs, &a)),
+            [text]
+        );
+    }
+
+    // Events and links follow the same rule.
+    let e = events_col(vec![kv("gen_ai.input.messages", strings(&[seven, eight]))]);
+    assert_eq!(
+        cut_texts(&e, &cuts(&splitter, RawColumn::Events, &e)),
+        [eight]
+    );
+    let l = links_col(vec![kv("gen_ai.input.messages", strings(&[seven, eight]))]);
+    assert_eq!(
+        cut_texts(&l, &cuts(&splitter, RawColumn::Links, &l)),
+        [eight]
+    );
 }

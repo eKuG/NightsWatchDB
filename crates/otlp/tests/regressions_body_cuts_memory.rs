@@ -8,6 +8,10 @@
 //! same body written with no splitter, plus a tenth. It prints the cost of one
 //! string of the same size (a piece) as well.
 //!
+//! The same shape as a log attribute under a content key
+//! (`gen_ai.input.messages`, where every nested leaf used to be cut) must cost
+//! no more than the same attribute stored inline, plus a tenth.
+//!
 //! The allocator counts the whole process, so this is the only test of the
 //! file.
 
@@ -15,7 +19,7 @@ use nwdb_core::{BatchLimits, LogBatchBuilder, LogRecord, Origin, PayloadSplitter
 use nwdb_otlp::OtlpSplitter;
 use nwdb_segment::{LogPartWriter, WriterOptions};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
-use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, any_value::Value};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue, any_value::Value};
 use prost::Message;
 use std::sync::Arc;
 
@@ -31,11 +35,13 @@ fn string(s: String) -> AnyValue {
     }
 }
 
-/// The heap that writing a log part of one record with `body` grows by.
+/// The heap that writing a log part of one record with `body` and `attrs`
+/// grows by.
 fn write_cost(
     dir: &std::path::Path,
     id: u64,
-    body: &[u8],
+    body: Option<&[u8]>,
+    attrs: &[u8],
     splitter: Option<Arc<dyn PayloadSplitter>>,
 ) -> isize {
     let mut b = LogBatchBuilder::new(BatchLimits::DEFAULT);
@@ -43,7 +49,8 @@ fn write_cost(
         &LogRecord {
             time_ns: 1,
             time_unix_nano: 1,
-            body: Some(body),
+            body,
+            attrs,
             ..LogRecord::default()
         },
         &Origin::default(),
@@ -77,9 +84,9 @@ fn a_body_of_many_short_strings_costs_no_more_to_write_than_a_body_stored_inline
     }
     .encode_to_vec();
     let real = || -> Option<Arc<dyn PayloadSplitter>> { Some(Arc::new(OtlpSplitter::default())) };
-    let single = write_cost(dir.path(), 1, &one, real());
-    let split = write_cost(dir.path(), 2, &many, real());
-    let inline = write_cost(dir.path(), 3, &many, None);
+    let single = write_cost(dir.path(), 1, Some(&one), &[], real());
+    let split = write_cost(dir.path(), 2, Some(&many), &[], real());
+    let inline = write_cost(dir.path(), 3, Some(&many), &[], None);
     eprintln!(
         "a body of {} bytes as one string: heap +{} MiB; as {leaves} one-letter strings: heap \
          +{} MiB; the same with no splitter (all inline): heap +{} MiB",
@@ -95,5 +102,28 @@ fn a_body_of_many_short_strings_costs_no_more_to_write_than_a_body_stored_inline
         many.len() >> 20,
         split >> 20,
         inline >> 20
+    );
+
+    // The same array as the value of a log attribute under a content key.
+    let attr = KeyValue {
+        key: "gen_ai.input.messages".into(),
+        value: Some(AnyValue::decode(many.as_slice()).unwrap()),
+        ..Default::default()
+    }
+    .encode_length_delimited_to_vec();
+    let attr_split = write_cost(dir.path(), 4, None, &attr, real());
+    let attr_inline = write_cost(dir.path(), 5, None, &attr, None);
+    eprintln!(
+        "the same array as a log attribute under a content key: heap +{} MiB; with no splitter: \
+         heap +{} MiB",
+        attr_split >> 20,
+        attr_inline >> 20
+    );
+    assert!(
+        attr_split <= attr_inline + attr_inline / 10,
+        "writing an attribute of {leaves} one-letter strings took {} MiB of heap, the same \
+         attribute stored inline {} MiB",
+        attr_split >> 20,
+        attr_inline >> 20
     );
 }
