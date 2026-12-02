@@ -86,7 +86,8 @@ pub use decode::{
 };
 pub use encode::encode_spans;
 pub use splitter::{
-    CONTENT_KEYS, CONTENT_PREFIXES, DEFAULT_MIN_BYTES, MIN_AVERAGE_ELEMENT_BYTES, OtlpSplitter,
+    CONTENT_KEYS, CONTENT_PREFIXES, DEFAULT_MIN_BYTES, MIN_AVERAGE_ELEMENT_BYTES,
+    MIN_BODY_LEAF_BYTES, OtlpSplitter,
 };
 pub use stream::{
     MAX_DEPTH, resource_dropped_attributes, scope_dropped_attributes, write_any_value, write_attrs,

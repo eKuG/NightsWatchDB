@@ -26,6 +26,12 @@
 //! the element; it is still shared and indexed as a unit. Otherwise the whole
 //! content of the string is one cut. The tag and length prefix of the string
 //! always stay inline.
+//!
+//! In a log body, a string or bytes value that is the whole body is cut
+//! whatever its length. A leaf inside an array or key-value list of a body
+//! (at any depth) is cut only from [`MIN_BODY_LEAF_BYTES`]: shorter ones stay
+//! inline, are returned unchanged and are not searchable, and so are the keys
+//! of a list. Each cut is one leaf's own bytes.
 
 use crate::walk::{Next, Rd, Val};
 use nwdb_core::{PayloadSplitter, RawColumn};
@@ -62,6 +68,13 @@ pub const DEFAULT_MIN_BYTES: usize = 256;
 /// A JSON array whose elements are shorter than this on average is cut as one
 /// piece, not into its elements.
 pub const MIN_AVERAGE_ELEMENT_BYTES: usize = 32;
+
+/// The shortest leaf of an array or key-value list in a log body that is cut.
+/// It is the floor span text has through the writer's default minimum piece
+/// size: every piece costs the writer about 45 bytes of bookkeeping, so a
+/// shorter piece costs more to track than to store inline, and a sender
+/// decides how many leaves a body has.
+pub const MIN_BODY_LEAF_BYTES: usize = 8;
 
 fn is_content_key(key: &[u8]) -> bool {
     CONTENT_KEYS.iter().any(|k| k.as_bytes() == key)
@@ -104,6 +117,7 @@ impl PayloadSplitter for OtlpSplitter {
             min_bytes: self.min_bytes,
             origin: value.as_ptr() as usize,
             len: value.len(),
+            body: column == RawColumn::Body,
             cuts,
         };
         // A body is one `AnyValue` with no length prefix, and all of it is
@@ -131,6 +145,8 @@ struct Walk<'c> {
     /// the reader hands out into offsets.
     origin: usize,
     len: usize,
+    /// The column is a log body.
+    body: bool,
     cuts: &'c mut Vec<Range<usize>>,
 }
 
@@ -174,7 +190,12 @@ impl Walk<'_> {
             let Val::Len(b) = v else { continue };
             match n {
                 // string_value and bytes_value
-                1 | 7 => self.leaf(b, content),
+                1 | 7 => {
+                    // Inside an array or list of a body: not a short leaf.
+                    if !(self.body && depth > 0 && b.len() < MIN_BODY_LEAF_BYTES) {
+                        self.leaf(b, content);
+                    }
+                }
                 // array_value: repeated AnyValue in field 1
                 5 => {
                     let mut items = Rd::new(b);

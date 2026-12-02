@@ -353,12 +353,26 @@ takes for decoding a logs request, and its test, are in the server crate.
 
 ### What is searchable
 
-`OtlpSplitter` cuts the `body` column as one `AnyValue` whose every string and
-bytes leaf is content, whatever its length (the writer's minimum piece size
-then decides how short a piece may be), and the `attrs` column as it cuts span
-attributes: values from the splitter's minimum length, and values under a
-content key such as `gen_ai.input.messages`. Keys, short attribute values,
-`severity_text`, `event_name` and the origin columns are not cut.
+`OtlpSplitter` cuts the `body` column as one `AnyValue`: a body that is a
+string or bytes value is searchable whatever its length (the writer's minimum
+piece size then decides how short a piece may be). Inside a structured body (an
+array or key-value list, at any depth) only values of 8 bytes or more
+(`MIN_BODY_LEAF_BYTES`, the floor span text has through the writer's default
+minimum piece size) are cut and searchable; keys and shorter values are stored
+inline with the rest of the body, returned unchanged, and are not searchable.
+Each cut is one value's own bytes. Heap while a part is written, for a 16 MiB
+body: one string (a piece) about 2x (33 MiB); an array of 8-byte strings, the
+smallest leaves that become pieces, about 6.5x (105 MiB, 1,398,101 pieces at
+about 45 bytes of bookkeeping each; `tests/regressions_body_small_pieces_memory.rs`
+pins it at 110 MiB); a body stored inline, such as an array of one-letter
+strings, about 6x (97 MiB; the old rule cut every one-letter string and needed
+225 MiB). The inline cost is the segment writer's cost of a large value kept in
+the row, the same one span attributes of many short values have.
+The `attrs`
+column is cut as span attributes are: values from the splitter's minimum
+length, and values under a content key such as `gen_ai.input.messages`. Short
+attribute values, `severity_text`, `event_name` and the origin columns are not
+cut.
 
 ### JSON of a body
 

@@ -796,8 +796,9 @@ only parts are searched, as for spans: a record becomes searchable at the next
 flush (at most 30 seconds after it arrived, or sooner when the buffer reaches
 its size limit), and `searched_through_lsn` says up to which log position the
 search covered (compare with `acked_lsn` and `flushed_lsn` in
-`/api/v1/stats`). What is searched is every string or bytes value in the body
-(a body shorter than 8 bytes too), attribute values of 256 bytes or more or
+`/api/v1/stats`). What is searched is a body that is a string or bytes value
+(whatever its length), and inside an array or key-value list in a body the
+values of 8 bytes or more (not keys, nor shorter values), attribute values of 256 bytes or more or
 under a content key (`gen_ai.prompt` and the like, which covers GenAI events
 sent as logs); not attribute keys, short attribute values, `severity_text`,
 `event_name` or the service. A query over a limit of the search is a 400.

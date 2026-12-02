@@ -1,15 +1,17 @@
-//! A log body is cut by `OtlpSplitter` at every string and bytes leaf,
-//! whatever its length, and a log part takes every cut of one byte or more
-//! as a piece. A sender decides how many leaves a body has: an array of
-//! one-byte strings is five bytes a leaf on the wire. What writing such a
-//! body into a part costs must not follow the number of leaves: writing it
-//! may take no more heap than writing a body of the same size that is one
-//! string, plus the size of the body.
+//! What writing a log body of very many short strings costs. A body with no
+//! pieces is stored inline, and the writer needs about six times its size
+//! while the part is written; a body stored as pieces needs about twice; the
+//! old splitter needed about fourteen times for this shape, because every
+//! one-letter string became a piece. Leaves of a structured body under
+//! `MIN_BODY_LEAF_BYTES` are no longer cut, so such a body costs what a body
+//! stored inline costs, and this test asserts exactly that: no more than the
+//! same body written with no splitter, plus a tenth. It prints the cost of one
+//! string of the same size (a piece) as well.
 //!
 //! The allocator counts the whole process, so this is the only test of the
 //! file.
 
-use nwdb_core::{BatchLimits, LogBatchBuilder, LogRecord, Origin};
+use nwdb_core::{BatchLimits, LogBatchBuilder, LogRecord, Origin, PayloadSplitter};
 use nwdb_otlp::OtlpSplitter;
 use nwdb_segment::{LogPartWriter, WriterOptions};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
@@ -30,7 +32,12 @@ fn string(s: String) -> AnyValue {
 }
 
 /// The heap that writing a log part of one record with `body` grows by.
-fn write_cost(dir: &std::path::Path, id: u64, body: &[u8]) -> isize {
+fn write_cost(
+    dir: &std::path::Path,
+    id: u64,
+    body: &[u8],
+    splitter: Option<Arc<dyn PayloadSplitter>>,
+) -> isize {
     let mut b = LogBatchBuilder::new(BatchLimits::DEFAULT);
     b.append(
         &LogRecord {
@@ -46,7 +53,7 @@ fn write_cost(dir: &std::path::Path, id: u64, body: &[u8]) -> isize {
     let base = live();
     reset_peak();
     let options = WriterOptions {
-        splitter: Some(Arc::new(OtlpSplitter::default())),
+        splitter,
         ..WriterOptions::default()
     };
     let mut w = LogPartWriter::create(dir, id, 0, 900_000_000_000, options).unwrap();
@@ -56,7 +63,7 @@ fn write_cost(dir: &std::path::Path, id: u64, body: &[u8]) -> isize {
 }
 
 #[test]
-fn a_body_of_many_short_strings_costs_no_more_to_write_than_one_string() {
+fn a_body_of_many_short_strings_costs_no_more_to_write_than_a_body_stored_inline() {
     let dir = tempfile::tempdir().unwrap();
     let one = string("x".repeat(BODY)).encode_to_vec();
     // Strings of one letter, 26 distinct ones, five bytes each on the wire.
@@ -69,22 +76,24 @@ fn a_body_of_many_short_strings_costs_no_more_to_write_than_one_string() {
         })),
     }
     .encode_to_vec();
-    let single = write_cost(dir.path(), 1, &one);
-    let split = write_cost(dir.path(), 2, &many);
+    let real = || -> Option<Arc<dyn PayloadSplitter>> { Some(Arc::new(OtlpSplitter::default())) };
+    let single = write_cost(dir.path(), 1, &one, real());
+    let split = write_cost(dir.path(), 2, &many, real());
+    let inline = write_cost(dir.path(), 3, &many, None);
     eprintln!(
-        "a body of {} bytes as one string: heap +{} MiB; a body of {} bytes as {leaves} strings: \
-         heap +{} MiB",
-        one.len(),
-        single >> 20,
+        "a body of {} bytes as one string: heap +{} MiB; as {leaves} one-letter strings: heap \
+         +{} MiB; the same with no splitter (all inline): heap +{} MiB",
         many.len(),
-        split >> 20
+        single >> 20,
+        split >> 20,
+        inline >> 20
     );
     assert!(
-        split as usize <= single as usize + many.len(),
-        "writing a body of {leaves} one-letter strings ({} MiB) took {} MiB of heap, one string \
-         of the same size {} MiB",
+        split <= inline + inline / 10,
+        "writing a body of {leaves} one-letter strings ({} MiB) took {} MiB of heap, the same \
+         body stored inline {} MiB",
         many.len() >> 20,
         split >> 20,
-        single >> 20
+        inline >> 20
     );
 }

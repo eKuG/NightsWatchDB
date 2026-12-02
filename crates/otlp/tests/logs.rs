@@ -7,11 +7,14 @@ mod common;
 use arrow_array::RecordBatch;
 use common::*;
 use nwdb_core::{BatchLimits, Error, LogColumns, LogRecord, PayloadSplitter, RawColumn};
-use nwdb_otlp::{DecodeStats, LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, write_any_value};
+use nwdb_otlp::{
+    DecodeStats, LogDecoder, MIN_BODY_LEAF_BYTES, OtlpSplitter, RECORD_TAG_OTLP_LOGS,
+    write_any_value,
+};
 use nwdb_payload::rope;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
-    AnyValue, InstrumentationScope, KeyValue, any_value::Value,
+    AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value::Value,
 };
 use opentelemetry_proto::tonic::logs::v1::{LogRecord as RefRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
@@ -749,6 +752,160 @@ fn bodies_of_random_bytes_and_random_values_give_valid_cuts() {
         }
     }
     body_cuts(&s, &nested(5_000));
+}
+
+fn string_array(items: &[&str]) -> Vec<u8> {
+    any(array_value(items)).encode_to_vec()
+}
+
+fn array_value(items: &[&str]) -> Value {
+    Value::ArrayValue(ArrayValue {
+        values: items
+            .iter()
+            .map(|t| any(Value::StringValue((*t).into())))
+            .collect(),
+    })
+}
+
+fn kvlist(items: &[(&str, &str)]) -> Vec<u8> {
+    let values = items
+        .iter()
+        .map(|(k, v)| kv(k, Value::StringValue((*v).into())))
+        .collect();
+    any(Value::KvlistValue(KeyValueList { values })).encode_to_vec()
+}
+
+/// The bytes of each cut, as strings.
+fn cut_strings(s: &OtlpSplitter, value: &[u8]) -> Vec<String> {
+    body_cuts(s, value)
+        .iter()
+        .map(|c| String::from_utf8_lossy(&value[c.clone()]).into_owned())
+        .collect()
+}
+
+#[test]
+fn a_scalar_body_is_cut_however_short() {
+    let s = OtlpSplitter::default();
+    for text in ["x", "timeout", "12345678"] {
+        let v = any(Value::StringValue(text.into())).encode_to_vec();
+        assert_eq!(cut_strings(&s, &v), [text]);
+    }
+    let bytes = any(Value::BytesValue(vec![9; 3])).encode_to_vec();
+    assert_eq!(body_cuts(&s, &bytes).len(), 1);
+}
+
+#[test]
+fn a_leaf_inside_an_array_or_list_is_cut_from_eight_bytes() {
+    let s = OtlpSplitter::default();
+    let seven = "abcdefg";
+    let eight = "abcdefgh";
+    assert_eq!(MIN_BODY_LEAF_BYTES, 8);
+    assert!(cut_strings(&s, &string_array(&[seven, "x", ""])).is_empty());
+    assert_eq!(
+        cut_strings(&s, &string_array(&[seven, eight, "x"])),
+        [eight]
+    );
+    assert!(cut_strings(&s, &kvlist(&[("k", seven)])).is_empty());
+    assert_eq!(
+        cut_strings(&s, &kvlist(&[("k", seven), ("j", eight)])),
+        [eight]
+    );
+    // Bytes values follow the same floor.
+    let b = |n| any(Value::BytesValue(vec![b'q'; n]));
+    let v = any(Value::ArrayValue(ArrayValue {
+        values: vec![b(7), b(8)],
+    }))
+    .encode_to_vec();
+    assert_eq!(body_cuts(&s, &v).len(), 1);
+}
+
+#[test]
+fn a_long_message_among_short_values_is_the_only_cut_and_nothing_joins_it() {
+    let s = OtlpSplitter::default();
+    // Lengths whose byte on the wire is a digit (48), a capital (65), a small
+    // letter (97) or has the high bit set (128, two bytes).
+    for n in [48usize, 65, 97, 128] {
+        let message = format!("needle {}", "z".repeat(n - 7));
+        assert_eq!(message.len(), n);
+        let v = kvlist(&[
+            ("code", "5"),
+            ("msg", &message),
+            ("ok", "true"),
+            ("host", "a1"),
+        ]);
+        let cuts = body_cuts(&s, &v);
+        assert_eq!(cuts.len(), 1, "{n}");
+        assert_eq!(&v[cuts[0].clone()], message.as_bytes(), "{n}");
+        let first = nwdb_segment::textindex::tokens(&v[cuts[0].clone()])
+            .next()
+            .unwrap();
+        assert_eq!(first.raw(), b"needle", "{n}");
+    }
+}
+
+#[test]
+fn nesting_three_deep_and_keys_follow_the_same_rules() {
+    let s = OtlpSplitter::default();
+    let leaf = |t: &str| any(Value::StringValue(t.into()));
+    let array = |v: Vec<AnyValue>| any(Value::ArrayValue(ArrayValue { values: v }));
+    let list = |k: &str, v: AnyValue| {
+        any(Value::KvlistValue(KeyValueList {
+            values: vec![KeyValue {
+                key: k.into(),
+                value: Some(v),
+                ..Default::default()
+            }],
+        }))
+    };
+    let v = array(vec![
+        list(
+            "a-key-longer-than-eight",
+            array(vec![leaf("short"), leaf("a long enough leaf"), leaf("x")]),
+        ),
+        leaf("also long enough"),
+        leaf("tiny"),
+    ])
+    .encode_to_vec();
+    assert_eq!(
+        cut_strings(&s, &v),
+        ["a long enough leaf", "also long enough"]
+    );
+}
+
+#[test]
+fn every_cut_of_a_random_body_is_inside_one_leaf() {
+    let s = OtlpSplitter::new(4);
+    let mut rng = rng(9);
+    for _ in 0..500 {
+        let v = rand_any(&mut rng, 0).encode_to_vec();
+        let leaves = leaf_bytes(&AnyValue::decode(v.as_slice()).unwrap());
+        for c in body_cuts(&s, &v) {
+            let cut = &v[c];
+            assert!(
+                cut.is_empty()
+                    || leaves
+                        .iter()
+                        .any(|l| l.windows(cut.len()).any(|w| w == cut)),
+                "{cut:?} is not inside a leaf of {leaves:?}"
+            );
+        }
+    }
+}
+
+/// Every string and bytes value of a value.
+fn leaf_bytes(v: &AnyValue) -> Vec<Vec<u8>> {
+    match &v.value {
+        Some(Value::StringValue(s)) => vec![s.as_bytes().to_vec()],
+        Some(Value::BytesValue(b)) => vec![b.clone()],
+        Some(Value::ArrayValue(a)) => a.values.iter().flat_map(leaf_bytes).collect(),
+        Some(Value::KvlistValue(l)) => l
+            .values
+            .iter()
+            .filter_map(|kv| kv.value.as_ref())
+            .flat_map(leaf_bytes)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 // ---- JSON of a body ----
