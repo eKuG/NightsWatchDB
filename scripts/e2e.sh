@@ -288,10 +288,18 @@ log_samples() {
 # name=value query parameters (URL-encoded by curl); the answer goes to
 # $OUT/logpage and a status other than 200 fails.
 log_get() {
+  # Variables are global in sh: these names are used nowhere else.
+  lg_shown=$*
+  lg_left=$#
+  while [ "$lg_left" -gt 0 ]; do
+    set -- "$@" --data-urlencode "$1"
+    shift
+    lg_left=$((lg_left - 1))
+  done
   code=$(curl -sS -G -o "$OUT/logpage" -w '%{http_code}' "http://$API/api/v1/logs" \
     --data-urlencode from=0 --data-urlencode to=9000000000000000000 --data-urlencode limit=1000 "$@") ||
-    fail "logs: GET failed: $*"
-  [ "$code" = 200 ] || fail "logs: GET with $* got status $code, expected 200: $(head -c 500 "$OUT/logpage")"
+    fail "logs: GET failed: $lg_shown"
+  [ "$code" = 200 ] || fail "logs: GET with $lg_shown got status $code, expected 200: $(head -c 500 "$OUT/logpage")"
 }
 
 # page_logs FILE [NAME=VALUE...]: reads every page of a listing (limit 1000,
@@ -304,7 +312,7 @@ page_logs() {
   while :; do
     pages=$((pages + 1))
     [ "$pages" -le 100000 ] || fail "logs: more than 100000 pages for $*"
-    if [ -n "$before" ]; then log_get "$@" --data-urlencode "before=$before"; else log_get "$@"; fi
+    if [ -n "$before" ]; then log_get "$@" "before=$before"; else log_get "$@"; fi
     # One record per line: every record starts with its key.
     awk '{gsub(/\{"key":"/, "\n&"); print}' "$OUT/logpage" | awk '
       /^\{"key":"/ {
