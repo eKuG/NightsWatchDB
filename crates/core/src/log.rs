@@ -95,11 +95,49 @@ pub struct LogBatchBuilder {
     seq: UInt32Builder,
 }
 
+/// What [`LogBatchBuilder::with_reserve`] makes room for: a number of rows
+/// and the bytes of each column whose values vary in length (origin values
+/// are not reserved: they are stored once per batch, and how many distinct
+/// ones there are is not known from the rows).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogReserve {
+    /// Rows; the fixed-width columns hold this many.
+    pub rows: usize,
+    /// Bytes of `body` over all the rows.
+    pub body: usize,
+    /// Bytes of `attrs` over all the rows.
+    pub attrs: usize,
+    /// Bytes of `severity_text` over all the rows.
+    pub severity_text: usize,
+    /// Bytes of `event_name` over all the rows.
+    pub event_name: usize,
+}
+
 impl LogBatchBuilder {
     /// Creates an empty builder with the given limits.
     pub fn new(limits: BatchLimits) -> Self {
         let n = limits.max_rows.min(PRESIZED_ROWS);
-        let short = || StringBuilder::with_capacity(n, n * SHORT_STRING_BYTES);
+        Self::with_reserve(
+            limits,
+            &LogReserve {
+                rows: n,
+                body: n * ATTRS_BYTES_PER_ROW,
+                attrs: n * ATTRS_BYTES_PER_ROW,
+                severity_text: n * SHORT_STRING_BYTES,
+                event_name: n * SHORT_STRING_BYTES,
+            },
+        )
+    }
+
+    /// Creates an empty builder that holds `reserve.rows` rows (at most
+    /// `limits.max_rows`) and exactly the bytes given for each variable-width
+    /// column without growing a buffer: for a caller that knows what it is
+    /// going to append, so that a large value is not followed by the
+    /// doubling of its buffer. Appending more than reserved still works, by
+    /// growing. A builder is reserved for one batch: after
+    /// [`finish`](Self::finish) its buffers start empty.
+    pub fn with_reserve(limits: BatchLimits, reserve: &LogReserve) -> Self {
+        let n = reserve.rows.min(limits.max_rows);
         Self {
             limits,
             rows: 0,
@@ -111,14 +149,14 @@ impl LogBatchBuilder {
             time_unix_nano: Int64Builder::with_capacity(n),
             observed_time_unix_nano: Int64Builder::with_capacity(n),
             severity_number: Int32Builder::with_capacity(n),
-            severity_text: short(),
-            body: LargeBinaryBuilder::with_capacity(n, n * ATTRS_BYTES_PER_ROW),
-            attrs: LargeBinaryBuilder::with_capacity(n, n * ATTRS_BYTES_PER_ROW),
+            severity_text: StringBuilder::with_capacity(n, reserve.severity_text),
+            body: LargeBinaryBuilder::with_capacity(n, reserve.body),
+            attrs: LargeBinaryBuilder::with_capacity(n, reserve.attrs),
             dropped_attributes_count: UInt32Builder::with_capacity(n),
             flags: UInt32Builder::with_capacity(n),
             trace_id: FixedSizeBinaryBuilder::with_capacity(n, 16),
             span_id: FixedSizeBinaryBuilder::with_capacity(n, 8),
-            event_name: short(),
+            event_name: StringBuilder::with_capacity(n, reserve.event_name),
             arrival: UInt64Builder::with_capacity(n),
             seq: UInt32Builder::with_capacity(n),
         }

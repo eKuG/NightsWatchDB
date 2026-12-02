@@ -9,7 +9,7 @@ use arrow_array::{
     Array, ArrayAccessor, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
     RecordBatch, StringArray, UInt32Array, UInt64Array,
 };
-use nwdb_core::{Error, LogBatchBuilder, LogColumns, Result, TraceId, col};
+use nwdb_core::{Error, LogBatchBuilder, LogColumns, LogReserve, Result, TraceId, col};
 use nwdb_segment::SearchLimits;
 use nwdb_textindex::Query;
 
@@ -542,10 +542,11 @@ impl Snapshot {
             .map(LogColumns::try_new)
             .collect::<Result<Vec<_>>>()?;
 
-        let mut out = Vec::new();
-        let mut builder = LogBatchBuilder::new(self.limits);
+        // Where each kept row is read from, so that the page's buffers can be
+        // reserved for exactly the values that go in them.
+        let mut sources: Vec<(&LogColumns<'_>, usize, usize)> = Vec::with_capacity(kept.len());
         for (_, loc) in kept {
-            let (source, number, row) = match *loc {
+            sources.push(match *loc {
                 Loc::Buffer { batch, row } => {
                     (&columns[batch as usize], batch as usize, row as usize)
                 }
@@ -555,10 +556,40 @@ impl Snapshot {
                     })?;
                     (&read_cols[b], columns.len() + b, r)
                 }
+            });
+        }
+        // A builder for a batch starting at `kept[from]`: it reserves the
+        // values of the rows left, up to the byte bound of a batch, so that no
+        // buffer of the page grows by doubling (a buffer that held one large
+        // value would double to twice its size).
+        let limits = self.limits;
+        let new_builder = |from: usize| {
+            let cap = limits.max_bytes;
+            let mut r = LogReserve {
+                rows: sources.len() - from,
+                ..LogReserve::default()
             };
+            for &(c, _, row) in &sources[from..] {
+                let rec = c.record(row);
+                r.body += rec.body.map_or(0, <[u8]>::len);
+                r.attrs += rec.attrs.len();
+                r.severity_text += rec.severity_text.map_or(0, str::len);
+                r.event_name += rec.event_name.map_or(0, str::len);
+            }
+            r.body = r.body.min(cap);
+            r.attrs = r.attrs.min(cap);
+            LogBatchBuilder::with_reserve(limits, &r)
+        };
+
+        let mut out = Vec::new();
+        let mut builder = new_builder(0);
+        for (n, &(source, number, row)) in sources.iter().enumerate() {
             builder.append_from(source, number, row);
             if builder.is_full() {
                 out.push(builder.finish());
+                if n + 1 < sources.len() {
+                    builder = new_builder(n + 1);
+                }
             }
         }
         if !builder.is_empty() {

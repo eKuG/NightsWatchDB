@@ -63,7 +63,7 @@ pub use decoder::RecordDecoder;
 pub use error::{Error, Result};
 pub use id::{SpanId, TraceId};
 pub use limits::BatchLimits;
-pub use log::{LogBatchBuilder, LogColumns, LogRecord};
+pub use log::{LogBatchBuilder, LogColumns, LogRecord, LogReserve};
 pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};

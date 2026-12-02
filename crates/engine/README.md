@@ -1102,10 +1102,19 @@ does not block, and is not blocked by, ingest or flush.
     of the snapshot decompressed during the call.
   - *Memory* of one call: the keys of `limit + 1` candidates, the row numbers
     of one part's search matches or trace rows, the key columns of one row
-    group, and the page twice (the values read, and the batches built from
-    them); never a part's or the buffer's text. A test measures the peak with
-    a counting allocator over parts of 256 KiB bodies and finds it the same
-    for 20 and for 200 records stored.
+    group, and the page: the values read from parts (the rows kept, rebuilt)
+    and the batches built from them. The page's buffers are reserved for
+    exactly the values of the rows kept (`LogBatchBuilder::with_reserve`), so a
+    large record is not followed by the doubling of its buffer: a page whose
+    newest record is 4 MiB less 8 KiB and that has 20 small ones holds about
+    once its values from the buffer (4.2 MB for 4.19 MB of values, 8.4 MB
+    before) and twice from a part (8.4 MB, 12.6 MB before)
+    (`tests/log_list_heap.rs`). A record of 32 MiB read from a part costs
+    two copies of it: the value rebuilt from the stored pieces, and the copy
+    in the page (the decompressed piece block that the value is rebuilt from
+    is gone by then). Never a part's or the buffer's text. A test measures the
+    peak with a counting allocator over parts of 256 KiB bodies and finds it
+    the same for 20 and for 200 records stored.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
