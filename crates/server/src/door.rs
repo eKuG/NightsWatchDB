@@ -1,4 +1,4 @@
-//! The OTLP gRPC door: `TraceService/Export`, handled by hand so that every
+//! The OTLP gRPC door: `TraceService/Export` and `LogsService/Export`, handled by hand so that every
 //! byte is counted against a budget before the door holds it. A gRPC library
 //! would buffer and decompress a whole message before any of our code ran.
 
@@ -10,7 +10,9 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use nwdb_core::Error;
 use nwdb_engine::Engine;
-use nwdb_otlp::{DecodeStats, RECORD_TAG_OTLP_TRACES, TraceDecoder};
+use nwdb_otlp::{
+    DecodeStats, LogDecoder, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
+};
 use std::convert::Infallible;
 use std::io::Read;
 use std::sync::Arc;
@@ -18,7 +20,8 @@ use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
-const EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const TRACES_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const LOGS_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 const ACCEPT_ENCODING: &str = "identity,gzip,zstd";
 
 /// What decoding a request takes from the decoding pool: `DECODE_FACTOR`
@@ -61,10 +64,38 @@ const UNIMPLEMENTED: u8 = 12;
 const INTERNAL: u8 = 13;
 const UNAVAILABLE: u8 = 14;
 
+/// The signal of a call, chosen by its path: how its request is decoded and
+/// the format tag of its record. Everything else about a call is the same.
+#[derive(Clone, Copy)]
+enum Signal {
+    Traces(TraceDecoder),
+    Logs(LogDecoder),
+}
+
+impl Signal {
+    fn tag(self) -> u8 {
+        match self {
+            Signal::Traces(_) => RECORD_TAG_OTLP_TRACES,
+            Signal::Logs(_) => RECORD_TAG_OTLP_LOGS,
+        }
+    }
+
+    fn decode_with_stats(
+        self,
+        request: &[u8],
+    ) -> nwdb_core::Result<(Vec<arrow_array::RecordBatch>, DecodeStats)> {
+        match self {
+            Signal::Traces(d) => d.decode_with_stats(request),
+            Signal::Logs(d) => d.decode_with_stats(request),
+        }
+    }
+}
+
 /// State shared by every request.
 pub(crate) struct Shared {
     pub engine: Engine,
-    pub decoder: TraceDecoder,
+    pub traces: TraceDecoder,
+    pub logs: LogDecoder,
     /// Bytes read from the network and not yet answered. A message takes its
     /// length from here before its payload is read.
     pub wire: Arc<Semaphore>,
@@ -404,7 +435,7 @@ enum Step {
 /// Expands (if compressed) and decodes a message. Runs on the blocking pool.
 /// The compressed bytes come back, for another try with a larger cap.
 fn expand_and_decode(
-    decoder: TraceDecoder,
+    decoder: Signal,
     enc: Encoding,
     compressed: bool,
     input: Vec<u8>,
@@ -427,10 +458,12 @@ fn expand_and_decode(
 
 // ---- the reply ----
 
-/// The `ExportTraceServiceResponse` message: empty when nothing was rejected,
-/// otherwise `partial_success { rejected_spans, error_message }`.
-fn export_response(rejected_spans: u64, reason: &str) -> Vec<u8> {
-    if rejected_spans == 0 {
+/// The `ExportTraceServiceResponse` or `ExportLogsServiceResponse` message
+/// (the field numbers are the same): empty when nothing was rejected,
+/// otherwise `partial_success { rejected_spans | rejected_log_records,
+/// error_message }`.
+fn export_response(rejected: u64, reason: &str) -> Vec<u8> {
+    if rejected == 0 {
         return Vec::new();
     }
     fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -440,9 +473,9 @@ fn export_response(rejected_spans: u64, reason: &str) -> Vec<u8> {
         }
         out.push(v as u8);
     }
-    // ExportTracePartialSuccess: field 1 int64 (varint), field 2 string.
+    // The partial success: field 1 int64 (varint), field 2 string.
     let mut inner = vec![0x08];
-    varint(&mut inner, rejected_spans);
+    varint(&mut inner, rejected);
     if !reason.is_empty() {
         inner.push(0x12);
         varint(&mut inner, reason.len() as u64);
@@ -514,12 +547,17 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
         .headers()
         .get(CONTENT_TYPE)
         .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
-    if req.method() != Method::POST || req.uri().path() != EXPORT_PATH || !grpc {
+    let signal = match req.uri().path() {
+        TRACES_PATH => Some(Signal::Traces(shared.traces)),
+        LOGS_PATH => Some(Signal::Logs(shared.logs)),
+        _ => None,
+    };
+    let Some(signal) = signal.filter(|_| grpc && req.method() == Method::POST) else {
         return Err(Fail::new(
             UNIMPLEMENTED,
-            "only TraceService/Export over gRPC is served",
+            "only TraceService/Export and LogsService/Export over gRPC are served",
         ));
-    }
+    };
     let enc = encoding_of(&req)?;
     // Before the first byte of the body is read, so that the calls that wait
     // for budget, each holding the first frame of its message, are limited.
@@ -553,9 +591,8 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     // before.
     let mut input = data;
     let (data, decoded) = loop {
-        let decoder = shared.decoder;
         let ((step, back), w, k) = tokio::task::spawn_blocking(move || {
-            let done = expand_and_decode(decoder, enc, compressed, input, claim, exact);
+            let done = expand_and_decode(signal, enc, compressed, input, claim, exact);
             (done, wire, work)
         })
         .await
@@ -597,7 +634,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     // A request that cannot be decoded will never decode: the sender must not
     // retry it.
     let (batches, stats) = decoded.map_err(|e| Fail::new(INVALID_ARGUMENT, e.to_string()))?;
-    // Spans the decoder skipped are reported to the sender, who must not
+    // Records the decoder skipped are reported to the sender, who must not
     // retry them: the rest of the request is stored.
     let response = export_response(
         stats.rejected,
@@ -614,7 +651,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     // The engine puts the format tag in front of `data`.
     shared
         .engine
-        .ingest(RECORD_TAG_OTLP_TRACES, data, batches, move |result| {
+        .ingest(signal.tag(), data, batches, move |result| {
             drop(held);
             let _ = tx.send(result);
         })

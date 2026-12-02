@@ -527,6 +527,10 @@ async fn stats(State(api): State<Api>) -> Response {
             "annotation_bytes": s.annotation_bytes,
             "annotations_written": s.annotations_written,
             "annotations_dropped": s.annotations_dropped,
+            "logs_buffered": s.logs_buffered,
+            "log_parts": s.log_parts,
+            "log_bytes": s.log_bytes,
+            "log_rows": s.log_rows,
         }),
     )
 }

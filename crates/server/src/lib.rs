@@ -13,7 +13,7 @@ pub use door::{DECODE_FACTOR, DECODE_FIXED, MAX_MESSAGE};
 
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};
-use nwdb_otlp::{OtlpSplitter, RECORD_TAG_OTLP_TRACES, TraceDecoder};
+use nwdb_otlp::{LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_TRACES, TraceDecoder};
 use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 
@@ -115,7 +115,8 @@ impl Server {
     /// listeners.
     pub async fn start(options: ServerOptions) -> Result<Server> {
         let limits = options.engine.batch_limits;
-        let decoder = TraceDecoder::new(limits);
+        let traces = TraceDecoder::new(limits);
+        let logs = LogDecoder::new(limits);
         let data_dir = options.engine.data_dir.clone();
         let engine = tokio::task::spawn_blocking(move || {
             // Trace content is private: a directory this process creates is
@@ -126,10 +127,16 @@ impl Server {
                 .create(&data_dir)?;
             Engine::open(
                 options.engine,
-                vec![(
-                    RECORD_TAG_OTLP_TRACES,
-                    Arc::new(decoder) as Arc<dyn RecordDecoder>,
-                )],
+                vec![
+                    (
+                        RECORD_TAG_OTLP_TRACES,
+                        Arc::new(traces) as Arc<dyn RecordDecoder>,
+                    ),
+                    (
+                        RECORD_TAG_OTLP_LOGS,
+                        Arc::new(logs) as Arc<dyn RecordDecoder>,
+                    ),
+                ],
             )
         })
         .await
@@ -147,7 +154,8 @@ impl Server {
         let otlp_grpc_addr = listener.local_addr()?;
         let shared = Arc::new(door::Shared {
             engine: engine.clone(),
-            decoder,
+            traces,
+            logs,
             wire: Arc::new(Semaphore::new(wire_cap)),
             wire_cap,
             work: Arc::new(Semaphore::new(work_cap)),
