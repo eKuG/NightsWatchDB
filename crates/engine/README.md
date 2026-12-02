@@ -95,6 +95,61 @@ A binary that does not know the tag meets it in the log and refuses to start
 with "unknown format tag" before it changes anything, so an older binary cannot
 silently drop annotations.
 
+### Logs
+
+A log record is a request like a span request, with batches of the log table
+(`nwdb_core::log_schema`) instead of the span table. The door's decoder and
+tag are registered as for spans; the engine knows no log tag.
+
+- `ingest` classifies the batches of a record with `nwdb_core::table_of`, and
+  checks each whole (`SpanColumns` or `LogColumns`). All batches of one record
+  must be of the same table: a mix, or a batch of neither table, is
+  `InvalidArgument`, and nothing is logged. On replay the decoder's batches
+  get the same check and a failure is `Corrupt` (the start-up pre-check reads
+  the records too, so the start is refused with the directory unchanged). A
+  record with no batch counts as spans.
+- When the record is applied, in log order under the core lock, every row gets
+  `arrival` (the record's log position, as for spans) and `seq` (the row's
+  index in the record across its batches, in decoder order, from 0). Both are
+  set again on replay, so a row has the same `(time_ns, arrival, seq)` key
+  after a restart, and the key is unique.
+- The rows go to their own buffer, active and frozen like the others. They are
+  visible to queries when `on_durable` is called, never before. Their memory
+  (`get_array_memory_size` of the batches, as for spans) counts in admission
+  with the other buffers (`Unavailable` over `max_buffered_bytes`, the same
+  rule) and in `buffered_bytes`. They do not move the flush trigger or the age
+  clock: see the interim rule below.
+- `Snapshot::list_logs(&LogQuery)` and `Engine::list_logs` (see Reads).
+- Statistics: `logs_buffered` (rows in the active and frozen buffers);
+  `log_parts`, `log_bytes` and `log_rows` exist and are 0.
+
+**Interim flush rule (replaced when log parts are written).** Log parts do not
+exist yet, so a flush writes span and annotation parts as it always did and
+leaves the log rows in the buffer; they stay buffered until the process ends.
+For the rows to survive every trim and every restart the flush does this:
+
+- Before the manifest commit it writes the file `<data_dir>/log-hold` (the log
+  position of the oldest buffered log record; temporary file, sync, rename,
+  directory sync). The file is never removed and never raised. A crash after
+  the file and before the commit leaves a file that holds the log back for no
+  reason, which does no harm.
+- The manifest's `wal_flushed_lsn` still moves to the position of the flush,
+  because a record is one table: everything at or below it that is not a log
+  record is in a part, and replay must not read it again.
+- Trimming the log keeps the files from `min(wal_flushed_lsn + 1, hold)`.
+  Start-up opens the log with the same position (and so removes nothing
+  below it), checks and replays from it. A record at or below
+  `wal_flushed_lsn` is applied only if it is a log record; a span or
+  annotation record there is in a part and is skipped. So no log record is
+  lost and no span row is read twice, whatever was flushed in between.
+- `accept_lost_log` with a hold: if the log ends below the hold, the held
+  records are gone with it; the log restarts above `wal_flushed_lsn` as
+  without a hold.
+
+The flush freezes the log rows with the others and puts them back at the
+publish step or after a failed flush (`thaw_logs` in `flush.rs`, the same spot
+as the hold), so a snapshot sees each row once.
+
 ## Directory layout
 
 ```
@@ -102,6 +157,7 @@ silently drop annotations.
 <data_dir>/manifest/   numbered manifest files
 <data_dir>/parts/      one directory per part, of spans or of annotations (and <id>.tmp while being written)
 <data_dir>/wal/        log files
+<data_dir>/log-hold    only once log rows were buffered: the log position the log is kept from (see Logs)
 ```
 
 ## Start-up
@@ -897,6 +953,26 @@ active buffer's batches, all as of one instant, and queries on it never change
 however long they run. Files are immutable and parts stay open, so a snapshot
 does not block, and is not blocked by, ingest or flush.
 
+- `list_logs(&LogQuery { from_ns, to_ns, service, severity_min, trace_id,
+  text, before, limit, max_bytes })` returns a `LogPage { batches, next,
+  searched_through_lsn }`: the buffered log rows (the frozen and the active
+  buffer) newest first, that is in descending `LogKey { time_ns, arrival, seq
+  }`. `time_ns` is in `[from_ns, to_ns)` (an empty range is an empty page, as
+  for `list_traces`); `before` keeps the keys strictly below it; `service` is
+  an exact match on `service_name`; `severity_min` keeps `severity_number >=
+  n` and drops 0; `trace_id` is exact. `limit` is 1 to 1000
+  (`InvalidArgument` otherwise). The page also stops before the record that
+  would take its values (body, attributes, `severity_text`, `event_name`,
+  origin texts and blobs, as stored) past `max_bytes`, but holds one record at
+  least. `next` is the key of the last record when more match below it, so
+  paging with `before = next` returns every match once. Batches are built with
+  the batch limits. Memory: the keys of the `limit` best rows and the page;
+  the values of a row that is not returned are not read. With `text` set the
+  buffer is not searched (as for spans: it would answer differently once
+  flushed): the page is empty and `searched_through_lsn` is the position the
+  search covered, the manifest's position, or the one before the oldest
+  buffered log record if that is lower (while log parts do not exist the
+  buffered records at or below the manifest's position are not in any part).
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
@@ -1134,6 +1210,11 @@ lists of the parts a flush writes have the budgets
 
 ## Known limits
 
+- Interim: log rows are never written into parts yet. They stay in memory
+  until the process ends, the log is kept from the oldest of them, and a
+  restart reads that part of the log again (see Logs). Flushes do not free
+  their memory, so admission refuses new requests once the buffers pass
+  `max_buffered_bytes`; log rows are not searchable.
 - `list_traces` combines the per-trace summaries of every part (and of the
   buffers) that holds the trace (`TraceSummary::merge`, crates/core/src/summary.rs),
   whatever copy of a span each was built from. A span stored in two parts, or in
