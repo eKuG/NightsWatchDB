@@ -4,7 +4,7 @@ The first runnable form of NightsWatchDB. One process opens a data directory
 with the storage engine and offers two doors:
 
 - an **OTLP gRPC door** that accepts trace and log exports, and
-- a small **HTTP API** that reads traces back.
+- a small **HTTP API** that reads traces and logs back.
 
 The crate is a library (`nwdb_server`, so tests can start a server on
 ephemeral ports) plus the binary `nightswatchdb`.
@@ -706,6 +706,108 @@ word or phrase that matches more than 10 million rows, each counted in one part;
 more than 256 MiB of text to read to confirm phrases and words longer than 64
 bytes, one budget for the whole search, parts together) is a 400 with the
 message.
+
+**`GET /api/v1/logs?from=&to=&limit=&service=&severity_min=&trace_id=&q=&before=`**
+lists log records, newest first, one page at a time. A trace's logs are this
+listing with `trace_id` (the trace view does not show logs).
+
+| Parameter | Meaning |
+|---|---|
+| `from`, `to` | As for `/api/v1/traces`: Unix nanoseconds, `from` inclusive and `to` exclusive, on the record's filing time (`time_ns`: its `time_unix_nano`, or its `observed_time_unix_nano` when that is 0). `to` defaults to now and `from` to an hour before `to`, so a listing without them shows the last hour; pass `from` for older records. A time from 2^63 on is stored as a negative number, so it lies below every `from` of 0 or more. |
+| `limit` | 1 to 1000, default 20. Bad: 400 `` `limit` must be 1 to 1000 ``. |
+| `service` | Exact match on `service_name`. |
+| `severity_min` | A number 1 to 24, or `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL` in any letter case (1, 5, 9, 13, 17, 21): records with at least that `severity_number`. Records with 0 are excluded when it is given. |
+| `trace_id` | 32 hex digits, either case: records with that trace id. |
+| `q` | The grammar of `/api/v1/search`, parsed by the same code, with the same limits and error messages. Only flushed records are searched (below), and the reply carries `searched_through_lsn`. |
+| `before` | A cursor: only records strictly older than it are returned. |
+
+The reply is a 200 with `Transfer-Encoding: chunked`:
+
+```sh
+curl 'http://127.0.0.1:4320/api/v1/logs?service=checkout&severity_min=ERROR&limit=2'
+# {"logs":[{"key":"1700000000000000000.41.0","time_ns":1700000000000000000,
+#   "time_unix_nano":1700000000000000000,"observed_time_unix_nano":1700000000000000005,
+#   "severity_number":17,"severity_text":"ERROR","body":"payment failed",
+#   "trace_id":"abab...","span_id":"cdcd...","event_name":"payment.failed","flags":1,
+#   "dropped_attributes_count":3,"service_name":"checkout","scope_name":"lib",
+#   "scope_version":"1.2","resource_schema_url":"...","scope_schema_url":"...",
+#   "resource":{"service.name":"checkout"},"resource_dropped_attributes_count":2,
+#   "scope_attributes":{"sk":"sv"},"scope_dropped_attributes_count":4,
+#   "attributes":{"a":"b","n":7}}, ...],
+#  "next":"1699999999999999000.40.2"}
+```
+
+- **A record** has these fields in this order: `key`, `time_ns`,
+  `time_unix_nano`, `observed_time_unix_nano`, `severity_number` (always
+  present; times are unsigned numbers, as everywhere in the API, and 0 means not
+  sent); then, when present, `severity_text`, `body`, `trace_id`, `span_id`,
+  `event_name`; `flags` and `dropped_attributes_count` when not 0; then the
+  origin as a span shows it (`service_name`, `scope_name`, `scope_version`,
+  `resource_schema_url`, `scope_schema_url` when present, `resource`,
+  `resource_dropped_attributes_count`, `scope_attributes`,
+  `scope_dropped_attributes_count` when present or not 0); then `attributes`.
+  Span JSON is written by the same code, so the two cannot differ.
+- **`body`** is the value the sender gave: a string, number, bool, array or
+  object as JSON, bytes as a base64 string, `null` for an empty value; it is
+  absent when the record had none. Damaged bytes are shown as `{"$unparsed":
+  "<base64>"}` as in the trace view, and text that is not UTF-8 has U+FFFD in
+  its place: the reply is always valid JSON.
+- **The cursor** is `<time_ns>.<arrival>.<seq>`: the record's filing time, the
+  log record it arrived in, and its index in that record. It is exactly what a
+  record's `key` and the reply's `next` print, so a client passes either as
+  `before` unchanged. The time is the **unsigned** form, the one the `time_ns`
+  field shows; it is stored as the same 64 bits, so a time from 2^63 on
+  round-trips to the same record. The parts are decimal digits only: no sign,
+  no leading zeros (other than a lone `0`), exactly three parts; anything else
+  is a 400 `` `before` must be a cursor: <time_ns>.<arrival>.<seq> `` (a time or
+  arrival over 2^64 - 1, or a seq over 2^32 - 1, is one too). Records are
+  ordered by this key, so records with equal times have a fixed order that does
+  not change with flush, merge or restart; they are listed in strictly
+  descending key order and paging with `before=<next>` returns every record
+  once.
+- **`next`** is present when more records may match below the last one of the
+  page. A page ends at `limit` records or when the values (bodies, attributes,
+  origin) of the next record would take it past **4 MiB**, whichever is first,
+  but it always holds one record. So a reply is at most 4 MiB of stored values
+  plus one record, in JSON a few times that for text with many control
+  characters (a byte of 0x01 is six bytes of JSON); the client follows `next`.
+- **`searched_through_lsn`** is present only with `q`.
+
+**What is searchable, and when.** Without `q` a record is listed from the
+moment its request is acknowledged, from the buffer or from a part. With `q`
+only parts are searched, as for spans: a record becomes searchable at the next
+flush (at most 30 seconds after it arrived, or sooner when the buffer reaches
+its size limit), and `searched_through_lsn` says up to which log position the
+search covered (compare with `acked_lsn` and `flushed_lsn` in
+`/api/v1/stats`). What is searched is every string or bytes value in the body
+(a body shorter than 8 bytes too), attribute values of 256 bytes or more or
+under a content key (`gen_ai.prompt` and the like, which covers GenAI events
+sent as logs); not attribute keys, short attribute values, `severity_text`,
+`event_name` or the service. A query over a limit of the search is a 400.
+
+**Errors.** Each bad parameter is a 400 with a short message that names it
+(`` `severity_min` must be 1 to 24 or one of TRACE, DEBUG, INFO, WARN, ERROR,
+FATAL ``, `` `trace_id` must be 32 hex digits ``, `` `from` must be an integer
+``, and so on); a name the route does not take is `unknown parameter`, as
+everywhere. An engine `InvalidArgument` is a 400, `Unavailable` a 503. Any
+method but GET is a 405, a bad `Host` a 421, and the route takes a
+concurrency slot like the other reads.
+
+**Heap of one request.** The page is read before the first byte is sent, from
+one snapshot that is dropped at once, so a slow client keeps no part alive; the
+reply is written from the page a record at a time, through the chunk pipeline
+of the other streamed replies (5 chunks of 64 KiB). So a request holds the
+page: up to 4 MiB of values and one record more, plus, while the page is read
+from a part, the text it is read from, which is of the same size. Measured
+(`tests/regressions_logs_memory.rs`): 40 records of 1 MiB listed with
+`limit=1000` give a page of 3 records, 3.1 MB of reply, and a heap peak of 4.9
+MB from the buffer and 7.5 MB from a part; one record of 32 MiB gives a 33.6 MB
+reply and a peak of 34.6 MB from the buffer and 67 MB from a part (twice the
+record: the page and the text it was read from). What matches does not
+matter. At 64 requests at once that is at most 64 pages. `tests/
+regressions_logs_snapshot.rs` shows that a client that has read nothing but
+the headers does not keep the snapshot: the memory of the buffered rows is
+freed by a flush while it waits.
 
 ## Shutdown
 
