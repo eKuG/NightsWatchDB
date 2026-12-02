@@ -11,13 +11,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use hyper::body::{Body as HttpBody, Frame};
-use nwdb_core::{Error, SpanColumns, SpanRecord, TraceId, TraceSummary};
+use nwdb_core::{
+    Error, LogColumns, LogRecord, Origin, SpanColumns, SpanRecord, TraceId, TraceSummary,
+};
 use nwdb_engine::{
-    AggQuery, Annotation, AnnotationFilter, Engine, ListQuery, SearchQuery, Snapshot,
+    AggQuery, Annotation, AnnotationFilter, Engine, ListQuery, LogKey, LogQuery, SearchQuery,
+    Snapshot,
 };
 use nwdb_otlp::{
-    encode_spans, resource_dropped_attributes, scope_dropped_attributes, write_attrs, write_events,
-    write_links, write_resource, write_scope_attrs,
+    encode_spans, resource_dropped_attributes, scope_dropped_attributes, write_any_value,
+    write_attrs, write_events, write_links, write_resource, write_scope_attrs,
 };
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
@@ -31,6 +34,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 const HOUR_NS: i64 = 3_600_000_000_000;
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 1000;
+/// The values (bodies, attributes, origin) one page of logs may hold before it
+/// stops and gives a cursor; a reply is at most this plus one record.
+const LOGS_PAGE_BYTES: u64 = 4 << 20;
 const TOKENS_DEFAULT_LIMIT: usize = 1000;
 const TOKENS_MAX_LIMIT: usize = 10_000;
 /// API requests that run at once; the others wait.
@@ -210,7 +216,8 @@ pub(crate) fn router(
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/{trace_id}", get(get_trace))
         .route("/api/v1/tokens", get(tokens))
-        .route("/api/v1/search", get(search));
+        .route("/api/v1/search", get(search))
+        .route("/api/v1/logs", get(list_logs));
     write_routes(routes)
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "no such path") })
         .method_not_allowed_fallback(|| async {
@@ -381,6 +388,18 @@ impl Params {
                     .ok_or_else(|| ApiError::bad(format!("`{name}` must be a finite number")))
             })
             .transpose()
+    }
+
+    /// `limit`: 1 to `max`, `default` when absent.
+    fn limit(&mut self, default: usize, max: usize) -> Result<usize, ApiError> {
+        match self.take("limit") {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| ApiError::bad(format!("`limit` must be 1 to {max}"))),
+        }
     }
 
     /// `from` and `to` in Unix nanoseconds; `to` defaults to now and `from` to
@@ -728,6 +747,57 @@ fn json_str(out: &mut dyn Write, v: &str) -> io::Result<()> {
     serde_json::to_writer(&mut *out, v).map_err(io::Error::from)
 }
 
+/// The strings of `fields` that are present, as `,"name":"value"`.
+fn write_strings(out: &mut dyn Write, fields: &[(&str, Option<&str>)]) -> io::Result<()> {
+    for (k, v) in fields {
+        if let Some(v) = v {
+            write!(out, ",\"{k}\":")?;
+            json_str(out, v)?;
+        }
+    }
+    Ok(())
+}
+
+/// The names and schema URLs of an origin, shared by spans and logs.
+fn write_origin_strings(out: &mut dyn Write, o: &Origin<'_>) -> io::Result<()> {
+    write_strings(
+        out,
+        &[
+            ("service_name", o.service_name),
+            ("scope_name", o.scope_name),
+            ("scope_version", o.scope_version),
+            ("resource_schema_url", o.resource_schema_url),
+            ("scope_schema_url", o.scope_schema_url),
+        ],
+    )
+}
+
+/// The resource and the scope of an origin with their dropped counts, shared
+/// by spans and logs. A span writes other fields between this and the names.
+fn write_origin_blobs(out: &mut dyn Write, o: &Origin<'_>) -> io::Result<()> {
+    if let Some(res) = o.resource {
+        out.write_all(b",\"resource\":")?;
+        write_resource(out, res)?;
+        let dropped = resource_dropped_attributes(res);
+        if dropped != 0 {
+            write!(out, ",\"resource_dropped_attributes_count\":{dropped}")?;
+        }
+    }
+    if let Some(scope) = o.scope {
+        // Most scopes carry a name and a version only; those are already
+        // fields of their own.
+        if write_scope_attrs(&mut EmptyObject(0), scope).is_err() {
+            out.write_all(b",\"scope_attributes\":")?;
+            write_scope_attrs(out, scope)?;
+        }
+        let dropped = scope_dropped_attributes(scope);
+        if dropped != 0 {
+            write!(out, ",\"scope_dropped_attributes_count\":{dropped}")?;
+        }
+    }
+    Ok(())
+}
+
 fn write_span(out: &mut dyn Write, r: &SpanRecord<'_>) -> io::Result<()> {
     write!(out, "{{\"span_id\":\"{}\"", r.span_id)?;
     if let Some(p) = r.parent_span_id {
@@ -741,31 +811,29 @@ fn write_span(out: &mut dyn Write, r: &SpanRecord<'_>) -> io::Result<()> {
         ",\"kind\":{},\"start_ns\":{},\"end_ns\":{},\"status_code\":{}",
         r.kind, r.start_ns as u64, r.end_ns as u64, r.status_code
     )?;
-    let strings = [
-        ("status_message", r.status_message),
-        ("trace_state", r.trace_state),
-        ("service_name", r.service_name),
-        ("scope_name", r.scope_name),
-        ("scope_version", r.scope_version),
-        ("resource_schema_url", r.resource_schema_url),
-        ("scope_schema_url", r.scope_schema_url),
-        ("operation", r.operation),
-        ("provider", r.provider),
-        ("request_model", r.request_model),
-        ("response_model", r.response_model),
-        ("conversation_id", r.conversation_id),
-        ("session_id", r.session_id),
-        ("user_id", r.user_id),
-        ("agent_name", r.agent_name),
-        ("tool_name", r.tool_name),
-        ("error_type", r.error_type),
-    ];
-    for (k, v) in strings {
-        if let Some(v) = v {
-            write!(out, ",\"{k}\":")?;
-            json_str(out, v)?;
-        }
-    }
+    write_strings(
+        out,
+        &[
+            ("status_message", r.status_message),
+            ("trace_state", r.trace_state),
+        ],
+    )?;
+    write_origin_strings(out, &Origin::of(r))?;
+    write_strings(
+        out,
+        &[
+            ("operation", r.operation),
+            ("provider", r.provider),
+            ("request_model", r.request_model),
+            ("response_model", r.response_model),
+            ("conversation_id", r.conversation_id),
+            ("session_id", r.session_id),
+            ("user_id", r.user_id),
+            ("agent_name", r.agent_name),
+            ("tool_name", r.tool_name),
+            ("error_type", r.error_type),
+        ],
+    )?;
     for (k, v) in [
         ("input_tokens", r.input_tokens),
         ("output_tokens", r.output_tokens),
@@ -784,26 +852,7 @@ fn write_span(out: &mut dyn Write, r: &SpanRecord<'_>) -> io::Result<()> {
             write!(out, ",\"{k}\":{v}")?;
         }
     }
-    if let Some(res) = r.resource {
-        out.write_all(b",\"resource\":")?;
-        write_resource(out, res)?;
-        let dropped = resource_dropped_attributes(res);
-        if dropped != 0 {
-            write!(out, ",\"resource_dropped_attributes_count\":{dropped}")?;
-        }
-    }
-    if let Some(scope) = r.scope {
-        // Most scopes carry a name and a version only; those are already
-        // fields of their own.
-        if write_scope_attrs(&mut EmptyObject(0), scope).is_err() {
-            out.write_all(b",\"scope_attributes\":")?;
-            write_scope_attrs(out, scope)?;
-        }
-        let dropped = scope_dropped_attributes(scope);
-        if dropped != 0 {
-            write!(out, ",\"scope_dropped_attributes_count\":{dropped}")?;
-        }
-    }
+    write_origin_blobs(out, &Origin::of(r))?;
     out.write_all(b",\"attributes\":")?;
     write_attrs(out, r.attrs)?;
     if let Some(e) = r.events {
@@ -830,14 +879,7 @@ async fn list_traces(
         Some("false") => Some(false),
         Some(_) => return Err(ApiError::bad("`error` must be true or false")),
     };
-    let limit = match p.take("limit") {
-        None => DEFAULT_LIMIT,
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=MAX_LIMIT).contains(n))
-            .ok_or_else(|| ApiError::bad(format!("`limit` must be 1 to {MAX_LIMIT}")))?,
-    };
+    let limit = p.limit(DEFAULT_LIMIT, MAX_LIMIT)?;
     let name = p.take("annotation");
     let source = p.take("annotation_source");
     let min = p.float("annotation_min")?;
@@ -921,14 +963,7 @@ async fn search(
 ) -> Result<Response, ApiError> {
     let mut p = Params::parse(raw)?;
     let (from_ns, to_ns) = p.range()?;
-    let limit = match p.take("limit") {
-        None => DEFAULT_LIMIT,
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=MAX_LIMIT).contains(n))
-            .ok_or_else(|| ApiError::bad(format!("`limit` must be 1 to {MAX_LIMIT}")))?,
-    };
+    let limit = p.limit(DEFAULT_LIMIT, MAX_LIMIT)?;
     let text = p
         .take("q")
         .ok_or_else(|| ApiError::bad("`q` is required"))?;
@@ -967,6 +1002,160 @@ async fn search(
         StatusCode::OK,
         &json!({ "spans": spans, "searched_through_lsn": found.searched_through_lsn }),
     ))
+}
+
+/// `GET /api/v1/logs`: the newest log records that match, newest first, one
+/// page at a time. The page is read in full from one snapshot, which is dropped
+/// before the first byte is sent.
+async fn list_logs(
+    State(api): State<Api>,
+    Extension(slot): Extension<Slot>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let mut p = Params::parse(raw)?;
+    let (from_ns, to_ns) = p.range()?;
+    let limit = p.limit(DEFAULT_LIMIT, MAX_LIMIT)?;
+    let severity_min = p.take("severity_min").map(|v| severity(&v)).transpose()?;
+    let trace_id = p
+        .take("trace_id")
+        .map(|v| {
+            v.parse::<TraceId>()
+                .map_err(|_| ApiError::bad("`trace_id` must be 32 hex digits"))
+        })
+        .transpose()?;
+    let before = p
+        .take("before")
+        .map(|v| {
+            cursor(&v).ok_or_else(|| {
+                ApiError::bad("`before` must be a cursor: <time_ns>.<arrival>.<seq>")
+            })
+        })
+        .transpose()?;
+    let text = p
+        .take("q")
+        .map(|q| nwdb_engine::textindex::parse(&q).map_err(|e| api.error(&e)))
+        .transpose()?;
+    let query = LogQuery {
+        from_ns,
+        to_ns,
+        service: p.take("service"),
+        severity_min,
+        trace_id,
+        text,
+        before,
+        limit,
+        max_bytes: LOGS_PAGE_BYTES,
+    };
+    p.finish()?;
+    // `list_logs` takes its snapshot and drops it before it returns, so a
+    // client that reads slowly keeps no part files alive. What is held while
+    // the reply is written is the page.
+    let page = api.run(slot.clone(), move |e| e.list_logs(&query)).await?;
+    Ok(stream(slot, move |out| {
+        out.write_all(b"{\"logs\":[")?;
+        let mut first = true;
+        for batch in &page.batches {
+            let cols = LogColumns::try_new(batch).map_err(io::Error::other)?;
+            for row in 0..cols.len() {
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                write_log(out, &cols.record(row), &cols.origin(row))?;
+            }
+        }
+        out.write_all(b"]")?;
+        if let Some(k) = page.next {
+            write!(
+                out,
+                ",\"next\":\"{}.{}.{}\"",
+                k.time_ns as u64, k.arrival, k.seq
+            )?;
+        }
+        if let Some(lsn) = page.searched_through_lsn {
+            write!(out, ",\"searched_through_lsn\":{lsn}")?;
+        }
+        out.write_all(b"}")
+    }))
+}
+
+/// A severity: 1 to 24, or the name of a level in any letter case.
+fn severity(v: &str) -> Result<i32, ApiError> {
+    let by_name = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(v))
+        .map(|i| 1 + 4 * i as i32);
+    by_name
+        .or_else(|| num::<i32>(v).filter(|n| (1..=24).contains(n)))
+        .ok_or_else(|| {
+            ApiError::bad(
+                "`severity_min` must be 1 to 24 or one of TRACE, DEBUG, INFO, WARN, ERROR, FATAL",
+            )
+        })
+}
+
+/// A number as the API prints one: decimal digits, no sign, no leading zeros.
+fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let canonical = s == "0"
+        || (s.starts_with(|c: char| ('1'..='9').contains(&c))
+            && s.bytes().all(|b| b.is_ascii_digit()));
+    canonical.then(|| s.parse().ok()).flatten()
+}
+
+/// A cursor `<time_ns>.<arrival>.<seq>` as a record's `key` and the reply's
+/// `next` print it. The time is the unsigned form, the one every time of the
+/// API uses; the stored value is the same 64 bits.
+fn cursor(s: &str) -> Option<LogKey> {
+    let mut parts = s.split('.');
+    let (time, arrival, seq) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(LogKey {
+        time_ns: num::<u64>(time)? as i64,
+        arrival: num(arrival)?,
+        seq: num(seq)?,
+    })
+}
+
+fn write_log(out: &mut dyn Write, r: &LogRecord<'_>, o: &Origin<'_>) -> io::Result<()> {
+    // Times are unsigned on the wire and stored as the same 64 bits.
+    write!(
+        out,
+        "{{\"key\":\"{}.{}.{}\",\"time_ns\":{},\"time_unix_nano\":{},\"observed_time_unix_nano\":{},\"severity_number\":{}",
+        r.time_ns as u64,
+        r.arrival,
+        r.seq,
+        r.time_ns as u64,
+        r.time_unix_nano as u64,
+        r.observed_time_unix_nano as u64,
+        r.severity_number
+    )?;
+    write_strings(out, &[("severity_text", r.severity_text)])?;
+    if let Some(b) = r.body {
+        out.write_all(b",\"body\":")?;
+        write_any_value(out, b)?;
+    }
+    if let Some(t) = r.trace_id {
+        write!(out, ",\"trace_id\":\"{t}\"")?;
+    }
+    if let Some(s) = r.span_id {
+        write!(out, ",\"span_id\":\"{s}\"")?;
+    }
+    write_strings(out, &[("event_name", r.event_name)])?;
+    for (k, v) in [
+        ("flags", r.flags),
+        ("dropped_attributes_count", r.dropped_attributes_count),
+    ] {
+        if v != 0 {
+            write!(out, ",\"{k}\":{v}")?;
+        }
+    }
+    write_origin_strings(out, o)?;
+    write_origin_blobs(out, o)?;
+    out.write_all(b",\"attributes\":")?;
+    write_attrs(out, r.attrs)?;
+    out.write_all(b"}")
 }
 
 /// One listed trace: its summary, then its annotations without comments.
@@ -1020,14 +1209,7 @@ async fn tokens(
         to_ns,
         operation: p.take("operation"),
     };
-    let limit = match p.take("limit") {
-        None => TOKENS_DEFAULT_LIMIT,
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=TOKENS_MAX_LIMIT).contains(n))
-            .ok_or_else(|| ApiError::bad(format!("`limit` must be 1 to {TOKENS_MAX_LIMIT}")))?,
-    };
+    let limit = p.limit(TOKENS_DEFAULT_LIMIT, TOKENS_MAX_LIMIT)?;
     p.finish()?;
     let mut rows = api.run(slot, move |e| e.aggregate_tokens(&query)).await?;
     rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.model.cmp(&b.model)));
