@@ -657,7 +657,7 @@ fn a_tiny_spill_budget_gives_the_same_files() {
     // The index differs in the part id of its footer, and so in the checksum
     // of the footer, and in nothing else.
     let (a, b) = (file(1, LOG_INDEX_FILE), file(2, LOG_INDEX_FILE));
-    let at = a.len() - 156;
+    let at = a.len() - 168;
     assert!(
         a.len() == b.len() && a[..at + 8] == b[..at + 8],
         "blocks differ"

@@ -84,8 +84,10 @@ impl LogPartReader {
     /// 12. each other file has the length the footer records, `pieces.idx`
     ///     the recorded checksum (which binds every piece block), both text
     ///     files the recorded footer checksums and as many documents and lists
-    ///     as the part has pieces, and `logs.parquet` the log schema and the
-    ///     row count of `meta`.
+    ///     as the part has pieces, and `logs.parquet` the checksum the footer
+    ///     records for its tail (the page indexes and the Parquet footer, which
+    ///     are read once and checked before the library sees them), the log
+    ///     schema and the row count of `meta`.
     ///
     /// No block of `logs.idx` and no data page is read. See
     /// [`verify`](Self::verify) for the rest.
@@ -107,7 +109,7 @@ impl LogPartReader {
         if let Err(Error::Corrupt(msg)) = check_log_format_version(u32_at(&f, 4)) {
             return Err(bad(msg));
         }
-        if crc32c::crc32c(&f[..152]) != u32_at(&f, 152) {
+        if crc32c::crc32c(&f[..FOOTER_BYTES - 4]) != u32_at(&f, FOOTER_BYTES - 4) {
             return Err(bad("footer checksum mismatch"));
         }
         let footer = Footer::decode(&f);
@@ -212,6 +214,7 @@ impl LogPartReader {
             LOG_INDEX_FILE,
             &log_schema(),
             footer.logs.len,
+            Some((footer.tail_offset, footer.tail_crc)),
         )?;
         logs.store = Some(store.clone());
         if logs.rows() != meta.rows {

@@ -15,7 +15,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::path::{Path, PathBuf};
 
-const FOOTER: usize = 156;
+const FOOTER: usize = 168;
 
 fn get_u32(v: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
@@ -129,8 +129,8 @@ impl Fixture {
         put_u64(&mut footer, 48, entries);
         put_u64(&mut footer, 56, (table.len() / 36) as u64);
         put_u32(&mut footer, 148, crc32c::crc32c(&table));
-        let crc = crc32c::crc32c(&footer[..152]);
-        put_u32(&mut footer, 152, crc);
+        let crc = crc32c::crc32c(&footer[..164]);
+        put_u32(&mut footer, 164, crc);
         let file = [blocks, table, footer].concat();
 
         let dir = self.root.join(name);

@@ -12,6 +12,7 @@ use nwdb_core::{
     Error, LogColumns, PartKind, PartMeta, RawColumn, Result, TraceId, col, log_schema,
 };
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -218,6 +219,12 @@ impl LogPartWriter {
             ));
         };
         let done = self.out.finish_rows()?;
+        let tail = {
+            let file = File::open(self.out.tmp_dir().join(LOGS_FILE))?;
+            let mut bytes = vec![0u8; (done.table.len - done.table_tail_offset) as usize];
+            file.read_exact_at(&mut bytes, done.table_tail_offset)?;
+            crc32c::crc32c(&bytes)
+        };
 
         let file = File::create_new(self.out.tmp_dir().join(LOG_INDEX_FILE))?;
         let mut blocks = BlockWriter::new(file);
@@ -252,6 +259,8 @@ impl LogPartWriter {
             text_index_footer: done.text.index_footer,
             text_rows_footer: done.text.rows_footer,
             table_crc: blocks.table_crc(),
+            tail_offset: done.table_tail_offset,
+            tail_crc: tail,
         };
         let index_len = blocks.finish(&footer.encode())?;
         self.out.check_lengths(&[

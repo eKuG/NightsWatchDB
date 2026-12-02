@@ -121,7 +121,7 @@ fn open(dir: &Path, id: u64) -> LogPartReader {
     // The metadata of a part is what its writer returned; rebuild what the
     // reader checks from the files.
     let bytes = std::fs::read(part.join("logs.idx")).unwrap();
-    let f = &bytes[bytes.len() - 156..];
+    let f = &bytes[bytes.len() - 168..];
     let u64_at = |at: usize| u64::from_le_bytes(f[at..at + 8].try_into().unwrap());
     let i64_at = |at: usize| u64_at(at) as i64;
     let files = [

@@ -210,6 +210,10 @@ fn group_is_full(options: &WriterOptions, rows: usize, bytes: u64) -> bool {
 pub(crate) struct RowsFinished {
     /// The main table.
     pub table: FileChecksum,
+    /// Where the page indexes of the main table start, which is where what an
+    /// open reads begins: the page indexes, then the Parquet footer. 0 (the
+    /// whole file) if the table has none.
+    pub table_tail_offset: u64,
     pub pieces_blk: FileChecksum,
     pub pieces_idx: FileChecksum,
     pub text: TextFinished,
@@ -415,14 +419,23 @@ impl RowsWriter {
     /// text files.
     pub(crate) fn finish_rows(&mut self) -> Result<RowsFinished> {
         let table = self.table.take().expect("writer is open");
-        table.close().map_err(Error::other)?;
+        let metadata = table.close().map_err(Error::other)?;
         self.table_file.sync_all()?;
+        let table_tail_offset = metadata
+            .row_groups()
+            .iter()
+            .flat_map(|g| g.columns())
+            .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
+            .flatten()
+            .min()
+            .map_or(0, |o| o as u64);
 
         let PayloadSink { pieces, text, .. } = self.sink.take().expect("writer is open");
         let store = pieces.finish()?;
         let text = text.finish(store.totals.pieces)?;
         Ok(RowsFinished {
             table: self.table_digest.get(),
+            table_tail_offset,
             pieces_blk: store.blocks,
             pieces_idx: store.index,
             text,

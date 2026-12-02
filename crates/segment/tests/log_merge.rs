@@ -477,9 +477,9 @@ fn damage_to_an_input_is_corrupt_naming_it_and_leaves_nothing() {
                 let area = if file == LOG_INDEX_FILE {
                     let bytes = std::fs::read(dir.join(file)).unwrap();
                     let blocks = u64::from_le_bytes(
-                        bytes[bytes.len() - 156 + 56..][..8].try_into().unwrap(),
+                        bytes[bytes.len() - 168 + 56..][..8].try_into().unwrap(),
                     );
-                    len - 156 - 36 * blocks
+                    len - 168 - 36 * blocks
                 } else {
                     len
                 };

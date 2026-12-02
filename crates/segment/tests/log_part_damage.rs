@@ -17,7 +17,7 @@ use rand::rngs::StdRng;
 use std::path::{Path, PathBuf};
 use support::{corrupt, flip};
 
-const FOOTER: usize = 156;
+const FOOTER: usize = 168;
 const OTHER_FILES: [&str; 5] = [
     LOGS_FILE,
     PIECES_BLK,
@@ -300,8 +300,8 @@ impl Idx {
     fn join(&self) -> Vec<u8> {
         let mut footer = self.footer.clone();
         put_u32(&mut footer, 148, crc32c::crc32c(&self.table));
-        let crc = crc32c::crc32c(&footer[..152]);
-        put_u32(&mut footer, 152, crc);
+        let crc = crc32c::crc32c(&footer[..164]);
+        put_u32(&mut footer, 164, crc);
         [self.blocks.as_slice(), &self.table, &footer].concat()
     }
 

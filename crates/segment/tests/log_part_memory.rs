@@ -52,7 +52,7 @@ fn write(parts: &Path, id: u64, n: usize, traces: u64) -> PartMeta {
 
 fn blocks(parts: &Path, id: u64) -> isize {
     let bytes = std::fs::read(part_dir(parts, id).join("logs.idx")).unwrap();
-    u64::from_le_bytes(bytes[bytes.len() - 156 + 56..][..8].try_into().unwrap()) as isize
+    u64::from_le_bytes(bytes[bytes.len() - 168 + 56..][..8].try_into().unwrap()) as isize
 }
 
 #[test]

@@ -92,6 +92,9 @@ fn panicked(file: &str, payload: Box<dyn std::any::Any + Send>) -> Error {
 struct PosFile {
     file: Arc<File>,
     len: u64,
+    /// The bytes from this offset to the end of the file, when they have been
+    /// read already (and checked): reads inside them are served from memory.
+    tail: Option<(u64, Bytes)>,
 }
 
 struct PosReader {
@@ -134,6 +137,13 @@ impl ChunkReader for PosFile {
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        if let Some((at, bytes)) = &self.tail
+            && start >= *at
+            && start - *at + length as u64 <= bytes.len() as u64
+        {
+            let from = (start - *at) as usize;
+            return Ok(bytes.slice(from..from + length));
+        }
         // A damaged footer can ask for any length: check it against the file
         // before allocating.
         let in_file = start
@@ -480,6 +490,7 @@ impl Table {
         recorded_by: &'static str,
         expected: &SchemaRef,
         recorded_len: u64,
+        tail: Option<(u64, u32)>,
     ) -> Result<Self> {
         let file = File::open(dir.join(name)).map_err(|e| Error::part_file_open(name, e))?;
         let len = file.metadata()?.len();
@@ -492,14 +503,39 @@ impl Table {
         let file = PosFile {
             file: Arc::new(file),
             len,
+            tail: None,
         };
+        // The Parquet metadata decides which row groups are read and skipped,
+        // so the bytes it is read from are checked before it is trusted. They
+        // are read once, here, and the library is served from them.
+        let mut loading = file.clone();
+        if let Some((offset, crc)) = tail {
+            if offset > len {
+                return Err(Error::corrupt_in(
+                    name,
+                    format!("{recorded_by} records a tail from byte {offset} of {len}"),
+                ));
+            }
+            let mut bytes = allocate(name, len - offset)?;
+            file.file.read_exact_at(&mut bytes, offset)?;
+            if crc32c::crc32c(&bytes) != crc {
+                return Err(Error::corrupt_in(
+                    name,
+                    format!(
+                        "checksum mismatch in the page indexes and footer, from byte {offset}: \
+                         {recorded_by} recorded {crc:#010x}"
+                    ),
+                ));
+            }
+            loading.tail = Some((offset, bytes.into()));
+        }
         // The offset index is what lets a row selection skip pages. The
         // column index is not needed (no row filter is pushed down).
         let options = ArrowReaderOptions::new()
             .with_offset_index_policy(PageIndexPolicy::Required)
             .with_column_index_policy(PageIndexPolicy::Optional);
         let meta = guard(name, || {
-            ArrowReaderMetadata::load(&file, options).map_err(|e| Error::corrupt_in(name, e))
+            ArrowReaderMetadata::load(&loading, options).map_err(|e| Error::corrupt_in(name, e))
         })?;
 
         // The version was checked from the index before this, so a schema
@@ -1209,6 +1245,7 @@ impl PartReader {
             INDEX_FILE,
             &span_schema(),
             checksums.spans.len,
+            None,
         )?;
         let summary = Table::open(
             dir,
@@ -1216,6 +1253,7 @@ impl PartReader {
             INDEX_FILE,
             &summary_schema(),
             checksums.summary.len,
+            None,
         )?;
 
         // The store checks the lengths before it reads anything, and the

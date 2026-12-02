@@ -33,12 +33,13 @@ pub const LOG_INDEX_FILE: &str = "logs.idx";
 pub const MAX_LOG_PART_ROWS: u64 = 10_000_000;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NWLG";
-pub(crate) const FOOTER_BYTES: usize = 156;
+pub(crate) const FOOTER_BYTES: usize = 168;
 /// Bytes of a record of a trace block: `trace_id[16] | row u32`.
 pub(crate) const RECORD_BYTES: usize = 20;
 
-// 80 bytes of identity and counts, five files of 12 bytes, four 4-byte checksums.
-const _: () = assert!(80 + 5 * 12 + 4 * 4 == FOOTER_BYTES);
+// 80 bytes of identity and counts, five files of 12 bytes, three 4-byte checksums,
+// the tail of `logs.parquet` (offset u64, checksum u32) and the footer's own checksum.
+const _: () = assert!(80 + 5 * 12 + 3 * 4 + 12 + 4 == FOOTER_BYTES);
 
 /// Refuses a part written with another format version, saying so plainly.
 /// There is no migration.
@@ -72,6 +73,11 @@ pub(crate) struct Footer {
     pub text_index_footer: u32,
     pub text_rows_footer: u32,
     pub table_crc: u32,
+    /// Where the tail of `logs.parquet` that the open reads starts (the page
+    /// indexes, then the Parquet footer, to the end of the file) and the
+    /// CRC-32C of those bytes.
+    pub tail_offset: u64,
+    pub tail_crc: u32,
 }
 
 impl Footer {
@@ -101,9 +107,11 @@ impl Footer {
         out.extend_from_slice(&self.text_index_footer.to_le_bytes());
         out.extend_from_slice(&self.text_rows_footer.to_le_bytes());
         out.extend_from_slice(&self.table_crc.to_le_bytes());
+        out.extend_from_slice(&self.tail_offset.to_le_bytes());
+        out.extend_from_slice(&self.tail_crc.to_le_bytes());
         let crc = crc32c::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
-        out.try_into().expect("the footer is 156 bytes")
+        out.try_into().expect("the footer is 168 bytes")
     }
 
     /// Reads the fields of a footer whose magic, version and checksum have
@@ -131,6 +139,8 @@ impl Footer {
             text_index_footer: u32_at(f, 140),
             text_rows_footer: u32_at(f, 144),
             table_crc: u32_at(f, 148),
+            tail_offset: u64_at(f, 152),
+            tail_crc: u32_at(f, 160),
         }
     }
 }
