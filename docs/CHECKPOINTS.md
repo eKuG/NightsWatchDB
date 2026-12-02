@@ -769,7 +769,10 @@ Known limits at this checkpoint:
   all of them (about 33 ns a row).
 - `verify`, and not the lookup of a trace's logs, detects a trace index that
   disagrees with the table; a lookup on such an index (a writer bug or a
-  crafted file) is short until `verify` runs.
+  crafted file) is short, and never returns a row of another trace. Nothing
+  runs `verify` on a log part on its own: a merge checks its inputs' files and
+  rebuilds the index from the table, which repairs such an index, so the lookups
+  are short until the part is merged.
 - The previous build cannot open a directory that holds log parts: it reads a
   version 3 manifest as invalid.
 - The footer statistics of a span part are not checksummed at open, so one

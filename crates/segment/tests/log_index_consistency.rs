@@ -146,30 +146,29 @@ impl Fixture {
 }
 
 /// What every lookup answers against the model, for an index that may lie:
-/// the traces whose lookup returned rows other than the model's without an
-/// error.
+/// the traces whose lookup returned a row of another trace, with or without
+/// `verify` refusing the part, and, for a part `verify` passes, rows other
+/// than the model's, without an error. A part that `verify` refuses may answer
+/// short (a lookup cannot see a row that the index leaves out without reading
+/// the table), but never with a row that is not the trace's.
 fn silently_wrong(f: &Fixture, dir: &Path, meta: &PartMeta) -> Vec<String> {
     let r = match LogPartReader::open(dir, meta) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
-    // A part that `verify` refuses is not silently wrong: what a lookup of it
-    // answers is not relied on once the part is checked, and a lookup cannot
-    // see a row that the index leaves out without reading the table.
-    if r.verify().is_err() {
-        return Vec::new();
-    }
+    let verified = r.verify().is_ok();
     let mut wrong = Vec::new();
     for t in f.traces() {
         for last in [1, 2, usize::MAX] {
             let all = f.model_rows(t);
             let want = all[all.len().saturating_sub(last)..].to_vec();
-            if let Ok(got) = r.trace_rows(t, last)
-                && got != want
-            {
-                wrong.push(format!(
-                    "trace {t} last {last}: got {got:?}, model {want:?}"
-                ));
+            if let Ok(got) = r.trace_rows(t, last) {
+                let foreign = got.iter().any(|row| !all.contains(row));
+                if foreign || (verified && got != want) {
+                    wrong.push(format!(
+                        "trace {t} last {last}: got {got:?}, model {want:?}"
+                    ));
+                }
             }
         }
     }

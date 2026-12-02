@@ -1108,6 +1108,13 @@ through the count and an order-independent sum of hashes of `(trace id, row)` of
 rows that have a trace id: an index that is consistent in itself but files a row under
 another trace, or leaves one out, is `Corrupt` naming `logs.idx`. A lookup alone cannot
 see such an index; `verify` does. It reads the handles the reader holds open.
+Nothing runs `verify` on a log part on its own: a merge checks its inputs' files
+(`verify_inputs`, which does not make this comparison) and builds the output's
+index from the table, so a merge also repairs such an index. An index that
+disagrees with its table, which only a writer bug or a crafted file can produce,
+gives short trace lookups until that part is merged; a lookup never returns a
+row of another trace, because every row it returns is checked against the table
+(`Corrupt`).
 
 **Reading.**
 
@@ -1154,7 +1161,9 @@ lookup of all of them does.
 
 **Limits.** 10,000,000 rows per part; `max_pieces` per part; a body or an attribute up
 to the size of the request that carried it; at most 32 KiB uncompressed per block of
-`logs.idx`.
+`logs.idx`. Nothing runs `verify` on a log part on its own, so a trace index
+that disagrees with its table (a writer bug or a crafted file) gives short trace
+lookups until the part is merged, which rebuilds the index from the table.
 
 **Format version.** `LOG_FORMAT_VERSION` = 1, in the footer and in
 `PartMeta.format_version`. A reader that finds another version returns `Corrupt` naming
