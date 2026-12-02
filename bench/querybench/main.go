@@ -636,6 +636,7 @@ func realMain() error {
 	logTraces := flag.String("log-trace-ids", "", "with -logs: comma-separated trace ids for logs_trace (default: the summary's, else discovered traces)")
 	logWord := flag.String("log-word", "", "with -logs: word for logs_word (default: from the summary)")
 	logPhrase := flag.String("log-phrase", "", "with -logs: phrase for logs_phrase (default: from the summary)")
+	logsOnly := flag.Bool("logs-only", false, "with -logs: skip the trace kinds, so that a run for the log kinds repeats nothing of the first run")
 	annotateOnly := flag.Bool("annotate-only", false, "run only the annotation phase, with the queries that use the annotations (the second half of a run whose first half was -annotate=false)")
 	wait := flag.String("wait", "", "URL: poll until it answers 200, print the Unix ns of the answer, and exit")
 	elapsed := flag.Bool("elapsed", false, "with two arguments STARTED READY_NS: print the milliseconds between them")
@@ -648,6 +649,9 @@ func realMain() error {
 			return fmt.Errorf("-elapsed needs STARTED and READY_NS")
 		}
 		return elapsedMs(flag.Arg(0), flag.Arg(1))
+	}
+	if *logsOnly && !*logs {
+		return fmt.Errorf("-logs-only needs -logs")
 	}
 	if *n < 1 || *conc < 1 || *warm < 0 {
 		return fmt.Errorf("n and concurrency must be at least 1, warmup at least 0")
@@ -705,7 +709,7 @@ func realMain() error {
 	add := func(k string, req func(int) (string, url.Values)) {
 		kinds = append(kinds, run(c, k, *warm, *n, *conc, req))
 	}
-	if !*annotateOnly {
+	if !*annotateOnly && !*logsOnly {
 		add("open_trace", func(i int) (string, url.Values) { return "/api/v1/traces/" + pick[i], nil })
 		add("list_newest_50", list(nil))
 		add("list_service_50", list(url.Values{"service": {service}}))
