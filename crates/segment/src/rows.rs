@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -206,13 +207,38 @@ fn group_is_full(options: &WriterOptions, rows: usize, bytes: u64) -> bool {
     rows >= options.row_group_rows || bytes >= options.row_group_bytes as u64
 }
 
+/// Where the tail of a Parquet file that an open reads starts: the first page
+/// index if the table has one, else the Parquet footer. It must not be 0, which
+/// would make the writer and every open read and hold the whole file.
+fn table_tail_start(file: &File, index_start: Option<u64>) -> Result<u64> {
+    if let Some(start) = index_start {
+        return Ok(start);
+    }
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; 8];
+    file.read_exact_at(&mut tail, len.saturating_sub(8))?;
+    footer_start(len, tail)
+}
+
+/// Where the Parquet footer starts in a file of `len` bytes whose last eight
+/// bytes are `tail`: the length of the footer as four little-endian bytes, then
+/// `PAR1`.
+fn footer_start(len: u64, tail: [u8; 8]) -> Result<u64> {
+    if &tail[4..] != b"PAR1" {
+        return Err(Error::other("the table does not end with a Parquet footer"));
+    }
+    let footer = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    len.checked_sub(8 + footer)
+        .ok_or_else(|| Error::other("the Parquet footer is longer than the table"))
+}
+
 /// What [`RowsWriter::finish_rows`] made.
 pub(crate) struct RowsFinished {
     /// The main table.
     pub table: FileChecksum,
     /// Where the page indexes of the main table start, which is where what an
-    /// open reads begins: the page indexes, then the Parquet footer. 0 (the
-    /// whole file) if the table has none.
+    /// open reads begins: the page indexes, then the Parquet footer. The start of
+    /// the footer if the table has no page index.
     pub table_tail_offset: u64,
     pub pieces_blk: FileChecksum,
     pub pieces_idx: FileChecksum,
@@ -421,14 +447,15 @@ impl RowsWriter {
         let table = self.table.take().expect("writer is open");
         let metadata = table.close().map_err(Error::other)?;
         self.table_file.sync_all()?;
-        let table_tail_offset = metadata
+        let index_start = metadata
             .row_groups()
             .iter()
             .flat_map(|g| g.columns())
             .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
             .flatten()
             .min()
-            .map_or(0, |o| o as u64);
+            .map(|o| o as u64);
+        let table_tail_offset = table_tail_start(&self.table_file, index_start)?;
 
         let PayloadSink { pieces, text, .. } = self.sink.take().expect("writer is open");
         let store = pieces.finish()?;
@@ -718,5 +745,48 @@ mod tests {
             b"another sixteen!!"
         );
         sink.note_rows(&stored, 1).unwrap();
+    }
+
+    #[test]
+    fn the_tail_of_a_table_without_a_page_index_starts_at_its_footer() {
+        // The pure computation: eight bytes, the footer length then the magic.
+        let mut tail = [0u8; 8];
+        tail[..4].copy_from_slice(&300u32.to_le_bytes());
+        tail[4..].copy_from_slice(b"PAR1");
+        assert_eq!(footer_start(1_000, tail).unwrap(), 1_000 - 8 - 300);
+        assert_eq!(footer_start(308, tail).unwrap(), 0);
+        // A footer longer than the file, and no magic, are refused.
+        assert!(footer_start(307, tail).is_err());
+        tail[7] = b'X';
+        assert!(footer_start(1_000, tail).is_err());
+
+        // A real table: the footer starts where the page indexes end, so with
+        // no index the tail is the footer, never the whole file.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "attrs",
+            DataType::LargeBinary,
+            true,
+        )]));
+        let (mut writer, file, _) = new_parquet_writer(&path, schema.clone(), 100).unwrap();
+        let values: Vec<Vec<u8>> = (0..500u32).map(|i| i.to_le_bytes().to_vec()).collect();
+        let array = LargeBinaryArray::from_iter_values(values.iter());
+        writer
+            .write(&RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap())
+            .unwrap();
+        let metadata = writer.close().unwrap();
+        let indexes_end = metadata
+            .row_groups()
+            .iter()
+            .flat_map(|g| g.columns())
+            .map(|c| c.offset_index_offset().unwrap() + i64::from(c.offset_index_length().unwrap()))
+            .max()
+            .unwrap() as u64;
+        assert_eq!(table_tail_start(&file, Some(77)).unwrap(), 77);
+        let at = table_tail_start(&file, None).unwrap();
+        assert!(at > 0);
+        assert_eq!(at, indexes_end);
+        assert!(at < file.metadata().unwrap().len());
     }
 }
