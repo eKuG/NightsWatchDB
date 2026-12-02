@@ -1,0 +1,7 @@
+run iceberg-smoke 2026-12-02T15:14:55Z
+docker 29.9.3
+14 CPUs, 16787087360 bytes in the VM, linux/aarch64
+gen flags: --no-content --spans 30000 --seed 1 --window 24h --logs-per-span 2 --service-logs 20000
+loader image: sha256:5dadb37e6b53fff414551529d0ec4f0834935822779543296d578054981748c7
+query image: sha256:6b7c9abe49ad9ee882a7af698258b51653eaf48520d78fd499e770c6af29aedc
+python base: FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3

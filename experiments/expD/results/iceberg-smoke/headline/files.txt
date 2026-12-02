@@ -1,0 +1,12 @@
+20480 ./catalog.db
+2089859 ./wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet
+31193 ./wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet
+2557 ./wh/logs/otel_logs/metadata/00000-457c37d1-3a32-4dc4-a4ce-64c2d1f6ebcf.metadata.json
+2818 ./wh/logs/otel_logs/metadata/00001-09574782-d5b2-45d6-8d12-47f913de9e10.metadata.json
+3665 ./wh/logs/otel_logs/metadata/00002-285721d3-4e85-48f8-b84e-4d67850a11bf.metadata.json
+5094 ./wh/logs/otel_logs/metadata/00003-39bdd91f-94fc-4adb-b0b2-52efd1f0b205.metadata.json
+6519 ./wh/logs/otel_logs/metadata/00004-d3a37214-7d6a-4e67-bddd-1d3fcecfa47a.metadata.json
+4120 ./wh/logs/otel_logs/metadata/00005-a4c3dbe1-bece-414f-83cc-15b0f72119d4.metadata.json
+6547 ./wh/logs/otel_logs/metadata/2f317aff-1de4-481e-941d-c59b389f9458-m0.avro
+6569 ./wh/logs/otel_logs/metadata/3c9760a2-08b5-4b06-84dd-0b08f02cdd49-m0.avro
+1876 ./wh/logs/otel_logs/metadata/snap-6883709600292136226-0-2f317aff-1de4-481e-941d-c59b389f9458.avro

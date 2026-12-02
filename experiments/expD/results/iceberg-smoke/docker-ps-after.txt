@@ -1,0 +1,2 @@
+CONTAINER ID   IMAGE                   COMMAND                  CREATED          STATUS          PORTS     NAMES
+1d8f0f0f303b   rust:1.100.0-bookworm   "sh -c 'ok=0; fail=0…"   10 minutes ago   Up 10 minutes             nwdb-flake-par

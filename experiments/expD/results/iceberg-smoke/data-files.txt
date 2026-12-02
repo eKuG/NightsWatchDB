@@ -1,0 +1,3 @@
+  total 19084
+  -rw-r--r--    1 root     root       8598916 Dec  2 15:15 logs.bin
+  -rw-r--r--    1 root     root      10937262 Dec  2 15:15 spans.bin

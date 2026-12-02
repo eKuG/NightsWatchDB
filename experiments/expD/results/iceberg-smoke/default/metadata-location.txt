@@ -1,0 +1,1 @@
+/wh/default/wh/logs/otel_logs/metadata/00001-b4809ce9-dc8b-4f9d-a124-75bdf7ee7292.metadata.json

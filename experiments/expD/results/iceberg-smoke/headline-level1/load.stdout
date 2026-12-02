@@ -1,0 +1,3 @@
+{"config": "headline", "records": 80388, "loader_wall_s": 0.6879105567932129, "loader_cpu_s_total": 0.6954850000000001, "loader_peak_memory_bytes": 483545088}
+{"rows": 80388, "data_files": 2, "row_groups": 2, "data_bytes": 2230970, "metadata_bytes_in_table_dir": 39771, "catalog_file_bytes": 20480, "bytes_per_record_data": 27.752525252525253, "bytes_per_record_total": 28.50202766582077}
+{"records_decoded": 80388, "sampled": 161, "sample_every": 500, "mismatches": 0, "first_mismatch": null, "table_rows_equal_decoded_records": true, "checked": "all 22 fields; time_unix_nano and observed_time_unix_nano rebuilt to the nanosecond from ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem; service_name equals resource service.name"}

@@ -1,0 +1,299 @@
+{
+ "config": "headline",
+ "records": 80388,
+ "non_string_bodies": 0,
+ "loader_wall_s": 0.6929755210876465,
+ "loader_cpu_s_total": 0.670518,
+ "loader_cpu_s_user": 0.601367,
+ "loader_cpu_s_system": 0.06915099999999999,
+ "loader_peak_memory_bytes": 487989248,
+ "phase": {
+  "decode_s": 0.3194136619567871,
+  "append_s": 0.10692501068115234,
+  "batches": 1,
+  "files_after_append": 2,
+  "dir_bytes_after_append": {
+   "data": 1955362,
+   "metadata_incl_catalog": 38471,
+   "data_files": 2
+  },
+  "compact_s": 0.2204728126525879,
+  "snapshots_expired": 4,
+  "orphans_removed": {
+   "files": 10,
+   "bytes": 1989547
+  },
+  "compact_cpu_s": 0.21767599999999987
+ },
+ "storage": {
+  "unreferenced_files_left": 0,
+  "unreferenced_files_left_list": [],
+  "referenced_files_missing_on_disk": 0,
+  "rows": 80388,
+  "data_files": 2,
+  "row_groups": 2,
+  "data_bytes": 2121052,
+  "metadata_bytes_in_table_dir": 39765,
+  "catalog_file_bytes": 20480,
+  "total_bytes_incl_catalog": 2181297,
+  "bytes_per_record_data": 26.38518186794049,
+  "bytes_per_record_total": 27.134609643230334,
+  "metadata_files": {
+   "metadata_json": 6,
+   "manifest_lists_and_manifests_avro": 3
+  },
+  "per_file": [
+   {
+    "file": "wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet",
+    "bytes": 2089859,
+    "rows": 79646,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet",
+    "bytes": 31193,
+    "rows": 742,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   }
+  ],
+  "columns": {
+   "body": {
+    "compressed": 513088,
+    "uncompressed": 2186343,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "observed_ts": {
+    "compressed": 404842,
+    "uncompressed": 803574,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "span_id": {
+    "compressed": 360669,
+    "uncompressed": 361059,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "ts": {
+    "compressed": 342433,
+    "uncompressed": 684210,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "observed_ts_ns_rem": {
+    "compressed": 103913,
+    "uncompressed": 106774,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "ts_ns_rem": {
+    "compressed": 90513,
+    "uncompressed": 105716,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "trace_id": {
+    "compressed": 89165,
+    "uncompressed": 108588,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "log_attributes": {
+    "compressed": 87791,
+    "uncompressed": 143457,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_attributes": {
+    "compressed": 47851,
+    "uncompressed": 405638,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "service_name": {
+    "compressed": 39562,
+    "uncompressed": 47397,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "severity_number": {
+    "compressed": 9311,
+    "uncompressed": 15426,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "severity_text": {
+    "compressed": 9283,
+    "uncompressed": 15398,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "time_absent": {
+    "compressed": 1323,
+    "uncompressed": 10281,
+    "encodings": [
+     "PLAIN",
+     "RLE"
+    ]
+   },
+   "scope_attributes": {
+    "compressed": 594,
+    "uncompressed": 468,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "flags": {
+    "compressed": 494,
+    "uncompressed": 431,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "dropped_attributes_count": {
+    "compressed": 494,
+    "uncompressed": 431,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_dropped_attributes_count": {
+    "compressed": 494,
+    "uncompressed": 431,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_dropped_attributes_count": {
+    "compressed": 494,
+    "uncompressed": 431,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_name": {
+    "compressed": 462,
+    "uncompressed": 399,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_version": {
+    "compressed": 366,
+    "uncompressed": 303,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "event_name": {
+    "compressed": 306,
+    "uncompressed": 243,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_schema_url": {
+    "compressed": 306,
+    "uncompressed": 243,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_schema_url": {
+    "compressed": 306,
+    "uncompressed": 243,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   }
+  },
+  "column_bytes_sum_compressed": 2104060,
+  "sort_order": "[\n  1 ASC NULLS LAST\n]",
+  "partition_spec": "[\n  1000: ts_day: day(1)\n]",
+  "properties": {
+   "write.parquet.compression-codec": "zstd",
+   "write.target-file-size-bytes": "536870912",
+   "write.parquet.compression-level": "3"
+  },
+  "metadata_location": "wh/logs/otel_logs/metadata/00005-a4c3dbe1-bece-414f-83cc-15b0f72119d4.metadata.json"
+ },
+ "verify": {
+  "records_decoded": 80388,
+  "sampled": 161,
+  "sample_every": 500,
+  "mismatches": 0,
+  "first_mismatch": null,
+  "table_rows_equal_decoded_records": true,
+  "checked": "all 22 fields; time_unix_nano and observed_time_unix_nano rebuilt to the nanosecond from ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem; service_name equals resource service.name"
+ },
+ "versions": {
+  "python": "3.13.18",
+  "pyarrow": "26.0.1",
+  "pyiceberg": "0.12.0"
+ }
+}

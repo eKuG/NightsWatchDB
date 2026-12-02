@@ -1,0 +1,589 @@
+==== 0_bind_only
+SELECT * FROM logs WHERE false LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0013s │
+│ Data Read:   1.8 kB │
+╰─────────────────────╯
+╭─ Limit ────────╮
+│ Limit: 100     │
+│ 0 rows     0µs │
+╰────────┬───────╯
+╭─ Empty Result ─╮
+│ 0 rows     0µs │
+╰────────────────╯
+
+
+==== 1_newest
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0238s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                         0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts)                                                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 80,388 rows                                                                                                                                                                                                                   20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 2_service
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND service_name = 'sales-copilot' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0170s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                         0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), service_name = 'sales-copilot'                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 6,640 rows                                                                                                                                                                                                                    20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 3_errors
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND severity_number >= 17 ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0199s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                         0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), severity_number >= 17                                                  │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 4,752 rows                                                                                                                                                                                                                    20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 4_trace
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND trace_id = unhex('e0cb9be709df61cace697560442c007e') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0063s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 4 rows                                                                                                                                                                                                                           0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts),                                                                        │
+│ trace_id = '\xE0\xCB\x9B\xE7\x09\xDFa\xCA\xCEiu`D,\x00~'::ICEBERG_FIXED(16)                                                                                                                                                          │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 4 rows                                                                                                                                                                                                                        10.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 5_word_regex
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND regexp_matches(lower(body), '(^|[^a-z0-9])order($|[^a-z0-9])') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0292s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                         0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Filter ──────────────────────────────────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Expression:                                                                                                                                                                                                                          │
+│ regexp_matches(lower(body), '(^|[^a-z0-9])order($|[^a-z0-9])')                                                                                                                                                                       │
+│ 1,093 rows                                                                                                                                                                                                                    10.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts)                                                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 80,388 rows                                                                                                                                                                                                                   20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 5_word_ilike
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND body ILIKE '%order%' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0229s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                         0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), body ~~* '%order%'                                                     │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 1,249 rows                                                                                                                                                                                                                    20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 6_phrase_regex
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND regexp_matches(lower(body), '(^|[^a-z0-9])scheduler[^a-z0-9]+request($|[^a-z0-9])') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0295s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 63 rows                                                                                                                                                                                                                          0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Filter ──────────────────────────────────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Expression:                                                                                                                                                                                                                          │
+│ regexp_matches(lower(body), '(^|[^a-z0-9])scheduler[^a-z0-9]+request($|[^a-z0-9])')                                                                                                                                                  │
+│ 63 rows                                                                                                                                                                                                                       10.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts)                                                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 80,388 rows                                                                                                                                                                                                                   20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 6_phrase_ilike
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND body ILIKE '%scheduler request%' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0215s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 63 rows                                                                                                                                                                                                                          0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), body ~~* '%scheduler request%'                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 63 rows                                                                                                                                                                                                                       20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 7_page10_offset
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) ORDER BY ts DESC LIMIT 100 OFFSET 900
+╭─ Summary ───────────╮
+│ Total Time: 0.0439s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                                                                                             │
+│ Offset: 900                                                                                                                                                                                                                          │
+│ Order By: ts DESC                                                                                                                                                                                                                    │
+│ 100 rows                                                                                                                                                                                                                      20.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                                                                                               │
+│ Projections:                                                                                                                                                                                                                         │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name, service_name, resource_attributes,                                │
+│ resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes, scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                │
+│ Filters:                                                                                                                                                                                                                             │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts)                                                                         │
+│ Total Files Read: 2                                                                                                                                                                                                                  │
+│ Filename(s):                                                                                                                                                                                                                         │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-02/00000-0-2f317aff-1de4-481e-941d-c59b389f9458.parquet, file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet │
+│ Row Groups Scanned: 2 / 2                                                                                                                                                                                                            │
+│ 80,388 rows                                                                                                                                                                                                                   20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== 7_page10_keyset
+SELECT * FROM logs WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND ts < make_timestamp(1767311783919024) ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0246s │
+│ Data Read:   2.0 MB │
+╰─────────────────────╯
+╭─ Top N ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                            │
+│ Order By: ts DESC                                                                                                                                                   │
+│ 100 rows                                                                                                                                                     10.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ─────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────╮
+│ Function: ICEBERG_SCAN                                                                                                                                              │
+│ Projections:                                                                                                                                                        │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name,  │
+│ service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,                             │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                                    │
+│ Filters:                                                                                                                                                            │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-01 23:56:23.919024+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 1                                                                                                                                                 │
+│ Filename(s):                                                                                                                                                        │
+│ file:///wh/headline/wh/logs/otel_logs/data/ts_day=2026-01-01/00000-0-3c9760a2-08b5-4b06-84dd-0b08f02cdd49.parquet                                                   │
+│ Row Groups Scanned: 1 / 1                                                                                                                                           │
+│ 79,488 rows                                                                                                                                                  20.0ms │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_0_bind_only
+SELECT * FROM logs_pq WHERE false LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0006s │
+│ Data Read:  16.3 kB │
+╰─────────────────────╯
+╭─ Limit ────────╮
+│ Limit: 100     │
+│ 0 rows     0µs │
+╰────────┬───────╯
+╭─ Empty Result ─╮
+│ 0 rows     0µs │
+╰────────────────╯
+
+
+==== pq_1_newest
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0166s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                     │
+│ Order By: ts DESC                                                                                                                                            │
+│ 100 rows                                                                                                                                                 0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                       │
+│ Projections:                                                                                                                                                 │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,       │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,          │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                             │
+│ Filters:                                                                                                                                                     │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 2                                                                                                                                          │
+│ Filename(s):                                                                                                                                                 │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                              │
+│ Row Groups Scanned: 2 / 2                                                                                                                                    │
+│ 80,388 rows                                                                                                                                           20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_2_service
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND service_name = 'sales-copilot' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0156s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                      │
+│ Order By: ts DESC                                                                                                                                             │
+│ 100 rows                                                                                                                                                  0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎──────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖──────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                        │
+│ Projections:                                                                                                                                                  │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,        │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,           │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                              │
+│ Filters:                                                                                                                                                      │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), │
+│ service_name = 'sales-copilot'                                                                                                                                │
+│ Total Files Read: 2                                                                                                                                           │
+│ Filename(s):                                                                                                                                                  │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                               │
+│ Row Groups Scanned: 2 / 2                                                                                                                                     │
+│ 6,640 rows                                                                                                                                             10.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_3_errors
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND severity_number >= 17 ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0186s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                      │
+│ Order By: ts DESC                                                                                                                                             │
+│ 100 rows                                                                                                                                                  0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎──────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖──────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                        │
+│ Projections:                                                                                                                                                  │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,        │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,           │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                              │
+│ Filters:                                                                                                                                                      │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), │
+│ severity_number >= 17                                                                                                                                         │
+│ Total Files Read: 2                                                                                                                                           │
+│ Filename(s):                                                                                                                                                  │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                               │
+│ Row Groups Scanned: 2 / 2                                                                                                                                     │
+│ 4,752 rows                                                                                                                                             20.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_4_trace
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND trace_id = unhex('e0cb9be709df61cace697560442c007e') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0056s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                      │
+│ Order By: ts DESC                                                                                                                                             │
+│ 4 rows                                                                                                                                                    0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎──────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖──────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                        │
+│ Projections:                                                                                                                                                  │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,        │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,           │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                              │
+│ Filters:                                                                                                                                                      │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), │
+│ trace_id = '\xE0\xCB\x9B\xE7\x09\xDFa\xCA\xCEiu`D,\x00~'::BLOB                                                                                                │
+│ Total Files Read: 2                                                                                                                                           │
+│ Filename(s):                                                                                                                                                  │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                               │
+│ Row Groups Scanned: 2 / 2                                                                                                                                     │
+│ 4 rows                                                                                                                                                    0µs │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_5_word_regex
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND regexp_matches(lower(body), '(^|[^a-z0-9])order($|[^a-z0-9])') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0279s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                     │
+│ Order By: ts DESC                                                                                                                                            │
+│ 100 rows                                                                                                                                                 0µs │
+╰───────────────────────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────╯
+╭─ Filter ──────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╮
+│ Expression:                                                                                                                                                  │
+│ regexp_matches(lower(body), '(^|[^a-z0-9])order($|[^a-z0-9])')                                                                                               │
+│ 1,093 rows                                                                                                                                            10.0ms │
+╰───────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                       │
+│ Projections:                                                                                                                                                 │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,       │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,          │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                             │
+│ Filters:                                                                                                                                                     │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 2                                                                                                                                          │
+│ Filename(s):                                                                                                                                                 │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                              │
+│ Row Groups Scanned: 2 / 2                                                                                                                                    │
+│ 80,388 rows                                                                                                                                           20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_5_word_ilike
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND body ILIKE '%order%' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0239s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                      │
+│ Order By: ts DESC                                                                                                                                             │
+│ 100 rows                                                                                                                                                  0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎──────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖──────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                        │
+│ Projections:                                                                                                                                                  │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,        │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,           │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                              │
+│ Filters:                                                                                                                                                      │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), │
+│ body ~~* '%order%'                                                                                                                                            │
+│ Total Files Read: 2                                                                                                                                           │
+│ Filename(s):                                                                                                                                                  │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                               │
+│ Row Groups Scanned: 2 / 2                                                                                                                                     │
+│ 1,249 rows                                                                                                                                             20.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_6_phrase_regex
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND regexp_matches(lower(body), '(^|[^a-z0-9])scheduler[^a-z0-9]+request($|[^a-z0-9])') ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0281s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                     │
+│ Order By: ts DESC                                                                                                                                            │
+│ 63 rows                                                                                                                                                  0µs │
+╰───────────────────────────────────────────────────────────────────────────────┬──────────────────────────────────────────────────────────────────────────────╯
+╭─ Filter ──────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╮
+│ Expression:                                                                                                                                                  │
+│ regexp_matches(lower(body), '(^|[^a-z0-9])scheduler[^a-z0-9]+request($|[^a-z0-9])')                                                                          │
+│ 63 rows                                                                                                                                               10.0ms │
+╰───────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                       │
+│ Projections:                                                                                                                                                 │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,       │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,          │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                             │
+│ Filters:                                                                                                                                                     │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 2                                                                                                                                          │
+│ Filename(s):                                                                                                                                                 │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                              │
+│ Row Groups Scanned: 2 / 2                                                                                                                                    │
+│ 80,388 rows                                                                                                                                           20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_6_phrase_ilike
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND body ILIKE '%scheduler request%' ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0192s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                      │
+│ Order By: ts DESC                                                                                                                                             │
+│ 63 rows                                                                                                                                                   0µs │
+╰───────────────────────────────────────────────────────────────────────────────┒┎──────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖──────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                        │
+│ Projections:                                                                                                                                                  │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,        │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,           │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                              │
+│ Filters:                                                                                                                                                      │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts), │
+│ body ~~* '%scheduler request%'                                                                                                                                │
+│ Total Files Read: 2                                                                                                                                           │
+│ Filename(s):                                                                                                                                                  │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                               │
+│ Row Groups Scanned: 2 / 2                                                                                                                                     │
+│ 63 rows                                                                                                                                                20.0ms │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_7_page10_offset
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) ORDER BY ts DESC LIMIT 100 OFFSET 900
+╭─ Summary ───────────╮
+│ Total Time: 0.0409s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                     │
+│ Offset: 900                                                                                                                                                  │
+│ Order By: ts DESC                                                                                                                                            │
+│ 100 rows                                                                                                                                              20.0ms │
+╰───────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ──────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                       │
+│ Projections:                                                                                                                                                 │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count,       │
+│ event_name, service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,          │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                             │
+│ Filters:                                                                                                                                                     │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-02 01:00:00+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 2                                                                                                                                          │
+│ Filename(s):                                                                                                                                                 │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                              │
+│ Row Groups Scanned: 2 / 2                                                                                                                                    │
+│ 80,388 rows                                                                                                                                           20.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+==== pq_7_page10_keyset
+SELECT * FROM logs_pq WHERE ts >= to_timestamp(1767225600) AND ts < to_timestamp(1767315600) AND ts < make_timestamp(1767311783919024) ORDER BY ts DESC LIMIT 100
+╭─ Summary ───────────╮
+│ Total Time: 0.0219s │
+│ Data Read:   2.1 MB │
+╰─────────────────────╯
+╭─ Top N ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Top: 100                                                                                                                                                            │
+│ Order By: ts DESC                                                                                                                                                   │
+│ 100 rows                                                                                                                                                     10.0ms │
+╰──────────────────────────────────────────────────────────────────────────────────┒┎─────────────────────────────────────────────────────────────────────────────────╯
+╭─ Table Scan ─────────────────────────────────────────────────────────────────────┚┖─────────────────────────────────────────────────────────────────────────────────╮
+│ Function: READ_PARQUET                                                                                                                                              │
+│ Projections:                                                                                                                                                        │
+│ ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem, severity_number, severity_text, body, trace_id, span_id, flags, dropped_attributes_count, event_name,  │
+│ service_name, resource_attributes, resource_dropped_attributes_count, resource_schema_url, scope_name, scope_version, scope_attributes,                             │
+│ scope_dropped_attributes_count, scope_schema_url, log_attributes                                                                                                    │
+│ Filters:                                                                                                                                                            │
+│ ((ts >= '2026-01-01 00:00:00+00'::TIMESTAMP WITH TIME ZONE) AND (ts < '2026-01-01 23:56:23.919024+00'::TIMESTAMP WITH TIME ZONE)) AND optional: Dynamic Filter (ts) │
+│ Total Files Read: 2                                                                                                                                                 │
+│ Filename(s):                                                                                                                                                        │
+│ /wh/headline/wh/logs/otel_logs/data/*/*.parquet                                                                                                                     │
+│ Row Groups Scanned: 1 / 2                                                                                                                                           │
+│ 79,488 rows                                                                                                                                                  20.0ms │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+

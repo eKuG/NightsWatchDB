@@ -1,0 +1,9 @@
+# Loader: OTLP logs file to an Iceberg table. Base image pinned by tag and digest (multi-architecture index);
+# every package is pinned, the direct ones and the ones pip resolved on 2026-12-02 (pip freeze in results/).
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+RUN pip install --no-cache-dir \
+    pyiceberg==0.12.0 pyiceberg-core==0.10.1 pyarrow==26.0.1 opentelemetry-proto==1.45.3 protobuf==7.36.2 SQLAlchemy==2.1.9 \
+    mmh3==5.3.1 pydantic==2.14.4 pydantic_core==2.50.5 fsspec==2026.9.0 pyroaring==1.2.0 strictyaml==1.7.3 \
+    cachetools==8.0.5 tenacity==9.2.1 zstandard==0.25.0 click==8.5.1 requests==2.34.2 rich==15.0.0 pyparsing==3.3.3
+COPY load.py /app/load.py
+ENTRYPOINT ["python", "/app/load.py"]

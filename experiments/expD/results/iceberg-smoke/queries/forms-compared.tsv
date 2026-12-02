@@ -1,0 +1,5 @@
+page 10: OFFSET 900 vs keyset	identical
+word: regex vs ILIKE	DIFFERENT
+phrase: regex vs ILIKE	identical
+newest 100 vs newest 100 ordered by ts, ts_ns_rem	identical
+page 10 OFFSET 900 vs ordered by ts, ts_ns_rem	identical
