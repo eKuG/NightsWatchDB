@@ -368,9 +368,10 @@ impl TLog {
         }
     }
 
-    /// What the page reports as the bytes of this record's values.
+    /// What a page counts as the bytes of this record's values: its body, its
+    /// service name and the seven keys to its origin, four bytes each.
     pub fn value_bytes(&self) -> u64 {
-        (self.body.len() + self.service.as_ref().map_or(0, String::len)) as u64
+        (self.body.len() + self.service.as_ref().map_or(0, String::len) + 28) as u64
     }
 }
 

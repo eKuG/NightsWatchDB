@@ -149,3 +149,95 @@ fn the_budget_for_confirming_a_phrase_is_shared_by_all_log_parts() {
     );
     e.shutdown().unwrap();
 }
+
+/// Merges of log parts never pass the row cap. A window whose parts cannot be
+/// joined without passing it stays in several parts, and is not counted by
+/// `windows_with_many_parts`: nothing more will happen to it, and a script
+/// that waits for the counter would wait for ever.
+#[test]
+fn merges_of_log_parts_stop_at_the_row_cap() {
+    LOG_PART_ROWS.with(|c| c.set(5));
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(compact_opts(dir.path()));
+    let mut model = LogModel { rows: Vec::new() };
+    // Window 0 gets three parts of four rows (no two fit under 5), window 1
+    // three of two (two fit, then no more), window 2 two of one (both fit).
+    let rounds: [Vec<(i64, i64)>; 3] = [
+        vec![(0, 4), (1, 2), (2, 1)],
+        vec![(0, 4), (1, 2), (2, 1)],
+        vec![(0, 4), (1, 2)],
+    ];
+    for (round, windows) in rounds.iter().enumerate() {
+        let mut rows = Vec::new();
+        for &(w, n) in windows {
+            rows.extend((0..n).map(|i| TLog::new(w * W + i)));
+        }
+        ingest_logs(&e, &rows, 0).unwrap();
+        for (i, r) in rows.into_iter().enumerate() {
+            model
+                .rows
+                .push((key(r.time, round as u64 + 1, i as u32), r));
+        }
+        e.flush().unwrap();
+    }
+    assert_eq!(e.stats().log_parts, 8);
+    // Window 0 is stuck at the cap; windows 1 and 2 are not settled.
+    assert_eq!(e.stats().windows_with_many_parts, 2);
+
+    compact_fully(&e);
+    let s = e.stats();
+    assert_eq!((s.merges_done, s.parts_merged_away), (2, 4), "{s:?}");
+    assert_eq!(s.windows_with_many_parts, 0);
+    // [4, 4, 4], [4, 2] and [2].
+    assert_eq!((s.log_parts, s.log_rows), (6, 20));
+    let state = e.inner().manifest.current();
+    let mut shape: Vec<(i64, u64)> = state
+        .parts
+        .iter()
+        .filter(|p| p.kind == PartKind::Logs)
+        .map(|p| (p.window_start_ns / W, p.rows))
+        .collect();
+    shape.sort();
+    assert_eq!(shape, [(0, 4), (0, 4), (0, 4), (1, 2), (1, 4), (2, 2)]);
+    let mut want = model.rows.clone();
+    want.sort_by_key(|r| std::cmp::Reverse(r.0));
+    assert_eq!(page_all_logs(&e.snapshot(), &all_logs()), want);
+    // More passes change nothing.
+    e.run_maintenance().unwrap();
+    assert_eq!(e.stats().merges_done, 2);
+    e.shutdown().unwrap();
+    LOG_PART_ROWS.with(|c| c.set(10_000_000));
+}
+
+/// A merge of log parts that fails is not tried again in the same pass, nor
+/// in the next one until the backoff has passed, as for the other kinds; and
+/// nothing is lost.
+#[test]
+fn a_failed_merge_of_log_parts_backs_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut o = compact_opts(dir.path());
+    o.compaction.retry_backoff = std::time::Duration::from_secs(3600);
+    let s2 = starts.clone();
+    o.stage_hook = Some(Arc::new(move |stage| {
+        if stage == crate::Stage::MergeStarting {
+            s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(nwdb_core::Error::invalid_argument("refused"));
+        }
+        Ok(())
+    }));
+    let e = open(o);
+    for k in 0..3 {
+        ingest_logs(&e, &[TLog::new(k)], 0).unwrap();
+        e.flush().unwrap();
+    }
+    assert!(e.run_maintenance().is_err());
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(e.stats().last_compaction_error.unwrap().contains("refused"));
+    // The next pass leaves the window alone.
+    e.run_maintenance().unwrap();
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(e.stats().log_parts, 3);
+    assert_eq!(page_all_logs(&e.snapshot(), &all_logs()).len(), 3);
+    e.shutdown().unwrap();
+}

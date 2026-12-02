@@ -297,10 +297,10 @@ const BASES: [i64; 6] = [
     i64::MAX / 2,
 ];
 
-/// A random query over the model. A byte bound other than the largest is
-/// chosen only if `finite_bytes`: rows in parts are measured as a part
-/// measures them (see `page_cap_over_parts`).
-fn random_query(rng: &mut StdRng, model: &LogModel, finite_bytes: bool) -> LogQuery {
+/// A random query over the model, with a byte bound often: a row is measured
+/// the same in a part and in the buffer, so pages are cut at the same record
+/// wherever the records are.
+fn random_query(rng: &mut StdRng, model: &LogModel) -> LogQuery {
     let mut q = all_logs();
     let time = |rng: &mut StdRng| match model.rows.is_empty() {
         true => 0,
@@ -329,8 +329,8 @@ fn random_query(rng: &mut StdRng, model: &LogModel, finite_bytes: bool) -> LogQu
         q.before = Some(k);
     }
     q.limit = [1, 2, 3, 7, 50, 1000][rng.random_range(0..6)];
-    if finite_bytes && rng.random_bool(0.5) {
-        q.max_bytes = rng.random_range(0..60);
+    if rng.random_bool(0.5) {
+        q.max_bytes = rng.random_range(0..150);
     }
     q
 }
@@ -381,9 +381,8 @@ fn list_logs_agrees_with_a_model() {
             drop(e);
             e = open(o.clone());
         }
-        let in_parts = e.stats().log_parts > 0;
         for _ in 0..4 {
-            let q = random_query(&mut rng, &model, !in_parts);
+            let q = random_query(&mut rng, &model);
             let snap = e.snapshot();
             let page = snap.list_logs(&q).unwrap();
             let (want, more) = model.page(&q);
@@ -452,12 +451,13 @@ fn limit_and_max_bytes() {
     assert_eq!(page.next, Some(key(3, 1, 3)));
     // Exactly the limit and nothing more: no next.
     assert_eq!(snap.list_logs(&with(5, u64::MAX)).unwrap().next, None);
-    // 25 bytes hold two records of 10.
-    let page = snap.list_logs(&with(1000, 25)).unwrap();
+    // A record is 10 bytes of body and 28 of keys to its origin: 80 bytes
+    // hold two.
+    let page = snap.list_logs(&with(1000, 80)).unwrap();
     assert_eq!(from_log_batches(&page.batches).len(), 2);
     assert_eq!(page.next, Some(key(3, 1, 3)));
-    // 50 bytes hold all five.
-    let page = snap.list_logs(&with(1000, 50)).unwrap();
+    // 190 bytes hold all five.
+    let page = snap.list_logs(&with(1000, 190)).unwrap();
     assert_eq!(from_log_batches(&page.batches).len(), 5);
     assert_eq!(page.next, None);
     // 0 bytes: one record at least.
@@ -476,12 +476,12 @@ fn limit_and_max_bytes() {
     )
     .unwrap();
     let snap = e.snapshot();
-    let page = snap.list_logs(&with(1000, 25)).unwrap();
+    let page = snap.list_logs(&with(1000, 80)).unwrap();
     let got = from_log_batches(&page.batches);
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].1.body.len(), 100);
     assert_eq!(page.next, Some(key(9, 2, 0)));
-    let paged = page_all_logs(&snap, &with(1000, 25));
+    let paged = page_all_logs(&snap, &with(1000, 80));
     assert_eq!(paged.len(), 6);
     e.shutdown().unwrap();
 }
