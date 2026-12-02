@@ -666,6 +666,9 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
+            PartKind::Logs => {
+                return Err(Error::other("log parts are not supported by this build"));
+            }
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
@@ -725,6 +728,9 @@ impl Inner {
                 .map_err(|e| name_damaged_input(&ann_inputs, &self.merge_stop, e))?;
                 (meta, 0, stats.superseded)
             }
+            PartKind::Logs => {
+                return Err(Error::other("log parts are not supported by this build"));
+            }
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -773,6 +779,9 @@ impl Inner {
                     part.live_since = since;
                 }
                 (Vec::new(), vec![part])
+            }
+            PartKind::Logs => {
+                return Err(Error::other("log parts are not supported by this build"));
             }
         };
         run_hook(&self.opts.stage_hook, Stage::MergeWritten).map_err(abandon)?;

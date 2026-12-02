@@ -58,7 +58,7 @@ impl ManifestState {
         if !READABLE_VERSIONS.contains(&state.format_version) {
             // Guessing at a newer layout could resurrect deleted parts.
             return Err(bad(&format!(
-                "unsupported format_version {}; this build reads versions 1 and {FORMAT_VERSION}",
+                "unsupported format_version {}; this build reads versions 1, 2 and {FORMAT_VERSION}",
                 state.format_version
             )));
         }

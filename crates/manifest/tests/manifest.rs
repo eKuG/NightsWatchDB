@@ -69,7 +69,7 @@ fn empty_commit_reopen() {
     let m = open(&dir);
     let s0 = m.current();
     assert_eq!(*s0, ManifestState::empty());
-    assert_eq!((s0.version, s0.next_part_id, s0.format_version), (0, 1, 2));
+    assert_eq!((s0.version, s0.next_part_id, s0.format_version), (0, 1, 3));
     assert!(file_names(&dir).is_empty());
 
     let s1 = m.commit(add(&[1, 2])).unwrap();
@@ -496,7 +496,7 @@ fn json_with_format(format_version: u32) -> String {
 }
 
 #[test]
-fn a_version_1_file_loads_and_the_next_commit_writes_version_2() {
+fn a_version_1_file_loads_and_the_next_commit_writes_version_3() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(tmp.path(), 1, &json_with_format(1));
     let m = open(tmp.path());
@@ -506,10 +506,10 @@ fn a_version_1_file_loads_and_the_next_commit_writes_version_2() {
     assert_eq!(loaded.parts[0].kind, PartKind::Spans);
 
     let next = m.commit(add(&[5])).unwrap();
-    assert_eq!(next.format_version, 2);
+    assert_eq!(next.format_version, 3);
     let text = fs::read_to_string(tmp.path().join(vname(2))).unwrap();
     assert!(
-        text.starts_with(r#"{"format_version":2,"version":2,"#),
+        text.starts_with(r#"{"format_version":3,"version":2,"#),
         "{text}"
     );
 
@@ -520,8 +520,48 @@ fn a_version_1_file_loads_and_the_next_commit_writes_version_2() {
 }
 
 #[test]
-fn format_versions_other_than_1_and_2_are_refused_and_nothing_changes() {
-    for found in [0u32, 3] {
+fn a_version_2_file_loads_and_the_next_commit_writes_version_3() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(tmp.path(), 1, &json_with_format(2));
+    let m = open(tmp.path());
+    assert_eq!(m.current().format_version, 2);
+    let next = m.commit(add(&[5])).unwrap();
+    assert_eq!(next.format_version, 3);
+    assert_eq!(ids(&m.reload().unwrap()), [2, 5]);
+}
+
+#[test]
+fn a_logs_part_survives_commit_and_reload_and_an_unknown_kind_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let m = open(tmp.path());
+    let mut l = part(3);
+    l.kind = PartKind::Logs;
+    l.files = BTreeMap::from([("logs.parquet".to_string(), 33)]);
+    m.commit(Edit {
+        add: vec![l.clone()],
+        ..Edit::default()
+    })
+    .unwrap();
+    assert_eq!(m.reload().unwrap().part(3), Some(&l));
+    assert_eq!(open(tmp.path()).current().part(3), Some(&l));
+    let text = fs::read_to_string(tmp.path().join(vname(1))).unwrap();
+    assert!(text.contains(r#""kind":"logs""#), "{text}");
+
+    let other = tempfile::tempdir().unwrap();
+    let json = json_with_format(3).replace(
+        r#""stored_bytes":0}}"#,
+        r#""stored_bytes":0},"kind":"scores"}"#,
+    );
+    write_file(other.path(), 1, &json);
+    let err = Manifest::open(other.path(), OpenMode::Create, ManifestOptions::default())
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("scores"), "{err}");
+}
+
+#[test]
+fn format_versions_other_than_1_to_3_are_refused_and_nothing_changes() {
+    for found in [0u32, 4] {
         let tmp = tempfile::tempdir().unwrap();
         write_file(tmp.path(), 1, &json_with_format(found));
         let before = fs::read(tmp.path().join(vname(1))).unwrap();
@@ -530,7 +570,7 @@ fn format_versions_other_than_1_and_2_are_refused_and_nothing_changes() {
             .expect("refused");
         let msg = err.to_string();
         assert!(
-            msg.contains(&format!("format_version {found}")) && msg.contains("versions 1 and 2"),
+            msg.contains(&format!("format_version {found}")) && msg.contains("versions 1, 2 and 3"),
             "{msg}"
         );
         assert_eq!(file_names(tmp.path()), [vname(1)]);

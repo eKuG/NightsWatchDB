@@ -14,6 +14,8 @@ pub enum PartKind {
     Spans,
     /// Annotations (scores, labels, comments) in one `annotations.nwa` file.
     Annotations,
+    /// Log records, in the files of a log part.
+    Logs,
 }
 
 /// Metadata describing one immutable part, as recorded in the manifest and
@@ -150,6 +152,15 @@ mod tests {
         let mut v = serde_json::to_value(sample()).unwrap();
         v["kind"] = serde_json::json!("scores");
         assert!(serde_json::from_value::<PartMeta>(v).is_err());
+    }
+
+    #[test]
+    fn logs_kind_round_trips() {
+        let mut m = sample();
+        m.kind = PartKind::Logs;
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""kind":"logs""#));
+        assert_eq!(serde_json::from_str::<PartMeta>(&json).unwrap(), m);
     }
 
     #[test]

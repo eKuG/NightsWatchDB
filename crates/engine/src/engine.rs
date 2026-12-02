@@ -808,6 +808,11 @@ impl Engine {
                         AnnotationReader::open(dir, meta)?,
                     )));
                 }
+                PartKind::Logs => {
+                    return Err(Error::corrupt(
+                        "the database has log parts, which this build does not support",
+                    ));
+                }
             }
         }
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
