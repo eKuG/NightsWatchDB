@@ -1,0 +1,499 @@
+{
+ "config": "default",
+ "records": 5060388,
+ "non_string_bodies": 0,
+ "loader_wall_s": 29.858917474746704,
+ "loader_cpu_s_total": 29.846266,
+ "loader_cpu_s_user": 29.238208,
+ "loader_cpu_s_system": 0.608058,
+ "loader_peak_memory_bytes": 836681728,
+ "phase": {
+  "decode_s": 24.908851623535156,
+  "append_s": 3.0560221672058105,
+  "batches": 21,
+  "files_after_append": 21,
+  "dir_bytes_after_append": {
+   "data": 95610331,
+   "metadata_incl_catalog": 429119,
+   "data_files": 21
+  }
+ },
+ "storage": {
+  "unreferenced_files_left": 20,
+  "unreferenced_files_left_list": [
+   "wh/logs/otel_logs/metadata/snap-1010955765006377151-0-affadf29-c7a1-4972-9e21-5c499b63f9fc.avro",
+   "wh/logs/otel_logs/metadata/snap-1239314841577714175-0-79f92a70-ebc2-4d90-abfb-3773039406ed.avro",
+   "wh/logs/otel_logs/metadata/snap-1424693302822939349-0-b9bb154e-d9e2-4768-bd56-17cce0be3e16.avro",
+   "wh/logs/otel_logs/metadata/snap-1518309963761573772-0-45e8e57a-6bc7-48ea-9959-5cbe26950361.avro",
+   "wh/logs/otel_logs/metadata/snap-1904383733657052133-0-34d38c1c-0a75-4310-a143-797d6fcfc544.avro",
+   "wh/logs/otel_logs/metadata/snap-1986882477271983221-0-776d8137-f5a7-4273-9f56-fe838fc8858d.avro",
+   "wh/logs/otel_logs/metadata/snap-212261206887626275-0-d2dbc379-b153-4130-9663-2ce7585d5ba4.avro",
+   "wh/logs/otel_logs/metadata/snap-2869062084108166423-0-fe8b179d-d567-4f25-b272-f152601f7b27.avro",
+   "wh/logs/otel_logs/metadata/snap-3637713505796143634-0-89eb7aa7-ae4e-4782-adcc-1b9708354326.avro",
+   "wh/logs/otel_logs/metadata/snap-4126001988745078315-0-372626f5-6458-4861-b8af-1fc5dc65b046.avro",
+   "wh/logs/otel_logs/metadata/snap-4470068300991712180-0-eb93ff2c-52b0-4ddb-866e-03ae1e1779e8.avro",
+   "wh/logs/otel_logs/metadata/snap-4620255625709322232-0-9629a797-0cd8-40ef-ab09-10be547c3411.avro",
+   "wh/logs/otel_logs/metadata/snap-555581194253540562-0-5bbede3d-d2eb-4c5b-b81a-42caf308d2ec.avro",
+   "wh/logs/otel_logs/metadata/snap-6305888388606555910-0-93b6f4d8-ac09-446b-9d35-b8bdd5aa7ac3.avro",
+   "wh/logs/otel_logs/metadata/snap-6402032495601711228-0-56ae320c-1dc5-45d8-977b-12d5d9baebc9.avro",
+   "wh/logs/otel_logs/metadata/snap-6585982716784358554-0-fa89c8ec-7a03-47e1-963e-7998be551c9a.avro",
+   "wh/logs/otel_logs/metadata/snap-6718265856726906271-0-969a5a9d-14c7-4dea-b5a4-863869d28a7b.avro",
+   "wh/logs/otel_logs/metadata/snap-6957874429972602706-0-20350eaf-a1b9-4b1b-8e67-271d09840998.avro",
+   "wh/logs/otel_logs/metadata/snap-7920191371079983670-0-3dd2265d-8fb3-489e-a12b-fd8304f26464.avro",
+   "wh/logs/otel_logs/metadata/snap-8140374011057430533-0-ab0f74ab-101f-440b-9761-458c03255606.avro"
+  ],
+  "referenced_files_missing_on_disk": 0,
+  "rows": 5060388,
+  "data_files": 21,
+  "row_groups": 21,
+  "data_bytes": 95610331,
+  "metadata_bytes_in_table_dir": 408639,
+  "catalog_file_bytes": 20480,
+  "total_bytes_incl_catalog": 96039450,
+  "bytes_per_record_data": 18.893873552778956,
+  "bytes_per_record_total": 18.978673176839404,
+  "metadata_files": {
+   "metadata_json": 22,
+   "manifest_lists_and_manifests_avro": 42
+  },
+  "per_file": [
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-20350eaf-a1b9-4b1b-8e67-271d09840998.parquet",
+    "bytes": 4661983,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-34d38c1c-0a75-4310-a143-797d6fcfc544.parquet",
+    "bytes": 5331969,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-372626f5-6458-4861-b8af-1fc5dc65b046.parquet",
+    "bytes": 4703916,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-3dd2265d-8fb3-489e-a12b-fd8304f26464.parquet",
+    "bytes": 4681432,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-45e8e57a-6bc7-48ea-9959-5cbe26950361.parquet",
+    "bytes": 4717764,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-56ae320c-1dc5-45d8-977b-12d5d9baebc9.parquet",
+    "bytes": 4687695,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-5bbede3d-d2eb-4c5b-b81a-42caf308d2ec.parquet",
+    "bytes": 4716573,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-776d8137-f5a7-4273-9f56-fe838fc8858d.parquet",
+    "bytes": 4722962,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-79f92a70-ebc2-4d90-abfb-3773039406ed.parquet",
+    "bytes": 4694440,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-89eb7aa7-ae4e-4782-adcc-1b9708354326.parquet",
+    "bytes": 4688929,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-93b6f4d8-ac09-446b-9d35-b8bdd5aa7ac3.parquet",
+    "bytes": 4740625,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-9629a797-0cd8-40ef-ab09-10be547c3411.parquet",
+    "bytes": 4670845,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-969a5a9d-14c7-4dea-b5a4-863869d28a7b.parquet",
+    "bytes": 4725652,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-ab0f74ab-101f-440b-9761-458c03255606.parquet",
+    "bytes": 4653280,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-affadf29-c7a1-4972-9e21-5c499b63f9fc.parquet",
+    "bytes": 4668423,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-b9bb154e-d9e2-4768-bd56-17cce0be3e16.parquet",
+    "bytes": 4700765,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-d2dbc379-b153-4130-9663-2ce7585d5ba4.parquet",
+    "bytes": 4714249,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-ea0c66dd-6f9f-4be5-a48d-7a9f2852060e.parquet",
+    "bytes": 1098947,
+    "rows": 60388,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-eb93ff2c-52b0-4ddb-866e-03ae1e1779e8.parquet",
+    "bytes": 4706007,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-fa89c8ec-7a03-47e1-963e-7998be551c9a.parquet",
+    "bytes": 4660487,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   },
+   {
+    "file": "wh/logs/otel_logs/data/00000-0-fe8b179d-d567-4f25-b272-f152601f7b27.parquet",
+    "bytes": 4663388,
+    "rows": 250000,
+    "row_groups": 1,
+    "codecs": [
+     "ZSTD"
+    ],
+    "created_by": "parquet-cpp-arrow version 26.0.1"
+   }
+  ],
+  "columns": {
+   "body": {
+    "compressed": 34052574,
+    "uncompressed": 186825269,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "observed_ts": {
+    "compressed": 26569704,
+    "uncompressed": 51322545,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "ts": {
+    "compressed": 14752718,
+    "uncompressed": 21762628,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "log_attributes": {
+    "compressed": 10716540,
+    "uncompressed": 20786259,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "observed_ts_ns_rem": {
+    "compressed": 6393506,
+    "uncompressed": 6436332,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "severity_number": {
+    "compressed": 838028,
+    "uncompressed": 1272124,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "severity_text": {
+    "compressed": 835502,
+    "uncompressed": 1269598,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "span_id": {
+    "compressed": 362770,
+    "uncompressed": 361780,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_attributes": {
+    "compressed": 341318,
+    "uncompressed": 20698829,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "time_absent": {
+    "compressed": 170193,
+    "uncompressed": 644950,
+    "encodings": [
+     "PLAIN",
+     "RLE"
+    ]
+   },
+   "ts_ns_rem": {
+    "compressed": 95401,
+    "uncompressed": 96365,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "service_name": {
+    "compressed": 51803,
+    "uncompressed": 56289,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "trace_id": {
+    "compressed": 48479,
+    "uncompressed": 47284,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_attributes": {
+    "compressed": 27886,
+    "uncompressed": 22756,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "flags": {
+    "compressed": 23616,
+    "uncompressed": 21051,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "dropped_attributes_count": {
+    "compressed": 23616,
+    "uncompressed": 21051,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_dropped_attributes_count": {
+    "compressed": 23616,
+    "uncompressed": 21051,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_dropped_attributes_count": {
+    "compressed": 23616,
+    "uncompressed": 21051,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_name": {
+    "compressed": 21165,
+    "uncompressed": 18600,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_version": {
+    "compressed": 16773,
+    "uncompressed": 14208,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "event_name": {
+    "compressed": 14028,
+    "uncompressed": 11463,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "resource_schema_url": {
+    "compressed": 14028,
+    "uncompressed": 11463,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   },
+   "scope_schema_url": {
+    "compressed": 14028,
+    "uncompressed": 11463,
+    "encodings": [
+     "PLAIN",
+     "RLE",
+     "RLE_DICTIONARY"
+    ]
+   }
+  },
+  "column_bytes_sum_compressed": 95430908,
+  "sort_order": "[]",
+  "partition_spec": "[]",
+  "properties": {},
+  "metadata_location": "wh/logs/otel_logs/metadata/00021-5bc8ef1a-cf51-4d43-92fe-7fb5a477c2e2.metadata.json"
+ },
+ "verify": {
+  "records_decoded": 5060388,
+  "sampled": 10121,
+  "sample_every": 500,
+  "mismatches": 0,
+  "first_mismatch": null,
+  "table_rows_equal_decoded_records": true,
+  "checked": "all 22 fields; time_unix_nano and observed_time_unix_nano rebuilt to the nanosecond from ts, ts_ns_rem, time_absent, observed_ts, observed_ts_ns_rem; service_name equals resource service.name"
+ },
+ "versions": {
+  "python": "3.13.18",
+  "pyarrow": "26.0.1",
+  "pyiceberg": "0.12.0"
+ }
+}

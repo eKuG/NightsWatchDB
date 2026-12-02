@@ -1,0 +1,16 @@
+all records (count(*))	5060388	5060388	equal
+records inside the query time range	5060388	5060388	equal
+records whose time_unix_nano was absent (filed under the observed time)	n/a	100173	info
+service sales-copilot (time range applied)	6640	6640	equal
+severity_number >= 17 (time range applied)	203641	203641	equal
+severity_text = 'ERROR' (error_records)	203641	203641	equal
+records with a trace id (with_trace_id)	60388	60388	equal
+trace e0cb9be7... (time range applied)	4	4	equal
+trace 1f5800d2... (time range applied)	248	248	equal
+trace 09a75512... (time range applied)	6	6	equal
+trace 0205d7fe... (time range applied)	102	102	equal
+trace 1fb58cfa... (time range applied)	224	224	equal
+word 'get': regexp_matches(lower(body), whole token) (time range applied)	2596	2596	equal
+word 'get': body ILIKE '%get%' (time range applied)	2596	2596	equal
+phrase 'mistral large': regexp_matches(lower(body), adjacent, any separator) (time range applied)	1722	1722	equal
+phrase 'mistral large': body ILIKE '%mistral large%' (one space) (time range applied)	1722	0	DIFFERENT

@@ -8,7 +8,7 @@ stored bytes against a columnar lake format and for what scan-style queries cost
 ingest, durability per request, concurrency, or how a search index behaves. Every choice that could
 favour one side is written down below, as in SPEC.md and experiment A.
 
-Run it: `./official-l1-iceberg.sh iceberg-run1` (needs Docker and `python3`; about 10 minutes a
+Run it: `./official-l1-iceberg.sh iceberg-run1` (needs Docker and `python3`; about 12 minutes a
 run; `SERVICE_LOGS=20000` for a smoke run). Raw output: `results/iceberg-run1/`,
 `results/iceberg-run2/`. Findings: `results/RESULTS-iceberg.md`.
 
@@ -80,9 +80,10 @@ behaviour was tested, and what was found is in the next section.
 
 1. PyIceberg 0.12.0 cannot write format version 3 (`NotImplementedError: Writing V3 is not yet
    supported`), so nanosecond timestamps are not available. The table stores microseconds in the
-   timestamp column plus an exact `ts_ns` column. The server and ClickHouse keep nanoseconds
-   (ClickHouse's `DateTime64(9)`); the extra `ts_ns` and `observed_ts_ns` columns are a real
-   cost in bytes and the per-column table in the results shows what they cost.
+   timestamp column plus a small integer column with the nanoseconds below the microsecond
+   (0 to 999), so the exact value is `ts * 1000 + remainder`. The first version of the loader used full
+   64-bit nanosecond columns, which cost about 8.8 bytes a record each in the smoke data; they were
+   replaced before the official runs (35% fewer bytes in the smoke run).
 2. PyIceberg 0.12.0 has no compaction. The documented alternative used: read each day's rows,
    sort them, and `overwrite` that partition (`dynamic_partition_overwrite` refuses a `day()`
    partition spec in 0.12: `ValueError ... non-identity-transform`), then expire the older
@@ -105,9 +106,10 @@ optional. The loader's types, with the reason for each choice:
 
 | Column | Iceberg type | Notes |
 |---|---|---|
-| `ts` | `timestamptz` (microseconds) | `time_unix_nano` truncated to microseconds; null when absent |
-| `ts_ns` | `long` | exact `time_unix_nano`, null when 0 (absent) |
-| `observed_ts`, `observed_ts_ns` | the same | `observed_time_unix_nano` |
+| `ts` | `timestamptz` (microseconds) | the filing time: `time_unix_nano`, or `observed_time_unix_nano` when the record has none (OpenTelemetry's rule, and what both servers do); the column partitioned, sorted and queried on; null only if both are 0 (none occurs) |
+| `ts_ns_rem` | `int` | nanoseconds below the microsecond, 0 to 999: `ts` * 1000 + `ts_ns_rem` is the filing time exactly |
+| `time_absent` | `boolean` | true when `time_unix_nano` was 0; the time as sent is then 0, otherwise the filing time. The smallest lossless form found: one boolean (dictionary and run-length encoded) instead of a second timestamp |
+| `observed_ts`, `observed_ts_ns_rem` | `timestamptz`, `int` | `observed_time_unix_nano` the same way; both null when it was 0 |
 | `severity_number` | `int` | |
 | `severity_text` | `string` | |
 | `body` | `string` | string bodies as they are; any other body type would be JSON text (none occurs in this data: the loader counts them, `non_string_bodies`) |
@@ -118,43 +120,48 @@ optional. The loader's types, with the reason for each choice:
 | `resource_attributes`, `scope_attributes`, `log_attributes` | `map<string,string>` | integers, booleans and doubles as their text, everything else as compact JSON; one value type is the common layout for OTel in columnar tables, and loses the original value type (a text `"200"` and an integer 200 are the same) |
 | `resource_dropped_attributes_count`, `resource_schema_url`, `scope_name`, `scope_version`, `scope_dropped_attributes_count`, `scope_schema_url` | `long` / `string` | |
 
-Records without a timestamp: the generator leaves `time_unix_nano` out of a small share of the
-records (the field is 0). The server and ClickHouse place those by the observed time (the
-Collector's exporter fills `Timestamp` from the observed time). Here `ts` is null for them, as in
-the source, so they are in the table (the total count is right) but outside the query time range
-`ts >= from AND ts < to`. `counts.tsv` reports both counts. A user who wants them in range would add a
-derived non-null time column to partition and sort by; none was added.
+Records without a time: the generator leaves `time_unix_nano` out of some records (100,173 of
+5,060,388, 2.0%). They are filed under their observed time, so every count with the query time range
+equals the generator's, which is a condition for calling a run official (`counts.tsv`). `time_absent`
+and the observed-time columns keep what was sent.
 
 **Nothing a record holds is dropped.** Checked by `load.py` after the load, for both
-configurations: every 1000th record is decoded again from the protobuf (the library's JSON mapping, a
-different path from the loader's own conversion), looked up in the table by its timestamp
-(or its observed time when it has none), and compared on all 22 fields, and the table's row
-count is compared with the number of records decoded. `verify` in `load.json`: mismatches must be 0.
+configurations: every 500th record is decoded again from the protobuf (the library's JSON mapping, a
+different path from the loader's own conversion), looked up in the table by its filing time, rebuilt to the nanosecond from `ts` and `ts_ns_rem`,
+and compared on all 22 fields (the time as sent and the observed time rebuilt from the columns), and
+the table's row count is compared with the number of records decoded. `verify` in `load.json`: mismatches must be 0.
 
 ## The two configurations
 
 **Headline: what a careful Iceberg user sets for logs, nothing exotic.**
 
 - Partition spec `day(ts)`, sort order `ts` ascending recorded in the table, Parquet with zstd
-  at the library's default level (the documentation gives none; PyIceberg passes `None` and
-  PyArrow chooses), dictionary encoding and column statistics on (PyArrow's defaults, and
+  at **level 3**, set with the documented table property `write.parquet.compression-level` (the
+  level of the ClickHouse exporter's schema and a common choice). The library default is not
+  documented by PyIceberg ("PyIceberg decides"); measured on a test column, PyArrow's default
+  gives the same size as level 1, so it is level 1; a third table, the headline layout with the level
+  left unset (`headline-level1`), reports the size at the default. Dictionary encoding and column statistics on (PyArrow's defaults, and
   the Parquet files show `RLE_DICTIONARY` in every column), row groups at the default limit of 1,048,576 rows,
   page 1 MB, target file size 512 MB.
-- Loaded in batches of 250,000 records (about 20 appends, each splitting into one file
-  per day), then compacted as described above: one file per day (a day is about 100 MB at this
-  size, far below the target file size), rows sorted by `ts`, then `ts_ns`, then `observed_ts_ns`.
-  Records without a timestamp are one more partition. Storage is measured after compaction, as
+- Loaded in batches of 250,000 records (21 appends, each splitting into files per day), then
+  compacted as described above: rows of a day sorted by `ts`, `ts_ns_rem`, `observed_ts`,
+  `observed_ts_ns_rem`. Expected one file per day (a day is about 90 MB); the result is five files
+  (four for the first day) of about 23 MB: PyIceberg splits output by the size of the data in memory,
+  before encoding and compression, and the 512 MB target (explicitly set) therefore gave about
+  1.3 million rows a file. Storage is measured after compaction, as
   ClickHouse is measured after `OPTIMIZE FINAL` and the server after its compaction.
 - The loader time reported for this configuration includes decoding, appending and compaction.
 
 **Default: the table as the writer leaves it, no thought.** No partition spec, no sort order, no
-property set (zstd, the library's default level), the same batches appended and left as the
+property set (zstd, which is PyIceberg's default codec, at PyArrow's default level, which is 1;
+format version 2 as the writer chooses), the same batches appended and left as the
 appends wrote them. Storage only. Its purpose is to show how much the choices in the headline
 matter. The same loader and the same read-back check are used.
 
-The `*.metadata.json` files are written uncompressed by PyIceberg 0.12 (the property
-`write.metadata.compression-codec` was not honoured and is not set); DuckDB reads the metadata
-file by its path.
+The `*.metadata.json` files are written uncompressed by PyIceberg 0.12; DuckDB reads the metadata
+file by its path. (A property `write.metadata.compression-codec = gzip` was tried first and was not
+honoured by the writer; it is not set. The DuckDB documentation says only gzip-compressed metadata
+is supported, but the uncompressed file is read without an option.)
 
 ## How it is run
 
@@ -176,10 +183,14 @@ file by its path.
   process: **there is no network hop and no JSON encoding**, which favours DuckDB against the server
   and ClickHouse, both measured over HTTP from another container. A service that wrapped DuckDB
   would add its own transport.
-- Each query binds the Iceberg scan again, which reads the table metadata (the metadata file,
-  manifest list and manifests) every time; there is no catalog service and no cache across queries
-  that this client controls. The kind `0_bind_only` (not one of the seven) plans a query that reads no
-  row and shows that fixed cost.
+- The DuckDB documentation presents `iceberg_scan('<path or metadata file>')` as the way to read a
+  local table and documents no setting that keeps the metadata loaded between queries; `ATTACH` is for
+  REST catalogs only (none was run). So the headline is the per-call form: one `iceberg_scan` (through a
+  view) per query, which binds the scan, and reads the table metadata, each time. The kind
+  `0_bind_only` (not one of the seven) plans a query that reads no row, the floor of that cost.
+- Extra rows, labelled NOT Iceberg (`pq_*` in `queries.jsonl`): the same queries on the table's current
+  Parquet files through `read_parquet` (a glob, no table metadata), so the cost of the table
+  format's planning can be told from the cost of scanning Parquet.
 - The process is new when the queries start and the data files were written minutes earlier by
   another container, so the Docker VM's page cache probably holds them. Cold and warm were not
   separated (as in SPEC.md).
@@ -218,14 +229,13 @@ time range, with the generator. Pairs that differ are explained in the results.
   DataFusion...). Another engine would give other query times on the same files.
 - The layout is ours: partition by day, sort by time. A sort by service or trace id would help
   kinds 2 and 4 and hurt kind 1 (see the results).
-- The table is small: about 100 MB of Parquet in two data files; scans are cheap because
+- The table is small: 88 MB of Parquet in five data files; scans are cheap because
   everything fits in memory and in the page cache.
-- The headline's storage is after our compaction step (sorted, one file per day); the default
+- The headline's storage is after our compaction step (sorted, rewritten per day); the default
   configuration is reported to show the other end.
-- The sort puts rows in time order, which separates what the generator wrote together (the
-  records of one trace and burst were written next to each other); the results say what that
-  did to the bytes.
-- Row groups are PyIceberg's default size (1,048,576 rows): five row groups for the whole table.
+- The headline and the default table differ in partition, sort, compression level and file layout
+  together; the effect of the sort alone on bytes was not isolated.
+- Row groups are PyIceberg's default limit (1,048,576 rows): nine row groups for the whole table.
   Smaller row groups give DuckDB finer statistics to skip with; no other size was tried.
 - The SQLite catalog file is counted in the total but is not part of Iceberg's table.
 - Synthetic logs, one laptop in Docker, one data set, one client at a time.
