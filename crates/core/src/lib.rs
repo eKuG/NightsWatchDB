@@ -13,6 +13,10 @@
 //!   way to build a batch of it ([`SpanBatchBuilder`], which stores each
 //!   distinct origin value once per batch: [`Origin`], [`OriginKeys`]) and the
 //!   way to read one back ([`SpanColumns`]).
+//! - The definition of the log table ([`log_schema`], [`LogRecord`]), its
+//!   builder ([`LogBatchBuilder`]), which shares the origin dictionaries with
+//!   the span builder, its reader ([`LogColumns`]) and the way to tell the
+//!   two tables apart ([`table_of`]).
 //! - The per-trace summary ([`TraceSummary`], [`SummaryBuilder`],
 //!   [`summary_schema`]) and its batch form ([`SummaryBatchBuilder`],
 //!   [`SummaryColumns`]).
@@ -42,6 +46,7 @@ mod error;
 mod hex;
 mod id;
 mod limits;
+mod log;
 mod origin;
 mod part;
 mod payload;
@@ -58,11 +63,12 @@ pub use decoder::RecordDecoder;
 pub use error::{Error, Result};
 pub use id::{SpanId, TraceId};
 pub use limits::BatchLimits;
+pub use log::{LogBatchBuilder, LogColumns, LogRecord};
 pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
 pub use record::SpanRecord;
-pub use schema::{col, span_schema};
+pub use schema::{Table, col, log_schema, span_schema, table_of};
 pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};

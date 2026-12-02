@@ -1,4 +1,4 @@
-//! The span table.
+//! The span table and the log table.
 //!
 //! One row per span. The columns are, in order:
 //!
@@ -128,12 +128,47 @@ pub mod col {
         DROPPED_EVENTS_COUNT = "dropped_events_count",
         DROPPED_LINKS_COUNT = "dropped_links_count",
         ARRIVAL = "arrival",
+        TIME_NS = "time_ns",
+        TIME_UNIX_NANO = "time_unix_nano",
+        OBSERVED_TIME_UNIX_NANO = "observed_time_unix_nano",
+        SEVERITY_NUMBER = "severity_number",
+        SEVERITY_TEXT = "severity_text",
+        BODY = "body",
+        EVENT_NAME = "event_name",
+        SEQ = "seq",
+    }
+}
+
+/// Which table a batch belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Table {
+    /// The span table, [`span_schema`].
+    Spans,
+    /// The log table, [`log_schema`].
+    Logs,
+}
+
+/// Says which table `batch` is: the same checks as
+/// [`SpanColumns::try_new`](crate::SpanColumns::try_new) and
+/// [`LogColumns::try_new`](crate::LogColumns::try_new) make of the columns'
+/// names, types and nulls, but not of the values (dictionary keys).
+///
+/// Returns [`Error::InvalidArgument`] for a batch that is neither.
+pub fn table_of(batch: &RecordBatch) -> Result<Table> {
+    if check_batch("span", &span_schema(), batch).is_ok() {
+        Ok(Table::Spans)
+    } else if check_batch("log", &log_schema(), batch).is_ok() {
+        Ok(Table::Logs)
+    } else {
+        Err(Error::invalid_argument(
+            "batch is neither a span batch nor a log batch",
+        ))
     }
 }
 
 /// Checks that `batch` has `schema`'s columns in order, with its names and
 /// data types, and no nulls in a column `schema` declares non-nullable.
-/// `what` ("span" or "summary") starts every message.
+/// `what` ("span", "log" or "summary") starts every message.
 pub(crate) fn check_batch(what: &str, schema: &SchemaRef, batch: &RecordBatch) -> Result<()> {
     if batch.num_columns() != schema.fields().len() {
         return Err(Error::invalid_argument(format!(
@@ -221,9 +256,56 @@ fn build() -> SchemaRef {
     ]))
 }
 
+/// The Arrow schema of the log table. Built once and shared.
+///
+/// One row per log record. `time_ns` is the time the record is filed and
+/// sorted by: `time_unix_nano` when it is not zero, else
+/// `observed_time_unix_nano`; both sent times are stored as they were sent.
+/// Rows of a part are ordered by `(time_ns, arrival, seq)`. `body` is the
+/// serialized OTLP `AnyValue`, null if the record had none. `attrs` is
+/// encoded as in the span table. `trace_id` and `span_id` are null when the
+/// sender's value was empty or all zeros. `arrival` is the number of the
+/// write-ahead-log record the row arrived in and `seq` the row's position in
+/// that record; the engine sets both, and a batch built by a decoder holds 0.
+/// The seven origin columns are dictionary columns, as in the span table.
+pub fn log_schema() -> SchemaRef {
+    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
+    SCHEMA.get_or_init(build_log).clone()
+}
+
+fn build_log() -> SchemaRef {
+    use DataType::*;
+    let f = |name: &str, ty: DataType, nullable: bool| Field::new(name, ty, nullable);
+    let dict = |value: DataType| Dictionary(Box::new(Int32), Box::new(value));
+    Arc::new(Schema::new(vec![
+        f(col::TIME_NS, Int64, false),
+        f(col::TIME_UNIX_NANO, Int64, false),
+        f(col::OBSERVED_TIME_UNIX_NANO, Int64, false),
+        f(col::SEVERITY_NUMBER, Int32, false),
+        f(col::SEVERITY_TEXT, Utf8, true),
+        f(col::BODY, LargeBinary, true),
+        f(col::ATTRS, LargeBinary, false),
+        f(col::DROPPED_ATTRIBUTES_COUNT, UInt32, false),
+        f(col::FLAGS, UInt32, false),
+        f(col::TRACE_ID, FixedSizeBinary(16), true),
+        f(col::SPAN_ID, FixedSizeBinary(8), true),
+        f(col::EVENT_NAME, Utf8, true),
+        f(col::SERVICE_NAME, dict(Utf8), true),
+        f(col::SCOPE_NAME, dict(Utf8), true),
+        f(col::SCOPE_VERSION, dict(Utf8), true),
+        f(col::RESOURCE_SCHEMA_URL, dict(Utf8), true),
+        f(col::SCOPE_SCHEMA_URL, dict(Utf8), true),
+        f(col::RESOURCE, dict(LargeBinary), true),
+        f(col::SCOPE, dict(LargeBinary), true),
+        f(col::ARRIVAL, UInt64, false),
+        f(col::SEQ, UInt32, false),
+    ]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BatchLimits, LogBatchBuilder, SpanBatchBuilder, SpanRecord};
 
     /// Pins name, type and nullability of every column, in order. If this
     /// fails the on-disk format changed.
@@ -286,5 +368,70 @@ mod tests {
     #[test]
     fn schema_is_shared() {
         assert!(Arc::ptr_eq(&span_schema(), &span_schema()));
+        assert!(Arc::ptr_eq(&log_schema(), &log_schema()));
+    }
+
+    /// Pins name, type and nullability of every column of the log table, in
+    /// order. If this fails the on-disk format changed.
+    #[test]
+    fn golden_log_schema() {
+        let got: Vec<String> = log_schema()
+            .fields()
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}:{}:{}",
+                    f.name(),
+                    f.data_type(),
+                    if f.is_nullable() { "null" } else { "required" }
+                )
+            })
+            .collect();
+        let want = [
+            "time_ns:Int64:required",
+            "time_unix_nano:Int64:required",
+            "observed_time_unix_nano:Int64:required",
+            "severity_number:Int32:required",
+            "severity_text:Utf8:null",
+            "body:LargeBinary:null",
+            "attrs:LargeBinary:required",
+            "dropped_attributes_count:UInt32:required",
+            "flags:UInt32:required",
+            "trace_id:FixedSizeBinary(16):null",
+            "span_id:FixedSizeBinary(8):null",
+            "event_name:Utf8:null",
+            "service_name:Dictionary(Int32, Utf8):null",
+            "scope_name:Dictionary(Int32, Utf8):null",
+            "scope_version:Dictionary(Int32, Utf8):null",
+            "resource_schema_url:Dictionary(Int32, Utf8):null",
+            "scope_schema_url:Dictionary(Int32, Utf8):null",
+            "resource:Dictionary(Int32, LargeBinary):null",
+            "scope:Dictionary(Int32, LargeBinary):null",
+            "arrival:UInt64:required",
+            "seq:UInt32:required",
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn table_of_tells_spans_from_logs_and_refuses_the_rest() {
+        let spans = SpanBatchBuilder::new(BatchLimits::DEFAULT).finish();
+        let logs = LogBatchBuilder::new(BatchLimits::DEFAULT).finish();
+        assert_eq!(table_of(&spans).unwrap(), Table::Spans);
+        assert_eq!(table_of(&logs).unwrap(), Table::Logs);
+        let mut b = SpanBatchBuilder::new(BatchLimits::DEFAULT);
+        b.append(&SpanRecord::default());
+        assert_eq!(table_of(&b.finish()).unwrap(), Table::Spans);
+
+        // A projection of a table, and a batch of another schema.
+        let narrow = logs.project(&[0, 1]).unwrap();
+        assert!(matches!(table_of(&narrow), Err(Error::InvalidArgument(_))));
+        let foreign = crate::summary_schema();
+        let foreign = RecordBatch::new_empty(foreign);
+        assert!(matches!(table_of(&foreign), Err(Error::InvalidArgument(_))));
+        assert!(matches!(
+            table_of(&RecordBatch::new_empty(Arc::new(Schema::empty()))),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

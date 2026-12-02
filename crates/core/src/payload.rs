@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-/// The raw columns of the span table whose values can be stored in pieces:
-/// each is a concatenation of length-prefixed OTLP messages (see
-/// [`span_schema`](crate::span_schema)).
+/// The raw columns of the span and log tables whose values can be stored in
+/// pieces. Each span column is a concatenation of length-prefixed OTLP
+/// messages (see [`span_schema`](crate::span_schema)); the log body is a
+/// single message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RawColumn {
     /// The span's attributes, one `KeyValue` after the other.
@@ -12,6 +13,9 @@ pub enum RawColumn {
     Events,
     /// The span's links, one `Span.Link` after the other.
     Links,
+    /// The body of a log record: one serialized `AnyValue`, with no length
+    /// prefix. Every string or bytes leaf of it is content.
+    Body,
 }
 
 /// Decides which bytes of a raw column value are stored out of line, once per

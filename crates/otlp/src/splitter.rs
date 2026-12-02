@@ -106,9 +106,16 @@ impl PayloadSplitter for OtlpSplitter {
             len: value.len(),
             cuts,
         };
+        // A body is one `AnyValue` with no length prefix, and all of it is
+        // content.
+        if column == RawColumn::Body {
+            w.any_value(value, true, 0);
+            return;
+        }
         let mut r = Rd::new(value);
         while let Next::Item(msg) = r.prefixed() {
             match column {
+                RawColumn::Body => {}
                 RawColumn::Attrs => w.key_value(msg, true, false, 0),
                 // Span.Event holds its attributes in field 3, Span.Link in 4.
                 RawColumn::Events => w.attributes_of(msg, 3),
