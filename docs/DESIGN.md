@@ -51,6 +51,12 @@ trimmed. A compactor merges parts in the background.
 current buffer. Files never change after they are written, so readers and
 writers do not wait for each other and there are no row locks.
 
+**Logs** take the same path. A log record is decoded once, logged, and goes to
+a buffer of its own that is queryable at once; a flush writes it as log parts
+in the same manifest edit as the spans, and the compactor merges them. Search
+reads parts only, so a log can be listed as soon as it is acknowledged and
+searched after the next flush.
+
 **Two query paths.** The product's own queries (open a trace, list traces,
 aggregate, search) run on a small purpose-built executor. Ad-hoc SQL will run
 on an embedded SQL engine that sees the storage only as tables returning Arrow
@@ -69,10 +75,15 @@ unaffected.
     summary.parquet          one row per trace, in start-time order
     pieces.blk, pieces.idx   large text, each distinct piece stored once
     text.*                   inverted index over the distinct pieces
+  parts/<part id>/           a log part holds these instead
+    logs.parquet             log rows, ordered by time
+    logs.idx                 trace id -> rows, for the newest logs of a trace
+    pieces.*, text.*         as in a span part
 ```
 
-A part covers one time window (15 minutes by trace start). Retention removes
-whole windows.
+A span part covers one time window (15 minutes by trace start); a log part
+covers one window by the record's own time. Annotation parts are not shown.
+Retention removes whole windows.
 
 ## Decisions
 
@@ -91,6 +102,10 @@ whole windows.
 | 11 | Own receivers for OTLP and OTel-Arrow | Both interoperate with the OpenTelemetry Collector in testing (experiment C). OTel-Arrow sends about a fifth of the bytes on text-heavy traces and costs more memory and CPU at the receiver. |
 | 12 | No external runtime services | One process with a disk or a bucket. |
 | 13 | One repository; crates in layers that depend only downward | A change across storage and index is one commit. A crate can move to its own repository when something outside needs it. |
+| 14 | A log record is filed by its own time, by `time_unix_nano` or else the observed time, and by nothing else. Rows are ordered by `(time_ns, arrival, seq)`; a listing pages newest first by a cursor that is that key | A log is not a part of a trace: it can arrive long after its trace and outlive or predate it. Filing it by the trace's window would make its part depend on spans, and retention would have to retry. With its own time, a part's window depends on nothing a retention pass can change, and the key is unique and the same after a flush, merge or restart. |
+| 15 | A log part is a third kind of part: its rows in Parquet, a trace index of its own, and the piece store and text index in the formats of span parts | The body and long attributes have the shape of span text, so the same code stores and searches them. A trace's logs need only a lookup of the newest rows of one trace id, not a summary. |
+| 16 | A trace's logs are a listing with a trace id, not part of the trace view | The trace view is one contiguous read of spans in one window. Logs of a trace lie in windows of their own time. |
+| 17 | Retried log records are not de-duplicated | A log record has no identity, so a copy cannot be told from a second record that says the same. A span has one (trace and span id). |
 
 ## Crate layers
 
@@ -114,6 +129,5 @@ Crates are added when their feature is built.
 - The OTel-Arrow receiver holds the sender's dictionaries and copies them as
   they grow; on text-heavy data it uses far more memory and CPU than the OTLP
   receiver.
-- Object-store backend, compaction policy and retention are designed and not
-  yet built.
+- The object-store backend is designed and not yet built.
 - Profiles are planned as a later signal.
