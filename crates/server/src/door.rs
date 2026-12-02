@@ -38,6 +38,13 @@ const ACCEPT_ENCODING: &str = "identity,gzip,zstd";
 /// over that. The fixed part covers the empty builders, which cost the same
 /// however small the request is.
 pub const DECODE_FACTOR: usize = 16;
+/// The factor for a log request. A log record can be as small as 11 bytes
+/// (a time and nothing else), and the builders' buffers double as they grow:
+/// just past a power of two (1,025, 2,049 or 4,097 such records) the peak is
+/// up to 1.31 times what 16 covers. 24 left the worst shape at 0.87 of the
+/// charge (0.88 with a very large row limit); 28 leaves it at 0.75 or below.
+/// The charge is measured for the default batch limits.
+pub const LOGS_DECODE_FACTOR: usize = 28;
 /// The fixed part of the decoding charge, see [`DECODE_FACTOR`].
 pub const DECODE_FIXED: usize = 64 * 1024;
 /// A zstd frame that does not state its size is assumed to expand to this
@@ -73,6 +80,13 @@ enum Signal {
 }
 
 impl Signal {
+    fn factor(self) -> usize {
+        match self {
+            Signal::Traces(_) => DECODE_FACTOR,
+            Signal::Logs(_) => LOGS_DECODE_FACTOR,
+        }
+    }
+
     fn tag(self) -> u8 {
         match self {
             Signal::Traces(_) => RECORD_TAG_OTLP_TRACES,
@@ -179,8 +193,8 @@ const WORK_LIMIT: &str = "the decoding half of max_inflight_bytes";
 const CALLS_LIMIT: &str = "the call slots (max_calls)";
 
 /// The decoding charge for a request of `size` decompressed bytes.
-fn decode_charge(size: usize) -> usize {
-    size.saturating_mul(DECODE_FACTOR)
+fn decode_charge(signal: Signal, size: usize) -> usize {
+    size.saturating_mul(signal.factor())
         .saturating_add(DECODE_FIXED)
 }
 
@@ -579,7 +593,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     let mut work = charge(
         &shared.work,
         shared.work_cap,
-        decode_charge(claim),
+        decode_charge(signal, claim),
         shared.budget_wait,
         WORK_LIMIT,
     )
@@ -622,7 +636,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
                 work = charge(
                     &shared.work,
                     shared.work_cap,
-                    decode_charge(claim),
+                    decode_charge(signal, claim),
                     shared.budget_wait,
                     WORK_LIMIT,
                 )
@@ -721,7 +735,8 @@ mod tests {
         // once; each takes its own charge, not all of it.
         let cap = 256 << 20;
         let pool = Arc::new(Semaphore::new(cap));
-        let charge = decode_charge(claim).min(cap) as u32;
+        let traces = Signal::Traces(TraceDecoder::new(Default::default()));
+        let charge = decode_charge(traces, claim).min(cap) as u32;
         assert!((charge as usize) < cap / 10);
         let held: Vec<_> = (0..10)
             .map(|_| pool.clone().try_acquire_many_owned(charge).unwrap())
@@ -732,9 +747,12 @@ mod tests {
 
     #[test]
     fn decoding_is_charged_by_the_factor_and_the_fixed_part() {
-        assert_eq!(decode_charge(0), DECODE_FIXED);
-        assert_eq!(decode_charge(1000), 16 * 1000 + 64 * 1024);
-        assert_eq!(decode_charge(usize::MAX), usize::MAX);
+        let traces = Signal::Traces(TraceDecoder::new(Default::default()));
+        let logs = Signal::Logs(LogDecoder::new(Default::default()));
+        assert_eq!(decode_charge(traces, 0), DECODE_FIXED);
+        assert_eq!(decode_charge(traces, 1000), 16 * 1000 + 64 * 1024);
+        assert_eq!(decode_charge(logs, 1000), 28 * 1000 + 64 * 1024);
+        assert_eq!(decode_charge(logs, usize::MAX), usize::MAX);
     }
 
     #[test]

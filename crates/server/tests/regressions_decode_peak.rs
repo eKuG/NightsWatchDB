@@ -30,6 +30,12 @@ fn minimal_span(n: u32) -> Vec<u8> {
     ])
 }
 
+/// A span with its ids and its two times, and nothing else.
+fn timed_span(n: u32) -> Vec<u8> {
+    let time = |field: u8, v: u64| [vec![field << 3 | 1], v.to_le_bytes().to_vec()].concat();
+    concat(&[&minimal_span(n), &time(7, 1_000), &time(8, 2_000)])
+}
+
 /// A short printable name that is different for every `n` below 95 * 95.
 fn short_name(n: u32) -> Vec<u8> {
     vec![b' ' + (n % 95) as u8, b' ' + (n / 95 % 95) as u8]
@@ -38,6 +44,12 @@ fn short_name(n: u32) -> Vec<u8> {
 /// `n` minimal spans in one `ScopeSpans`.
 fn one_scope(n: u32) -> Vec<u8> {
     let spans: Vec<u8> = (0..n).flat_map(|i| ld(2, &minimal_span(i))).collect();
+    ld(1, &ld(2, &spans))
+}
+
+/// `n` spans with ids and times in one `ScopeSpans`.
+fn timed_spans(n: u32) -> Vec<u8> {
+    let spans: Vec<u8> = (0..n).flat_map(|i| ld(2, &timed_span(i))).collect();
     ld(1, &ld(2, &spans))
 }
 
@@ -87,6 +99,7 @@ fn decoding_never_needs_more_than_the_door_charges() {
     for n in [1u32, 100, 1_025, 2_049, 4_097, 8_193, 20_000] {
         for (shape, req) in [
             ("minimal spans", one_scope(n)),
+            ("spans with ids and times", timed_spans(n)),
             ("a scope per span", many_scopes(n)),
             ("a resource per span", many_resources(n)),
         ] {

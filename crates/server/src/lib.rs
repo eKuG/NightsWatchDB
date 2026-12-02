@@ -9,11 +9,13 @@ pub mod config;
 mod door;
 mod serve;
 
-pub use door::{DECODE_FACTOR, DECODE_FIXED, MAX_MESSAGE};
+pub use door::{DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE};
 
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};
-use nwdb_otlp::{LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_TRACES, TraceDecoder};
+use nwdb_otlp::{
+    LogDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
+};
 use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 
