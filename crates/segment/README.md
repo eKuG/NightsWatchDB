@@ -1129,3 +1129,42 @@ and does not guess at the rest of the file. It must be raised on any change to t
 columns of `logs.parquet`, their types, order or encodings, the meaning of the raw
 encodings in them, the layout of `logs.idx`, or the formats of the shared files
 (`pieces.*`, `text.*`) as a log part uses them. There is no migration.
+
+### Merging
+
+`merge_log_parts(inputs, parts_dir, part_id, window_start_ns, window_ns, options)` takes
+open `LogPartReader`s and writes one log part with all their rows, with the
+`MergeOptions` of the span merge (`writer`, `chunk_bytes`, `level`, `verify_inputs`,
+`stop`) and the same `MergeStats` (`duplicates_dropped` is always 0 and
+`traces_stitched` is not computed).
+
+- **Order.** A k-way merge of the inputs' rows on `(time_ns, arrival, seq)`. The output
+  is the part that writing the same rows at once would give: its rows, trace lookups,
+  row groups and search answers are those of such a part; piece ids may differ.
+- **What it never does.** It does not de-duplicate, drop or move a row, and it does not
+  cross windows: every input's window must lie inside the output's, so every row does.
+  `(arrival, seq)` is unique by construction, so two rows with the same key (in two
+  inputs, or out of order in one) are an error: the writer refuses the batch with
+  `InvalidArgument`, the merge fails and nothing is written.
+- **Refusals before anything is written**, as `InvalidArgument`: no inputs, more than
+  65,535, `chunk_bytes` of 0, an input's window not inside the output's, rows that add up
+  to more than 10,000,000, and pieces that add up to more than `writer.max_pieces` (the
+  sum is an upper bound of the output's, and a part past the ceiling would store text
+  inline, where search cannot find it).
+- **Inputs** are verified before use as the span merge verifies its inputs
+  (`logs.parquet`, `pieces.blk`, `pieces.idx` against the footer's checksums, every piece
+  block, every block of `logs.idx`); damage is `Corrupt` naming the input by its position
+  and directory and the file. The stop flag is read before each input is verified and
+  before each run; when set the merge returns `Unavailable("the merge was stopped")`,
+  removes its temporary directory and may be run again. Any error leaves nothing behind.
+- **How.** Each input is read as stored (`read_rows_stored`) in runs of about
+  `chunk_bytes / inputs` bytes, sized by the average row of the row group. A run's pieces
+  are carried into the output's piece store and its ropes translated by the code the span
+  merge uses (`carry.rs`), so text is not rebuilt, each piece is copied once, and text the
+  inputs share is stored once as far as the dedup window reaches. A run is merged only as
+  far as the other inputs' loaded rows allow; an input is read again when its run is used
+  up.
+- **Memory.** About `chunk_bytes` in all for the runs, the output batch (at most
+  `chunk_bytes`, between 1 and 16 MiB), 4 bytes per piece of every input for the
+  translation tables, and what the writer holds. Nothing per row, whatever the size of
+  the inputs; a test measures the resident peak of a child process for inputs of two sizes.
