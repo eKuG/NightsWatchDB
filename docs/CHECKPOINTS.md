@@ -661,7 +661,13 @@ required exactly once afterwards; counting-allocator bounds on decoding every
 shape of request, on a page, on an open part, on a merge and on a search; work
 counters that pin how many reads a page takes, each shown to fail on the logic
 it replaced; and the end-to-end run, which now sends logs and checks them from
-memory, after `kill -9` and after a clean stop. The suite has TEST_TOTAL tests.
+memory, after `kill -9` and after a clean stop. The whole suite is 1,211 tests, all passing on the final code; three more
+are timings that are run by hand and are ignored in the suite. One test failed
+once in one run, `every_replace_stage_leaves_a_recoverable_directory`. It was
+traced to the test's own base: it built the base with eight flushes triggered
+by size, and when the flushes are quick all eight land in one window, which
+breaks the test's own condition that the base has several windows. It was not
+a fault of recovery. The test now builds its base so that this cannot happen.
 
 Three independent examinations found thirteen defects, each proven with a
 failing test before it was fixed:
@@ -707,10 +713,45 @@ failing test before it was fixed:
 - A request with the method `HEAD` was answered 200 and ran the query, on
   every read route; every method but `GET` is now a 405.
 
-A second, independent pass over the fixes: SECOND_PASS
+A second, independent pass over the fixes and over the reworked read path
+found that no record can be skipped or repeated across pages (checked with
+equal times in several parts), and seven things that a second round of fixes
+closed:
 
-The first benchmark found what the tests had not: log queries were slow, 4 to
-89 ms at the median, because a page sized and read each candidate row on its
+- **The 8-byte rule for nested values applied to bodies only.** A log
+  attribute under a content key such as `gen_ai.input.messages` that held an
+  array of one-byte strings still made every leaf a piece. The rule now holds
+  for every column: for the measured shape the flush went from 218 MiB to 97
+  MiB. One span splitter test changed its expectation, because short nested
+  values under a content key are no longer proposed as cuts; the stored span
+  bytes are unchanged.
+- **A window could stay in several parts for ever.** When the row cap and the
+  piece ceiling both applied, the policy dropped candidates one at a time and
+  could end with no pair although a legal pair existed. When the plan leaves
+  fewer than two parts it now searches for the legal pair with the fewest
+  bytes.
+- **A test helper no longer checked that a lookup of a trace's logs never
+  returns a row of another trace** once the index failed to verify. A short
+  answer is tolerated there, a foreign row never. Nothing in production calls
+  the reader's `verify`; the limits now say so.
+- **A fallback could bind the whole Parquet file as its tail** when a table
+  has no page index. It now uses the start of the footer.
+- **The documents understated the memory of a search** (4 bytes held and 8 to
+  12 at the peak for each matching row, not 40 MB for a part at the cap), and
+  claimed that the counter and the policy cannot disagree, which a damaged
+  window falsifies.
+- **A missing check between reader and engine:** the engine now checks that
+  the reader returned exactly the rows asked for before it pairs them with
+  their sizes. This one has no test of its own.
+- **A regression of the first round's page fix**, found by the full test run
+  and not by the pass. One 32 MiB record cost 68.1 MB from the buffer and
+  100.8 MB from a part, because the reserve was capped at the batch limit and
+  a record just over it grew by doubling. It now costs 34.6 MB and 67.3 MB.
+
+The second round has not itself had another independent pass.
+
+The first benchmark found what the tests had not: log queries were slow, 3.8 to
+88.5 ms at the median, because a page sized and read each candidate row on its
 own. Rows are now sized in one pass and read in one pass per part, the keys of
 a text query are read from its newest matches only, and the tests that pin the
 number of reads fail on the old logic. In the engine, with 40 parts of 50,000
@@ -719,9 +760,30 @@ service 24.6 to 0.37, errors 43.5 to 1.39, one trace 19.3 to 0.84, a word 20.2
 to 1.23, a phrase 25.3 to 6.09, the tenth page 9.15 to 0.44. What is left in a
 word or phrase search is the confirmation of about 16,000 candidate pieces;
 confirming newest first and stopping when the page is full would fix it and is
-not built.
+not built. On the benchmark dataset `l1` (5,060,388 records, 99 log parts),
+over HTTP, the medians went from 3.76 to 0.45 ms for the newest 100, 3.77 to
+0.45 for one service, 39.2 to 1.64 for errors, 70.8 to 4.03 for one trace, 47.2
+to 9.70 for a word, 88.5 to 9.66 for a phrase and 15.0 to 1.18 for the tenth
+page.
 
-BENCHMARK_SUMMARY
+Measured with the benchmark harness (2 CPUs, 4 GB; full results in
+[benchmarks](benchmarks/README.md)), commit `4d067b2`, one run of each
+dataset. On `l1`, 5,060,388 generated log records (697.6 MB of requests) were
+loaded at 173,248 records a second, with the 30,194 spans of the run sharing
+the time, none rejected, at a peak of 889 MiB. The log parts take 33.5 bytes a
+record, 1.46 times the zstd-3 stream (22.9 bytes). Medians over HTTP, newest
+100, over the whole range, before the listing was reworked and now: newest
+3.76 to 0.45 ms, one service 3.77 to 0.45, errors 39.2 to 1.64, one trace 70.8
+to 4.03, a word 47.2 to 9.70, a phrase 88.5 to 9.66, the tenth page 15.0 to
+1.18. The traces are unchanged against checkpoint 7 beyond run-to-run noise:
+`d1` and `d2` load at 984 and 39,670 spans a second (960 and 38,990), take the
+same bytes on disk (88,073,326 and 431,488,917), and 22 and 24 of 25 query
+medians are within 10%. Three rows of `d2` moved by more than that in one run
+each, `search_not` from 5.30 to 3.12 ms (back to its checkpoint 6 level),
+opening a trace from 0.55 to 0.66 ms and the list with a score from 1.82 to
+1.45 ms, and one run cannot tell whether those are changes or noise. The phrase
+search of `d1` is 1.59 ms, down from 1.73 at checkpoint 7 and above 1.50 at
+checkpoint 6.
 
 Storage against the wire and against general compression, on the benchmark
 dataset `l1` (5,060,388 log records, mostly plain service logs, with 30,000
@@ -748,6 +810,10 @@ walks); a baseline against another system, which is not measured yet.
 Known limits at this checkpoint:
 
 - There is no baseline for logs yet.
+- The log store is larger than the requests compressed: 1.46 times a zstd
+  level 3 stream. How a log part divides by file was not measured.
+- Log search and the logs of one trace take about 10 ms and 4 ms on 99 parts,
+  against 0.5 to 1.6 ms for a listing without a text query.
 - A text query holds 4 bytes for each matching row of the part it searches,
   until the part is done: 40 MB at the search limit of 10 million rows (a leaf
   of more than that is refused). While it collects them it peaks at about two
@@ -783,4 +849,6 @@ Known limits at this checkpoint:
 - The door's memory charge for logs was measured with the default batch limit
   (8,192 rows); a program that embeds the server with a row limit of 1 is not
   covered.
+- The fixes of the second round have not had a further independent
+  examination.
 - No authentication or TLS.
