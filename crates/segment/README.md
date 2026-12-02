@@ -138,7 +138,8 @@ written. They are kept in memory up to `WriterOptions::row_list_budget_bytes`
 (default 32 MiB, 8 bytes a pair), then sorted and written to a run file,
 `text.rows.runN`, in the part's temporary directory; when the part is finished
 the runs and the pairs still in memory are merged into `text.rows` and the run
-files are deleted before the directory is renamed. The result does not depend
+files are deleted before the directory is renamed. The sort is `SpillSort` in
+`src/spill.rs`, which holds any fixed-size ordered pair. The result does not depend
 on the budget (a test builds a part with a 16 byte budget and a part with the
 default and compares the two files byte for byte). Memory while merging is one
 read buffer for each run (the budget divided between the runs, 4 to 64 KiB
@@ -503,6 +504,11 @@ the `start_ns` column of the row groups, an upper bound for the walk of
 
 ## Writing
 
+The part of the writer that is not about traces, the Parquet main table with its
+row groups, the payload sink that turns raw columns into ropes, the file digests
+and the commit of the directory, is `RowsWriter` in `src/rows.rs`; `PartWriter`
+adds the trace rules, the summaries and `traces.idx`.
+
 Traces must arrive contiguously, though a trace may continue across batches,
 and a trace that has ended must not come back (`Error::InvalidArgument`; the
 rejected batch is not written and the writer stays usable). `write` takes
@@ -806,6 +812,9 @@ block. A block's `ulen` is at most 32 KiB, a limit the reader enforces; the
 largest record is under 5 KiB, so a writer stays far below it. `first_trace_id`
 is the trace id of the block's first record. A trace can span several blocks, and
 then several consecutive blocks have it as first key.
+
+The blocks, the block table and the checks and lookup over them are in
+`src/blocks.rs`, shared with any file laid out this way.
 
 **`PartMeta` of an annotation part.** `rows` is the number of records, `traces`
 the number of distinct trace ids, `min_start_ns` and `max_end_ns` the smallest

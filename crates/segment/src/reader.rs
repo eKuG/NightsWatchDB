@@ -1698,6 +1698,7 @@ mod tests {
 
     /// The errors of a damaged rope name the file the table was read from.
     #[test]
+    #[allow(clippy::single_range_in_vec_init)] // one cut, on purpose
     fn rope_errors_name_the_file_they_were_given() {
         let tmp = tempfile::tempdir().unwrap();
         let store = store_of(tmp.path(), &[random(1, 100)], 1);

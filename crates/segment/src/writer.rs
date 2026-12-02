@@ -651,6 +651,32 @@ mod tests {
     }
 
     #[test]
+    fn a_span_batch_without_one_of_the_raw_columns_is_refused_and_the_writer_stays_usable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = PartWriter::create(tmp.path(), 6, 0, 1_000, WriterOptions::default()).unwrap();
+        let mut b = SpanBatchBuilder::new(BatchLimits::DEFAULT);
+        b.append(&SpanRecord {
+            trace_id: TraceId([1; 16]),
+            span_id: SpanId([1; 8]),
+            name: "n",
+            attrs: b"some attributes",
+            ..SpanRecord::default()
+        });
+        let batch = b.finish();
+        for (name, _) in SPAN_RAW_COLUMNS {
+            let schema = batch.schema();
+            let keep: Vec<usize> = (0..schema.fields().len())
+                .filter(|&i| schema.field(i).name() != name)
+                .collect();
+            let without = batch.project(&keep).unwrap();
+            let err = w.write(&without).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{name}: {err}");
+        }
+        w.write(&batch).unwrap();
+        w.finish().unwrap();
+    }
+
+    #[test]
     fn value_bytes_match_the_core_measure() {
         let mut b = SpanBatchBuilder::new(BatchLimits::DEFAULT);
         let mut expected = Vec::new();
