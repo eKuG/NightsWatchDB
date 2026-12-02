@@ -1379,11 +1379,6 @@ lists of the parts a flush writes have the budgets
   other limits still apply and can refuse a query on a full part: a prefix that
   expands to more than 1,024 terms, and phrases and long words whose
   confirmation reads more than 256 MiB of text in all the parts together.
-- A page of log records of rows that are far apart in a part (a selective
-  filter) reads each returned row on its own, so it costs a read of a piece
-  block per row (`piece_blocks_loaded`). The size of each row of the page is
-  also read on its own (see Reads), so a page of 1,000 rows from parts costs
-  1,000 small reads of the table before any value is read.
 - `list_traces` combines the per-trace summaries of every part (and of the
   buffers) that holds the trace (`TraceSummary::merge`, crates/core/src/summary.rs),
   whatever copy of a span each was built from. A span stored in two parts, or in
