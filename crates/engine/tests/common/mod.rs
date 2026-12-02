@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    BatchLimits, Error, PayloadSplitter, RawColumn, RecordDecoder, Result, SpanBatchBuilder,
-    SpanColumns, SpanId, SpanRecord, TraceId, TraceSummary,
+    BatchLimits, Error, LogBatchBuilder, LogColumns, LogRecord, Origin, PayloadSplitter, RawColumn,
+    RecordDecoder, Result, SpanBatchBuilder, SpanColumns, SpanId, SpanRecord, TraceId,
+    TraceSummary,
 };
 use nwdb_engine::{
     AggQuery, Annotated, Annotation, AnnotationFilter, CompactionOptions, Engine, EngineOptions,
-    ListQuery, Snapshot, TokenAgg,
+    ListQuery, LogKey, LogQuery, Snapshot, TokenAgg,
 };
 use nwdb_wal::{SyncMode, WalOptions};
 
@@ -333,7 +334,237 @@ impl RecordDecoder for TestDecoder {
 }
 
 pub fn decoders() -> Vec<(u8, Arc<dyn RecordDecoder>)> {
-    vec![(TAG, Arc::new(TestDecoder))]
+    vec![
+        (TAG, Arc::new(TestDecoder)),
+        (LOG_TAG, Arc::new(LogDecoder)),
+        (MIXED_TAG, Arc::new(MixedDecoder)),
+    ]
+}
+
+/// The log tag of the test log encoding.
+pub const LOG_TAG: u8 = 2;
+
+/// The log tag of a decoder that returns a log batch and a span batch.
+pub const MIXED_TAG: u8 = 3;
+
+/// One log record in the test encoding. Only the fields the queries look at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TLog {
+    pub time: i64,
+    pub severity: i32,
+    pub service: Option<String>,
+    pub trace: Option<u128>,
+    pub body: Vec<u8>,
+}
+
+impl TLog {
+    pub fn new(time: i64) -> Self {
+        Self {
+            time,
+            severity: 9,
+            service: Some("svc".into()),
+            trace: None,
+            body: format!("body at {time}").into_bytes(),
+        }
+    }
+
+    /// What the page reports as the bytes of this record's values.
+    pub fn value_bytes(&self) -> u64 {
+        (self.body.len() + self.service.as_ref().map_or(0, String::len)) as u64
+    }
+}
+
+/// Encodes log records as one log record: the count, the rows per batch, then
+/// the rows. The decoder cuts the rows into batches of `per_batch`.
+pub fn encode_logs(rows: &[TLog], per_batch: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend((rows.len() as u32).to_le_bytes());
+    out.extend((per_batch as u32).to_le_bytes());
+    for r in rows {
+        out.extend(r.time.to_le_bytes());
+        out.extend(r.severity.to_le_bytes());
+        put_opt_str(&mut out, &r.service);
+        match r.trace {
+            None => out.push(0),
+            Some(t) => {
+                out.push(1);
+                out.extend(t.to_be_bytes());
+            }
+        }
+        out.extend((r.body.len() as u32).to_le_bytes());
+        out.extend(&r.body);
+    }
+    out
+}
+
+fn decode_log_rows(bytes: &[u8]) -> Result<(Vec<TLog>, usize)> {
+    let mut r = Reader(bytes);
+    let n = r.u32()? as usize;
+    let per_batch = r.u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let time = r.i64()?;
+        let severity = i32::from_le_bytes(r.arr()?);
+        let service = r.opt_str()?;
+        let trace = match r.u8()? {
+            0 => None,
+            1 => Some(u128::from_be_bytes(r.arr()?)),
+            _ => return Err(Error::corrupt("bad flag")),
+        };
+        let blen = r.u32()? as usize;
+        let body = r.take(blen)?.to_vec();
+        out.push(TLog {
+            time,
+            severity,
+            service,
+            trace,
+            body,
+        });
+    }
+    if !r.0.is_empty() {
+        return Err(Error::corrupt("trailing bytes in test record"));
+    }
+    Ok((out, per_batch))
+}
+
+/// Builds the log batches of rows, `per_batch` rows to a batch (0 means one
+/// batch). `arrival` and `seq` are left 0: the engine sets them.
+pub fn to_log_batches(rows: &[TLog], per_batch: usize) -> Vec<RecordBatch> {
+    let per_batch = if per_batch == 0 {
+        rows.len().max(1)
+    } else {
+        per_batch
+    };
+    rows.chunks(per_batch)
+        .map(|chunk| {
+            let mut b = LogBatchBuilder::new(BatchLimits::DEFAULT);
+            for r in chunk {
+                b.append(
+                    &LogRecord {
+                        time_ns: r.time,
+                        time_unix_nano: r.time,
+                        observed_time_unix_nano: r.time,
+                        severity_number: r.severity,
+                        body: Some(&r.body),
+                        trace_id: r.trace.map(|t| TraceId(t.to_be_bytes())),
+                        ..LogRecord::default()
+                    },
+                    &Origin {
+                        service_name: r.service.as_deref(),
+                        ..Origin::default()
+                    },
+                );
+            }
+            b.finish()
+        })
+        .collect()
+}
+
+/// Reads log rows back out of batches with their keys.
+pub fn from_log_batches(batches: &[RecordBatch]) -> Vec<(LogKey, TLog)> {
+    let mut out = Vec::new();
+    for b in batches {
+        let c = LogColumns::try_new(b).expect("log schema");
+        for i in 0..c.len() {
+            let r = c.record(i);
+            out.push((
+                LogKey {
+                    time_ns: r.time_ns,
+                    arrival: r.arrival,
+                    seq: r.seq,
+                },
+                TLog {
+                    time: r.time_ns,
+                    severity: r.severity_number,
+                    service: c.origin(i).service_name.map(str::to_owned),
+                    trace: r.trace_id.map(|t| u128::from_be_bytes(t.0)),
+                    body: r.body.map(<[u8]>::to_vec).unwrap_or_default(),
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// The decoder of the test log encoding.
+pub struct LogDecoder;
+
+impl RecordDecoder for LogDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        let (rows, per_batch) = decode_log_rows(record)?;
+        Ok(to_log_batches(&rows, per_batch))
+    }
+}
+
+/// A decoder that breaks the rule of one table per record: the log rows, then
+/// a span.
+pub struct MixedDecoder;
+
+impl RecordDecoder for MixedDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        let (rows, per_batch) = decode_log_rows(record)?;
+        let mut out = to_log_batches(&rows, per_batch);
+        out.extend(to_batches(&[TSpan::new(1, 1, 1)]));
+        Ok(out)
+    }
+}
+
+/// Ingests log rows as one record and waits for the acknowledgement.
+pub fn ingest_logs(e: &Engine, rows: &[TLog], per_batch: usize) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    e.ingest(
+        LOG_TAG,
+        encode_logs(rows, per_batch),
+        to_log_batches(rows, per_batch),
+        move |r| {
+            let _ = tx.send(r);
+        },
+    )?;
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("callback was not called")
+}
+
+/// A query for every log record, a page of the most there can be.
+pub fn all_logs() -> LogQuery {
+    LogQuery {
+        from_ns: i64::MIN,
+        to_ns: i64::MAX,
+        service: None,
+        severity_min: None,
+        trace_id: None,
+        text: None,
+        before: None,
+        limit: 1000,
+        max_bytes: u64::MAX,
+    }
+}
+
+/// Every log record the engine shows, newest first, by paging with `before`
+/// until `next` is `None`. Checks that the keys strictly descend.
+pub fn page_all_logs(snap: &Snapshot, q: &LogQuery) -> Vec<(LogKey, TLog)> {
+    let mut out: Vec<(LogKey, TLog)> = Vec::new();
+    let mut q = q.clone();
+    loop {
+        let page = snap.list_logs(&q).expect("list_logs");
+        let rows = from_log_batches(&page.batches);
+        assert!(
+            !rows.is_empty() || page.next.is_none(),
+            "an empty page with a next"
+        );
+        out.extend(rows);
+        match page.next {
+            None => break,
+            Some(k) => {
+                assert_eq!(out.last().map(|r| r.0), Some(k), "next is the last key");
+                q.before = Some(k);
+            }
+        }
+    }
+    assert!(
+        out.windows(2).all(|w| w[0].0 > w[1].0),
+        "keys do not strictly descend"
+    );
+    out
 }
 
 /// The splitter the tests use: it cuts every raw value into pieces of up to
