@@ -234,8 +234,12 @@ pub(crate) fn choose_merge(
 /// the part that holds most of what it limits: the row cap the one with the
 /// most rows, the piece ceiling the one with the most pieces, the byte cap the
 /// largest (the last of the run). The first limit passed, in that order, is
-/// the one acted on, and ties go to the later (larger by size) part. `None` if
-/// fewer than two parts are left.
+/// the one acted on, and ties go to the later (larger by size) part. That
+/// finds the big merges, but with two limits in play it can end with fewer than
+/// two parts although a pair of the candidates is legal: then the pair of
+/// fewest bytes (the one of the earlier parts on a tie) is the merge. `None`
+/// only if no pair of the candidates fits every limit, which is when the
+/// window cannot be merged.
 fn window_plan<'a>(
     opts: &CompactionOptions,
     sorted: &[&'a PartInfo],
@@ -252,6 +256,7 @@ fn window_plan<'a>(
     } else {
         (Rule::Tiered, tiered_run(opts, sorted)?)
     };
+    let candidates = chosen.clone();
     while chosen.len() >= 2 {
         let sum = |f: fn(&PartInfo) -> u64| chosen.iter().map(|p| f(p)).sum::<u64>();
         let most = |f: fn(&PartInfo) -> u64| {
@@ -270,13 +275,38 @@ fn window_plan<'a>(
         };
         chosen.remove(out);
     }
-    None
+    legal_pair(opts, &candidates, max_pieces, max_rows).map(|pair| (rule, pair))
+}
+
+/// The two of `candidates` (smallest first, at most `max_parts` of them) that
+/// fit every limit together and have the fewest bytes between them, the
+/// earlier pair in the order on a tie.
+fn legal_pair<'a>(
+    opts: &CompactionOptions,
+    candidates: &[&'a PartInfo],
+    max_pieces: u64,
+    max_rows: u64,
+) -> Option<Vec<&'a PartInfo>> {
+    let mut best: Option<(u64, usize, usize)> = None;
+    for (i, a) in candidates.iter().enumerate() {
+        for (j, b) in candidates.iter().enumerate().skip(i + 1) {
+            let bytes = a.size_bytes.saturating_add(b.size_bytes);
+            let fits = a.rows.saturating_add(b.rows) <= max_rows
+                && a.pieces.saturating_add(b.pieces) <= max_pieces
+                && bytes <= opts.max_input_bytes;
+            if fits && best.is_none_or(|(least, ..)| bytes < least) {
+                best = Some((bytes, i, j));
+            }
+        }
+    }
+    best.map(|(_, i, j)| vec![candidates[i], candidates[j]])
 }
 
 /// Whether a window of parts, in any order, has a merge the policy would
 /// choose for it if it had been quiet for long enough and were not backing
-/// off. It asks the policy itself, so what is counted as not settled and what
-/// a maintenance pass can do cannot disagree.
+/// off. It asks the policy itself, so the two agree on what is mergeable. A
+/// window that is damaged or backing off is still counted, since the mark is
+/// not the policy's to know: it is not merged until the mark is lifted.
 pub(crate) fn can_merge_more(
     opts: &CompactionOptions,
     parts: &[PartInfo],
@@ -979,5 +1009,78 @@ mod tests {
         // After the merge the window is one part and nothing is chosen again.
         let one = [p(5, 0, 1_003_000, 0)];
         assert_eq!(pick(&o, &one), None);
+    }
+
+    /// Parts `(size, rows, pieces)` of one log window, ids from 1, all quiet.
+    fn quiet_logs(shape: &[(u64, u64, u64)]) -> Vec<PartInfo> {
+        shape
+            .iter()
+            .enumerate()
+            .map(|(i, &(size, rows, pieces))| PartInfo {
+                pieces,
+                ..log(i as u64 + 1, 0, size, rows, 99)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_limits_that_interact_still_leave_a_legal_pair_to_merge() {
+        let o = CompactionOptions::default();
+        // Row cap 10, piece ceiling 10: the rows are over, the part of most
+        // rows (A) goes; B and C have 18 pieces, C goes; yet A and B are 10
+        // rows and 10 pieces.
+        let logs = quiet_logs(&[(10, 6, 1), (20, 4, 9), (30, 4, 9)]);
+        let m = choose_merge(&o, &logs, 10, 10, &|_| false).unwrap();
+        assert_eq!((m.rule, m.parts), (Rule::Final, vec![1, 2]));
+        assert!(can_merge_more(&o, &logs, 10, 10));
+
+        // Spans: byte cap 100, piece ceiling 10. All three are 17 pieces and
+        // 125 bytes; A and B are 30 bytes and 10 pieces.
+        let o = CompactionOptions {
+            max_input_bytes: 100,
+            ..CompactionOptions::default()
+        };
+        let spans: Vec<PartInfo> = [(10, 2), (20, 8), (95, 7)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(size, pieces))| PartInfo {
+                pieces,
+                ..p(i as u64 + 1, 0, size, 99)
+            })
+            .collect();
+        let m = choose_merge(&o, &spans, 10, u64::MAX, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![1, 2]);
+        assert!(can_merge_more(&o, &spans, 10, u64::MAX));
+    }
+
+    #[test]
+    fn the_pair_chosen_is_the_legal_one_of_fewest_bytes_and_the_plan_is_repeatable() {
+        let o = CompactionOptions::default();
+        // Row cap 10, piece ceiling 10. The greedy rule drops the part of most
+        // rows (1), then the later of the two of most rows (4), then the
+        // later of the two of most pieces (3), and is left with one part. The
+        // legal pairs are (1, 2) and (1, 3), both 30 bytes, and (1, 4), 50:
+        // the fewest bytes, the earlier on a tie.
+        let logs = quiet_logs(&[(10, 6, 1), (20, 4, 9), (20, 4, 9), (40, 4, 9)]);
+        let first = choose_merge(&o, &logs, 10, 10, &|_| false).unwrap();
+        assert_eq!(first.parts, vec![1, 2]);
+        for _ in 0..3 {
+            assert_eq!(
+                choose_merge(&o, &logs, 10, 10, &|_| false),
+                Some(first.clone())
+            );
+        }
+        // The input order does not matter.
+        let mut shuffled = logs.clone();
+        shuffled.reverse();
+        assert_eq!(choose_merge(&o, &shuffled, 10, 10, &|_| false), Some(first));
+    }
+
+    #[test]
+    fn a_window_with_no_legal_pair_is_not_planned_and_not_counted() {
+        let o = CompactionOptions::default();
+        let logs = quiet_logs(&[(10, 6, 1), (20, 6, 1), (30, 6, 1)]);
+        assert_eq!(choose_merge(&o, &logs, u64::MAX, 10, &|_| false), None);
+        assert!(!can_merge_more(&o, &logs, u64::MAX, 10));
     }
 }

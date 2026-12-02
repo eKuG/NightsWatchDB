@@ -768,15 +768,16 @@ its own "quiet". The size of an annotation part is its file size from `PartMeta.
   after it happened.
 - **Byte cap.** No merge takes more than `max_input_bytes` (4 GiB) of inputs:
   the largest candidate is dropped until it fits, and a window with fewer
-  than two left is skipped. When more than one limit (row cap, piece ceiling,
+  than two left falls to the pair rule (see the row cap below), and is skipped
+  only if no pair fits. When more than one limit (row cap, piece ceiling,
   byte cap) is passed at once, they are handled in that order, one candidate
   at a time.
 - **Piece ceiling.** A part holds at most `max_pieces` pieces of text (the
   writer's ceiling, 16,777,216); text past it is stored inline and cannot be
   searched. A merge whose inputs have more pieces between them than that would
   change what a search finds, so it is not chosen: the candidate with the most
-  pieces is dropped until the pieces fit, and a window with fewer than two left is
-  skipped, as for the byte cap. Such a window stays in more than one part
+  pieces is dropped until the pieces fit, and a window with fewer than two left falls to the pair rule, as
+  for the byte cap. Such a window stays in more than one part
   (`windows_with_many_parts` counts it), and nothing is retried, because
   nothing is attempted. The piece count of a part is `meta.payload.pieces`; the
   the ceiling is the one the engine writes parts with
@@ -787,14 +788,26 @@ its own "quiet". The size of an annotation part is its file size from `PartMeta.
   piece ceiling, the candidate with the most rows is dropped until the rows
   fit (so a few parts of many rows and small size on disk do not keep two small
   ones from being joined) and a
-  window with fewer than two left is skipped, nothing is attempted and nothing
-  is retried. A window with more rows than the cap stays in several parts.
+  window with fewer than two left falls to the pair rule below; one with no
+  legal pair is skipped, nothing is attempted and nothing is retried. A window with more rows than the cap stays in several parts.
+  The candidates are cut by the limits one at a time as above; if that leaves
+  fewer than two (two limits can interact: the part dropped for its rows may
+  be the one that fits with another under the pieces), the pair of the
+  candidates (at most `max_parts` of them) that fits every limit and has the
+  fewest bytes is merged, the earlier pair on a tie, and only a window with no
+  such pair is left alone.
   `windows_with_many_parts` counts a window of log parts only if the policy
   itself finds a merge for it, with quiet time and back-off ignored (the
   counter calls the same function that chooses the merge): a window in which no
   two parts can be joined under the row cap, the piece ceiling and the byte cap
   is not counted, because nothing more will happen to it and the counter is
-  what a script waits on. It does count a window of span parts held back by the
+  what a script waits on. The counter and the policy agree on what is
+  mergeable, which is not the same as what will be merged: a window marked
+  damaged after a merge found a corrupt input is still counted (the counter
+  does not look at the mark) and is not merged again until the next start. An
+  operator sees it as `windows_with_many_parts` staying above zero with
+  `last_compaction_error` naming the parts and saying "damaged data: this
+  window is left alone until the next start". It does count a window of span parts held back by the
   piece ceiling, and one of annotation parts, as before: a test pins that for
   spans, and the rule for them is unchanged.
   The segment crate refuses a merge past either limit before it writes
