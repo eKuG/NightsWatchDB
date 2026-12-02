@@ -138,7 +138,33 @@ that crate's README, "Logs: the part"): `logs.parquet`, `logs.idx` (the trace
 index), the piece store and the text index. The window of a row is
 `window_start(time_ns, window_ns)` and depends on nothing else: a row with a
 trace id goes by its own time, not by the window of the trace's spans. Parts
-hold at most 10,000,000 rows, which is what keeps `text` answerable.
+hold at most 10,000,000 rows (`nwdb_segment::MAX_LOG_PART_ROWS`, the one cap:
+the flush cuts a window above it into several parts and the compaction policy
+never joins parts past it), which is what keeps `text` answerable.
+
+**What happens to log parts afterwards.** They are merged, expired and counted
+like the other kinds, by the same code (see Compaction, Retention and Replacing
+parts):
+
+- Parts of one window are merged with `nwdb_segment::merge_log_parts`: one
+  k-way merge in key order, no row dropped or de-duplicated. A merge never
+  crosses a window or a kind, and never takes inputs whose rows add up to more
+  than the cap, so a window with more rows than the cap stays in several
+  parts.
+- A log part expires with the end of its window, exactly as a span part does
+  (`window_start_ns + window_ns <= now - retention`), in the same replacement
+  and the same manifest version as the expired span and annotation parts.
+- A log record is filed by its own time and by nothing else, so retention
+  needs no retry for logs (annotation parts need the retention epoch because
+  their window follows their trace). A **late** record, whose time is in an
+  expired window, is acknowledged, shown while it is in the buffer, flushed
+  into a part of its window and removed by the next pass, so it leaves queries
+  one flush and one pass after it arrived. A **future** record is kept until
+  its window has ended and the retention has passed after that. A flush that
+  publishes a log part into a window that expires while a retention
+  replacement is being prepared has the part removed by that replacement: the
+  expired log parts are taken, under the publish gate, from the list as it is
+  then.
 
 ## Directory layout
 
@@ -472,28 +498,28 @@ from the log. A panic in the stage hook after the commit is ignored.
 
 Parts are immutable and a flush only adds them. Everything that takes parts
 away (retention and merging) goes through one internal operation,
-`Inner::replace_parts(remove: &[u64], add: Vec<LivePart>, add_ann:
-Vec<LiveAnnotationPart>) -> Result<Replaced>`: the ids of live parts to remove,
-of either kind, and zero or more new span parts and new annotation parts, each
-already written to `parts/` with its `PartMeta` and an open reader
-(`PartReader` or `AnnotationReader`; ids reserved with
-`manifest.reserve_part_ids`, one id space for both kinds). It is "replace these
-by those". Every id in `remove` must be live in exactly one of the two lists
-(span parts, annotation parts), otherwise the call is refused as below. There
-are two lists but one edit, one commit and one publish:
+`Inner::replace_parts(remove: &[u64], add: Added) -> Result<Replaced>`: the ids
+of live parts to remove, of any kind, and `Added { spans, annotations, logs }`,
+zero or more new parts of each kind, each already written to `parts/` with its
+`PartMeta` and an open reader (`PartReader`, `AnnotationReader` or
+`LogPartReader`; ids reserved with `manifest.reserve_part_ids`, one id space
+for all kinds). It is "replace these by those". Every id in `remove` must be
+live in exactly one of the three lists (span parts, annotation parts, log
+parts), otherwise the call is refused as below. There are three lists but one
+edit, one commit and one publish:
 
-1. **Commit.** One manifest commit that removes and adds them, parts of both
+1. **Commit.** One manifest commit that removes and adds them, parts of all
    kinds in the same edit.
 2. **Publish.** The new span list, a split map that matches it, the new
-   annotation list and its window index replace the old ones in one step under
-   the core lock. A snapshot sees the state from before or the state from
-   after, each with its own map; never a removed part and its replacement both
-   present or both absent, and never one kind changed without the other (a
-   window's spans without its annotations after both were removed together, or
-   a merged annotation part missing). The span list and the map are built
-   before the gate is taken (see below); the annotation list is small and is
-   rebuilt under the gate from the list as it is then, so annotation parts a
-   flush published in the meantime stay.
+   annotation list and its window index, and the new log list replace the old
+   ones in one step under the core lock. A snapshot sees the state from before
+   or the state from after, each with its own map; never a removed part and its
+   replacement both present or both absent, and never one kind changed without
+   the others (a window's spans without its annotations or logs after all were
+   removed together, or a merged part missing). The span list and the map are
+   built before the gate is taken (see below); the annotation and log lists are
+   small and are rebuilt under the gate from the lists as they are then, so
+   parts of those kinds that a flush published in the meantime stay.
 3. **Delete.** The directories of the removed parts are deleted, one at a
    time, and `parts/` is synced.
 
@@ -525,7 +551,7 @@ Rules:
   directory is unreferenced, so a restart removes it too). A stage hook's
   result or panic after the commit is ignored.
 - **Old snapshots are not disturbed.** A snapshot taken before the removal reads
-  the removed parts, of either kind, from files its readers hold open, so a read never fails
+  the removed parts, of any kind, from files its readers hold open, so a read never fails
   because a directory is gone. A directory that is already gone when the
   deletion gets to it is not an error.
 
@@ -581,10 +607,10 @@ disk is never reused, so no new rule is needed:
 | `ReplacePublished` (before any deletion) | as above | as above |
 | `PartDirDeleted` (once per directory; in the middle of deleting several) | some of the removed directories deleted, the rest unreferenced | the rest are deleted at start-up |
 
-The rows hold for both kinds: the directories of span parts and of annotation
-parts, removed or new, are all "parts" to the manifest, and one edit changes
-them together, so after a crash either every removed part of both kinds is
-still live or none is.
+The rows hold for every kind: the directories of span parts, annotation parts
+and log parts, removed or new, are all "parts" to the manifest, and one edit
+changes them together, so after a crash either every removed part of every kind
+is still live or none is.
 
 After each crash the database reopens with exactly the surviving data (what
 the manifest lists, plus the log's records after `wal_flushed_lsn`), and
@@ -594,19 +620,20 @@ or the log.
 ## Retention
 
 `EngineOptions::retention` is `None` (keep everything, the default) or a
-duration. A part, of either kind (span part or annotation part), is expired
+duration. A part, of any kind (span, annotation or log part), is expired
 when its whole time window is older than the retention: `window_start_ns +
 window_ns <= now - retention`, computed without overflow. A maintenance pass
-removes all expired parts of both kinds with one replacement, in one manifest
+removes all expired parts of all kinds with one replacement, in one manifest
 version, so retention is atomic for queries: a snapshot sees the expired parts
 or not, never some of them, and never a window's spans without its annotations
-or the other way round (a test reads the manifest versions: the span parts and
-the annotation parts of the expired windows go in one). The expired set is
-decided in one place, by the replacement and from the cut-off alone (the pass
-only checks that something is expired and hands the cut-off over): every live
-part of either kind whose window ends at or before it, taken from the span
-list the replacement is built on and, under the publish gate, from the parts
-a flush published since and from the annotation list as it is then. A flush
+or logs or the other way round (tests read the manifest versions: the span
+parts, the annotation parts and the log parts of the expired windows go in
+one). The expired set is decided in one place, by the replacement and from the
+cut-off alone (the pass only checks that something is expired, in any of the
+three lists, and hands the cut-off over): every live part of any kind whose
+window ends at or before it, taken from the span list the replacement is built
+on and, under the publish gate, from the parts a flush published since and from
+the annotation and log lists as they are then. A flush
 that publishes at any time before the gate closes, even between the pass's
 check and the replacement's first look at the list, so has its parts in an
 expired window removed with the rest, and the window goes whole.
@@ -645,6 +672,11 @@ What this means for particular data:
   logged, acknowledged, visible to queries while it is in the buffer, written
   by a flush into a part like any other, and removed by the first pass after
   that. It leaves queries one flush and one pass after it arrived.
+- **Log records** follow the same two rules. A log record is filed by its own
+  time (`window_start(time_ns, window_ns)`), so its part expires with its
+  window; a record with a trace id is not placed by its trace, and a trace can
+  outlive its logs or the other way round. Logs need no retention epoch: the
+  window of a record depends on nothing that retention can change.
 - **Data with timestamps in the future** is kept until its window ages out: its
   part is not expired until `now` has passed the end of its window plus the
   retention. A sender whose clock is a year ahead has its data kept a year
@@ -694,19 +726,21 @@ wins; the order of the inputs only breaks a tie) and text is shared across the i
 never rebuilt. Annotation parts are merged too, by
 `nwdb_segment::merge_annotation_parts`: the annotation parts of one window
 become one part holding, of each identity, the record with the largest
-`arrival` (see below for what is kept). **The two kinds are never mixed**: a
-merge has inputs of one kind and one window. `EngineOptions::compaction` (`CompactionOptions`, validated by
+`arrival` (see below for what is kept). Log parts are merged by
+`nwdb_segment::merge_log_parts`: one part in key order holding every row of the
+inputs, none dropped (a log row has no identity beyond its key). **The kinds are
+never mixed**: a merge has inputs of one kind and one window. `EngineOptions::compaction` (`CompactionOptions`, validated by
 `open`) holds the settings; `compaction.rs` holds the policy.
 
 **The policy** is a pure function of the live parts: for each part its id, kind,
-window, size on disk (the sum of the files in its metadata), level and how long
-ago it became live in this process (parts the manifest listed at start-up count
+window, size on disk (the sum of the files in its metadata), pieces of text,
+rows (log parts only), level and how long ago it became live in this process (parts the manifest listed at start-up count
 from start-up, and a merged part from the moment it was published). It returns
 at most one merge, of parts of one kind in one window; a merge never crosses
 windows or kinds. The parts are grouped by (kind, window), and every rule below
-is applied to one such group: the span parts of a window and its annotation
-parts are two groups, each with its own count, its own tiers and its own
-"quiet". The size of an annotation part is its file size from `PartMeta.files`.
+is applied to one such group: the span parts, the annotation parts and the log
+parts of a window are three groups, each with its own count, its own tiers and
+its own "quiet". The size of an annotation part is its file size from `PartMeta.files`.
 
 - **Tiered.** Within a window, sort the parts by size. If some run of at least
   `min_parts` (4) parts has its largest at most `size_ratio` (4) times its
@@ -742,9 +776,22 @@ parts are two groups, each with its own count, its own tiers and its own
   the ceiling is the one the engine writes parts with
   (`EngineOptions::max_pieces`, a test facility). It does not concern
   annotation parts, which have no pieces.
+- **Row cap.** A log part holds at most `MAX_LOG_PART_ROWS` (10,000,000) rows,
+  so no merge takes log inputs whose rows add up to more: the same shape as the
+  piece ceiling, the largest candidates are dropped until the rows fit and a
+  window with fewer than two left is skipped, nothing is attempted and nothing
+  is retried. A window with more rows than the cap stays in several parts.
+  `windows_with_many_parts` does not count a window of log parts of which no
+  two can be joined under the row cap and the piece ceiling (the two parts with
+  the fewest rows, and the two with the fewest pieces, decide it): the counter
+  is what a script waits on, and nothing more will happen to such a window. It
+  does count a window of span parts held back by the piece ceiling, as before.
+  The segment crate refuses a merge past either limit before it writes
+  anything (`InvalidArgument`), which the policy makes unreachable; if one were
+  refused, it fails like any merge (below): the window backs off.
 - Among the groups that qualify, the one with the most parts goes first, across
-  kinds (the oldest window on a tie, span parts before annotation parts within
-  one window), so neither kind starves the other. Groups that are backing off
+  kinds (the oldest window on a tie, span parts before annotation parts before
+  log parts within one window), so no kind starves another. Groups that are backing off
   or damaged are left out: **the failing and damaged groups are remembered per
   (kind, window)**, so an annotation part that cannot be merged does not stop
   the span merges of its window, and the other way round.
@@ -772,18 +819,19 @@ stop (retention and the retry of deletions run again before a merge once
 
 1. the policy chooses a merge; an id is reserved;
 2. the stage `MergeStarting` is called, then, by the kind of the plan,
-   `merge_parts` (span parts) or `merge_annotation_parts` (annotation parts)
-   with the inputs oldest first (by part id; the order decides only between
+   `merge_parts` (span parts), `merge_annotation_parts` (annotation parts) or
+   `merge_log_parts` (log parts) with the inputs oldest first (by part id; the order decides only between
    copies of a span, or records of an identity, with the same `arrival`), the
-   window of the inputs and a level one above the highest input level; a span
-   merge also gets the writer options a flush uses (`splitter`,
-   `dedup_window_bytes`); both get the stop flag;
-3. a reader is opened on the result (`PartReader::open` or
-   `AnnotationReader::open`) and the stage `MergeWritten` is called;
+   window of the inputs and a level one above the highest input level; the
+   span and log merges also get the writer options a flush uses (`splitter`,
+   `dedup_window_bytes`, `max_pieces`); all get the stop flag;
+3. a reader is opened on the result (`PartReader::open`,
+   `AnnotationReader::open` or `LogPartReader::open`) and the stage
+   `MergeWritten` is called;
 4. `replace_parts` replaces the inputs by it (see Replacing parts), in the
    list of its kind.
 
-The two kinds share everything around the merge call itself (the id, the level,
+The kinds share everything around the merge call itself (the id, the level,
 the stages, abandoning the output, the replacement, the statistics, the failure
 handling below); only the input list, the merge function and the reader that
 opens the result differ.
@@ -814,7 +862,12 @@ The same table holds for a merge of annotation parts: the output is an
 same (the crash tests abort at each stage of an annotation merge and of a
 retention replacement that holds annotation parts, and check that every
 acknowledged annotation is there once as the winner, or gone with its expired
-window, and that no directory is left over).
+window, and that no directory is left over), and for a merge of log parts (the
+output is a log part directory; the crash tests abort at each stage of a merge
+of log parts and of a retention replacement that removes span and log parts,
+check that the merged part holds every row of its inputs after the commit,
+that the retention commit is one manifest version, and that every acknowledged
+log row of an unexpired window is shown once).
 
 A merge does not touch the log or `wal_flushed_lsn`, so every acknowledged
 record is in live parts or in the log whichever side of the commit the crash
@@ -892,13 +945,15 @@ for the summaries, while `get_trace` and `search` still show one.
 
 Statistics (`EngineStats`, `/api/v1/stats`): `merges_done`,
 `parts_merged_away`, `merge_input_bytes` and `merge_output_bytes` (bytes on
-disk) count merges of both kinds; `duplicate_spans_dropped` (span merges) and
+disk) count merges of all kinds; `duplicate_spans_dropped` (span merges) and
 `annotations_superseded` (annotation merges: records dropped because a newer
 record of the identity was in the same window) since the engine opened;
-`retention_parts_removed` counts parts of both kinds;
+`retention_parts_removed` counts parts of all kinds;
 `windows_with_many_parts` (pairs of a window and a kind of part with more than
-one live part, so `0` means every window is settled, for span parts and for
-annotation parts alike: a script that waits for it waits for both); `merging` (a merge is being written or
+one live part, so `0` means every window is settled, for span, annotation and
+log parts alike: a script that waits for it waits for all three; a window of
+log parts stuck at the row cap or the piece ceiling is not counted, see
+Compaction); `merging` (a merge is being written or
 replaced); `last_compaction_error`. `Engine::run_maintenance()` runs a pass,
 merges included. `CompactionOptions::background` false (a test facility) keeps
 the thread from merging so a test decides when.
@@ -1005,12 +1060,16 @@ does not block, and is not blocked by, ingest or flush.
     (`flushed_lsn`): every log row at or below it is in a part and was
     searched. It is `None` without `text`.
   - *The page cap* is decided before a value is read. The sizes of the
-    candidates come first: the rebuilt size from the stored ropes in a part
-    (`LogPartReader::value_bytes`, no piece read: the lengths of the texts and
-    blobs of the row and four bytes for each of its seven origin columns, an
-    origin value counted once for each run of consecutive rows read together),
-    and the stored size in the buffer (each value of the row, origin values
-    included, counted for every row). The page is cut at `limit` or before the
+    candidates come first, all by one rule: the lengths of the texts and blobs
+    of the row, the origin values of the row, and four bytes for each of its
+    seven origin columns, with the origin counted for every row, whatever rows
+    are next to it. In the buffer that is the stored size of the row; in a part
+    it is `LogPartReader::value_bytes` (the rebuilt size from the stored
+    ropes, no piece read) asked for one row at a time, because for a run of
+    consecutive rows it counts an origin value once, on the first row. A page
+    is therefore cut at the same record wherever the records are, and a record
+    that moves from the buffer to a part by a flush or from a part to another
+    by a merge keeps its size. The page is cut at `limit` or before the
     record that passes `max_bytes`, and only then are the values of the rows
     kept read, in ranges of consecutive rows of a part (a gap is never read: it
     would read values of rows that are not returned, so a page of scattered
@@ -1260,21 +1319,23 @@ lists of the parts a flush writes have the budgets
 
 ## Known limits
 
-- Log parts are not merged and not removed by retention yet. As of this
-  commit the compaction policy is never given a log part (`next_merge` leaves
-  them out, so the maintenance thread does not fail on them), and the
-  replacement that retention uses does not know the list of log parts: a log
-  part stays until a later change adds both. Until then every flush adds one
-  part for each window of log rows, the number of log parts only grows, and
-  `windows_with_many_parts` does not count them. A merge or retention that is
-  asked to touch a log part returns an error (`merge_one`); nothing asks.
+- A window with more than 10,000,000 log rows stays in several parts: the
+  flush cuts it at the cap and merges never pass it (see Compaction), so such
+  a window is not merged into one part, and a query reads each of its parts.
+  `windows_with_many_parts` does not count it.
+- A search (`text`) over log parts is bounded by `SearchLimits`. With the
+  default `max_leaf_rows` of 10,000,000 equal to the row cap, no word, prefix
+  or negation on one part is refused as too broad, since a part has no more
+  rows than that; a caller that passes a lower `max_leaf_rows` gets
+  `InvalidArgument` for a word that matches more rows than that in a part. The
+  other limits still apply and can refuse a query on a full part: a prefix that
+  expands to more than 1,024 terms, and phrases and long words whose
+  confirmation reads more than 256 MiB of text in all the parts together.
 - A page of log records of rows that are far apart in a part (a selective
   filter) reads each returned row on its own, so it costs a read of a piece
-  block per row (`piece_blocks_loaded`).
-- The two measures of a log record's values (the buffer's and a part's, see
-  Reads) differ, so a record near the byte bound may be in the page when it is
-  in the buffer and not when it is in a part; the order and the paging are the
-  same.
+  block per row (`piece_blocks_loaded`). The size of each row of the page is
+  also read on its own (see Reads), so a page of 1,000 rows from parts costs
+  1,000 small reads of the table before any value is read.
 - `list_traces` combines the per-trace summaries of every part (and of the
   buffers) that holds the trace (`TraceSummary::merge`, crates/core/src/summary.rs),
   whatever copy of a span each was built from. A span stored in two parts, or in
@@ -1389,7 +1450,12 @@ log parts (`PartWritten` after the first part, in the middle and after many
 parts) and of a start-up that replays log records, and under SIGKILL, and
 checks that every acknowledged log row is shown once after the restart, that
 no part of a flush that did not commit is live afterwards, and that no
-directory is left over.
+directory is left over. It also aborts a child that opens a directory with
+log parts of several windows at each stage of a merge (the merge of log parts
+is chosen from the order of the policy) and of a retention replacement, and
+checks the manifest at each (merge inputs live or all replaced by one part with
+their rows; the retention commit one version that removes the parts of every
+kind), then the recovery.
 
 `tests/crash_annotations.rs` runs the child with `NWDB_ANNOTATE`: it annotates
 the traces it ingests (or, alone, traces that are already stored), aborts at
