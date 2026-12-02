@@ -6,12 +6,12 @@ store.
 
 > **Status: early development.** The design has been tested with throwaway
 > experiments and the engine is being built in checkpoints. Today it runs as a
-> single process that accepts traces over OTLP gRPC and answers over HTTP:
-> open a trace, list traces, token totals and full-text search of message
-> text, and attach scores and annotations to traces afterwards. Repeated text
-> is stored once, parts are merged in the background and retention removes old
-> data. It is not ready for production: there is no authentication or TLS,
-> logs and metrics are not accepted yet, and there is no SQL. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
+> single process that accepts traces and logs over OTLP gRPC and answers over
+> HTTP: open a trace, list traces, token totals and full-text search of message
+> text, attach scores and annotations to traces afterwards, and list and search
+> logs. Repeated text is stored once, parts are merged in the background and
+> retention removes old data. It is not ready for production: there is no
+> authentication or TLS, metrics are not accepted yet, and there is no SQL. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
 ## Why another database
 
@@ -69,7 +69,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 |---|---|
 | `crates/` | The database: storage crates, the engine, OTLP decoding, the server |
 | `scripts/` | Test, end-to-end and benchmark scripts |
-| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces |
+| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs beside them |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
@@ -118,7 +118,7 @@ docker run -d --name nwdb \
   nightswatchdb
 ```
 
-Send traces to `127.0.0.1:4317` with any OTLP gRPC exporter, then:
+Send traces and logs to `127.0.0.1:4317` with any OTLP gRPC exporter (logs go to the same port), then:
 
 ```sh
 curl 'http://127.0.0.1:4320/api/v1/traces?limit=10'
@@ -128,7 +128,12 @@ curl 'http://127.0.0.1:4320/api/v1/search?q=%22rate+limit%22+-retry*'
 curl -H 'Content-Type: application/json' http://127.0.0.1:4320/api/v1/annotations \
   -d '{"annotations":[{"trace_id":"<trace id>","name":"quality","value":0.2,"label":"bad"}]}'
 curl 'http://127.0.0.1:4320/api/v1/traces?annotation=quality&annotation_max=0.5'
+curl 'http://127.0.0.1:4320/api/v1/logs?limit=10'
+curl 'http://127.0.0.1:4320/api/v1/logs?severity_min=ERROR&trace_id=<trace id>'
+curl 'http://127.0.0.1:4320/api/v1/logs?q=timeout'
 ```
+
+A log listing shows the last hour unless `from` is given, and a search with `q` covers flushed logs only.
 
 The ports are published on the loopback address on purpose: there is no
 authentication yet. The API answers requests addressed to an IP address or to
