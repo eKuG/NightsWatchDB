@@ -607,8 +607,9 @@ fn a_damaged_log_part_does_not_hold_back_the_span_merge_of_its_window() {
     let damaged = &metas[1];
     let path = part_dir(dir.path(), damaged.part_id).join(nwdb_segment::LOGS_FILE);
     let mut bytes = std::fs::read(&path).unwrap();
-    let mid = bytes.len() / 3;
-    bytes[mid] ^= 0xff;
+    // In the data pages, which open does not read: a byte in the tail would
+    // be refused at open.
+    bytes[64] ^= 0xff;
     std::fs::write(&path, bytes).unwrap();
 
     let mut o = compact_opts(dir.path());

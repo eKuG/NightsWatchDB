@@ -304,7 +304,7 @@ fn a_log_part_of_another_format_version_refuses_start_up() {
         .join(nwdb_core::part_dir_name(id))
         .join(nwdb_segment::LOG_INDEX_FILE);
     let mut bytes = std::fs::read(&index).unwrap();
-    let at = bytes.len() - 156 + 4;
+    let at = bytes.len() - nwdb_segment::LOG_INDEX_FOOTER_BYTES + 4;
     bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     std::fs::write(&index, bytes).unwrap();
     let before = tree(dir.path());

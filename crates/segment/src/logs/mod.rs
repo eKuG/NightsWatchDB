@@ -34,6 +34,8 @@ pub const MAX_LOG_PART_ROWS: u64 = 10_000_000;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NWLG";
 pub(crate) const FOOTER_BYTES: usize = 168;
+/// Bytes of the footer at the end of `logs.idx`; its second field is the format version.
+pub const LOG_INDEX_FOOTER_BYTES: usize = FOOTER_BYTES;
 /// Bytes of a record of a trace block: `trace_id[16] | row u32`.
 pub(crate) const RECORD_BYTES: usize = 20;
 
