@@ -14,6 +14,10 @@ GEN_IMAGE=nwdb-tracegen:e2e
 NAME=nwdb-e2e-$$
 SERVER=$NAME-server
 TRACES=${E2E_TRACES:-3000}
+# The gzip half also sends logs: two for every span and this many without a
+# trace. The uncompressed half has none, so that the counts of the sample
+# words, which the generator reports for one run, hold for the whole database.
+SERVICE_LOGS=${E2E_SERVICE_LOGS:-4000}
 OUT=$(mktemp -d)
 # Every span of the run starts inside this range (nanoseconds).
 RANGE='from=0&to=9000000000000000000'
@@ -250,13 +254,172 @@ need_stat() {
   echo "$v"
 }
 
+# --- logs ------------------------------------------------------------------------
+
+# lnum NAME: a number of the logs object in the generator's summary. Only the
+# gzip half of the load sends logs, so there is one such object.
+lnum() {
+  awk -v k="\"$1\":" '
+    /^  "logs":/ {on = 1; next}
+    on && /^  }/ {on = 0}
+    on && $1 == k {gsub(/[^0-9]/, "", $2); print $2; exit}' "$OUT/gen.json"
+}
+
+# log_samples SECTION ID_KEY COUNT_KEY: one "COUNT ID" line for each entry of
+# a sample list (or object) of the logs object, in the summary's JSON layout.
+log_samples() {
+  awk -v sec="    \"$1\":" -v idk="$2" -v nk="$3" '
+    /^  "logs":/ {L = 1; next}
+    L && /^  }/ {L = 0}
+    L && index($0, sec) == 1 {on = 1; next}
+    on && /^    []}]/ {on = 0}
+    on {
+      if (match($0, "\"" idk "\": *\"[^\"]*\"")) {
+        id = substr($0, RSTART, RLENGTH); sub(/^[^:]*: *"/, "", id); sub(/"$/, "", id)
+      }
+      if (match($0, "\"" nk "\": *[0-9]+")) {
+        n = substr($0, RSTART, RLENGTH); sub(/^[^:]*: */, "", n)
+      }
+      if (id != "" && n != "") {print n, id; id = ""; n = ""}
+    }' "$OUT/gen.json"
+}
+
+# log_get ARGS...: GET /api/v1/logs over the whole range with the extra
+# name=value query parameters (URL-encoded by curl); the answer goes to
+# $OUT/logpage and a status other than 200 fails.
+log_get() {
+  code=$(curl -sS -G -o "$OUT/logpage" -w '%{http_code}' "http://$API/api/v1/logs" \
+    --data-urlencode from=0 --data-urlencode to=9000000000000000000 --data-urlencode limit=1000 "$@") ||
+    fail "logs: GET failed: $*"
+  [ "$code" = 200 ] || fail "logs: GET with $* got status $code, expected 200: $(head -c 500 "$OUT/logpage")"
+}
+
+# page_logs FILE [NAME=VALUE...]: reads every page of a listing (limit 1000,
+# the cursor in "next" passed as "before") and writes one line per record to
+# FILE: "KEY SEVERITY_NUMBER TRACE_ID", with - for a field the record lacks.
+page_logs() {
+  out=$1; shift
+  : > "$out"
+  before= pages=0
+  while :; do
+    pages=$((pages + 1))
+    [ "$pages" -le 100000 ] || fail "logs: more than 100000 pages for $*"
+    if [ -n "$before" ]; then log_get "$@" --data-urlencode "before=$before"; else log_get "$@"; fi
+    # One record per line: every record starts with its key.
+    awk '{gsub(/\{"key":"/, "\n&"); print}' "$OUT/logpage" | awk '
+      /^\{"key":"/ {
+        k = substr($0, 9); sub(/".*/, "", k)
+        s = "-"; if (match($0, /"severity_number":[0-9]+/)) {s = substr($0, RSTART + 18, RLENGTH - 18)}
+        t = "-"; if (match($0, /"trace_id":"[0-9a-f]+"/)) {t = substr($0, RSTART + 12, RLENGTH - 13)}
+        print k, s, t
+      }' >> "$out"
+    next=$(grep -o '"next":"[^"]*"' "$OUT/logpage" | tail -n 1 | cut -d'"' -f4 || true)
+    [ -n "$next" ] || break
+    [ "$next" != "$before" ] || fail "logs: the cursor $next came back as the next page of itself (listing $*)"
+    got=$(grep -o '{"key":"' "$OUT/logpage" | wc -l | tr -d ' ')
+    [ "$got" -gt 0 ] || fail "logs: an empty page with a next cursor $next (listing $*): $(head -c 500 "$OUT/logpage")"
+    before=$next
+  done
+}
+
+# order_ok LABEL FILE: the keys of a page_logs file must be three numbers
+# (time_ns, arrival, seq) that decrease strictly, compared field by field as
+# numbers (they do not fit a double, so as digit strings).
+order_ok() {
+  res=$(awk '
+    function cmp(a, b) {
+      sub(/^0+/, "", a); sub(/^0+/, "", b)
+      if (length(a) != length(b)) return length(a) < length(b) ? -1 : 1
+      a = a ""; b = b ""
+      return a < b ? -1 : (a > b ? 1 : 0)
+    }
+    {
+      k = $1; gsub(/^[^0-9]+|[^0-9]+$/, "", k)
+      if (split(k, f, /[^0-9]+/) != 3) {print "ERR line " NR ": key " $1 " is not three numbers"; bad = 1; exit}
+      if (NR > 1) {
+        for (i = 1; i <= 3; i++) if (cmp(f[i], p[i]) != 0) break
+        if (i > 3) {print "ERR line " NR ": key " $1 " repeats the previous key"; bad = 1; exit}
+        if (cmp(f[i], p[i]) > 0) {print "ERR line " NR ": key " $1 " is larger than the previous key " prev; bad = 1; exit}
+      }
+      for (i = 1; i <= 3; i++) p[i] = f[i]
+      prev = $1
+    }
+    END {if (!bad) print "OK"}' "$2")
+  [ "$res" = OK ] || fail "$1: the keys of the logs listing are not strictly decreasing: $res"
+}
+
+# wait_logs_flushed LABEL: until every log record is in parts. The search
+# covers flushed logs only; the next flush comes within 30 seconds.
+wait_logs_flushed() {
+  i=0
+  while :; do
+    st=$(curl -fsS "http://$API/api/v1/stats") || fail "$1: GET stats failed"
+    rows=$(printf '%s' "$st" | grep -o '"log_rows":[0-9]*' | cut -d: -f2)
+    buf=$(printf '%s' "$st" | grep -o '"logs_buffered":[0-9]*' | cut -d: -f2)
+    [ "${buf:-x}" != 0 ] || [ "${rows:-x}" != "$LOGS" ] || break
+    i=$((i + 1))
+    [ "$i" -le 150 ] || fail "$1: the logs were not all flushed within 150 s: log_rows ${rows:-missing} (expected $LOGS), logs_buffered ${buf:-missing} (expected 0)"
+    sleep 1
+  done
+}
+
+# Needs LOGS, LOG_ERRORS. Checks 1 to 4 of the logs: the counts, a full
+# paging in order, the sampled traces and the severity filter.
+check_logs() {
+  label=$1
+  rows=$(need_stat log_rows); buf=$(need_stat logs_buffered)
+  [ $((rows + buf)) = "$LOGS" ] ||
+    fail "$label: log_rows $rows + logs_buffered $buf is $((rows + buf)), the generator sent $LOGS records and reports 0 rejected"
+  page_logs "$OUT/logs.all"
+  got=$(wc -l < "$OUT/logs.all" | tr -d ' ')
+  [ "$got" = "$LOGS" ] || fail "$label: paging the whole range returned $got log records, the generator sent $LOGS"
+  order_ok "$label" "$OUT/logs.all"
+  n=0
+  log_samples sample_traces trace_id logs > "$OUT/logs.samples"
+  [ -s "$OUT/logs.samples" ] || fail "$label: the generator summary has no sample_traces"
+  while read -r want id; do
+    page_logs "$OUT/logs.trace" "trace_id=$id"
+    got=$(wc -l < "$OUT/logs.trace" | tr -d ' ')
+    [ "$got" = "$want" ] || fail "$label: trace_id=$id lists $got logs, the generator sent $want"
+    other=$(awk -v t="$id" '$3 != t' "$OUT/logs.trace" | head -n 1)
+    [ -z "$other" ] || fail "$label: trace_id=$id lists a log of another trace (key, severity, trace_id): $other"
+    order_ok "$label (trace_id=$id)" "$OUT/logs.trace"
+    n=$((n + 1))
+  done < "$OUT/logs.samples"
+  page_logs "$OUT/logs.err" severity_min=ERROR
+  got=$(wc -l < "$OUT/logs.err" | tr -d ' ')
+  [ "$got" = "$LOG_ERRORS" ] || fail "$label: severity_min=ERROR lists $got logs, the generator sent $LOG_ERRORS with severity ERROR"
+  low=$(awk '$2 !~ /^[0-9]+$/ || $2 + 0 < 17' "$OUT/logs.err" | head -n 1)
+  [ -z "$low" ] || fail "$label: severity_min=ERROR lists a log below severity 17 (key, severity, trace_id): $low"
+  order_ok "$label (severity_min=ERROR)" "$OUT/logs.err"
+  echo "ok: $label: $LOGS logs in order over the whole range, $n traces by trace_id, $LOG_ERRORS errors by severity_min"
+}
+
+# Check 5: a search of each sample word and of the phrase returns exactly the
+# generator's count. Waits for the flush first.
+check_log_search() {
+  label=$1
+  wait_logs_flushed "$label"
+  log_samples sample_words text records > "$OUT/logs.samples"
+  log_samples sample_phrase text records | sed 's/^\([0-9]*\) \(.*\)/\1 "\2"/' >> "$OUT/logs.samples"
+  [ "$(wc -l < "$OUT/logs.samples" | tr -d ' ')" -ge 2 ] || fail "$label: the generator summary has no sample words or phrase"
+  n=0
+  while read -r want text; do
+    page_logs "$OUT/logs.q" "q=$text"
+    got=$(wc -l < "$OUT/logs.q" | tr -d ' ')
+    [ "$got" = "$want" ] || fail "$label: q=$text lists $got logs, the generator counted $want records"
+    n=$((n + 1))
+  done < "$OUT/logs.samples"
+  echo "ok: $label: $n log searches (words and phrase) return the generator's counts"
+}
+
 echo "== building images"
 docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
 docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
 docker network create "$NAME" >/dev/null
 docker volume create "$NAME" >/dev/null
 
-echo "== start and load $TRACES traces (half uncompressed, half gzip)"
+echo "== start and load $TRACES traces (half uncompressed, half gzip with logs)"
 start_server
 # The generator needs some text to slice. A small one is made inside its own
 # container. The two halves use different seeds, so no trace is sent twice.
@@ -266,16 +429,25 @@ docker run --rm --name "$NAME-gen" --network "$NAME" --entrypoint sh "$GEN_IMAGE
   base64 /dev/urandom | head -c 400000 > /tmp/corpus/text.txt
   for half in 'none 7' 'gzip 8'; do
     set -- \$half
+    logs=
+    if [ \$1 = gzip ]; then logs='--logs-per-span 2 --service-logs $SERVICE_LOGS'; fi
     tracegen --corpus /tmp/corpus --traces $HALF --seed \$2 --window 1h \
-      --otlp-endpoint $SERVER:4317 --compression \$1 || exit 1
+      --otlp-endpoint $SERVER:4317 --compression \$1 \$logs || exit 1
   done
 " > "$OUT/gen.json"
 SPANS=$(grep '^  "spans":' "$OUT/gen.json" | tr -dc '0-9\n' | awk '{s += $1} END {print s + 0}')
 [ "$(grep -c '^  "spans":' "$OUT/gen.json")" = 2 ] || fail "expected two generator summaries"
-echo "generator sent $SPANS spans"
+LOGS=$(lnum records); LOG_ERRORS=$(lnum error_records); LOGS_REJECTED=$(lnum rejected)
+[ -n "$LOGS" ] && [ -n "$LOG_ERRORS" ] && [ -n "$LOGS_REJECTED" ] ||
+  fail "the generator summary has no logs object with records, error_records and rejected: $(cat "$OUT/gen.json" | head -c 1500)"
+[ "$LOGS_REJECTED" = 0 ] || fail "the generator reports $LOGS_REJECTED rejected log records, expected 0"
+[ "$LOGS" -gt 0 ] || fail "the generator sent no log records"
+echo "generator sent $SPANS spans and $LOGS log records ($LOG_ERRORS with severity ERROR)"
 check "after load"
 pick_traces
 check_search "after load"
+check_logs "after load"
+check_log_search "after load"
 post_annotations
 check_annotations "after load"
 
@@ -286,6 +458,8 @@ start_server
 check "after SIGKILL"
 check_annotations "after SIGKILL"
 check_search "after SIGKILL"
+check_logs "after SIGKILL"
+check_log_search "after SIGKILL"
 
 echo "== SIGTERM and restart"
 docker stop "$SERVER" >/dev/null
@@ -294,8 +468,12 @@ code=$(docker inspect -f '{{.State.ExitCode}}' "$SERVER")
 docker rm "$SERVER" >/dev/null
 start_server
 check "after SIGTERM"
+lbuf=$(need_stat logs_buffered)
+[ "$lbuf" = 0 ] || fail "after SIGTERM: logs_buffered is $lbuf right after the start, expected 0 (a clean stop flushes): $(curl -fsS "http://$API/api/v1/stats")"
 check_annotations "after SIGTERM"
 check_search "after SIGTERM"
+check_logs "after SIGTERM"
+check_log_search "after SIGTERM"
 parts=$(curl -fsS "http://$API/api/v1/stats" | grep -o '"parts":[0-9]*' | cut -d: -f2)
 [ "${parts:-0}" -gt 0 ] || fail "no parts after a clean shutdown"
 echo "ok: $parts parts after the clean shutdown"
@@ -305,4 +483,8 @@ abuf=$(need_stat annotations_buffered)
 [ "$abuf" = 0 ] || fail "$abuf annotations are still buffered after a clean shutdown: $(curl -fsS "http://$API/api/v1/stats")"
 echo "ok: $aparts annotation parts, none buffered after the clean shutdown"
 
-echo "PASS: end-to-end ($SPANS spans survived kill -9 and a clean stop)"
+lparts=$(need_stat log_parts)
+[ "$lparts" -ge 1 ] || fail "no log parts after a clean shutdown: $(curl -fsS "http://$API/api/v1/stats")"
+echo "ok: $lparts log parts after the clean shutdown"
+
+echo "PASS: end-to-end ($SPANS spans and $LOGS logs survived kill -9 and a clean stop)"
