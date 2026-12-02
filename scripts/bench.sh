@@ -4,7 +4,7 @@
 # storage, a clean restart, a crash restart and query latency over HTTP. Writes
 # result.json and result.md. See scripts/README.md.
 #
-#   scripts/bench.sh [--dataset d1|d2|smoke] [--profile small|standard] [--out DIR]
+#   scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]
 #
 # Everything it creates (containers, network, data volume) is removed on exit;
 # the images and the text corpus volume stay. Generated data never touches the
@@ -22,6 +22,13 @@
 # were in parts, the time until compaction settled, the annotation parts and
 # bytes and the size of the volume. BENCH_NO_ANNOTATIONS=1 skips all of that,
 # for a server that has no annotations.
+# Logs: BENCH_LOGS holds extra generator flags that add logs to any dataset, for
+# example BENCH_LOGS="--logs-per-span 2 --service-logs 5000000"; the dataset l1 is
+# the smoke traces with those flags (BENCH_LOGS replaces them). Empty (the
+# default) leaves the run and its output as they were. With logs the script also
+# reports log ingest and storage, waits for the log buffer too, and runs
+# querybench a third time for the log queries. There is no baseline of another
+# system for logs yet.
 # BENCH_CORPUS_DIR is the host directory the corpus volume is filled from
 # (default .data/corpus).
 set -eu
@@ -35,7 +42,7 @@ while [ $# -gt 0 ]; do
     --dataset) DATASET=${2:?--dataset needs a value}; shift 2 ;;
     --profile) PROFILE=${2:?--profile needs a value}; shift 2 ;;
     --out) OUT=${2:?--out needs a value}; shift 2 ;;
-    *) echo "usage: scripts/bench.sh [--dataset d1|d2|smoke] [--profile small|standard] [--out DIR]" >&2; exit 2 ;;
+    *) echo "usage: scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]" >&2; exit 2 ;;
   esac
 done
 
@@ -43,12 +50,17 @@ done
 # same generator, same seed, same sizes. EXTRA is the small batch sent right
 # before the crash. Smoke has no content, so it needs no corpus: a small text
 # is made inside the generator container instead.
+LOGS_FLAGS=${BENCH_LOGS:-}
 case $DATASET in
   d1) GEN_FLAGS="--bytes 8GB --seed 1"; EXTRA="--traces 20 --seed 2"; NEEDS_CORPUS=1 ;;
   d2) GEN_FLAGS="--no-content --spans 10000000 --seed 1"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=1 ;;
   smoke) GEN_FLAGS="--no-content --spans 30000 --seed 1"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=0 ;;
-  *) echo "unknown dataset: $DATASET (d1, d2 or smoke)" >&2; exit 2 ;;
+  l1) GEN_FLAGS="--no-content --spans 30000 --seed 1 --window 24h"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=0
+    LOGS_FLAGS=${BENCH_LOGS:-"--logs-per-span 2 --service-logs 5000000"} ;;
+  *) echo "unknown dataset: $DATASET (d1, d2, smoke or l1)" >&2; exit 2 ;;
 esac
+LOGS_ON=0
+if [ -n "$LOGS_FLAGS" ]; then LOGS_ON=1; GEN_FLAGS="$GEN_FLAGS $LOGS_FLAGS"; fi
 case $PROFILE in
   small) CPUS=2; MEM=4g ;;
   standard) CPUS=8; MEM=12g ;;
@@ -207,6 +219,14 @@ rx_bytes() { docker exec "$SERVER" awk '/eth0:/ {sub(/.*:/, ""); print $1}' /pro
 # Reads a top-level number from a generator summary.
 num() { grep "^  \"$2\":" "$1" | head -n 1 | tr -dc '0-9.\n'; }
 
+# Reads a number of the logs object of a generator summary: lnum FILE NAME.
+lnum() {
+  awk -v k="\"$2\":" '
+    /^  "logs":/ {on = 1; next}
+    on && /^  }/ {on = 0}
+    on && $1 == k {gsub(/[^0-9]/, "", $2); print $2; exit}' "$1"
+}
+
 # Spans the server holds, from the token sums (the server has no count call).
 server_spans() {
   curl -fsS "http://$API/api/v1/tokens?from=0&to=9000000000000000000&limit=10000" |
@@ -238,7 +258,8 @@ wait_compaction() {
   while :; do
     st=$(curl -fsS "http://$API/api/v1/stats") || fail "the server did not answer /api/v1/stats"
     if echo "$st" | grep -q '"merging":false' && echo "$st" | grep -q '"windows_with_many_parts":0[,}]' &&
-      echo "$st" | grep -q '"buffered_bytes":0[,}]'; then
+      echo "$st" | grep -q '"buffered_bytes":0[,}]' &&
+      { [ "$LOGS_ON" != 1 ] || echo "$st" | grep -q '"logs_buffered":0[,}]'; }; then
       ok=$((ok + 1)); [ "$ok" -lt 2 ] || break
     else
       ok=0
@@ -271,6 +292,19 @@ LOAD_S=$(num "$OUT/generator-load.json" elapsed_seconds)
 [ -n "$SPANS" ] && [ -n "$LOAD_S" ] || fail "could not read the generator summary"
 SERVER_SPANS=$(server_spans)
 [ "$SERVER_SPANS" = "$SPANS" ] || fail "the server counts $SERVER_SPANS spans, the generator sent $SPANS"
+if [ "$LOGS_ON" = 1 ]; then
+  LOGS_SENT=$(lnum "$OUT/generator-load.json" records); LOGS_REJECTED=$(lnum "$OUT/generator-load.json" rejected)
+  LOG_WIRE=$(lnum "$OUT/generator-load.json" wire_bytes); LOG_REQS=$(lnum "$OUT/generator-load.json" requests)
+  [ -n "$LOGS_SENT" ] && [ -n "$LOGS_REJECTED" ] && [ -n "$LOG_WIRE" ] && [ -n "$LOG_REQS" ] ||
+    fail "the generator summary has no logs object with records, rejected, requests and wire_bytes (flags: $LOGS_FLAGS)"
+  [ "$LOGS_SENT" -gt 0 ] || fail "the generator sent no log records (flags: $LOGS_FLAGS)"
+  LOGS_KEPT=$((LOGS_SENT - LOGS_REJECTED))
+  # Rows in parts plus rows still in the buffer; the server has no single count.
+  server_logs() { echo $(($(need_stat log_rows) + $(need_stat logs_buffered))); }
+  got=$(server_logs)
+  [ "$got" = "$LOGS_KEPT" ] ||
+    fail "the server holds $got log records (log_rows + logs_buffered), the generator sent $LOGS_SENT and $LOGS_REJECTED were rejected, expected $LOGS_KEPT"
+fi
 if [ -n "$CPU0" ] && [ -n "$CPU1" ]; then
   CPU_S=$(awk -v a="$CPU0" -v b="$CPU1" 'BEGIN {printf "%.2f", (b - a) / 1e6}')
   CPU_USER_S=$(awk -v a="$USER0" -v b="$USER1" 'BEGIN {printf "%.2f", (b - a) / 1e6}')
@@ -310,6 +344,18 @@ restart_timed
 CLEAN_MS=$RESTART_MS
 [ "$(server_spans)" = "$SPANS" ] || fail "after the clean restart the server counts $(server_spans) spans, expected $SPANS"
 PARTS=$(stat_field parts)
+if [ "$LOGS_ON" = 1 ]; then
+  # The stop has flushed the logs: all of them are rows in parts now.
+  LOG_BUF=$(need_stat logs_buffered); LOG_ROWS=$(need_stat log_rows)
+  LOG_BYTES=$(need_stat log_bytes); LOG_PARTS=$(need_stat log_parts)
+  [ "$LOG_BUF" = 0 ] && [ "$LOG_ROWS" = "$LOGS_KEPT" ] ||
+    fail "after the clean restart: log_rows $LOG_ROWS and logs_buffered $LOG_BUF, expected $LOGS_KEPT and 0"
+  [ "$LOG_BYTES" -gt 0 ] || fail "after the clean restart: log_bytes is 0 for $LOG_ROWS log rows"
+  LOG_STORED_PER=$(awk -v b="$LOG_BYTES" -v n="$LOG_ROWS" 'BEGIN {printf "%.1f", b / n}')
+  LOG_WIRE_PER=$(awk -v b="$LOG_WIRE" -v n="$LOGS_SENT" 'BEGIN {printf "%.1f", b / n}')
+  LOG_RATIO=$(awk -v w="$LOG_WIRE" -v b="$LOG_BYTES" 'BEGIN {printf "%.2f", w / b}')
+  LOGS_PER_S=$(awk -v n="$LOGS_SENT" -v t="$LOAD_S" 'BEGIN {printf "%.0f", n / t}')
+fi
 BYTES_PER_SPAN=$(awk -v b="$TOTAL_B" -v s="$SPANS" 'BEGIN {printf "%.1f", b / s}')
 PARTS_PER_SPAN=$(awk -v b="$PARTS_B" -v s="$SPANS" 'BEGIN {printf "%.1f", b / s}')
 
@@ -321,6 +367,8 @@ restart_timed
 CRASH_MS=$RESTART_MS
 TOTAL_SPANS=$((SPANS + EXTRA_SPANS))
 [ "$(server_spans)" = "$TOTAL_SPANS" ] || fail "after the crash restart the server counts $(server_spans) spans, expected $TOTAL_SPANS"
+[ "$LOGS_ON" != 1 ] || [ "$(server_logs)" = "$LOGS_KEPT" ] ||
+  fail "after the crash restart the server holds $(server_logs) log records (log_rows + logs_buffered), expected $LOGS_KEPT"
 PEAK_START=$(mem_peak)
 
 echo "== queries ($QB_N per kind, $QB_WARMUP warm-up, concurrency $QB_CONC)" >&2
@@ -342,6 +390,27 @@ if [ "$NO_ANNOTATIONS" != 1 ]; then
   QB_SPANS=$(grep -o '"server_span_count":[0-9]*' "$OUT/querybench-annotations.json" | cut -d: -f2)
   [ "$QB_SPANS" = "$TOTAL_SPANS" ] || fail "querybench saw $QB_SPANS spans after the annotations, expected $TOTAL_SPANS"
   QB_FILES="$OUT/querybench.json $OUT/querybench-annotations.json"
+fi
+
+PEAK_LOGQ=null
+if [ "$LOGS_ON" = 1 ]; then
+  echo "== log queries" >&2
+  # The summary file is what the log kinds take their trace ids, word and phrase from.
+  docker run --rm --network "$NAME" -v "$(cd "$OUT" && pwd)":/gen:ro "$QB_IMG" -addr "$SERVER:4320" -n "$QB_N" -warmup "$QB_WARMUP" \
+    -concurrency "$QB_CONC" -annotate=false -logs -logs-only -tracegen-summary /gen/generator-load.json > "$OUT/querybench-logs.json" ||
+    fail "querybench failed in the log phase"
+  PEAK_LOGQ=$(mem_peak)
+  QB_SPANS=$(grep -o '"server_span_count":[0-9]*' "$OUT/querybench-logs.json" | cut -d: -f2)
+  [ "$QB_SPANS" = "$TOTAL_SPANS" ] || fail "querybench saw $QB_SPANS spans in the log phase, expected $TOTAL_SPANS"
+  [ "$(grep -c '^{"kind":"logs_' "$OUT/querybench-logs.json")" = 7 ] ||
+    fail "querybench-logs.json should have the seven logs_* kinds, it has: $(grep -o '^{"kind":"logs_[a-z_0-9]*"' "$OUT/querybench-logs.json" | tr '\n' ' ')"
+  bad=$(grep '^{"kind":"logs_' "$OUT/querybench-logs.json" | grep -v '"errors":0,' | head -n 1 || true)
+  [ -z "$bad" ] || fail "a log kind had request errors: $bad"
+  # A kind with no results at all would only time an empty answer.
+  empty=$(grep '^{"kind":"logs_' "$OUT/querybench-logs.json" | grep -v '"results":[1-9]' | head -n 1 || true)
+  [ -z "$empty" ] || fail "a log kind returned no records in any request: $empty"
+  [ "$(server_logs)" = "$LOGS_KEPT" ] ||
+    fail "after the log queries the server holds $(server_logs) log records, expected $LOGS_KEPT"
 fi
 
 # The annotation phase printed its step on one line starting with "annotation":
@@ -409,6 +478,23 @@ CPU_PER_MSPAN=null
 # A peak that is not a number (no cgroup file and no docker stats) is null.
 nn() { case $1 in ''|*[!0-9]*) echo null ;; *) echo "$1" ;; esac; }
 
+LOGS_JSON=
+if [ "$LOGS_ON" = 1 ]; then
+  LOGS_JSON=$(cat <<LOGJ
+,
+  "logs": {
+    "flags": "$LOGS_FLAGS", "records": $LOGS_SENT, "rejected": $LOGS_REJECTED, "requests": $LOG_REQS,
+    "wire_bytes": $LOG_WIRE, "records_per_s_over_the_load": $LOGS_PER_S,
+    "log_rows": $LOG_ROWS, "log_bytes": $LOG_BYTES, "log_parts": $LOG_PARTS,
+    "stored_bytes_per_record": $LOG_STORED_PER, "wire_bytes_per_record": $LOG_WIRE_PER, "wire_to_stored_ratio": $LOG_RATIO,
+    "server_peak_memory_after_log_queries_bytes": $(nn "$PEAK_LOGQ"),
+    "baseline": "none: no other system has been measured for logs yet"
+  },
+  "log_queries": $(cat "$OUT/querybench-logs.json")
+LOGJ
+)
+fi
+
 cat > "$OUT/result.json" <<EOF
 {
   "commit": "$COMMIT",
@@ -444,7 +530,7 @@ cat > "$OUT/result.json" <<EOF
   "queries": $(cat "$OUT/querybench.json"),
   "annotation_queries": $(if [ -f "$OUT/querybench-annotations.json" ]; then cat "$OUT/querybench-annotations.json"; else echo null; fi),
   "server_peak_memory_after_queries_bytes": $(nn "$PEAK_QUERY"),
-  "server_peak_memory_after_annotations_bytes": $(nn "$PEAK_ANN")
+  "server_peak_memory_after_annotations_bytes": $(nn "$PEAK_ANN")$LOGS_JSON
 }
 EOF
 
@@ -513,6 +599,35 @@ mb() { awk -v b="$1" 'BEGIN {if (b == "null" || b == "") print "n/a"; else print
   echo "- exp_list1: the 50 newest traces whose root span is from that service, starting in the window."
   echo "- exp_list2: the 50 newest traces in the window with an error and at least one span with that request model."
   echo "- exp_agg: token totals by model of the chat spans that start in the window."
+  if [ "$LOGS_ON" = 1 ]; then
+    echo
+    echo "| Logs (generator flags: \`$LOGS_FLAGS\`; sent in the same run as the spans) | |"
+    echo "|---|---|"
+    echo "| Records sent / rejected / requests | $LOGS_SENT / $LOGS_REJECTED / $LOG_REQS |"
+    echo "| Server holds (log_rows + logs_buffered), agrees with the generator | $LOGS_KEPT |"
+    echo "| Wire bytes (MB, uncompressed protobuf) | $(awk -v a="$LOG_WIRE" 'BEGIN {printf "%.1f", a / 1e6}') |"
+    echo "| Records per second over the whole load (spans and logs share the wall time of $LOAD_S s) | $LOGS_PER_S |"
+    echo "| log_rows / log_bytes / log_parts (after the clean restart) | $LOG_ROWS / $LOG_BYTES / $LOG_PARTS |"
+    echo "| Stored bytes per record (log_bytes / log_rows) | $LOG_STORED_PER |"
+    echo "| Wire bytes per record | $LOG_WIRE_PER |"
+    echo "| Wire bytes / stored bytes | $LOG_RATIO |"
+    echo "| Server peak memory since the last start, after the log queries (MiB) | $(mb "$(nn "$PEAK_LOGQ")") |"
+    echo
+    echo "The volume figures above (total on the volume, bytes per span) include the log parts."
+    echo "There is no baseline of another system for logs yet: these numbers stand alone."
+    echo
+    echo "Log queries: $QB_N per kind after $QB_WARMUP warm-up, concurrency $QB_CONC, newest first, limit 100, over the whole dataset range. Results is the number of records returned, summed over the $QB_N measured requests."
+    echo
+    echo "| Query | Count | Errors | p50 ms | p99 ms | Results | Bytes received |"
+    echo "|---|---|---|---|---|---|---|"
+    sed -n -e 's/"bytes":\([0-9]*\)}/"bytes":\1,"results":0}/' \
+      -e 's/^{"kind":"\(logs_[a-z_0-9]*\)","count":\([0-9]*\),"errors":\([0-9]*\),"p50_ms":\([^,]*\),"p95_ms":\([^,]*\),"p99_ms":\([^,]*\),"max_ms":\([^,]*\),"bytes":\([0-9]*\),"results":\([0-9]*\).*/| \1 | \2 | \3 | \4 | \6 | \9 | \8 |/p' "$OUT/querybench-logs.json"
+    echo
+    sed -n 's/^"logs_params":\(.*\),$/Parameters of the logs_* rows: `\1`./p' "$OUT/querybench-logs.json"
+    echo "- logs_newest: the newest 100 logs. logs_service: the newest 100 of the busiest service. logs_errors: severity_min=ERROR."
+    echo "- logs_trace: the logs of one of the sampled traces. logs_word and logs_phrase: the sample word and phrase of the generator (q=)."
+    echo "- logs_page10: ten pages of 100 in a row with before=next; the tenth is timed."
+  fi
 } > "$OUT/result.md"
 
 echo "PASS: $DATASET on $PROFILE, results in $OUT" >&2
