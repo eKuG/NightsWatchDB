@@ -91,7 +91,16 @@ fn main() {
         ..WalOptions::default()
     };
     o.window_ns = 10_000;
-    o.buffer_bytes = 48 * 1024;
+    // A child that aborts at a stage is used to build states the tests then
+    // check: with the small buffer a quick flusher takes as few as two
+    // records a flush, and how much was acknowledged before the n-th stage
+    // then depends on timing. 600 KiB is at least 16 records a flush (one
+    // record counts about 37 KB).
+    o.buffer_bytes = if abort_at.is_some() {
+        600 * 1024
+    } else {
+        48 * 1024
+    };
     o.max_buffered_bytes = 1024 * 1024;
     // A paced child flushes by age with gaps in between, so some kills find the
     // engine idle. A child that aborts at a stage flushes by size only.
