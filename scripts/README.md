@@ -58,6 +58,34 @@ deleted (also with `annotation_source=e2e`). After the clean stop
 `annotations_buffered` of 0. A failed check prints its name and the response it
 got.
 
+Logs: the gzip half of the load also sends two log records per span and
+`E2E_SERVICE_LOGS` (default 4000) service logs without a trace id, through
+`LogsService/Export`. The uncompressed half sends none, so that the counts of
+the sample words, which the generator reports for one run, hold for the whole
+database. The generator must report 0 rejected records. In each of the three
+states (after the load, after `kill -9`, after the clean stop) the script
+checks, over a range that covers the whole dataset:
+
+1. `log_rows + logs_buffered` of `/api/v1/stats` equals the records sent.
+2. Paging every log (`GET /api/v1/logs` with `limit=1000`, following `next` as
+   `before`) returns exactly the records sent, and the keys decrease strictly
+   as three numbers (time, arrival, sequence) compared field by field.
+3. For each of the generator's sample traces, `trace_id=` lists exactly the
+   logs the generator sent for it, all carrying that trace id.
+4. `severity_min=ERROR` lists exactly the generator's `error_records`, all
+   with `severity_number` of at least 17.
+5. Once every log is in parts (`logs_buffered` 0 and `log_rows` equal to the
+   records sent; search covers flushed logs only, so this waits up to 150
+   seconds), `q=` of each of the generator's sample words and of its sample
+   phrase (in double quotes) lists exactly the number of records the generator
+   counted. The generator counts words as the search splits them: case folded,
+   split on every character that is not a letter or a digit, a phrase being two
+   adjacent words.
+
+After the clean stop `logs_buffered` must also be 0 right after the start (a
+clean stop flushes) and `log_parts` at least 1. The paging is one function of
+the script, used at every point; it needs only `curl` and `awk`.
+
 It prints `PASS` or `FAIL` and removes its containers, network and volume on
 exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 `E2E_TRACES` sets the number of traces (default 3000).
@@ -67,7 +95,7 @@ exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 Benchmarks the server image: one dataset on one resource profile.
 
 ```sh
-scripts/bench.sh [--dataset d1|d2|smoke] [--profile small|standard] [--out DIR]
+scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]
 ```
 
 - Profiles: `small` limits the server to 2 CPUs and 4 GB, `standard` to 8 CPUs
@@ -76,6 +104,8 @@ scripts/bench.sh [--dataset d1|d2|smoke] [--profile small|standard] [--out DIR]
   `tracegen --no-content --spans 10000000 --seed 1` (spans only), the
   definitions of `experiments/expA`. `smoke` is `--no-content --spans 30000
   --seed 1`, for checking the harness (about a minute); it needs no corpus.
+  `l1` is `smoke` with `--window 24h --logs-per-span 2 --service-logs 5000000`:
+  the same traces plus about 5.06 million logs, to measure logs.
 - `d1` and `d2` read the text corpus from the Docker volume `nwdb-bench-corpus`.
   The first run copies `.data/corpus` into it (read-only, once); later runs
   reuse it. If `.data/corpus` is missing the script says so and names
@@ -127,6 +157,36 @@ scripts/bench.sh [--dataset d1|d2|smoke] [--profile small|standard] [--out DIR]
   crash batch and any log not yet folded into parts; the first one is taken
   with the server stopped, as before. `BENCH_NO_ANNOTATIONS=1` skips the whole
   annotation phase, for a server without annotations.
+
+### Logs
+
+`BENCH_LOGS` holds extra generator flags that add logs to any dataset, for
+example `BENCH_LOGS="--logs-per-span 2 --service-logs 5000000"`; for `l1` it
+replaces the default flags. Empty (the default) means no logs, and then the
+run and its output are as before. With logs:
+
+- The load report adds the records sent, rejected and per second (over the
+  whole load: spans and logs are sent in one run and share its wall time), the
+  requests and the wire bytes. After the load the server's `log_rows +
+  logs_buffered` must equal the records sent minus the rejected ones; it is
+  checked again after the crash restart, where the logs come back from the log,
+  and after the log queries.
+- The wait after the load also needs `logs_buffered` to be 0 (the wait for
+  `windows_with_many_parts` 0 stays).
+- Storage, read after the clean restart: `log_rows`, `log_bytes`, `log_parts`,
+  stored bytes per record, wire bytes per record and their ratio. The volume
+  figures (total, bytes per span) include the log parts.
+- A third querybench run, after the other two, times the log kinds
+  (`-logs -logs-only -tracegen-summary`, the summary being mounted from the
+  output directory): `logs_newest`, `logs_service`, `logs_errors`,
+  `logs_trace`, `logs_word`, `logs_phrase` and `logs_page10` (ten pages of 100,
+  the tenth timed), newest first with `limit=100`. The output is
+  `querybench-logs.json`; `result.json` gets `logs` and `log_queries`, and
+  `result.md` a table with p50, p99, the number of records returned and the
+  bytes received. The run fails if a kind has request errors or never returns
+  a record.
+- No other system has been measured for logs yet, so there is no baseline;
+  `result.md` and `result.json` say so.
 
 ### Query kinds
 
