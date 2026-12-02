@@ -227,7 +227,7 @@ fn main() {
             Ok(()) => {
                 if with_logs {
                     // Not acknowledged if the engine is full: no `L` line.
-                    let time = if id % 13 == 0 {
+                    let time = if id.is_multiple_of(13) {
                         1_000_000_000_000 + id as i64
                     } else {
                         (id % 11) as i64 * 10_000 + (id % 3) as i64

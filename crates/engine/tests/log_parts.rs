@@ -20,6 +20,9 @@ use rand::{Rng, SeedableRng};
 use search_model::{Lines, gen_query, matches, message};
 use support::{disk_state, tree};
 
+/// The keys a snapshot showed at each stage.
+type Seen = Vec<(Stage, Vec<LogKey>)>;
+
 /// The window of the test engine.
 const W: i64 = 1_000;
 
@@ -351,7 +354,7 @@ fn an_unreferenced_log_part_directory_is_removed_at_start_up() {
 #[test]
 fn a_snapshot_at_each_stage_of_a_flush_sees_each_log_record_once() {
     let dir = tempfile::tempdir().unwrap();
-    let seen: Arc<Mutex<Vec<(Stage, Vec<LogKey>)>>> = Arc::default();
+    let seen: Arc<Mutex<Seen>> = Arc::default();
     let engine: Arc<Mutex<Option<Engine>>> = Arc::default();
     let armed = Arc::new(AtomicBool::new(false));
     let mut o = opts(dir.path());
