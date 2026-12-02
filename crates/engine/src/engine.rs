@@ -70,6 +70,28 @@ fn annotation_bytes(a: &Annotation) -> usize {
         + optional(&a.comment)
 }
 
+/// What Arrow's `get_array_memory_size` leaves out of the heap a batch holds,
+/// per column: the array's own struct, its `Arc`s, the data and buffer
+/// headers and the allocator's rounding, which for a batch of a few rows are
+/// as large as its values. Measured with the counting allocator of
+/// `nwdb-testkit`, on batches as the door builds them (one request, one batch
+/// of 1 to 20 rows): a log batch (21 columns) holds 25,197 bytes against an
+/// estimate of 21,236, 3,961 more; a span batch (37 columns) holds 37,017
+/// against 30,303, 6,714 more; the difference does not move with the number of
+/// rows (3,960 to 3,971 for logs). It follows the columns, 189 each for logs
+/// and 181 for spans; the fit has no per-batch constant (it comes out
+/// negative), so there is none. 190 is the larger, rounded up.
+const BATCH_COLUMN_OVERHEAD_BYTES: usize = 190;
+
+/// The bytes a request's batches count for, everywhere: in admission, in the
+/// buffer, in `buffered_bytes`, after a replay. Never below the heap held.
+fn batches_bytes(batches: &[RecordBatch]) -> usize {
+    batches
+        .iter()
+        .map(|b| b.get_array_memory_size() + BATCH_COLUMN_OVERHEAD_BYTES * b.num_columns())
+        .sum()
+}
+
 /// The result of [`Engine::annotate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Annotated {
@@ -680,7 +702,7 @@ fn decode_record(
     })?;
     let table = table_of_record(&batches)
         .map_err(|e| Error::corrupt(format!("log record {lsn} decodes to a wrong table: {e}")))?;
-    let bytes = batches.iter().map(|b| b.get_array_memory_size()).sum();
+    let bytes = batches_bytes(&batches);
     Ok(match table {
         Table::Spans => (Payload::Spans(batches), bytes),
         Table::Logs => (Payload::Logs(batches), bytes),
@@ -1122,7 +1144,7 @@ impl Engine {
             )));
         }
         let table = table_of_record(&batches)?;
-        let bytes = batches.iter().map(|b| b.get_array_memory_size()).sum();
+        let bytes = batches_bytes(&batches);
 
         let wal_guard = inner.wal.read().unwrap_or_else(|e| e.into_inner());
         let Some(wal) = wal_guard.as_ref() else {

@@ -84,3 +84,19 @@ fn the_counted_bytes_of_small_log_records_are_not_below_the_heap_they_hold() {
         freed / 4_000,
     );
 }
+
+/// The same for spans: one-span requests, as a door sends them.
+#[test]
+fn the_counted_bytes_of_small_span_requests_are_not_below_the_heap_they_hold() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (counted, freed) = counted_and_freed(4_000, |e, i| {
+        ingest(e, &[TSpan::new(i as u128 + 1, 1, i as i64).root()]).unwrap();
+    });
+    assert!(
+        counted as isize >= freed,
+        "4,000 span requests of one span were counted as {counted} bytes ({} a request) but a \
+         flush gave back {freed} bytes of heap ({} a request) when it emptied the buffer",
+        counted / 4_000,
+        freed / 4_000,
+    );
+}
