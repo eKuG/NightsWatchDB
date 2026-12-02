@@ -583,9 +583,8 @@ found and nothing here explains the change either way.
 
 **What this run does not show.**
 
-- **No baseline of another system exists for logs.** None of the figures above
-  is a comparison with one. A ClickHouse baseline for logs is planned after this
-  checkpoint.
+- **The baselines below are one data set and one machine.** See "Baselines
+  for logs" for what they do and do not show.
 - **The logs are synthetic.** About 200 message templates with variable fields,
   five services, two logs for each span carrying trace ids, and five million
   plain service logs over 24 hours. They repeat more than real logs do, so the
@@ -593,3 +592,73 @@ found and nothing here explains the change either way.
 - One run of each dataset, on a laptop. Concurrent queries, searches for rare
   words over many parts, large result sets and logs with large bodies were not
   measured.
+
+#### Baselines for logs
+
+The same `l1` data was loaded into two other systems on the same machine on
+the same day, each limited to 2 CPUs and 4 GB, and the same seven queries were
+run. The runs were not interleaved with the server's. Each baseline was run
+twice from fresh volumes; the figures below are the second run, and the two
+agree to within 3% on load and storage and within 15% on query medians.
+
+| | Server | ClickHouse | Iceberg + DuckDB |
+|---|---|---|---|
+| Records a second over the load | 173,248 | 218,083, with the Collector in the path | bulk-loaded by a script, not an ingest rate |
+| Peak memory during the load | 889.0 MiB | 2,214 MiB | not comparable (the script used 7,763 MiB) |
+| Stored bytes a record | 33.5 | 20.63 (11.8 data, 8.8 indexes) | 17.47 (no index) |
+| Requests, zstd level 3, one stream | 22.9 bytes a record, as a reference | same | same |
+| Newest 100, p50 ms | 0.454 | 2.378 | 5.582 |
+| Newest 100 of one service, p50 ms | 0.452 | 2.769 | 5.612 |
+| Severity ERROR or above, p50 ms | 1.638 | 4.752 | 13.474 |
+| One trace, p50 ms | 4.026 | 4.652 | 35.519 |
+| A word, p50 ms | 9.701 | 18.439 | 374.014 |
+| A phrase, p50 ms | 9.658 | 20.334 | 374.602 |
+| Tenth page of 100, p50 ms | 1.183 | 5.040 | 17.169 |
+
+Storage: the server is the largest of the three, 1.6 times ClickHouse, 1.9
+times Iceberg and 1.46 times the zstd stream. Queries: the server has the
+lowest median on all seven; ClickHouse is 1.2 to 6.1 times slower and Iceberg
+with DuckDB 8.2 to 38.8 times slower.
+
+What differs between the runs:
+
+- ClickHouse 26.11.7.10 was loaded through the Collector (contrib 0.166.0) and
+  its ClickHouse exporter, which created the `otel_logs` table with a
+  full-text index. The table is the exporter's as shipped; a tuned one (another
+  sort key, fewer indexes) would do better on time and size. The Collector's
+  CPU, 13.5 s, is not in the ClickHouse figures, so rate, wall time and CPU
+  are not like for like. The server was fed directly.
+- The Iceberg table was written with PyIceberg and queried with DuckDB in one
+  process. The loader and the layout are this project's own, because no
+  standard OTLP path into Iceberg exists, so the load is a bulk conversion of a
+  file and not an ingest rate. DuckDB was timed inside its process, with no
+  network hop and no JSON encoding; the server and ClickHouse were timed over
+  the network. Iceberg has no index: a word or a phrase is a scan of the body
+  column, and it grows with the data.
+- ClickHouse's 20.63 bytes a record include 8.8 of indexes; its data columns
+  alone are 11.8. The Iceberg figure has no index at all.
+- The tenth page is the keyset form on ClickHouse and Iceberg, as on the
+  server's cursor. Rows with the same timestamp make the order inside a page
+  not fixed on ClickHouse; the ClickHouse results file has the details.
+- One small synthetic data set, one machine, one client at a time.
+
+**Cassandra, logs.** Through the Collector's Cassandra exporter, a test of
+26,008 log records left 3,004 rows. The exporter's table has the key (span id,
+severity number) and no time. The 20,000 records without a span id were
+refused by Cassandra (an empty partition key), while the Collector counted
+them as sent; the records that share a span id and a severity overwrote each
+other. Of the seven queries, none can be answered as specified on that table.
+No timing was taken. A traces comparison against Jaeger on Cassandra is in
+progress.
+
+**MongoDB** was not measured: there is no standard OTLP path into it and no
+shipped schema for telemetry, so any number would measure a schema invented
+for the test, not MongoDB as people run it.
+
+Files in `experiments/expD/`: [SPEC.md](../../experiments/expD/SPEC.md),
+[SPEC-iceberg.md](../../experiments/expD/SPEC-iceberg.md),
+[results/RESULTS.md](../../experiments/expD/results/RESULTS.md),
+[results/RESULTS-iceberg.md](../../experiments/expD/results/RESULTS-iceberg.md),
+[results/RESULTS-cassandra-logs.md](../../experiments/expD/results/RESULTS-cassandra-logs.md),
+[official-l1.sh](../../experiments/expD/official-l1.sh),
+[official-l1-iceberg.sh](../../experiments/expD/official-l1-iceberg.sh).

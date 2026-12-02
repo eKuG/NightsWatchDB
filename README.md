@@ -103,29 +103,56 @@ and was measured on another day, and the server is measured over HTTP. A
 schema tuned for these queries would do much better than the baseline here.
 
 Logs, on 5.06 million generated log records (697.6 MB of OTLP requests, 30,000
-spans beside them), the same machine and profile. No other system has been
-measured for logs, so these figures stand alone. The logs are synthetic and
-repeat more than real ones do.
+spans beside them), the same machine and profile. Two other systems were
+measured on the same data, the same machine and the same 2 CPU and 4 GB limit:
+ClickHouse, loaded through the Collector's ClickHouse exporter into the table
+the exporter creates, and an Iceberg table queried with DuckDB in one process.
+Results: [ClickHouse](experiments/expD/results/RESULTS.md) and
+[Iceberg](experiments/expD/results/RESULTS-iceberg.md). The logs are synthetic
+and repeat more than real ones do.
 
-| | NightsWatchDB server | ClickHouse baseline |
-|---|---|---|
-| Load 5.06 million logs, records a second (the spans share the time) | 173,000 | not measured |
-| ... stored, bytes a record | 33.5 (4.12 times smaller than the requests) | not measured |
-| ... the same requests compressed with zstd level 3 as one stream | 22.9 bytes a record (the server's store is 1.46 times larger) | not measured |
-| ... newest 100 logs, median | 0.45 ms | not measured |
-| ... newest 100 errors, median | 1.6 ms | not measured |
-| ... the logs of one trace, median | 4.0 ms | not measured |
-| ... search for a word, newest 100, median | 9.7 ms | not measured |
-| ... search for a phrase, median | 9.7 ms | not measured |
+| | NightsWatchDB server | ClickHouse | Iceberg + DuckDB |
+|---|---|---|---|
+| Load 5.06 million logs, records a second (the spans share the time) | 173,000 | 218,000, with the Collector in the path | bulk-loaded by a script, not an ingest rate |
+| ... peak memory during the load | 889 MiB | 2,214 MiB | not comparable (the script used 7,763 MiB) |
+| ... stored, bytes a record | 33.5 (4.12 times smaller than the requests) | 20.63 (11.8 data, 8.8 indexes) | 17.47 (no index) |
+| ... the same requests compressed with zstd level 3 as one stream | 22.9 bytes a record (the server's store is 1.46 times larger) | same | same |
+| ... newest 100 logs, median | 0.45 ms | 2.38 ms | 5.58 ms |
+| ... newest 100 logs of one service, median | 0.45 ms | 2.77 ms | 5.61 ms |
+| ... newest 100 errors, median | 1.6 ms | 4.75 ms | 13.5 ms |
+| ... the logs of one trace, median | 4.0 ms | 4.65 ms | 35.5 ms |
+| ... search for a word, newest 100, median | 9.7 ms | 18.4 ms | 374 ms |
+| ... search for a phrase, median | 9.7 ms | 20.3 ms | 375 ms |
+| ... tenth page of 100, median | 1.2 ms | 5.04 ms | 17.2 ms |
+
+On storage the server is the largest of the three: 33.5 bytes a record against
+20.63 for ClickHouse and 17.47 for Iceberg, and 10.6 bytes a record (46%) more
+than the requests compressed as one zstd level 3 stream. On queries it has the
+lowest median of the three on all seven. The comparison has limits. The
+ClickHouse table is the exporter's as shipped, and a tuned one would differ.
+ClickHouse was loaded through the Collector, the server directly. The Iceberg
+loader and layout are this project's own, because there is no standard OTLP
+path into Iceberg. DuckDB was timed in its own process with no network hop,
+while the server and ClickHouse were timed over the network. Iceberg has no
+index, so a search is a scan that grows with the data. It is one small
+synthetic data set.
+
+Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
+3,004 of 26,008 records in a small test, because its table key has no time and
+records without a span id are refused ([results](experiments/expD/results/RESULTS-cassandra-logs.md)).
+A traces comparison against Jaeger on Cassandra is in progress. MongoDB was not
+measured either: there is no standard OTLP path into it and no shipped schema
+for telemetry, so any number would measure a schema invented for the test, not
+MongoDB as people run it.
 
 Where it is behind: token totals over many spans run on one thread, a filter
 that almost no trace matches reads every trace in the range, opening a very
 large trace has a slow tail (55 ms at the 99th percentile), and a load peaks
-at about 1 GB of memory. For logs: the store is larger than the requests
-compressed (33.5 bytes a record against 22.9 for zstd level 3), a log search
+at about 1 GB of memory. For logs: the store is the largest of the three
+systems measured (33.5 bytes a record against 20.63 for ClickHouse and 17.47
+for Iceberg, and 1.46 times a plain zstd level 3 stream at 22.9), a log search
 takes about 10 ms because it collects every match of a part before taking the
-newest 100, the logs of one trace probe every part in the range, and there is
-no baseline for logs. A phrase search on traces was 15% slower than a
+newest 100, and the logs of one trace probe every part in the range. A phrase search on traces was 15% slower than a
 checkpoint ago at checkpoint 7 for a reason only partly found; it is 1.6 ms
 now, 8% under that and 5% over checkpoint 6, and the cause is still not found.
 
