@@ -3,7 +3,7 @@
 The first runnable form of NightsWatchDB. One process opens a data directory
 with the storage engine and offers two doors:
 
-- an **OTLP gRPC door** that accepts trace exports, and
+- an **OTLP gRPC door** that accepts trace and log exports, and
 - a small **HTTP API** that reads traces back.
 
 The crate is a library (`nwdb_server`, so tests can start a server on
@@ -186,9 +186,19 @@ shutdown and errors. Nothing is logged per request.
 
 The door is a small HTTP/2 server of its own (no TLS, prior knowledge only),
 not a gRPC library: it reads the call itself so that every byte is counted
-before it is held. Service `opentelemetry.proto.collector.trace.v1.TraceService`,
-method `Export`. Messages up to 64 MiB are accepted (or the log's record
-limit, if that is smaller), uncompressed or after decompression.
+before it is held. Two services are served, each with the method `Export`, on
+the same port and by the same code:
+
+- `opentelemetry.proto.collector.trace.v1.TraceService`, and
+- `opentelemetry.proto.collector.logs.v1.LogsService`.
+
+The path chooses only the decoder and the record's format tag; framing,
+compression, size limits, budget, timeouts, call slots and the rule that the
+reply follows durability are shared, and so are the pools: a trace export and a
+log export draw on the same budget and the same call slots. Any other path
+(the metrics service included) is `UNIMPLEMENTED`. Messages up to 64 MiB are
+accepted (or the log's record limit, if that is smaller), uncompressed or after
+decompression.
 
 Limits, with their defaults. The ones with a field name are set in
 `ServerOptions` (for a program that embeds the server); the binary uses the
@@ -240,21 +250,35 @@ For each call:
    data is an error.
 7. The request is decoded on a blocking thread. Spans that cannot be stored (a
    trace or span id of the wrong length or all zero, a resource or scope over
-   the decoder's limit) are skipped and counted; the rest is stored. A request
-   with no spans left gets a success reply and nothing is logged.
+   the decoder's limit) are skipped and counted; the rest is stored. Log
+   records that cannot be stored (a trace or span id of the wrong length, no
+   time at all, a resource or scope over the limit) are skipped and counted in
+   the same way. A request with nothing left gets a success reply and nothing
+   is logged. A trace request sent to the logs path, or a log request sent to
+   the traces path, is not a valid message of the other service (the field
+   numbers overlap but the wire types do not): it is `INVALID_ARGUMENT` and
+   nothing is stored.
 8. Otherwise it is handed to the engine. **The reply is sent only after the
    record is durable in the write-ahead log.** The reply is HTTP 200 with
    `content-type: application/grpc`, one message and the trailer
    `grpc-status: 0`. The message is an empty `ExportTraceServiceResponse`, or,
    if spans were skipped, one with `partial_success` carrying their number and
-   the reason; senders do not retry those.
+   the reason; senders do not retry those. For logs it is an empty
+   `ExportLogsServiceResponse`, or one with `partial_success` carrying
+   `rejected_log_records` and an `error_message` such as `record 2 of the
+   request: time_unix_nano and observed_time_unix_nano are both zero` (the
+   first reason); the other records of the request are stored.
+   **A sender's retry stores the records again.** A log record has no
+   identity, so a request whose outcome the sender did not learn (and that it
+   therefore sends again) is stored twice. The door never fails once the record
+   is durable, so a retry follows only a reply that was lost on the way.
 
 Errors are replies with HTTP 200 and `grpc-status` and `grpc-message` in the
 headers and no body:
 
 | Situation | gRPC status | Sender should |
 |---|---|---|
-| Not `TraceService/Export`, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
+| Not `TraceService/Export` or `LogsService/Export`, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
 | Request does not decode; bad framing; second message; bad or mismatched compressed data | `INVALID_ARGUMENT` | not retry |
 | Message, or its decompressed size, above the limit | `RESOURCE_EXHAUSTED` | not retry: it can never succeed |
 | Sender silent for too long (`stall_timeout`), or the whole message not delivered in time (`receive_timeout`) | `DEADLINE_EXCEEDED` | retry |
@@ -273,15 +297,23 @@ of one pool each:
   failed. Stalled and slow senders therefore hold only what they have sent, and
   only up to the budget, and only until `receive_timeout`.
 - **Expansion and decoding.** Before decompression and decoding a message
-  takes 16 times its decompressed size plus 64 KiB from the second half (the
-  stated size for compressed messages, the assumed size for zstd frames that
-  state none). Decoded batches are the main memory use. The factor comes from
-  the heap the decoder holds at its peak, which is more than the finished
-  batches: the worst shape measured is 14.0 times the request (see the README
-  of the otlp crate), and a compressed message also has its decompressed
-  request in this pool, one more time its size. The test
-  `decoding_never_needs_more_than_the_door_charges` checks the charge against
-  the worst shapes at several sizes, using the constants the door uses.
+  takes a multiple of its decompressed size plus 64 KiB from the second half
+  (the stated size for compressed messages, the assumed size for zstd frames
+  that state none): 16 times for traces, 28 times for logs. Decoded batches are
+  the main memory use. The factor comes from the heap the decoder holds at its
+  peak, which is more than the finished batches, and a compressed message also
+  has its decompressed request in this pool, one more time its size. For traces
+  the worst shape measured is 14.0 times the request (see the README of the
+  otlp crate). A log record can be as small as 11 bytes, and the builders'
+  buffers double as they grow, so just past a power of two (1,025, 2,049 or
+  4,097 records with only a time) the peak is 21 to 22 times the request, which
+  is why logs have a larger factor; the worst shape is 0.75 of the charge (0.76 with a very large row limit). The
+  tests `decoding_never_needs_more_than_the_door_charges` (one for each signal)
+  check the charge against the worst shapes at several sizes, using the
+  constants the door uses. The charge is measured for the default batch limits
+  (8,192 rows). The binary never sets other limits, but a program that embeds
+  the server and sets a small row limit (each batch then costs a few kilobytes
+  however small it is) needs a larger charge.
 
 Two pools, not one, so that a request never waits for more of a pool it holds
 a part of. A request that needs more than a whole pool is charged the whole
@@ -408,7 +440,9 @@ memory buffers, not yet in parts), `annotation_parts` and `annotation_bytes`
 written into parts since the start), `annotations_dropped` (annotations
 whose trace was gone when they were to be written) and `annotations_superseded`
 (records that merges of annotation parts left out because a newer record of the
-same annotation existed). The three `payload_*`
+same annotation existed), and for logs `logs_buffered` (rows in the memory
+buffers), `log_parts`, `log_bytes` and `log_rows` (the live log parts, their
+size and their rows). The three `payload_*`
 fields are for the flushed parts: the large text (prompts, completions, tool definitions and
 results, and other long values) their spans hold, counting every use; the same
 text with each distinct piece counted once per part; and what that takes on
@@ -693,7 +727,7 @@ acknowledged, and their senders retry.
 
 ## What is missing
 
-- OTLP over HTTP, and logs and metrics (only trace export over gRPC).
+- OTLP over HTTP, and metrics (only trace and log export over gRPC).
 - Authentication and TLS.
 - Writing spans or traces through the API (it takes annotations only), and
   annotating a trace before its spans have arrived.

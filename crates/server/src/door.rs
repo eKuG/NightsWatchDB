@@ -42,7 +42,7 @@ pub const DECODE_FACTOR: usize = 16;
 /// (a time and nothing else), and the builders' buffers double as they grow:
 /// just past a power of two (1,025, 2,049 or 4,097 such records) the peak is
 /// up to 1.31 times what 16 covers. 24 left the worst shape at 0.87 of the
-/// charge (0.88 with a very large row limit); 28 leaves it at 0.75 or below.
+/// charge (0.88 with a very large row limit); 28 leaves it at 0.76 or below.
 /// The charge is measured for the default batch limits.
 pub const LOGS_DECODE_FACTOR: usize = 28;
 /// The fixed part of the decoding charge, see [`DECODE_FACTOR`].
@@ -709,6 +709,16 @@ mod tests {
                 ExportTraceServiceResponse::decode(export_response(rejected, reason).as_slice())
                     .unwrap();
             assert_eq!(back, want);
+            // The same bytes are an `ExportLogsServiceResponse`.
+            let logs = opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse {
+                partial_success: Some(
+                    opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess {
+                        rejected_log_records: rejected as i64,
+                        error_message: reason.to_owned(),
+                    },
+                ),
+            };
+            assert_eq!(export_response(rejected, reason), logs.encode_to_vec());
         }
     }
 
