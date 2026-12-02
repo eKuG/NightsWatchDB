@@ -427,7 +427,11 @@ the piece store.
   `scan_summary`.
 - `scan` and `scan_summary` prune row groups by the `start_ns` statistics
   (found by Parquet column name, not by position in the Arrow schema) and do
-  not filter rows; the caller filters. `scan` is lazy: it builds one group's
+  not filter rows; the caller filters. The Parquet footer these statistics come
+  from is loaded at open without a checksum of its own, so one damaged byte in a
+  statistic can hide a row group from a scan and only `verify` notices; this is a
+  known limit of the span format (version 7, released), which is not changed for
+  it. Log parts do not have it (see `logs.idx`). `scan` is lazy: it builds one group's
   reader at a time, so file errors surface from the iterator. `Scan` reports
   how many row groups were read and skipped.
 - `scan_summary_rev` is the lazy, newest-first form of `scan_summary`: it
@@ -981,7 +985,7 @@ blocks:  back to back from offset 0: each a zstd level-3 frame of 20-byte record
 table:   B entries of 36 bytes, the table of the annotation part:
          first_trace_id[16] | offset u64 | clen u32 | ulen u32 | crc32c(compressed bytes) u32
          (B may be 0)
-footer:  156 bytes
+footer:  168 bytes
    0  magic "NWLG"                 4  version u32 = 1            8  part_id u64
   16  window_start_ns i64         24  window_ns i64             32  rows u64
   40  traces u64                  48  entries u64               56  blocks B u64
@@ -990,8 +994,18 @@ footer:  156 bytes
       each: length u64, crc32c u32 (pieces.idx: of every byte but its last four, as in
       traces.idx)
  140  footer checksum of text.idx u32          144  footer checksum of text.rows u32
- 148  crc32c(block table) u32                  152  crc32c(footer[0..152]) u32
+ 148  crc32c(block table) u32                  152  tail of logs.parquet: offset u64
+ 160  crc32c(logs.parquet[offset..end]) u32    164  crc32c(footer[0..164]) u32
 ```
+
+The tail of `logs.parquet` is what the open reads first: the page indexes of every
+column chunk, which come after the last row group, and the Parquet footer after them,
+to the end of the file (`offset` is the smallest start of a column or offset index in
+the file, or 0 if there are none). Row group pruning trusts the time statistics in
+that footer, so the open checks this checksum before the library sees the bytes,
+from the same read, and a mismatch is `Corrupt` naming `logs.parquet`. The writer
+reads the tail back from the file it has just closed to compute it. This layout of
+the footer has never been written by a released build, so the format version stays 1.
 
 `entries` is the number of rows that have a trace id, one record each, and
 `traces` the number of distinct trace ids among them. Rows with no trace id are
@@ -1043,8 +1057,10 @@ not depend on the budget. It does not grow with the number of rows.
 
 ### The reader
 
-`LogPartReader::open(part_dir, meta)` checks, in this order, each as `Corrupt` naming
-the file (a missing file as well):
+`LogPartReader::open(part_dir, meta)` first checks the `PartMeta` itself, each as
+`Corrupt`: its kind is logs, and its `format_version` is `LOG_FORMAT_VERSION` (through
+`check_log_format_version`, so the message is the version message). Then it checks, in
+this order, each as `Corrupt` naming the file (a missing file as well):
 
 1. `logs.idx` ends in a footer, and the footer starts with the magic;
 2. the version, through `check_log_format_version`, before any checksum: a part of
@@ -1053,10 +1069,10 @@ the file (a missing file as well):
 4. `part_id`, `window_start_ns` and `window_ns` are those of the `PartMeta`: the file of
    another part, even of equal length and rows, is refused;
 5. the file's length is `meta.files["logs.idx"]`, and the table the footer declares
-   (36 x B plus 156) fits in it; both are decided before anything sized by the file's
+   (36 x B plus 168) fits in it; both are decided before anything sized by the file's
    content is allocated;
 6. the blocks, the table and the footer add up to the file (the `clen` sum plus
-   36 x B plus 156);
+   36 x B plus 168);
 7. the table's checksum;
 8. blocks are contiguous from offset 0;
 9. first keys do not decrease;
@@ -1065,11 +1081,13 @@ the file (a missing file as well):
     entries are at most rows and traces at most entries; every `ulen` is a multiple of
     20 and they add up to 20 x entries (these two come from the table alone, no block
     is read);
-12. the length of each other file is the one the footer records, before the file is
-    read; `pieces.idx` has the checksum the footer records (it holds the checksum of
+12. the length of each other file is the one the footer records and `meta.files`
+    lists, before the file is read; `pieces.idx` has the checksum the footer records (it holds the checksum of
     every piece block); `text.idx` and `text.rows` have the footer checksums recorded
-    and as many documents and lists as the part has pieces; `logs.parquet` has the log
-    schema and as many rows as the `PartMeta`.
+    and as many documents and lists as the part has pieces; `logs.parquet` has the
+    checksum the footer records for its tail (checked from the bytes the open reads for
+    the Parquet metadata, before the library parses them), the log schema and as many
+    rows as the `PartMeta`.
 
 **Read checks**, for every block of `logs.idx` read: the CRC of the compressed bytes;
 decompression into exactly `ulen` bytes (the buffer is sized by the table, never by
@@ -1084,7 +1102,12 @@ and CRC-32Cs of the footer, every piece block, both text files in full, every ro
 every row (each must be well formed, name pieces that exist, rebuild to the checksum it
 carries, and together refer to the bytes the store records), and every block of
 `logs.idx` with its checks, the order of its records across the file, and its entry and
-trace counts against the footer. It reads the handles the reader holds open.
+trace counts against the footer. Last it reads the `trace_id` column of
+`logs.parquet` once, in batches of at most 65,536 rows, and compares it with the index
+through the count and an order-independent sum of hashes of `(trace id, row)` of the
+rows that have a trace id: an index that is consistent in itself but files a row under
+another trace, or leaves one out, is `Corrupt` naming `logs.idx`. A lookup alone cannot
+see such an index; `verify` does. It reads the handles the reader holds open.
 
 **Reading.**
 

@@ -42,13 +42,19 @@ Unknown JSON fields are ignored on read, so a newer writer that only adds
 fields does not break an older reader. The format version is 3, and every
 commit writes it. Version 2 added `kind` to every part (`spans` or
 `annotations`; absent means `spans`), so a manifest can list annotation parts.
-Version 3 adds the kind `logs`, so a manifest can list log parts; a build that
-knows only version 2 refuses such a file by its version, with the message below,
-and not by an unknown kind. Version 1 files (span parts only) and version 2
-files are still read, and the next commit writes version 3. A `format_version`
+Version 3 adds the kind `logs`, so a manifest can list log parts. A build that
+knows only version 2 does not refuse such a file by its version: it reports the
+unknown kind (an invalid JSON error), because it parses the whole file first.
+This build reads `format_version` alone before anything else, so a file of a
+format it does not read is refused by its version, with the message below, even
+if it holds a kind this build does not know. Version 1 files (span parts only)
+and version 2 files are still read, and a file that lists a kind its version
+could not have written (annotations in version 1, logs in version 1 or 2) is
+refused as damaged. The next commit writes version 3. A `format_version`
 other than 1, 2 or 3 is refused, with a message naming the version found and the
 versions understood, because a reader cannot know what a changed layout means. A
-part of a kind this build does not know is refused as well.
+part of a kind this build does not know, in a file of a version it reads, is
+refused as well.
 
 Anything else in the directory is ignored, apart from temporary files (names
 starting `.tmp-`), which `open` removes. With one writer these are always
