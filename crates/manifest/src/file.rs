@@ -1,6 +1,6 @@
 //! Encoding of one manifest file and the naming of files in the directory.
 
-use nwdb_core::{Error, Result};
+use nwdb_core::{Error, PartKind, Result};
 
 use crate::state::{FORMAT_VERSION, ManifestState, READABLE_VERSIONS};
 
@@ -71,6 +71,19 @@ impl ManifestState {
         }
         let state: Self =
             serde_json::from_str(json).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
+        for p in &state.parts {
+            let first = match p.kind {
+                PartKind::Spans => 1,
+                PartKind::Annotations => 2,
+                PartKind::Logs => 3,
+            };
+            if state.format_version < first {
+                return Err(bad(&format!(
+                    "part {} is of kind {:?}, which is not part of format version {}",
+                    p.part_id, p.kind, state.format_version
+                )));
+            }
+        }
         if state.version == 0 {
             return Err(bad("version 0 is never written"));
         }

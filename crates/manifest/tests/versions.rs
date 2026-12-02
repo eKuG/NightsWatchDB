@@ -37,16 +37,19 @@ fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_versi
 }
 
 #[test]
-fn what_each_readable_version_says_of_the_kinds_it_could_not_have_written() {
-    // Not a promise either way: recorded so the answer is known.
-    for (version, kind) in [(1, "annotations"), (1, "logs"), (2, "logs"), (3, "logs")] {
-        let got = ManifestState::decode("m", &file(&json(version, kind)));
-        eprintln!(
-            "format {version} listing a part of kind {kind}: {}",
-            match &got {
-                Ok(_) => "accepted".to_string(),
-                Err(e) => format!("refused ({e})"),
-            }
+fn a_version_refuses_the_kinds_it_could_not_have_written() {
+    for (version, kind) in [(1, "annotations"), (1, "logs"), (2, "logs")] {
+        let err = ManifestState::decode("m", &file(&json(version, kind)))
+            .err()
+            .expect("refused");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, nwdb_core::Error::Corrupt(_))
+                && msg.contains("is not part of format version"),
+            "format {version} listing {kind}: {msg}"
         );
+    }
+    for (version, kind) in [(1, "spans"), (2, "annotations"), (3, "logs")] {
+        ManifestState::decode("m", &file(&json(version, kind))).expect("accepted");
     }
 }
