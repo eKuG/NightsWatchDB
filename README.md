@@ -121,7 +121,7 @@ and repeat more than real ones do.
 | ... newest 100 logs of one service, median | 0.45 ms | 2.77 ms | 5.61 ms |
 | ... newest 100 errors, median | 1.6 ms | 4.75 ms | 13.5 ms |
 | ... the logs of one trace, median | 4.0 ms | 4.65 ms | 35.5 ms |
-| ... search for a word, newest 100, median | 9.7 ms | 18.4 ms | 374 ms |
+| ... search for a word, newest 100, median | 9.7 ms | 18.4 ms with its text index, 13.1 ms with a plain `ILIKE` | 374 ms |
 | ... search for a phrase, median | 9.7 ms | 20.3 ms | 375 ms |
 | ... tenth page of 100, median | 1.2 ms | 5.04 ms | 17.2 ms |
 
@@ -140,10 +140,9 @@ synthetic data set.
 Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
 3,004 of 26,008 records in a small test, because its table key has no time and
 records without a span id are refused ([results](experiments/expD/results/RESULTS-cassandra-logs.md)).
-A traces comparison against Jaeger on Cassandra is in progress. MongoDB was not
-measured either: there is no standard OTLP path into it and no shipped schema
-for telemetry, so any number would measure a schema invented for the test, not
-MongoDB as people run it.
+MongoDB was not measured either: there is no standard OTLP path into it and no
+shipped schema for telemetry, so any number would measure a schema invented for
+the test, not MongoDB as people run it.
 
 Where it is behind: token totals over many spans run on one thread, a filter
 that almost no trace matches reads every trace in the range, opening a very

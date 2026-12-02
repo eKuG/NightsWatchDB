@@ -794,8 +794,11 @@ bytes a record), 85.7 MB at level 19 (16.9) and 116.7 MB with gzip at level 6
 hold 169.5 MB, 33.5 bytes a record: 4.12 times smaller than the wire and about
 1.46 times the size of the zstd-3 stream. The store is larger than a compressed
 copy of the requests because it also holds a text index, a trace index and
-columns that can be read one at a time. There is no baseline of another system
-for logs yet, so none of these figures is a comparison with one.
+columns that can be read one at a time. No baseline of another system
+for logs existed when this checkpoint was tagged, so none of these figures is a
+comparison with one. ClickHouse and an Iceberg table were measured on the same
+data afterwards: see "Baselines for logs" in
+[benchmarks](benchmarks/README.md).
 
 What was cut, and why: a record count in the door's charge, because a factor
 per signal covers every shape measured and a count would be a second rule to
@@ -805,11 +808,13 @@ differently once flushed; de-duplication of retried records, because a log
 record has no identity and a retry cannot be told from a second record;
 ascending order and protobuf output; pruning of parts by service and by
 severity (a listing with those filters reads the key columns of the rows it
-walks); a baseline against another system, which is not measured yet.
+walks); a baseline against another system, which was measured after the tag.
 
 Known limits at this checkpoint:
 
-- There is no baseline for logs yet.
+- There was no baseline for logs at the tag. The one measured afterwards shows
+  the log store as the largest of three systems (33.5 bytes a record against
+  20.63 for ClickHouse and 17.47 for Iceberg).
 - The log store is larger than the requests compressed: 1.46 times a zstd
   level 3 stream. How a log part divides by file was not measured.
 - Log search and the logs of one trace take about 10 ms and 4 ms on 99 parts,

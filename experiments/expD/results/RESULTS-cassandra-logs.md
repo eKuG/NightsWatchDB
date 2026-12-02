@@ -1,4 +1,4 @@
-# Experiment D, part A: logs through the Collector's Cassandra exporter
+# Experiment D: logs through the Collector's Cassandra exporter
 
 One run on 2026-12-02 with `official-cassandra-logs.sh` (raw files: `cassandra-logs/run1/`). No timing in
 this part. Docker Desktop 29.9.3, Apple M4 Pro, linux/arm64.

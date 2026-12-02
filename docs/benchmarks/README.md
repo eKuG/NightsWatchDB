@@ -637,6 +637,10 @@ What differs between the runs:
   column, and it grows with the data.
 - ClickHouse's 20.63 bytes a record include 8.8 of indexes; its data columns
   alone are 11.8. The Iceberg figure has no index at all.
+- The ClickHouse word figure, 18.4 ms, is the form that answers through the
+  full-text index. For this word the plain `ILIKE` form was faster, 13.1 ms at
+  the median, which makes ClickHouse 1.35 times slower than the server on that
+  query and not 1.9 times. The results file gives every form.
 - The tenth page is the keyset form on ClickHouse and Iceberg, as on the
   server's cursor. Rows with the same timestamp make the order inside a page
   not fixed on ClickHouse; the ClickHouse results file has the details.
@@ -648,8 +652,7 @@ severity number) and no time. The 20,000 records without a span id were
 refused by Cassandra (an empty partition key), while the Collector counted
 them as sent; the records that share a span id and a severity overwrote each
 other. Of the seven queries, none can be answered as specified on that table.
-No timing was taken. A traces comparison against Jaeger on Cassandra is in
-progress.
+No timing was taken.
 
 **MongoDB** was not measured: there is no standard OTLP path into it and no
 shipped schema for telemetry, so any number would measure a schema invented
