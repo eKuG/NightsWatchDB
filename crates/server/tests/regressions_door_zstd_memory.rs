@@ -1,5 +1,6 @@
 //! The door charges a compressed request `LOGS_DECODE_FACTOR` times the size
-//! its frame states plus `DECODE_FIXED` (64 KiB), and the README says that
+//! its frame states plus `DECODE_FIXED` (64 KiB), and for zstd also
+//! `ZSTD_DECODE_FIXED`, and the README says that
 //! covers the decoder's peak and the decompressed request. The zstd decoder
 //! the door creates for the call (door.rs: `Decoder::with_buffer`,
 //! `window_log_max(23)`, then `read_to_end`, whose first read is a 32-byte
@@ -25,7 +26,7 @@ use http::Request;
 use http_body_util::{BodyExt, Full};
 use nwdb_core::BatchLimits;
 use nwdb_otlp::LogDecoder;
-use nwdb_server::{DECODE_FIXED, LOGS_DECODE_FACTOR, Server};
+use nwdb_server::{DECODE_FIXED, LOGS_DECODE_FACTOR, Server, ZSTD_DECODE_FIXED};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value::Value};
@@ -155,7 +156,7 @@ async fn a_small_zstd_request_needs_no_more_than_the_door_charges() {
     // Measured with the server gone, so that nothing else allocates.
     let mut over = Vec::new();
     for (records, shape, req, frame) in &cases {
-        let charge = LOGS_DECODE_FACTOR * req.len() + DECODE_FIXED;
+        let charge = LOGS_DECODE_FACTOR * req.len() + DECODE_FIXED + ZSTD_DECODE_FIXED;
         let zstd = zstd_held(frame);
         let rust = decode_peak(req) + req.len();
         let used = zstd + rust;

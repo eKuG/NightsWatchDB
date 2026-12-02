@@ -9,7 +9,7 @@ pub mod config;
 mod door;
 mod serve;
 
-pub use door::{DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE};
+pub use door::{DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, ZSTD_DECODE_FIXED};
 
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};

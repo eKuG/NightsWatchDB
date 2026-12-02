@@ -299,7 +299,8 @@ of one pool each:
 - **Expansion and decoding.** Before decompression and decoding a message
   takes a multiple of its decompressed size plus 64 KiB from the second half
   (the stated size for compressed messages, the assumed size for zstd frames
-  that state none): 16 times for traces, 28 times for logs. Decoded batches are
+  that state none): 16 times for traces, 28 times for logs; a zstd-compressed
+  message takes a further 240 KiB (`ZSTD_DECODE_FIXED`). Decoded batches are
   the main memory use. The factor comes from the heap the decoder holds at its
   peak, which is more than the finished batches, and a compressed message also
   has its decompressed request in this pool, one more time its size. For traces
@@ -314,6 +315,17 @@ of one pool each:
   (8,192 rows). The binary never sets other limits, but a program that embeds
   the server and sets a small row limit (each batch then costs a few kilobytes
   however small it is) needs a larger charge.
+
+The zstd part is for the decoder's own memory, which zstd allocates in the C
+heap, where the factor was not measured: a context of about 96 KB (96,208
+bytes measured) and, for a frame that sets a large window (the door accepts up
+to 2^23), a buffer of one block, 128 KiB; the largest measured for a small
+request is 228,732 bytes, rounded up to 240 KiB. Without it, a small zstd
+request used up to 3.7 times its charge, about 190 KB each, 50 MiB at 256 call
+slots. gzip needs no such part: its inflate state is about 43 KB in the Rust
+heap (43,357 bytes measured), the door frees it before it decodes, and the
+larger of the two is inside the 64 KiB fixed part (`tests/regressions_door_gzip_memory.rs`
+counts it).
 
 Two pools, not one, so that a request never waits for more of a pool it holds
 a part of. A request that needs more than a whole pool is charged the whole

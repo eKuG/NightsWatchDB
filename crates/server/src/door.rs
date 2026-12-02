@@ -47,6 +47,15 @@ pub const DECODE_FACTOR: usize = 16;
 pub const LOGS_DECODE_FACTOR: usize = 28;
 /// The fixed part of the decoding charge, see [`DECODE_FACTOR`].
 pub const DECODE_FIXED: usize = 64 * 1024;
+/// Added to the charge of a zstd-compressed call. The zstd decoder allocates
+/// in the C heap, which the factor and [`DECODE_FIXED`] were not measured
+/// with: its context (about 96 KB) and, for a frame that sets a large window
+/// (the door accepts up to 2^23), an input buffer of one block (128 KiB).
+/// Measured with `DCtx::sizeof()` after the door's first read: 96,208 bytes
+/// for an ordinary frame and up to 228,732 for a small request in a frame with
+/// an 8 MiB window (the part above 227,280 grows with the request, which the
+/// factor covers). Rounded up to 240 KiB.
+pub const ZSTD_DECODE_FIXED: usize = 240 * 1024;
 /// A zstd frame that does not state its size is assumed to expand to this
 /// many times its length, but not below [`UNSIZED_FLOOR`].
 const UNSIZED_RATIO: usize = 64;
@@ -192,10 +201,17 @@ const WIRE_LIMIT: &str = "the bytes-read half of max_inflight_bytes";
 const WORK_LIMIT: &str = "the decoding half of max_inflight_bytes";
 const CALLS_LIMIT: &str = "the call slots (max_calls)";
 
-/// The decoding charge for a request of `size` decompressed bytes.
-fn decode_charge(signal: Signal, size: usize) -> usize {
+/// The decoding charge for a request of `size` decompressed bytes that comes
+/// in `enc`.
+fn decode_charge(signal: Signal, enc: Encoding, size: usize) -> usize {
+    let zstd = if enc == Encoding::Zstd {
+        ZSTD_DECODE_FIXED
+    } else {
+        0
+    };
     size.saturating_mul(signal.factor())
         .saturating_add(DECODE_FIXED)
+        .saturating_add(zstd)
 }
 
 // ---- reading the request ----
@@ -593,7 +609,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     let mut work = charge(
         &shared.work,
         shared.work_cap,
-        decode_charge(signal, claim),
+        decode_charge(signal, enc, claim),
         shared.budget_wait,
         WORK_LIMIT,
     )
@@ -636,7 +652,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
                 work = charge(
                     &shared.work,
                     shared.work_cap,
-                    decode_charge(signal, claim),
+                    decode_charge(signal, enc, claim),
                     shared.budget_wait,
                     WORK_LIMIT,
                 )
@@ -746,7 +762,7 @@ mod tests {
         let cap = 256 << 20;
         let pool = Arc::new(Semaphore::new(cap));
         let traces = Signal::Traces(TraceDecoder::new(Default::default()));
-        let charge = decode_charge(traces, claim).min(cap) as u32;
+        let charge = decode_charge(traces, Encoding::Zstd, claim).min(cap) as u32;
         assert!((charge as usize) < cap / 10);
         let held: Vec<_> = (0..10)
             .map(|_| pool.clone().try_acquire_many_owned(charge).unwrap())
@@ -759,10 +775,16 @@ mod tests {
     fn decoding_is_charged_by_the_factor_and_the_fixed_part() {
         let traces = Signal::Traces(TraceDecoder::new(Default::default()));
         let logs = Signal::Logs(LogDecoder::new(Default::default()));
-        assert_eq!(decode_charge(traces, 0), DECODE_FIXED);
-        assert_eq!(decode_charge(traces, 1000), 16 * 1000 + 64 * 1024);
-        assert_eq!(decode_charge(logs, 1000), 28 * 1000 + 64 * 1024);
-        assert_eq!(decode_charge(logs, usize::MAX), usize::MAX);
+        let (id, gz, zst) = (Encoding::Identity, Encoding::Gzip, Encoding::Zstd);
+        assert_eq!(decode_charge(traces, id, 0), DECODE_FIXED);
+        assert_eq!(decode_charge(traces, id, 1000), 16 * 1000 + 64 * 1024);
+        assert_eq!(decode_charge(logs, id, 1000), 28 * 1000 + 64 * 1024);
+        assert_eq!(decode_charge(logs, gz, 1000), 28 * 1000 + 64 * 1024);
+        assert_eq!(
+            decode_charge(logs, zst, 1000),
+            28 * 1000 + 64 * 1024 + ZSTD_DECODE_FIXED
+        );
+        assert_eq!(decode_charge(logs, zst, usize::MAX), usize::MAX);
     }
 
     #[test]
