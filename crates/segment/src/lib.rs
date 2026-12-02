@@ -16,6 +16,10 @@
 //! - `text.idx` and `text.rows`: a full-text index with one document per piece
 //!   and, for every piece, the rows that refer to it ([`PartReader::search`]).
 //!
+//! Log records are stored in a part of their own kind, six files of which
+//! `logs.parquet` is the table and `logs.idx` the index of the records of each
+//! trace ([`LogPartWriter`], [`LogPartReader`]).
+//!
 //! [`PartWriter`] builds a part in a temporary directory and renames it into
 //! place when it is complete; [`PartReader`] reads one; [`merge_parts`] writes
 //! one part from several without rebuilding their text. The file formats are
@@ -24,6 +28,7 @@
 mod annotation;
 mod blocks;
 mod index;
+mod logs;
 mod merge;
 mod reader;
 mod rows;
@@ -39,6 +44,10 @@ pub use annotation::{
     decode_batch, encode_batch, merge_annotation_parts,
 };
 pub use index::{FileChecksum, INDEX_FILE, TraceEntry};
+pub use logs::{
+    LOG_FORMAT_VERSION, LOG_INDEX_FILE, LOGS_FILE, LogPartReader, LogPartWriter,
+    check_log_format_version,
+};
 pub use merge::{DEFAULT_MERGE_CHUNK_BYTES, MergeOptions, MergeStats, merge_parts};
 pub use nwdb_payload::{PieceObserver, PieceReader};
 /// The text-index crate: [`textindex::Query`] and [`textindex::parse`] build the

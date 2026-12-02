@@ -48,10 +48,12 @@ const IO_BUFFER: usize = 1 << 20;
 
 /// Writer settings for any table of a part, with the settings of a column
 /// chosen by its name. The raw binary columns (`resource`, `scope`, `attrs`,
-/// `events`, `links`) get no statistics (nothing prunes by them) and, except
+/// `events`, `links`, `body`) get no statistics (nothing prunes by them) and, except
 /// `resource` and `scope`, no dictionary: `attrs`, `events` and `links` are
 /// close to unique per row, so a dictionary is wasted work, while `resource`
-/// and `scope` repeat heavily. A name the table does not have is ignored.
+/// and `scope` repeat heavily. A name the table does not have is ignored. A
+/// log column that a span column has a counterpart of is set as it is: `body`
+/// as `attrs`, `time_ns` as `start_ns`.
 pub(crate) fn parquet_props(row_group_rows: usize) -> WriterProperties {
     let mut builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(
@@ -63,6 +65,7 @@ pub(crate) fn parquet_props(row_group_rows: usize) -> WriterProperties {
         // of a byte per span.
         .set_statistics_enabled(EnabledStatistics::Chunk)
         .set_column_statistics_enabled(ColumnPath::from("start_ns"), EnabledStatistics::Page)
+        .set_column_statistics_enabled(ColumnPath::from("time_ns"), EnabledStatistics::Page)
         // The offset index is on by default; stated so a change of default
         // cannot silently disable page skipping.
         .set_offset_index_disabled(false)
@@ -72,22 +75,24 @@ pub(crate) fn parquet_props(row_group_rows: usize) -> WriterProperties {
         .set_dictionary_page_size_limit(DATA_PAGE_BYTES)
         .set_data_page_row_count_limit(DATA_PAGE_ROWS)
         .set_write_batch_size(WRITE_BATCH_VALUES);
-    for name in ["resource", "scope", "attrs", "events", "links"] {
+    for name in ["resource", "scope", "attrs", "events", "links", "body"] {
         builder =
             builder.set_column_statistics_enabled(ColumnPath::from(name), EnabledStatistics::None);
     }
-    for name in ["attrs", "events", "links"] {
+    for name in ["attrs", "events", "links", "body"] {
         builder = builder.set_column_dictionary_enabled(ColumnPath::from(name), false);
     }
     for name in ["resource", "scope"] {
         builder = builder.set_column_dictionary_enabled(ColumnPath::from(name), true);
     }
-    builder = builder.set_column_compression(
-        ColumnPath::from("attrs"),
-        Compression::ZSTD(
-            ZstdLevel::try_new(ATTRS_ZSTD_LEVEL).expect("level is within zstd's range"),
-        ),
-    );
+    for name in ["attrs", "body"] {
+        builder = builder.set_column_compression(
+            ColumnPath::from(name),
+            Compression::ZSTD(
+                ZstdLevel::try_new(ATTRS_ZSTD_LEVEL).expect("level is within zstd's range"),
+            ),
+        );
+    }
     // Encodings by column, for every table (the summary has some of the same
     // columns). Ids are random bytes and a dictionary only adds its keys.
     // Timestamps and token counts are numbers of which only the low bytes
@@ -99,9 +104,19 @@ pub(crate) fn parquet_props(row_group_rows: usize) -> WriterProperties {
             .set_column_dictionary_enabled(ColumnPath::from(name), false)
             .set_column_encoding(ColumnPath::from(name), Encoding::PLAIN);
     }
-    builder = builder
-        .set_column_dictionary_enabled(ColumnPath::from("start_ns"), false)
-        .set_column_encoding(ColumnPath::from("start_ns"), Encoding::DELTA_BINARY_PACKED);
+    // The two sort keys of a table and the times a log record was sent with
+    // are numbers that mostly grow, or repeat, along the rows.
+    for name in [
+        "start_ns",
+        "time_ns",
+        "time_unix_nano",
+        "observed_time_unix_nano",
+        "seq",
+    ] {
+        builder = builder
+            .set_column_dictionary_enabled(ColumnPath::from(name), false)
+            .set_column_encoding(ColumnPath::from(name), Encoding::DELTA_BINARY_PACKED);
+    }
     for name in ["end_ns", "input_tokens", "output_tokens"] {
         builder = builder
             .set_column_dictionary_enabled(ColumnPath::from(name), false)
@@ -308,6 +323,12 @@ impl RowsWriter {
             ));
         }
         Ok(())
+    }
+
+    /// Makes every later write fail, for a writer of a kind of part whose own
+    /// state could not be brought in step with the rows.
+    pub(crate) fn mark_broken(&mut self) {
+        self.broken = true;
     }
 
     /// Appends the rows of `batch`, in pieces that close each row group at the

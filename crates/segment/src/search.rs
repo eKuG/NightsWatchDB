@@ -92,6 +92,7 @@ pub(crate) struct TextFiles {
     index_file: File,
     rows_file: File,
     checksums: (FileChecksum, FileChecksum),
+    recorded_by: &'static str,
     table: &'static str,
 }
 
@@ -181,6 +182,7 @@ impl TextFiles {
             index_file,
             rows_file,
             checksums: (sums.index, sums.rows),
+            recorded_by: sums.recorded_by,
             table: sums.table,
         })
     }
@@ -261,7 +263,7 @@ impl TextFiles {
             (TEXT_ROWS_FILE, &self.rows_file, self.checksums.1),
         ] {
             let now = file_checksum(name, file, want.len)?;
-            check_sum(name, want.len, now, want)?;
+            check_sum(name, self.recorded_by, want.len, now, want)?;
         }
         self.index.verify().map_err(|e| named(TEXT_INDEX_FILE, e))?;
         // The CRC-32C above covers every list of `text.rows`, so the lists are

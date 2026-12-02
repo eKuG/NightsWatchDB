@@ -175,7 +175,7 @@ fn compact_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
 }
 
 /// The raw columns, which are stored as ropes.
-const RAW_NAMES: [&str; 3] = [col::ATTRS, col::EVENTS, col::LINKS];
+const RAW_NAMES: [&str; 4] = [col::ATTRS, col::EVENTS, col::LINKS, col::BODY];
 
 fn rope_error(file: &str, e: RopeError) -> Error {
     match e {
@@ -412,7 +412,7 @@ fn rebuild(file: &str, store: &PieceReader, part: &RecordBatch) -> Result<Record
 }
 
 /// The columns a read returns and the order the caller asked for them in.
-struct Projection {
+pub(crate) struct Projection {
     mask: ProjectionMask,
     /// Whether any of the raw columns is among them.
     rebuild: bool,
@@ -433,8 +433,11 @@ impl Projection {
 
 /// One Parquet file of a part, held open, with its footer and page index
 /// loaded once.
-struct Table {
+pub(crate) struct Table {
     name: &'static str,
+    /// The file that recorded the length and checksum of this one, to name in
+    /// an error.
+    recorded_by: &'static str,
     file: PosFile,
     meta: ArrowReaderMetadata,
     /// Row number of the first row of each row group, and the total at the
@@ -444,7 +447,7 @@ struct Table {
     batch_rows: Vec<usize>,
     /// The piece store the rows' ropes refer to; `None` for a file without
     /// ropes (the summary).
-    store: Option<Arc<PieceReader>>,
+    pub(crate) store: Option<Arc<PieceReader>>,
 }
 
 /// A batch as read from Parquet (raw columns still ropes) and how it is cut
@@ -471,9 +474,10 @@ impl Pending {
 }
 
 impl Table {
-    fn open(
+    pub(crate) fn open(
         dir: &Path,
         name: &'static str,
+        recorded_by: &'static str,
         expected: &SchemaRef,
         recorded_len: u64,
     ) -> Result<Self> {
@@ -482,7 +486,7 @@ impl Table {
         if recorded_len != len {
             return Err(Error::corrupt_in(
                 name,
-                format!("file has {len} bytes but {INDEX_FILE} recorded {recorded_len}"),
+                format!("file has {len} bytes but {recorded_by} recorded {recorded_len}"),
             ));
         }
         let file = PosFile {
@@ -528,6 +532,7 @@ impl Table {
         }
         Ok(Self {
             name,
+            recorded_by,
             file,
             meta,
             group_starts,
@@ -567,30 +572,7 @@ impl Table {
                 });
             }
         };
-        let limit = store.totals().logical_bytes;
-        let mut batch_refs = 0u64;
-        let mut weight = row_value_bytes(&stored);
-        for name in RAW_NAMES {
-            let Ok(at) = stored.schema().index_of(name) else {
-                continue;
-            };
-            let column = stored.column(at).as_binary::<i64>();
-            for (row, w) in weight.iter_mut().enumerate() {
-                if column.is_null(row) {
-                    continue;
-                }
-                let rope_bytes = column.value(row);
-                let size = rope_size(self.name, store, rope_bytes)?;
-                batch_refs = batch_refs
-                    .checked_add(size.refs)
-                    .filter(|&refs| refs <= limit)
-                    .ok_or_else(|| too_many_references(self.name, limit))?;
-                *w = w
-                    .saturating_sub(rope_bytes.len() as u64)
-                    .saturating_add(size.inline)
-                    .saturating_add(size.refs);
-            }
-        }
+        let (weight, batch_refs) = self.weights(store, &stored)?;
         let limits = BatchLimits::DEFAULT;
         let mut ranges = VecDeque::new();
         let (mut start, mut sum) = (0usize, 0u64);
@@ -613,11 +595,107 @@ impl Table {
         })
     }
 
-    fn rows(&self) -> u64 {
+    /// The value bytes of each row of `stored` once its ropes are rebuilt (see
+    /// [`row_value_bytes`]), and the bytes of pieces the whole batch refers to,
+    /// counting each reference. No piece is read.
+    fn weights(&self, store: &PieceReader, stored: &RecordBatch) -> Result<(Vec<u64>, u64)> {
+        let limit = store.totals().logical_bytes;
+        let mut batch_refs = 0u64;
+        let mut weight = row_value_bytes(stored);
+        for name in RAW_NAMES {
+            let Ok(at) = stored.schema().index_of(name) else {
+                continue;
+            };
+            let column = stored.column(at).as_binary::<i64>();
+            for (row, w) in weight.iter_mut().enumerate() {
+                if column.is_null(row) {
+                    continue;
+                }
+                let rope_bytes = column.value(row);
+                let size = rope_size(self.name, store, rope_bytes)?;
+                batch_refs = batch_refs
+                    .checked_add(size.refs)
+                    .filter(|&refs| refs <= limit)
+                    .ok_or_else(|| too_many_references(self.name, limit))?;
+                *w = w
+                    .saturating_sub(rope_bytes.len() as u64)
+                    .saturating_add(size.inline)
+                    .saturating_add(size.refs);
+            }
+        }
+        Ok((weight, batch_refs))
+    }
+
+    /// The value bytes of rows `first..first + count` once rebuilt, as
+    /// [`weights`](Self::weights) measures them over the batches the Parquet
+    /// reader returns for them, in the columns of `projection`. Reads no
+    /// piece.
+    pub(crate) fn value_bytes(
+        &self,
+        first: u64,
+        count: u64,
+        projection: Option<&Projection>,
+    ) -> Result<Vec<u64>> {
+        let store = self.store.as_ref().expect("a table with ropes has a store");
+        let mut out = Vec::new();
+        for batch in self.read_rows(first, count, projection, false)? {
+            out.extend(self.weights(store, &batch)?.0);
+        }
+        Ok(out)
+    }
+
+    /// The rows of group `group`, as part row numbers.
+    pub(crate) fn group_range(&self, group: usize) -> Range<u64> {
+        self.group_starts[group]..self.group_starts[group + 1]
+    }
+
+    /// Reads the rows in `rows`, which must be strictly ascending and inside
+    /// the file, as stored (no rope rebuilt). Pages that hold none of them are
+    /// not fetched.
+    pub(crate) fn read_selected(
+        &self,
+        rows: &[u32],
+        projection: Option<&Projection>,
+    ) -> Result<Vec<RecordBatch>> {
+        if rows.windows(2).any(|w| w[0] >= w[1])
+            || rows.last().is_some_and(|&r| u64::from(r) >= self.rows())
+        {
+            return Err(Error::invalid_argument(format!(
+                "rows must ascend and lie inside {} ({} rows)",
+                self.name,
+                self.rows()
+            )));
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < rows.len() {
+            let group = self
+                .group_starts
+                .partition_point(|&s| s <= u64::from(rows[at]))
+                - 1;
+            let range = self.group_range(group);
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            while at < rows.len() && u64::from(rows[at]) < range.end {
+                let local = (u64::from(rows[at]) - range.start) as usize;
+                match ranges.last_mut() {
+                    Some(r) if r.end == local => r.end += 1,
+                    _ => ranges.push(local..local + 1),
+                }
+                at += 1;
+            }
+            let mut reader = self.group_reader(group, &ranges, projection)?;
+            while let Some(batch) = self.next_batch(&mut reader, projection) {
+                out.push(batch?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn rows(&self) -> u64 {
         *self.group_starts.last().expect("never empty")
     }
 
-    fn row_group_count(&self) -> usize {
+    pub(crate) fn row_group_count(&self) -> usize {
         self.group_starts.len() - 1
     }
 
@@ -638,7 +716,7 @@ impl Table {
         (self.group_starts[group + 1] - self.group_starts[group]) as usize
     }
 
-    fn projection(&self, names: Option<&[&str]>) -> Result<Option<Projection>> {
+    pub(crate) fn projection(&self, names: Option<&[&str]>) -> Result<Option<Projection>> {
         let Some(names) = names else {
             return Ok(None);
         };
@@ -689,7 +767,7 @@ impl Table {
     fn group_reader(
         &self,
         group: usize,
-        rows: Range<usize>,
+        rows: &[Range<usize>],
         projection: Option<&Projection>,
     ) -> Result<ParquetRecordBatchReader> {
         guard(self.name, || {
@@ -700,9 +778,9 @@ impl Table {
             )
             .with_batch_size(self.batch_rows[group])
             .with_row_groups(vec![group]);
-            if rows != (0..group_rows) {
+            if !matches!(rows, [r] if *r == (0..group_rows)) {
                 builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
-                    std::iter::once(rows),
+                    rows.iter().cloned(),
                     group_rows,
                 ));
             }
@@ -738,7 +816,7 @@ impl Table {
         projection: Option<&Projection>,
         rebuild: bool,
     ) -> Result<Vec<RecordBatch>> {
-        let mut reader = self.group_reader(group, rows, projection)?;
+        let mut reader = self.group_reader(group, std::slice::from_ref(&rows), projection)?;
         let mut out = Vec::new();
         while let Some(batch) = self.next_batch(&mut reader, projection) {
             let mut pending = self.plan(batch?, projection, rebuild)?;
@@ -751,7 +829,7 @@ impl Table {
 
     /// Reads rows `first..first + count` of the file. With `rebuild` false
     /// the raw columns are returned as stored, as ropes.
-    fn read_rows(
+    pub(crate) fn read_rows(
         &self,
         first: u64,
         count: u64,
@@ -787,7 +865,12 @@ impl Table {
 
     /// Row groups whose statistics for the root column `column` overlap the
     /// inclusive range.
-    fn overlapping(&self, column: &str, min: Option<i64>, max: Option<i64>) -> Result<Vec<usize>> {
+    pub(crate) fn overlapping(
+        &self,
+        column: &str,
+        min: Option<i64>,
+        max: Option<i64>,
+    ) -> Result<Vec<usize>> {
         guard(self.name, || {
             groups_overlapping(self.meta.metadata(), column, min, max)
                 .ok_or_else(|| Error::corrupt_in(self.name, format!("no column `{column}`")))
@@ -796,7 +879,7 @@ impl Table {
 
     /// The largest value in the statistics of root column `column` in row
     /// group `group`, or `i64::MAX` if the group has none.
-    fn max_of(&self, column: &str, group: usize) -> Result<i64> {
+    pub(crate) fn max_of(&self, column: &str, group: usize) -> Result<i64> {
         guard(self.name, || {
             let meta = self.meta.metadata();
             let idx = meta
@@ -829,13 +912,17 @@ impl Table {
     /// reads: every rope must be well formed, name pieces that exist, rebuild
     /// to the checksum it carries, and together the ropes must refer to as many
     /// bytes of pieces as the store records for the part. A batch at a time.
-    fn verify_ropes(&self) -> Result<()> {
+    pub(crate) fn verify_ropes(&self) -> Result<()> {
         let Some(store) = &self.store else {
             return Ok(());
         };
         let mut refs = 0u64;
         for group in 0..self.row_group_count() {
-            let mut reader = self.group_reader(group, 0..self.group_rows(group), None)?;
+            let mut reader = self.group_reader(
+                group,
+                std::slice::from_ref(&(0..self.group_rows(group))),
+                None,
+            )?;
             while let Some(batch) = self.next_batch(&mut reader, None) {
                 let mut pending = self.plan(batch?, None, true)?;
                 refs = refs.saturating_add(pending.refs);
@@ -858,15 +945,16 @@ impl Table {
     }
 
     /// Re-reads the whole file and compares its length and CRC-32C.
-    fn verify(&self, want: FileChecksum) -> Result<()> {
+    pub(crate) fn verify(&self, want: FileChecksum) -> Result<()> {
         let now = file_checksum(self.name, &self.file.file, self.file.len)?;
-        check_sum(self.name, self.file.len, now, want)
+        check_sum(self.name, self.recorded_by, self.file.len, now, want)
     }
 }
 
 /// Compares a file's length and CRC-32C with the ones `traces.idx` recorded.
 pub(crate) fn check_sum(
     name: &str,
+    recorded_by: &str,
     opened_len: u64,
     now: FileChecksum,
     want: FileChecksum,
@@ -875,7 +963,7 @@ pub(crate) fn check_sum(
         return Err(Error::corrupt_in(
             name,
             format!(
-                "file has {} bytes (opened with {opened_len}) but {INDEX_FILE} recorded {}",
+                "file has {} bytes (opened with {opened_len}) but {recorded_by} recorded {}",
                 now.len, want.len
             ),
         ));
@@ -884,7 +972,7 @@ pub(crate) fn check_sum(
         return Err(Error::corrupt_in(
             name,
             format!(
-                "checksum mismatch: CRC-32C is {:#010x}, {INDEX_FILE} recorded {:#010x}",
+                "checksum mismatch: CRC-32C is {:#010x}, {recorded_by} recorded {:#010x}",
                 now.crc32c, want.crc32c
             ),
         ));
@@ -1019,10 +1107,11 @@ impl Iterator for Scan {
             let Some(reader) = self.reader.as_mut() else {
                 let group = self.groups.next()?;
                 let rows = 0..self.table.group_rows(group);
-                match self
-                    .table
-                    .group_reader(group, rows, self.projection.as_ref())
-                {
+                match self.table.group_reader(
+                    group,
+                    std::slice::from_ref(&rows),
+                    self.projection.as_ref(),
+                ) {
                     Ok(reader) => self.reader = Some(reader),
                     Err(e) => {
                         self.end();
@@ -1093,8 +1182,20 @@ impl PartReader {
         let index_len = index_bytes.len() as u64;
         let decoded = index::decode(&index_bytes)?;
         let (entries, checksums) = (decoded.entries, decoded.checksums);
-        let mut spans = Table::open(dir, SPANS_FILE, &span_schema(), checksums.spans.len)?;
-        let summary = Table::open(dir, SUMMARY_FILE, &summary_schema(), checksums.summary.len)?;
+        let mut spans = Table::open(
+            dir,
+            SPANS_FILE,
+            INDEX_FILE,
+            &span_schema(),
+            checksums.spans.len,
+        )?;
+        let summary = Table::open(
+            dir,
+            SUMMARY_FILE,
+            INDEX_FILE,
+            &summary_schema(),
+            checksums.summary.len,
+        )?;
 
         // The store checks the lengths before it reads anything, and the
         // checksum of `pieces.idx`, which holds the checksum of every block, so
@@ -1203,7 +1304,7 @@ impl PartReader {
             (PIECES_BLK, blk, self.checksums.pieces_blk),
             (PIECES_IDX, idx, self.checksums.pieces_idx),
         ] {
-            check_sum(name, now.len, now, recorded)?;
+            check_sum(name, INDEX_FILE, now.len, now, recorded)?;
         }
         self.store.verify()
     }
