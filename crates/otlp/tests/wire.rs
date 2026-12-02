@@ -481,7 +481,7 @@ fn empty_requests_give_no_batches() {
     assert!(decoder().decode(&resource_only).unwrap().is_empty());
     let (b, stats) = decoder().decode_with_stats(&ld(1, &ld(2, b""))).unwrap();
     assert!(b.is_empty());
-    assert_eq!((stats.spans, stats.resources, stats.scopes), (0, 1, 1));
+    assert_eq!((stats.rows, stats.resources, stats.scopes), (0, 1, 1));
 }
 
 #[test]

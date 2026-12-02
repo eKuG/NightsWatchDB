@@ -66,7 +66,7 @@
 //!
 //! A span whose trace id is not 16 bytes or is all zero, or whose span id is
 //! not 8 bytes or is all zero, is skipped and counted in
-//! [`DecodeStats::rejected_spans`]; so is every span of a message whose
+//! [`DecodeStats::rejected`]; so is every span of a message whose
 //! resource, scope or schema URL is over the limit set with
 //! [`TraceDecoder::with_max_origin_bytes`] (64 KiB by default). The rest of
 //! the request is decoded, and [`TraceDecoder::decode`] skips the same spans,

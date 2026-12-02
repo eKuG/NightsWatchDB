@@ -118,12 +118,12 @@ fn check_bound(name: &str, req: &[u8]) -> (f64, DecodeStats) {
     let used = memory(&batches);
     let allowed = FACTOR * req.len()
         + PER_BATCH * batches.len()
-        + ARRIVAL_BYTES_PER_ROW * stats.spans as usize;
+        + ARRIVAL_BYTES_PER_ROW * stats.rows as usize;
     let factor = used as f64 / req.len() as f64;
     eprintln!(
         "{name}: request {} bytes, {} rows in {} batches, {used} bytes in memory ({factor:.2}x)",
         req.len(),
-        stats.spans,
+        stats.rows,
         batches.len()
     );
     assert!(
@@ -150,7 +150,7 @@ fn decoded_memory_is_bounded_by_the_request_size() {
         &[scope_spans(None, "", &spans)],
     )]);
     let (_, stats) = check_bound("one huge resource, many minimal spans", &req);
-    assert_eq!(stats.spans, 5_000);
+    assert_eq!(stats.rows, 5_000);
 
     // A 4 KiB service name and 1,000 minimal spans.
     let spans: Vec<Vec<u8>> = (0..1_000).map(nth_span).collect();
@@ -190,7 +190,7 @@ fn decoded_memory_is_bounded_by_the_request_size() {
     let spans: Vec<Vec<u8>> = (0..10_000).map(nth_span).collect();
     let req = request(&[resource_spans(None, "", &[scope_spans(None, "", &spans)])]);
     let (_, stats) = check_bound("minimal spans", &req);
-    assert_eq!(stats.spans, 10_000);
+    assert_eq!(stats.rows, 10_000);
 
     // Small ordinary spans (a name and two timestamps, about 60 bytes), in a
     // batch with a row count just past a power of two, where Arrow's buffers
@@ -217,7 +217,7 @@ fn decoded_memory_is_bounded_by_the_request_size() {
         memory(&batches)
             <= FACTOR * req.len()
                 + PER_BATCH * batches.len()
-                + ARRIVAL_BYTES_PER_ROW * stats.spans as usize
+                + ARRIVAL_BYTES_PER_ROW * stats.rows as usize
     );
 }
 
@@ -275,7 +275,7 @@ fn an_oversized_resource_is_not_stored() {
     )]);
     let (batches, stats) = decoder().decode_with_stats(&req).unwrap();
     assert!(batches.is_empty());
-    assert_eq!((stats.spans, stats.rejected_spans), (0, 1_000));
+    assert_eq!((stats.rows, stats.rejected), (0, 1_000));
     let why = stats.rejected_reason.unwrap();
     assert!(why.contains("span 1 ") && why.contains("resource"), "{why}");
 }
@@ -341,8 +341,8 @@ fn only_the_spans_under_an_oversized_value_are_rejected() {
             names.iter().all(|n| *n == "good"),
             "{what}: a rejected span was stored: {names:?}"
         );
-        assert!(stats.rejected_spans >= 1, "{what}");
-        assert_eq!(stats.spans as usize, rows.len(), "{what}");
+        assert!(stats.rejected >= 1, "{what}");
+        assert_eq!(stats.rows as usize, rows.len(), "{what}");
         assert_eq!(
             rows.last().map(|r| r.service_name),
             Some(Some("svc")),
@@ -365,10 +365,10 @@ fn a_value_exactly_at_the_limit_is_kept() {
         &[scope_spans(None, "", &[nth_span(1)])],
     )]);
     let (b, stats) = rows_of(&req, decoder().with_max_origin_bytes(r.len()));
-    assert_eq!((stats.spans, stats.rejected_spans), (1, 0));
+    assert_eq!((stats.rows, stats.rejected), (1, 0));
     assert_eq!(all_rows(&b)[0].resource, Some(&r[..]));
     let (_, stats) = rows_of(&req, decoder().with_max_origin_bytes(r.len() - 1));
-    assert_eq!((stats.spans, stats.rejected_spans), (0, 1));
+    assert_eq!((stats.rows, stats.rejected), (0, 1));
 }
 
 #[test]
@@ -397,7 +397,7 @@ fn a_batch_closed_mid_message_carries_its_own_dictionary() {
     )]);
     let (batches, stats) = d.decode_with_stats(&req).unwrap();
     assert_eq!(batches.len(), 3);
-    assert_eq!(stats.spans, 10);
+    assert_eq!(stats.rows, 10);
     for b in &batches {
         for col in ["resource", "service_name", "scope", "scope_name"] {
             let c = b.column_by_name(col).unwrap();
@@ -424,10 +424,7 @@ fn origin_values_of_a_message_without_stored_spans_cost_nothing() {
     )]);
     let (batches, stats) = decoder().decode_with_stats(&req).unwrap();
     assert!(batches.is_empty());
-    assert_eq!(
-        (stats.spans, stats.rejected_spans, stats.bytes_copied),
-        (0, 1, 0)
-    );
+    assert_eq!((stats.rows, stats.rejected, stats.bytes_copied), (0, 1, 0));
 }
 
 // ---- spans with invalid ids ----
@@ -499,7 +496,7 @@ fn an_invalid_id_skips_that_span_and_keeps_the_rest() {
         assert_eq!(rows.len(), 1, "{what}");
         assert_eq!(rows[0].name, "kept", "{what}");
         assert_eq!(rows[0].service_name, Some("svc"), "{what}");
-        assert_eq!((stats.spans, stats.rejected_spans), (1, 1), "{what}");
+        assert_eq!((stats.rows, stats.rejected), (1, 1), "{what}");
         let why = stats.rejected_reason.unwrap();
         assert!(why.starts_with("span 1 of the request: "), "{what}: {why}");
         assert!(why.contains(reason), "{what}: {why}");
@@ -538,7 +535,7 @@ fn valid_and_invalid_spans_mixed_across_messages() {
             ("ok-4", Some("b"))
         ]
     );
-    assert_eq!((stats.spans, stats.rejected_spans), (4, 4));
+    assert_eq!((stats.rows, stats.rejected), (4, 4));
     assert_eq!((stats.resources, stats.scopes), (2, 3));
     // The reason is about the first rejection: the second span.
     let why = stats.rejected_reason.unwrap();
@@ -559,7 +556,7 @@ fn spans_with_the_same_zero_id_are_not_stored() {
     )]);
     let (batches, stats) = decoder().decode_with_stats(&req).unwrap();
     assert!(batches.is_empty());
-    assert_eq!(stats.rejected_spans, 3);
+    assert_eq!(stats.rejected, 3);
 }
 
 #[test]
@@ -569,10 +566,7 @@ fn a_request_of_only_invalid_spans_is_not_an_error() {
     let req = request(&[resource_spans(None, "", &[scope_spans(None, "", &bad)])]);
     let (batches, stats) = decoder().decode_with_stats(&req).unwrap();
     assert!(batches.is_empty());
-    assert_eq!(
-        (stats.spans, stats.rejected_spans, stats.bytes_copied),
-        (0, n, 0)
-    );
+    assert_eq!((stats.rows, stats.rejected, stats.bytes_copied), (0, n, 0));
     assert!(stats.rejected_reason.is_some());
     assert!(decoder().decode(&req).unwrap().is_empty());
 }
@@ -585,7 +579,7 @@ fn an_accepted_request_reports_no_rejection() {
         &[scope_spans(None, "", &[nth_span(1)])],
     )]);
     let (_, stats) = decoder().decode_with_stats(&req).unwrap();
-    assert_eq!((stats.rejected_spans, stats.rejected_reason), (0, None));
+    assert_eq!((stats.rejected, stats.rejected_reason), (0, None));
 }
 
 /// Damage to the structure of the request is still an error for all of it,
@@ -645,13 +639,13 @@ fn decode_and_decode_with_stats_agree() {
         let bytes = req.encode_to_vec();
         let (with_stats, stats) = d.decode_with_stats(&bytes).unwrap();
         assert_eq!(d.decode(&bytes).unwrap(), with_stats, "seed {seed}");
-        assert_eq!(stats.spans + stats.rejected_spans, total, "seed {seed}");
+        assert_eq!(stats.rows + stats.rejected, total, "seed {seed}");
         assert_eq!(
             all_rows(&with_stats).len() as u64,
-            stats.spans,
+            stats.rows,
             "seed {seed}"
         );
-        assert_eq!(stats.rejected_reason.is_some(), stats.rejected_spans > 0);
+        assert_eq!(stats.rejected_reason.is_some(), stats.rejected > 0);
         for r in all_rows(&with_stats) {
             assert!(!r.trace_id.is_zero() && !r.span_id.is_zero(), "seed {seed}");
         }

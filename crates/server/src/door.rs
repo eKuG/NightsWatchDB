@@ -600,7 +600,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     // Spans the decoder skipped are reported to the sender, who must not
     // retry them: the rest of the request is stored.
     let response = export_response(
-        stats.rejected_spans,
+        stats.rejected,
         stats.rejected_reason.as_deref().unwrap_or(""),
     );
     if batches.iter().all(|b| b.num_rows() == 0) {

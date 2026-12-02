@@ -419,12 +419,12 @@ fn stats_count_what_was_copied() {
     for req in requests().take(30) {
         let (batches, stats) = decoder.decode_with_stats(&req.encode_to_vec()).unwrap();
         let rows = all_rows(&batches);
-        assert_eq!(stats.spans as usize, rows.len());
+        assert_eq!(stats.rows as usize, rows.len());
         assert_eq!(
             stats.bytes_copied as usize,
             batches.iter().map(value_bytes).sum::<usize>()
         );
-        assert_eq!((stats.rejected_spans, stats.rejected_reason), (0, None));
+        assert_eq!((stats.rejected, stats.rejected_reason), (0, None));
         assert_eq!(stats.resources as usize, req.resource_spans.len());
         let scopes: usize = req.resource_spans.iter().map(|r| r.scope_spans.len()).sum();
         assert_eq!(stats.scopes as usize, scopes);

@@ -137,7 +137,7 @@ so several spans with a zero id in one trace would collapse into one and
 acknowledged data would be lost.
 
 An invalid span is skipped: it is not stored and it does not fail the request.
-`DecodeStats::rejected_spans` counts it and `rejected_reason` holds a short
+`DecodeStats::rejected` counts it and `rejected_reason` holds a short
 sentence about the first one (`span 2 of the request: trace_id is all zero`),
 for the reply to the sender. `decode`, which the log replay uses, skips exactly
 the same spans, so replay gives the same rows as the first decode. A request

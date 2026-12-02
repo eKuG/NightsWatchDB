@@ -76,7 +76,7 @@ fn peak_of(req: &[u8]) -> isize {
     reset_peak();
     let (batches, stats) = decoder.decode_with_stats(req).unwrap();
     let peak = peak() - base;
-    assert!(stats.spans > 0 && stats.rejected_spans == 0);
+    assert!(stats.rows > 0 && stats.rejected == 0);
     drop(batches);
     peak
 }

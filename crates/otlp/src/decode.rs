@@ -15,8 +15,8 @@ pub const DEFAULT_MAX_ORIGIN_BYTES: usize = 64 * 1024;
 /// What one decode did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeStats {
-    /// Spans converted and stored.
-    pub spans: u64,
+    /// Rows converted and stored: one per span.
+    pub rows: u64,
     /// Bytes of variable-length values (strings and raw columns) written into
     /// the batches, as [`SpanBatchBuilder::value_bytes`] counts them: a
     /// resource or scope value is counted once per batch however many spans
@@ -28,8 +28,8 @@ pub struct DecodeStats {
     /// `ScopeSpans` messages seen.
     pub scopes: u64,
     /// Spans that were read and not stored: an id of the wrong length or all
-    /// zero, or an origin value over the limit. They are not in `spans`.
-    pub rejected_spans: u64,
+    /// zero, or an origin value over the limit. They are not in `rows`.
+    pub rejected: u64,
     /// A short sentence about the first rejected span, for the reply to the
     /// sender; `None` if no span was rejected.
     pub rejected_reason: Option<String>,
@@ -58,7 +58,7 @@ impl TraceDecoder {
     /// Sets the largest size of one origin value: the serialized resource of
     /// a `ResourceSpans`, its schema URL, the serialized scope of a
     /// `ScopeSpans` and its schema URL. All spans of a message with a larger
-    /// value are rejected and counted in [`DecodeStats::rejected_spans`]; the
+    /// value are rejected and counted in [`DecodeStats::rejected`]; the
     /// rest of the request is decoded.
     ///
     /// The span table stores each distinct origin value once per batch, so
@@ -260,9 +260,9 @@ impl DecodeStats {
     /// Counts a span that was read and not stored. Only the first reason is
     /// kept, with the position of the span among all spans of the request.
     fn reject(&mut self, why: &str) {
-        self.rejected_spans += 1;
+        self.rejected += 1;
         if self.rejected_reason.is_none() {
-            let n = self.spans + self.rejected_spans;
+            let n = self.rows + self.rejected;
             self.rejected_reason = Some(format!("span {n} of the request: {why}"));
         }
     }
@@ -661,7 +661,7 @@ fn span(
         },
         &keys,
     );
-    stats.spans += 1;
+    stats.rows += 1;
     if builder.is_full() {
         stats.bytes_copied += builder.value_bytes() as u64;
         batches.push(builder.finish());
