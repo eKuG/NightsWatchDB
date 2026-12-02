@@ -505,7 +505,16 @@ impl Snapshot {
             rows.sort_unstable();
             let asked: Vec<u32> = rows.iter().map(|r| r.0).collect();
             stats.size_reads += 1;
-            let got = parts[part as usize].reader.value_bytes(&asked)?;
+            let live = &parts[part as usize];
+            let got = live.reader.value_bytes(&asked)?;
+            if got.len() != asked.len() {
+                return Err(Error::corrupt(format!(
+                    "log part {} returned {} sizes for {} rows",
+                    live.meta.part_id,
+                    got.len(),
+                    asked.len()
+                )));
+            }
             for ((_, n), size) in rows.into_iter().zip(got) {
                 sizes[n] = size;
             }
@@ -544,14 +553,23 @@ impl Snapshot {
             rows.sort_unstable();
             stats.value_reads += 1;
             stats.value_rows_read += rows.len() as u64;
-            let batches = parts[part as usize].reader.read_selected(&rows, None)?;
+            let live = &parts[part as usize];
+            let batches = live.reader.read_selected(&rows, None)?;
+            let returned: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            if returned != rows.len() {
+                return Err(Error::corrupt(format!(
+                    "log part {} returned {} rows for {} asked for",
+                    live.meta.part_id,
+                    returned,
+                    rows.len()
+                )));
+            }
             let mut rows = rows.into_iter();
             for b in batches {
                 for r in 0..b.num_rows() {
-                    let row = rows.next().ok_or_else(|| {
-                        Error::corrupt("a log part returned more rows than were asked for")
-                    })?;
-                    at.insert((part, row), (fetched.len(), r));
+                    if let Some(row) = rows.next() {
+                        at.insert((part, row), (fetched.len(), r));
+                    }
                 }
                 fetched.push(b);
             }
