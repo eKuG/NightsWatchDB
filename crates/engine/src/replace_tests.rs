@@ -16,7 +16,7 @@ use nwdb_core::{Error, TraceId, part_dir_name};
 use nwdb_manifest::{Manifest, ManifestOptions, OpenMode};
 use nwdb_segment::{AnnotationReader, PartReader, PartWriter, WriterOptions};
 
-use crate::engine::{LiveAnnotationPart, LivePart, Stage, StageHook};
+use crate::engine::{Added, LiveAnnotationPart, LivePart, Stage, StageHook};
 use crate::lock;
 use crate::{Engine, Snapshot};
 
@@ -165,7 +165,13 @@ fn replace_swaps_parts_in_one_step_and_old_snapshots_keep_reading() {
     let new_id = new_part.meta.part_id;
     let replaced = e
         .inner()
-        .replace_parts(&remove, vec![new_part], Vec::new())
+        .replace_parts(
+            &remove,
+            Added {
+                spans: vec![new_part],
+                ..Added::default()
+            },
+        )
         .unwrap();
     assert!(replaced.deletion_errors.is_empty());
 
@@ -217,9 +223,7 @@ fn removing_without_adding_and_adding_without_removing_work() {
         .filter(|(_, w)| *w >= 8_000)
         .map(|(id, _)| *id)
         .collect();
-    e.inner()
-        .replace_parts(&gone, Vec::new(), Vec::new())
-        .unwrap();
+    e.inner().replace_parts(&gone, Added::default()).unwrap();
     m.spans.retain(|s| s.start < 8_000);
     m.check(&e, "removed only");
     check_split(&e.snapshot(), "removed only");
@@ -231,15 +235,19 @@ fn removing_without_adding_and_adding_without_removing_work() {
     let one = all[0].0;
     let copy = merged(&e, &[one]);
     e.inner()
-        .replace_parts(&[one], vec![copy], Vec::new())
+        .replace_parts(
+            &[one],
+            Added {
+                spans: vec![copy],
+                ..Added::default()
+            },
+        )
         .unwrap();
     m.check(&e, "one part replaced by its copy");
     check_split(&e.snapshot(), "one part replaced by its copy");
     // Nothing at all is a no-op, not a manifest version.
     let v = e.inner().manifest.current().version;
-    e.inner()
-        .replace_parts(&[], Vec::new(), Vec::new())
-        .unwrap();
+    e.inner().replace_parts(&[], Added::default()).unwrap();
     assert_eq!(e.inner().manifest.current().version, v);
     e.shutdown().unwrap();
 }
@@ -263,7 +271,13 @@ fn a_part_that_a_flush_published_in_between_keeps_the_list_in_id_order() {
     m.add(&late);
     e.flush().unwrap();
     e.inner()
-        .replace_parts(&remove, vec![new_part], Vec::new())
+        .replace_parts(
+            &remove,
+            Added {
+                spans: vec![new_part],
+                ..Added::default()
+            },
+        )
         .unwrap();
 
     let ids = part_ids(&e);
@@ -295,13 +309,13 @@ fn an_error_before_the_commit_changes_nothing() {
     // A part that is not live, and one listed twice.
     let err = e
         .inner()
-        .replace_parts(&[9_999], Vec::new(), Vec::new())
+        .replace_parts(&[9_999], Added::default())
         .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     unchanged("unknown id");
     let err = e
         .inner()
-        .replace_parts(&[ids[0], ids[0]], Vec::new(), Vec::new())
+        .replace_parts(&[ids[0], ids[0]], Added::default())
         .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     unchanged("id twice");
@@ -315,7 +329,13 @@ fn an_error_before_the_commit_changes_nothing() {
     dup.meta.part_id = ids[2];
     let err = e
         .inner()
-        .replace_parts(&[ids[1]], vec![dup], Vec::new())
+        .replace_parts(
+            &[ids[1]],
+            Added {
+                spans: vec![dup],
+                ..Added::default()
+            },
+        )
         .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     // Only the caller's own directory is extra, and it is the caller's to
@@ -352,7 +372,13 @@ fn hooks_after_the_commit_cannot_undo_it() {
             .collect();
         let new_part = merged(&e, &remove);
         e.inner()
-            .replace_parts(&remove, vec![new_part], Vec::new())
+            .replace_parts(
+                &remove,
+                Added {
+                    spans: vec![new_part],
+                    ..Added::default()
+                },
+            )
             .unwrap();
         assert!(!e.stats().fatal);
         m.check(&e, "hooks failed");
@@ -386,7 +412,7 @@ fn a_directory_that_cannot_be_deleted_is_recorded_and_retried() {
 
     let replaced = e
         .inner()
-        .replace_parts(&[victim], Vec::new(), Vec::new())
+        .replace_parts(&[victim], Added::default())
         .unwrap();
     assert_eq!(replaced.deletion_errors.len(), 1, "{replaced:?}");
     assert_eq!(lock(&e.inner().undeleted).len(), 1);
@@ -503,7 +529,13 @@ fn a_flush_and_a_replacement_never_interleave_their_commit_and_publish() {
                 let (e, d) = (e.clone(), replace_done.clone());
                 std::thread::spawn(move || {
                     e.inner()
-                        .replace_parts(&remove, vec![new_part], Vec::new())
+                        .replace_parts(
+                            &remove,
+                            Added {
+                                spans: vec![new_part],
+                                ..Added::default()
+                            },
+                        )
                         .unwrap();
                     d.store(true, Ordering::SeqCst);
                 })
@@ -513,7 +545,13 @@ fn a_flush_and_a_replacement_never_interleave_their_commit_and_publish() {
                 let (e, d) = (e.clone(), replace_done.clone());
                 std::thread::spawn(move || {
                     e.inner()
-                        .replace_parts(&remove, vec![new_part], Vec::new())
+                        .replace_parts(
+                            &remove,
+                            Added {
+                                spans: vec![new_part],
+                                ..Added::default()
+                            },
+                        )
                         .unwrap();
                     d.store(true, Ordering::SeqCst);
                 })
@@ -581,7 +619,13 @@ fn an_error_returned_before_the_commit_is_honoured_and_a_fatal_one_stops_the_eng
 
         let err = e
             .inner()
-            .replace_parts(&remove, vec![new_part], Vec::new())
+            .replace_parts(
+                &remove,
+                Added {
+                    spans: vec![new_part],
+                    ..Added::default()
+                },
+            )
             .unwrap_err();
         // Nothing changed: the list, the manifest, the old directories and the
         // data. The new directory is the caller's to delete.
@@ -596,7 +640,7 @@ fn an_error_returned_before_the_commit_is_honoured_and_a_fatal_one_stops_the_eng
             // The engine is stopped: another replacement is refused, reads
             // work, and a restart recovers everything and deletes the new
             // directory.
-            let again = e.inner().replace_parts(&[], Vec::new(), Vec::new());
+            let again = e.inner().replace_parts(&[], Added::default());
             assert!(matches!(again, Err(Error::Fatal(_))));
             let _ = e.shutdown();
             drop(e);
@@ -637,7 +681,13 @@ fn a_flush_that_publishes_while_the_map_is_built_is_accounted_for() {
         let remove = remove.clone();
         std::thread::spawn(move || {
             e.inner()
-                .replace_parts(&remove, vec![new_part], Vec::new())
+                .replace_parts(
+                    &remove,
+                    Added {
+                        spans: vec![new_part],
+                        ..Added::default()
+                    },
+                )
                 .unwrap()
         })
     };
@@ -712,7 +762,15 @@ fn a_part_published_while_the_map_is_built_cannot_be_removed_by_that_replacement
     let replacer = {
         let e = e.clone();
         let remove = remove.clone();
-        std::thread::spawn(move || e.inner().replace_parts(&remove, vec![new_part], Vec::new()))
+        std::thread::spawn(move || {
+            e.inner().replace_parts(
+                &remove,
+                Added {
+                    spans: vec![new_part],
+                    ..Added::default()
+                },
+            )
+        })
     };
     pause.wait_reached();
     let late: Vec<TSpan> = (1..=30u128).map(|t| span(t, 7)).collect();
@@ -917,7 +975,14 @@ fn both_kinds_are_replaced_in_one_step_and_old_snapshots_keep_reading() {
         let an = merged_annotations(&e, &anns);
         let r = e
             .inner()
-            .replace_parts(&remove, vec![sp], vec![an])
+            .replace_parts(
+                &remove,
+                Added {
+                    spans: vec![sp],
+                    annotations: vec![an],
+                    ..Added::default()
+                },
+            )
             .unwrap();
         assert!(r.deletion_errors.is_empty());
     }
@@ -925,9 +990,7 @@ fn both_kinds_are_replaced_in_one_step_and_old_snapshots_keep_reading() {
     let (spans, anns) = window(4);
     let remove: Vec<u64> = spans.iter().chain(&anns).copied().collect();
     let version = e.inner().manifest.current().version;
-    e.inner()
-        .replace_parts(&remove, Vec::new(), Vec::new())
-        .unwrap();
+    e.inner().replace_parts(&remove, Added::default()).unwrap();
     assert_eq!(e.inner().manifest.current().version, version + 1);
     stop.store(true, Ordering::SeqCst);
     for r in readers {
@@ -978,16 +1041,14 @@ fn a_removed_id_must_be_live_in_one_of_the_two_lists() {
     for remove in [vec![a, a], vec![s, s], vec![a, 99_999]] {
         let err = e
             .inner()
-            .replace_parts(&remove, Vec::new(), Vec::new())
+            .replace_parts(&remove, Added::default())
             .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
     }
     assert_eq!(e.inner().manifest.current().version, version);
     assert_eq!(ann_ids(&e).len(), 20);
     // One of each kind in one call is fine.
-    e.inner()
-        .replace_parts(&[a, s], Vec::new(), Vec::new())
-        .unwrap();
+    e.inner().replace_parts(&[a, s], Added::default()).unwrap();
     assert_eq!(e.inner().manifest.current().version, version + 1);
     e.shutdown().unwrap();
 }
@@ -1024,7 +1085,14 @@ fn a_flush_publishing_annotation_parts_during_a_replacement_loses_nothing() {
         let e = e.clone();
         std::thread::spawn(move || {
             e.inner()
-                .replace_parts(&remove, vec![sp], vec![an])
+                .replace_parts(
+                    &remove,
+                    Added {
+                        spans: vec![sp],
+                        annotations: vec![an],
+                        ..Added::default()
+                    },
+                )
                 .unwrap()
         })
     };

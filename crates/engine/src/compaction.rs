@@ -13,13 +13,13 @@
 //!   never about the event time of the data, which may be loaded long after it
 //!   happened.
 //!
-//! Span parts and annotation parts are never merged together: the policy
+//! Span parts, annotation parts and log parts are never merged together: the policy
 //! groups parts by kind and window, and what it says about a window it says
 //! about one kind of it.
 //!
 //! A merge never crosses a window or a kind, never takes more than `max_parts` inputs
 //! or a fixed number of input bytes, and never takes inputs whose pieces of
-//! text add up to more than a part can hold. At most one merge is chosen at a
+//! text or (log parts) rows add up to more than a part can hold. At most one merge is chosen at a
 //! time.
 
 use std::collections::BTreeMap;
@@ -121,6 +121,9 @@ pub(crate) struct PartInfo {
     /// Pieces of text the part holds (`meta.payload.pieces`); zero for an
     /// annotation part, which has none.
     pub pieces: u64,
+    /// Rows the part holds, for a log part; zero for the other kinds, which
+    /// have no cap on rows.
+    pub rows: u64,
     /// Compaction level: 0 for a flush, one more than the highest input for
     /// a merge.
     pub level: u8,
@@ -153,14 +156,18 @@ pub(crate) struct MergePlan {
 }
 
 /// The identity of what a merge works on: a window (start, width) and the
-/// kind of part in it. The span parts and the annotation parts of one window
-/// are two of these.
+/// kind of part in it. The span parts, the annotation parts and the log parts
+/// of one window are three of these.
 pub(crate) type MergeKey = (i64, i64, PartKind);
 
 /// Chooses the merge to do now, or none. `skip` names the (window, kind)
 /// pairs that must not be chosen (backing off or damaged). Among the ones that
 /// qualify the one with the most parts goes first, the oldest window on a tie
-/// (spans before annotations within one window).
+/// (spans, annotations, logs within one window).
+///
+/// `max_rows` is the most rows one log part holds (a part is searched with a
+/// limit on the rows of a leaf, so a larger one could not be): inputs whose
+/// rows add up to more are not chosen, by the rule that follows for pieces.
 ///
 /// `max_pieces` is the most pieces of text one part is written with. A part
 /// holds no more; text past it is stored inline and cannot be searched, so a
@@ -181,6 +188,7 @@ pub(crate) fn choose_merge(
     opts: &CompactionOptions,
     parts: &[PartInfo],
     max_pieces: u64,
+    max_rows: u64,
     skip: &dyn Fn(MergeKey) -> bool,
 ) -> Option<MergePlan> {
     if !opts.enabled {
@@ -213,15 +221,21 @@ pub(crate) fn choose_merge(
         } else {
             continue;
         };
-        // The byte cap and the piece ceiling drop the largest first.
+        // The byte cap, the piece ceiling and the row cap drop the largest
+        // first.
         let mut bytes: u64 = chosen.iter().map(|p| p.size_bytes).sum();
         let mut pieces: u64 = chosen.iter().map(|p| p.pieces).sum();
-        while (bytes > opts.max_input_bytes || pieces > max_pieces) && chosen.len() >= 2 {
+        let mut rows: u64 = chosen.iter().map(|p| p.rows).sum();
+        let over = |bytes, pieces, rows| {
+            bytes > opts.max_input_bytes || pieces > max_pieces || rows > max_rows
+        };
+        while over(bytes, pieces, rows) && chosen.len() >= 2 {
             let last = chosen.pop().expect("two or more parts");
             bytes -= last.size_bytes;
             pieces -= last.pieces;
+            rows -= last.rows;
         }
-        if chosen.len() < 2 || bytes > opts.max_input_bytes || pieces > max_pieces {
+        if chosen.len() < 2 || over(bytes, pieces, rows) {
             continue;
         }
         if best.is_none() || ps.len() > best_count {
@@ -236,6 +250,19 @@ pub(crate) fn choose_merge(
         }
     }
     best
+}
+
+/// Whether a window of log parts, given as `(rows, pieces)` of each, still
+/// has two parts that a merge may take together under the row cap and the
+/// piece ceiling. Any pair adds up to at least the two smallest, so those
+/// decide.
+pub(crate) fn can_merge_more(parts: &[(u64, u64)], max_rows: u64, max_pieces: u64) -> bool {
+    let two_smallest = |value: fn(&(u64, u64)) -> u64| {
+        let mut v: Vec<u64> = parts.iter().map(value).collect();
+        v.sort_unstable();
+        v.iter().take(2).sum::<u64>()
+    };
+    parts.len() > 1 && two_smallest(|p| p.0) <= max_rows && two_smallest(|p| p.1) <= max_pieces
 }
 
 /// The first (smallest) run of at least `min_parts` parts, in size order, whose
@@ -270,16 +297,26 @@ mod tests {
             window_ns: W,
             size_bytes: size,
             pieces: 0,
+            rows: 0,
             level: 0,
             live_for: Duration::from_secs(live_secs),
         }
     }
 
+    /// [`choose_merge`] with no cap on rows.
+    fn choose(
+        o: &CompactionOptions,
+        parts: &[PartInfo],
+        max_pieces: u64,
+        skip: &dyn Fn(MergeKey) -> bool,
+    ) -> Option<MergePlan> {
+        choose_merge(o, parts, max_pieces, u64::MAX, skip)
+    }
+
     type Picked = Option<(Rule, i64, Vec<u64>)>;
 
     fn pick(opts: &CompactionOptions, parts: &[PartInfo]) -> Picked {
-        choose_merge(opts, parts, u64::MAX, &|_| false)
-            .map(|m| (m.rule, m.window_start_ns / W, m.parts))
+        choose(opts, parts, u64::MAX, &|_| false).map(|m| (m.rule, m.window_start_ns / W, m.parts))
     }
 
     #[test]
@@ -388,7 +425,7 @@ mod tests {
         );
         // The final rule is limited by it too, and takes the smallest.
         let parts: Vec<_> = (1..=9).map(|i| p(i, 0, 10 + i, 99)).collect();
-        let m = choose_merge(
+        let m = choose(
             &CompactionOptions {
                 max_parts: 5,
                 ..CompactionOptions::default()
@@ -410,10 +447,10 @@ mod tests {
         // 11 quiet parts; larger ids are larger parts. Every merge has at
         // most 4 inputs, the smallest first, and the window ends as one part.
         let mut parts: Vec<PartInfo> = (1..=11).map(|i| p(i, 0, 10 * i, 99)).collect();
-        let first = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let first = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((first.rule, first.parts), (Rule::Final, vec![1, 2, 3, 4]));
         let mut merges = 0;
-        while let Some(m) = choose_merge(&o, &parts, u64::MAX, &|_| false) {
+        while let Some(m) = choose(&o, &parts, u64::MAX, &|_| false) {
             assert!(m.parts.len() <= 4 && m.parts.len() >= 2, "{m:?}");
             let size = parts
                 .iter()
@@ -443,22 +480,22 @@ mod tests {
             with(2, 20, 40, 99),
             with(3, 30, 40, 99),
         ];
-        let m = choose_merge(&o, &parts, 100, &|_| false).unwrap();
+        let m = choose(&o, &parts, 100, &|_| false).unwrap();
         assert_eq!(m.parts, vec![1, 2]);
         // Exactly at the ceiling fits.
-        let m = choose_merge(&o, &parts, 80, &|_| false).unwrap();
+        let m = choose(&o, &parts, 80, &|_| false).unwrap();
         assert_eq!(m.parts, vec![1, 2]);
         // One piece less and no two parts fit: the window is left alone.
-        assert_eq!(choose_merge(&o, &parts, 79, &|_| false), None);
+        assert_eq!(choose(&o, &parts, 79, &|_| false), None);
         // Tiered rule: the same.
         let parts: Vec<_> = (1..=4).map(|i| with(i, 10, 30, 1)).collect();
-        let m = choose_merge(&o, &parts, 100, &|_| false).unwrap();
+        let m = choose(&o, &parts, 100, &|_| false).unwrap();
         assert_eq!((m.rule, m.parts), (Rule::Tiered, vec![1, 2, 3]));
-        assert_eq!(choose_merge(&o, &parts, 59, &|_| false), None);
+        assert_eq!(choose(&o, &parts, 59, &|_| false), None);
         // A window that cannot merge does not hold back another one.
         let mut parts = vec![with(1, 10, 60, 99), with(2, 20, 60, 99)];
         parts.extend([p(3, 1, 5, 99), p(4, 1, 5, 99)]);
-        let m = choose_merge(&o, &parts, 100, &|_| false).unwrap();
+        let m = choose(&o, &parts, 100, &|_| false).unwrap();
         assert_eq!((m.window_start_ns, m.parts), (W, vec![3, 4]));
     }
 
@@ -476,7 +513,7 @@ mod tests {
         assert_eq!(pick(&o, &parts), None);
         // Three parts: the largest is dropped and two remain.
         let parts = vec![p(1, 0, 30, 99), p(2, 0, 40, 99), p(3, 0, 70, 99)];
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         let bytes: u64 = parts
             .iter()
             .filter(|p| m.parts.contains(&p.id))
@@ -485,7 +522,7 @@ mod tests {
         assert_eq!((m.parts, bytes), (vec![1, 2], 70));
         // A tiered run over the cap is cut the same way.
         let parts: Vec<_> = (1..=4).map(|i| p(i, 0, 30, 1)).collect();
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.rule, m.parts), (Rule::Tiered, vec![1, 2, 3]));
         // A window skipped for its cap does not hold back another window.
         let mut parts = vec![p(1, 0, 40, 99), p(2, 0, 61, 99)];
@@ -501,7 +538,7 @@ mod tests {
         parts.extend((3..=7).map(|i| p(i, 1, 10, 99)));
         parts.extend((8..=10).map(|i| p(i, 2, 10, 99)));
         assert_eq!(pick(&o, &parts).unwrap().1, 1);
-        let m = choose_merge(&o, &parts, u64::MAX, &|k| k.0 == W).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|k| k.0 == W).unwrap();
         assert_eq!(m.window_start_ns, 2 * W);
         // A tie goes to the older window.
         let parts: Vec<_> = [(1, 5), (2, 5), (3, 2), (4, 2)]
@@ -514,7 +551,7 @@ mod tests {
         parts.extend([p(7, 1, 10, 99), p(8, 1, 10, 99)]);
         assert_eq!(pick(&o, &parts).unwrap().1, 1);
         assert!(
-            choose_merge(
+            choose(
                 &CompactionOptions {
                     enabled: false,
                     ..o
@@ -548,11 +585,11 @@ mod tests {
         assert_eq!(pick(&o, &parts), None);
         // Quiet: one plan per kind, never both.
         let parts = vec![p(1, 0, 10, 99), ann(2, 0, 10, 99), ann(3, 0, 10, 99)];
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.kind, m.parts), (PartKind::Annotations, vec![2, 3]));
         // A kind alone with enough parts is chosen, with its kind.
         let parts: Vec<_> = (1..=4).map(|i| ann(i, 0, 10, 1)).collect();
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.rule, m.kind), (Rule::Tiered, PartKind::Annotations));
         // The piece ceiling holds span parts back (3 + 3 pieces above a
         // ceiling of 4) and does not concern annotation parts, which carry no
@@ -561,8 +598,8 @@ mod tests {
             pieces: 3,
             ..p(i, 0, 10, 99)
         };
-        assert!(choose_merge(&o, &[spans(1), spans(2)], 4, &|_| false).is_none());
-        assert!(choose_merge(&o, &[ann(1, 0, 10, 99), ann(2, 0, 10, 99)], 4, &|_| false).is_some());
+        assert!(choose(&o, &[spans(1), spans(2)], 4, &|_| false).is_none());
+        assert!(choose(&o, &[ann(1, 0, 10, 99), ann(2, 0, 10, 99)], 4, &|_| false).is_some());
     }
 
     #[test]
@@ -571,10 +608,10 @@ mod tests {
         let mut parts: Vec<_> = (1..=2).map(|i| p(i, 0, 10, 99)).collect();
         parts.extend((3..=6).map(|i| ann(i, 1, 10, 99)));
         parts.extend((7..=9).map(|i| p(i, 2, 10, 99)));
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.kind, m.window_start_ns), (PartKind::Annotations, W));
         // Skip the annotation window: the three span parts of window 2 follow.
-        let m = choose_merge(&o, &parts, u64::MAX, &|k| k.2 == PartKind::Annotations).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|k| k.2 == PartKind::Annotations).unwrap();
         assert_eq!((m.kind, m.window_start_ns), (PartKind::Spans, 2 * W));
         // A tie goes to the older window, whatever the kind.
         let parts = vec![
@@ -583,7 +620,7 @@ mod tests {
             p(3, 2, 10, 99),
             p(4, 2, 10, 99),
         ];
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!(m.window_start_ns, 2 * W);
         let parts = vec![
             ann(1, 5, 10, 99),
@@ -591,7 +628,7 @@ mod tests {
             p(3, 7, 10, 99),
             p(4, 7, 10, 99),
         ];
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.kind, m.window_start_ns), (PartKind::Annotations, 5 * W));
     }
 
@@ -606,14 +643,97 @@ mod tests {
         ];
         // The annotation parts of the window are failing or damaged.
         let skip = |k: MergeKey| k == (0, W, PartKind::Annotations);
-        let m = choose_merge(&o, &parts, u64::MAX, &skip).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &skip).unwrap();
         assert_eq!((m.kind, m.parts), (PartKind::Spans, vec![3, 4]));
         // And the other way round.
         let skip = |k: MergeKey| k == (0, W, PartKind::Spans);
-        let m = choose_merge(&o, &parts, u64::MAX, &skip).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &skip).unwrap();
         assert_eq!((m.kind, m.parts), (PartKind::Annotations, vec![1, 2]));
         // Both skipped: nothing.
-        assert!(choose_merge(&o, &parts, u64::MAX, &|k| k.0 == 0).is_none());
+        assert!(choose(&o, &parts, u64::MAX, &|k| k.0 == 0).is_none());
+    }
+
+    fn log(id: u64, window: i64, size: u64, rows: u64, live_secs: u64) -> PartInfo {
+        PartInfo {
+            kind: PartKind::Logs,
+            rows,
+            pieces: rows,
+            ..p(id, window, size, live_secs)
+        }
+    }
+
+    #[test]
+    fn log_parts_are_merged_per_window_and_kind_only() {
+        let o = CompactionOptions::default();
+        // Quiet parts of three kinds in two windows: one plan names the log
+        // parts of one window, never a part of another kind or window.
+        let parts = vec![
+            log(1, 0, 10, 5, 99),
+            log(2, 0, 10, 5, 99),
+            log(3, 0, 10, 5, 99),
+            log(4, 1, 10, 5, 99),
+            p(5, 0, 10, 99),
+            ann(6, 0, 10, 99),
+        ];
+        let m = choose_merge(&o, &parts, u64::MAX, u64::MAX, &|_| false).unwrap();
+        assert_eq!(
+            (m.kind, m.window_start_ns, m.parts),
+            (PartKind::Logs, 0, vec![1, 2, 3])
+        );
+        // One log part and parts of other kinds in the window: nothing.
+        let parts = vec![log(1, 0, 10, 5, 99), p(2, 0, 10, 99), ann(3, 0, 10, 99)];
+        assert!(choose_merge(&o, &parts, u64::MAX, u64::MAX, &|_| false).is_none());
+        // The tiered rule applies to logs as to the others.
+        let parts: Vec<_> = (1..=4).map(|i| log(i, 0, 10, 5, 1)).collect();
+        let m = choose_merge(&o, &parts, u64::MAX, u64::MAX, &|_| false).unwrap();
+        assert_eq!((m.rule, m.kind), (Rule::Tiered, PartKind::Logs));
+        // A log window that backs off does not hold back the spans of it.
+        let parts = vec![
+            log(1, 0, 10, 5, 99),
+            log(2, 0, 10, 5, 99),
+            p(3, 0, 10, 99),
+            p(4, 0, 10, 99),
+        ];
+        let m = choose_merge(&o, &parts, u64::MAX, u64::MAX, &|k| k.2 == PartKind::Logs).unwrap();
+        assert_eq!((m.kind, m.parts), (PartKind::Spans, vec![3, 4]));
+    }
+
+    #[test]
+    fn a_merge_never_takes_log_inputs_with_more_rows_than_the_cap() {
+        let o = CompactionOptions::default();
+        let parts = [
+            log(1, 0, 10, 40, 99),
+            log(2, 0, 20, 40, 99),
+            log(3, 0, 30, 40, 99),
+        ];
+        // The largest is left out until the rest fit.
+        let m = choose_merge(&o, &parts, u64::MAX, 100, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![1, 2]);
+        // Exactly at the cap fits.
+        let m = choose_merge(&o, &parts, u64::MAX, 80, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![1, 2]);
+        // One row under the cap for any two: the window stays as it is.
+        assert_eq!(choose_merge(&o, &parts, u64::MAX, 79, &|_| false), None);
+        // Tiered rule, four parts of 30 rows under a cap of 100: three go.
+        let parts: Vec<_> = (1..=4).map(|i| log(i, 0, 10, 30, 1)).collect();
+        let m = choose_merge(&o, &parts, u64::MAX, 100, &|_| false).unwrap();
+        assert_eq!((m.rule, m.parts.len()), (Rule::Tiered, 3));
+        // The cap is about log parts: spans with rows set... carry none.
+        let spans = [p(1, 0, 10, 99), p(2, 0, 10, 99)];
+        assert!(choose_merge(&o, &spans, u64::MAX, 0, &|_| false).is_some());
+        // Piece ceiling for logs, the same rule as for spans.
+        let parts = [log(1, 0, 10, 40, 99), log(2, 0, 20, 40, 99)];
+        assert_eq!(choose_merge(&o, &parts, 79, u64::MAX, &|_| false), None);
+        assert!(choose_merge(&o, &parts, 80, u64::MAX, &|_| false).is_some());
+    }
+
+    #[test]
+    fn a_window_stuck_at_a_cap_is_not_one_that_can_merge() {
+        assert!(!can_merge_more(&[], 100, 100));
+        assert!(!can_merge_more(&[(1, 1)], 100, 100));
+        assert!(can_merge_more(&[(50, 5), (50, 5), (90, 9)], 100, 100));
+        assert!(!can_merge_more(&[(51, 5), (50, 5), (90, 9)], 100, 100));
+        assert!(!can_merge_more(&[(5, 51), (5, 50), (9, 90)], 100, 100));
     }
 
     #[test]
@@ -686,7 +806,7 @@ mod tests {
         /// the output id of each merge.
         fn settle(&mut self, o: &CompactionOptions) -> Vec<(Vec<u64>, u64)> {
             let mut done = Vec::new();
-            while let Some(m) = choose_merge(o, &self.parts, u64::MAX, &|_| false) {
+            while let Some(m) = choose(o, &self.parts, u64::MAX, &|_| false) {
                 let level = self
                     .parts
                     .iter()
@@ -791,7 +911,7 @@ mod tests {
         for x in &mut parts {
             x.live_for = Duration::from_secs(61);
         }
-        let m = choose_merge(&o, &parts, u64::MAX, &|_| false).unwrap();
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
         assert_eq!((m.rule, m.parts.len()), (Rule::Final, 4));
         // After the merge the window is one part and nothing is chosen again.
         let one = [p(5, 0, 1_003_000, 0)];

@@ -17,8 +17,8 @@ use nwdb_core::{
 };
 use nwdb_manifest::Edit;
 use nwdb_segment::{
-    Annotation, AnnotationReader, AnnotationWriter, LogPartReader, LogPartWriter, PartReader,
-    PartWriter, WriterOptions,
+    Annotation, AnnotationReader, AnnotationWriter, LogPartReader, LogPartWriter,
+    MAX_LOG_PART_ROWS, PartReader, PartWriter, WriterOptions,
 };
 
 use crate::engine::{
@@ -584,26 +584,25 @@ impl Inner {
     }
 }
 
-/// The most rows one log part holds: the cap of the segment crate's writer,
-/// which refuses more. A flush cuts a window into several parts above it.
-const MAX_LOG_PART_ROWS: usize = 10_000_000;
-
+// A flush cuts a window into several log parts above the segment crate's
+// cap on rows (`MAX_LOG_PART_ROWS`), which its writer refuses to pass.
 #[cfg(test)]
 thread_local! {
-    /// Replaces [`MAX_LOG_PART_ROWS`] on this thread, so a test need not
-    /// flush millions of rows.
+    /// Replaces the cap on this thread, so a test need not flush millions of
+    /// rows.
     pub(crate) static LOG_PART_ROWS: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(MAX_LOG_PART_ROWS) };
+        const { std::cell::Cell::new(MAX_LOG_PART_ROWS as usize) };
 }
 
+/// The most rows a log part is written with and merged to.
 #[cfg(test)]
-fn log_part_rows() -> usize {
+pub(crate) fn log_part_rows() -> usize {
     LOG_PART_ROWS.with(|c| c.get())
 }
 
 #[cfg(not(test))]
-fn log_part_rows() -> usize {
-    MAX_LOG_PART_ROWS
+pub(crate) fn log_part_rows() -> usize {
+    MAX_LOG_PART_ROWS as usize
 }
 
 /// Where a buffered log row is and what it sorts by: 32 bytes a row, which

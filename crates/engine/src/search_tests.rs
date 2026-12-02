@@ -23,7 +23,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use search_model::*;
 
-use crate::engine::LivePart;
+use crate::engine::{Added, LivePart};
 use crate::lock;
 use crate::{Engine, SearchLimits, SearchQuery};
 
@@ -129,7 +129,13 @@ fn merge_oldest_two(e: &Engine) -> bool {
     let reader = PartReader::open(inner.parts_dir.join(part_dir_name(id))).unwrap();
     let remove: Vec<u64> = srcs.iter().map(|p| p.meta.part_id).collect();
     inner
-        .replace_parts(&remove, vec![LivePart::new(meta, reader)], Vec::new())
+        .replace_parts(
+            &remove,
+            Added {
+                spans: vec![LivePart::new(meta, reader)],
+                ..Added::default()
+            },
+        )
         .unwrap();
     true
 }

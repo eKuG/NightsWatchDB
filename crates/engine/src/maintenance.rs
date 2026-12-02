@@ -16,14 +16,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use nwdb_core::{Error, PartKind, Result, part_dir_name};
 use nwdb_manifest::Edit;
 use nwdb_segment::{
-    AnnotationReader, MergeOptions, PartReader, merge_annotation_parts, merge_parts,
+    AnnotationReader, LogPartReader, MergeOptions, PartReader, merge_annotation_parts,
+    merge_log_parts, merge_parts,
 };
 
 use crate::compaction::{MergeKey, MergePlan, PartInfo, Rule, choose_merge};
 use crate::engine::{
-    Inner, LiveAnnotationPart, LivePart, Stage, annotation_windows, rebuilt, run_hook, sync_dir,
+    Added, Inner, Live, LiveAnnotationPart, LiveLogPart, LivePart, Stage, annotation_windows,
+    rebuilt, run_hook, sync_dir,
 };
-use crate::flush::panic_message;
+use crate::flush::{log_part_rows, panic_message};
 use crate::lock;
 use crate::split::change_parts;
 
@@ -62,6 +64,19 @@ impl Drop for Merging<'_> {
     fn drop(&mut self) {
         lock(&self.0.core).compaction.merging = false;
     }
+}
+
+/// The ids of the parts of `list` whose window is expired and that are not
+/// already being removed.
+fn expired_ids<R>(
+    list: &[Arc<Live<R>>],
+    removing: &HashSet<u64>,
+    expired: &dyn Fn(&nwdb_core::PartMeta) -> bool,
+) -> Vec<u64> {
+    list.iter()
+        .filter(|p| expired(&p.meta) && !removing.contains(&p.meta.part_id))
+        .map(|p| p.meta.part_id)
+        .collect()
 }
 
 /// What a replacement did after its commit.
@@ -115,11 +130,11 @@ fn name_damaged_input(inputs: &[&Arc<LiveAnnotationPart>], stop: &AtomicBool, e:
 }
 
 impl Inner {
-    /// Replaces the live parts `remove`, of either kind, by the span parts
-    /// `add` and the annotation parts `add_ann`, which are already written to
+    /// Replaces the live parts `remove`, of any kind, by the parts `add`
+    /// (span, annotation and log parts), which are already written to
     /// `parts/` (each with its metadata and an open reader, ids reserved from
-    /// the manifest). Every id in `remove` is live in exactly one of the two
-    /// lists. In this order:
+    /// the manifest). Every id in `remove` is live in exactly one of the
+    /// three lists. In this order:
     ///
     /// 1. one manifest commit that removes and adds them;
     /// 2. the new span list, a split map that matches it, the new annotation
@@ -151,30 +166,25 @@ impl Inner {
     ///
     /// Queries on snapshots taken before the replacement keep reading the
     /// removed parts from their open files.
-    pub(crate) fn replace_parts(
-        &self,
-        remove: &[u64],
-        add: Vec<LivePart>,
-        add_ann: Vec<LiveAnnotationPart>,
-    ) -> Result<Replaced> {
-        self.replace_parts_expiring(remove, add, add_ann, None)
+    pub(crate) fn replace_parts(&self, remove: &[u64], add: Added) -> Result<Replaced> {
+        self.replace_parts_expiring(remove, add, None)
     }
 
     /// [`replace_parts`](Self::replace_parts) for retention when
     /// `expire_before` is `Some`: it is the cut-off (a window is expired when
     /// `window_start_ns + window_ns` is at or below it) and `remove` is
     /// empty. The parts to remove are decided here and nowhere else: every
-    /// live part, of either kind, in an expired window, from the span list
+    /// live part, of any kind, in an expired window, from the span list
     /// the replacement is built on and, under the gate, from the parts a flush
-    /// published since and from the annotation list as it is then. So a
+    /// published since and from the annotation and log lists as they are
+    /// then. So a
     /// window goes whole, whatever a flush publishes while the replacement is
     /// prepared. A retention replacement that removes parts moves
     /// `retention_epoch` in the step that publishes it.
     pub(crate) fn replace_parts_expiring(
         &self,
         remove: &[u64],
-        add: Vec<LivePart>,
-        add_ann: Vec<LiveAnnotationPart>,
+        add: Added,
         expire_before: Option<i128>,
     ) -> Result<Replaced> {
         let expired = |m: &nwdb_core::PartMeta| {
@@ -186,8 +196,10 @@ impl Inner {
             .iter()
             .map(|&id| self.parts_dir.join(part_dir_name(id)))
             .collect();
-        let add: Vec<Arc<LivePart>> = add.into_iter().map(Arc::new).collect();
-        let add_ann: Vec<Arc<LiveAnnotationPart>> = add_ann.into_iter().map(Arc::new).collect();
+        let add_ann: Vec<Arc<LiveAnnotationPart>> =
+            add.annotations.into_iter().map(Arc::new).collect();
+        let add_logs: Vec<Arc<LiveLogPart>> = add.logs.into_iter().map(Arc::new).collect();
+        let add: Vec<Arc<LivePart>> = add.spans.into_iter().map(Arc::new).collect();
 
         // The long work, before the gate: the list and the split map that the
         // list seen now will have after the replacement. Costs what
@@ -211,17 +223,22 @@ impl Inner {
         let removed;
         {
             let gate = lock(&self.publish_gate);
-            let (old_parts, old_ann) = {
+            let (old_parts, old_ann, old_logs) = {
                 let c = lock(&self.core);
                 if let Some(f) = &c.fatal {
                     return Err(Error::fatal(f.clone()));
                 }
-                (c.vis.parts.clone(), c.vis.ann_parts.clone())
+                (
+                    c.vis.parts.clone(),
+                    c.vis.ann_parts.clone(),
+                    c.vis.log_parts.clone(),
+                )
             };
             let live: HashSet<u64> = old_parts
                 .iter()
                 .map(|p| p.meta.part_id)
                 .chain(old_ann.iter().map(|p| p.meta.part_id))
+                .chain(old_logs.iter().map(|p| p.meta.part_id))
                 .collect();
             let mut seen_twice = HashSet::new();
             for id in &remove {
@@ -253,16 +270,20 @@ impl Inner {
             // yet, so they are only left out of what is patched in.
             let (swept, later): (Vec<_>, Vec<_>) =
                 later.into_iter().partition(|p| expired(&p.meta));
-            let swept_ann: Vec<u64> = old_ann
+            // Annotation and log parts are all taken from the lists as they
+            // are now, whenever they were published.
+            let swept_ann = expired_ids(&old_ann, &removing, &expired);
+            let swept_logs = expired_ids(&old_logs, &removing, &expired);
+            for id in swept
                 .iter()
-                .filter(|p| expired(&p.meta) && !removing.contains(&p.meta.part_id))
                 .map(|p| p.meta.part_id)
-                .collect();
-            for id in swept.iter().map(|p| p.meta.part_id).chain(swept_ann) {
+                .chain(swept_ann)
+                .chain(swept_logs)
+            {
                 dirs.push(self.parts_dir.join(part_dir_name(id)));
                 remove.push(id);
             }
-            if remove.is_empty() && add.is_empty() && add_ann.is_empty() {
+            if remove.is_empty() && add.is_empty() && add_ann.is_empty() && add_logs.is_empty() {
                 return Ok(Replaced::default());
             }
             let removing: HashSet<u64> = remove.iter().copied().collect();
@@ -276,6 +297,7 @@ impl Inner {
                     .iter()
                     .map(|p| p.meta.clone())
                     .chain(add_ann.iter().map(|p| p.meta.clone()))
+                    .chain(add_logs.iter().map(|p| p.meta.clone()))
                     .collect(),
                 remove: remove.clone(),
                 ..Edit::default()
@@ -299,6 +321,7 @@ impl Inner {
             // The annotation list is small: rebuilt from the list as it is
             // now, so parts a flush added meanwhile stay.
             let ann = rebuilt(&old_ann, &removing, add_ann);
+            let logs = rebuilt(&old_logs, &removing, add_logs);
             let ann_windows = Arc::new(annotation_windows(&ann));
             {
                 let mut c = lock(&self.core);
@@ -306,6 +329,7 @@ impl Inner {
                 c.vis.split = Arc::new(split);
                 c.vis.ann_parts = Arc::new(ann);
                 c.vis.ann_windows = ann_windows;
+                c.vis.log_parts = Arc::new(logs);
                 if expire_before.is_some() {
                     c.retention_epoch += 1;
                 }
@@ -500,13 +524,14 @@ impl Inner {
                 .iter()
                 .map(|p| &p.meta)
                 .chain(c.vis.ann_parts.iter().map(|p| &p.meta))
+                .chain(c.vis.log_parts.iter().map(|p| &p.meta))
                 .any(|m| i128::from(m.window_start_ns) + i128::from(m.window_ns) <= cutoff)
         };
         if !any {
             return Ok(());
         }
         self.hook_before_commit(Stage::RetentionDecided)?;
-        let replaced = self.replace_parts_expiring(&[], Vec::new(), Vec::new(), Some(cutoff))?;
+        let replaced = self.replace_parts_expiring(&[], Added::default(), Some(cutoff))?;
         lock(&self.core).retention_removed += replaced.removed;
         replaced.into_result()
     }
@@ -544,14 +569,18 @@ impl Inner {
                     break;
                 }
             }
-            let (parts, ann) = {
+            let (parts, ann, logs) = {
                 let c = lock(&self.core);
-                (c.vis.parts.clone(), c.vis.ann_parts.clone())
+                (
+                    c.vis.parts.clone(),
+                    c.vis.ann_parts.clone(),
+                    c.vis.log_parts.clone(),
+                )
             };
-            let Some(plan) = self.next_merge(&parts, &ann, &failed_now) else {
+            let Some(plan) = self.next_merge(&parts, &ann, &logs, &failed_now) else {
                 break;
             };
-            match self.merge_one(&parts, &ann, &plan) {
+            match self.merge_one(&parts, &ann, &logs, &plan) {
                 Ok(replaced) => {
                     if let Err(e) = replaced.into_result() {
                         first_error.get_or_insert(e);
@@ -577,16 +606,15 @@ impl Inner {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// The policy's choice for the parts of both kinds that are live now,
+    /// The policy's choice for the parts of all kinds that are live now,
     /// leaving out the (window, kind) pairs that are backing off or damaged.
     fn next_merge(
         &self,
         parts: &[Arc<LivePart>],
         ann: &[Arc<LiveAnnotationPart>],
+        logs: &[Arc<LiveLogPart>],
         failed_now: &HashSet<MergeKey>,
     ) -> Option<MergePlan> {
-        // Log parts are not handed to the policy until a merge of them exists
-        // (`merge_one` refuses them): they are never chosen.
         let infos: Vec<PartInfo> = parts
             .iter()
             .map(|p| PartInfo {
@@ -596,6 +624,7 @@ impl Inner {
                 window_ns: p.meta.window_ns,
                 size_bytes: p.meta.size_bytes(),
                 pieces: p.meta.payload.pieces,
+                rows: 0,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             })
@@ -606,6 +635,18 @@ impl Inner {
                 window_ns: p.meta.window_ns,
                 size_bytes: p.meta.size_bytes(),
                 pieces: 0,
+                rows: 0,
+                level: p.meta.level,
+                live_for: p.live_since.elapsed(),
+            }))
+            .chain(logs.iter().map(|p| PartInfo {
+                id: p.meta.part_id,
+                kind: PartKind::Logs,
+                window_start_ns: p.meta.window_start_ns,
+                window_ns: p.meta.window_ns,
+                size_bytes: p.meta.size_bytes(),
+                pieces: p.meta.payload.pieces,
+                rows: p.meta.rows,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             }))
@@ -629,9 +670,14 @@ impl Inner {
             (c.compaction.damaged.clone(), waiting)
         };
         let max_pieces = self.writer_options().max_pieces as u64;
-        choose_merge(&self.opts.compaction, &infos, max_pieces, &|key| {
-            damaged.contains(&key) || waiting.contains(&key) || failed_now.contains(&key)
-        })
+        let max_rows = log_part_rows() as u64;
+        choose_merge(
+            &self.opts.compaction,
+            &infos,
+            max_pieces,
+            max_rows,
+            &|key| damaged.contains(&key) || waiting.contains(&key) || failed_now.contains(&key),
+        )
     }
 
     /// Merges the parts of `plan` into one and replaces them by it. The kind
@@ -645,12 +691,14 @@ impl Inner {
         &self,
         live: &[Arc<LivePart>],
         live_ann: &[Arc<LiveAnnotationPart>],
+        live_logs: &[Arc<LiveLogPart>],
         plan: &MergePlan,
     ) -> Result<Replaced> {
         // Oldest first: ids grow with time. Which copy of a span a merge keeps
         // does not depend on this order; it matters only for equal arrivals.
         let mut inputs: Vec<&Arc<LivePart>> = Vec::new();
         let mut ann_inputs: Vec<&Arc<LiveAnnotationPart>> = Vec::new();
+        let mut log_inputs: Vec<&Arc<LiveLogPart>> = Vec::new();
         match plan.kind {
             PartKind::Spans => {
                 inputs.extend(live.iter().filter(|p| plan.parts.contains(&p.meta.part_id)))
@@ -663,16 +711,22 @@ impl Inner {
                 );
             }
             PartKind::Logs => {
-                return Err(Error::other("log parts are not supported by this build"));
+                log_inputs.extend(
+                    live_logs
+                        .iter()
+                        .filter(|p| plan.parts.contains(&p.meta.part_id)),
+                );
             }
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
+        log_inputs.sort_by_key(|p| p.meta.part_id);
         // What the steps below need of an input, whatever its kind.
         let metas: Vec<&nwdb_core::PartMeta> = inputs
             .iter()
             .map(|p| &p.meta)
             .chain(ann_inputs.iter().map(|p| &p.meta))
+            .chain(log_inputs.iter().map(|p| &p.meta))
             .collect();
         if metas.len() != plan.parts.len() {
             return Err(Error::other("a part chosen for a merge is not live"));
@@ -725,7 +779,22 @@ impl Inner {
                 (meta, 0, stats.superseded)
             }
             PartKind::Logs => {
-                return Err(Error::other("log parts are not supported by this build"));
+                let readers: Vec<&LogPartReader> = log_inputs.iter().map(|p| &p.reader).collect();
+                let options = MergeOptions {
+                    writer: self.writer_options(),
+                    level,
+                    stop: Some(self.merge_stop.clone()),
+                    ..MergeOptions::default()
+                };
+                let (meta, _) = merge_log_parts(
+                    &readers,
+                    &self.parts_dir,
+                    id,
+                    plan.window_start_ns,
+                    plan.window_ns,
+                    options,
+                )?;
+                (meta, 0, 0)
             }
         };
 
@@ -755,34 +824,40 @@ impl Inner {
                 .iter()
                 .map(|p| p.live_since)
                 .chain(ann_inputs.iter().map(|p| p.live_since))
+                .chain(log_inputs.iter().map(|p| p.live_since))
                 .max()
         } else {
             None
         };
-        let (add, add_ann) = match plan.kind {
+        let mut add = Added::default();
+        match plan.kind {
             PartKind::Spans => {
                 let reader = PartReader::open(&dir).map_err(abandon)?;
-                let mut part = LivePart::new(meta, reader);
-                if let Some(since) = quiet_since {
-                    part.live_since = since;
-                }
-                (vec![part], Vec::new())
+                add.spans.push(LivePart::new(meta, reader));
             }
             PartKind::Annotations => {
                 let reader = AnnotationReader::open(&dir, &meta).map_err(abandon)?;
-                let mut part = LiveAnnotationPart::new(meta, reader);
-                if let Some(since) = quiet_since {
-                    part.live_since = since;
-                }
-                (Vec::new(), vec![part])
+                add.annotations.push(LiveAnnotationPart::new(meta, reader));
             }
             PartKind::Logs => {
-                return Err(Error::other("log parts are not supported by this build"));
+                let reader = LogPartReader::open(&dir, &meta).map_err(abandon)?;
+                add.logs.push(LiveLogPart::new(meta, reader));
             }
-        };
+        }
+        if let Some(since) = quiet_since {
+            if let Some(p) = add.spans.first_mut() {
+                p.live_since = since;
+            }
+            if let Some(p) = add.annotations.first_mut() {
+                p.live_since = since;
+            }
+            if let Some(p) = add.logs.first_mut() {
+                p.live_since = since;
+            }
+        }
         run_hook(&self.opts.stage_hook, Stage::MergeWritten).map_err(abandon)?;
         let remove: Vec<u64> = metas.iter().map(|m| m.part_id).collect();
-        let replaced = self.replace_parts(&remove, add, add_ann).map_err(abandon)?;
+        let replaced = self.replace_parts(&remove, add).map_err(abandon)?;
 
         let input_bytes: u64 = metas.iter().map(|m| m.size_bytes()).sum();
         let mut c = lock(&self.core);

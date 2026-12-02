@@ -46,7 +46,7 @@ pub use annotation::{
 };
 pub use index::{FileChecksum, INDEX_FILE, TraceEntry};
 pub use logs::{
-    LOG_FORMAT_VERSION, LOG_INDEX_FILE, LOGS_FILE, LogPartReader, LogPartWriter,
+    LOG_FORMAT_VERSION, LOG_INDEX_FILE, LOGS_FILE, LogPartReader, LogPartWriter, MAX_LOG_PART_ROWS,
     check_log_format_version, merge_log_parts,
 };
 pub use merge::{DEFAULT_MERGE_CHUNK_BYTES, MergeOptions, MergeStats, merge_parts};

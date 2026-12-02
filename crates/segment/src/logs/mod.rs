@@ -30,7 +30,7 @@ pub const LOG_INDEX_FILE: &str = "logs.idx";
 /// Most rows a log part may hold. A search that has a negation or a leaf over
 /// more rows than a part has is refused (`SearchLimits::max_leaf_rows`, 10
 /// million by default), so a part larger than that could not be searched.
-pub(crate) const MAX_LOG_PART_ROWS: u64 = 10_000_000;
+pub const MAX_LOG_PART_ROWS: u64 = 10_000_000;
 
 pub(crate) const MAGIC: &[u8; 4] = b"NWLG";
 pub(crate) const FOOTER_BYTES: usize = 156;

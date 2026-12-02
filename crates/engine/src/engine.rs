@@ -26,6 +26,7 @@ use nwdb_segment::{
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
 use crate::compaction::CompactionOptions;
+use crate::flush::log_part_rows;
 use crate::lock;
 use crate::logs::{LogPage, LogQuery};
 use crate::query::{AggQuery, ListQuery, Snapshot, TokenAgg};
@@ -382,14 +383,26 @@ pub struct EngineStats {
     /// Annotation records dropped by merges because a newer record of the
     /// same identity (trace, span, name, source) was in the same window.
     pub annotations_superseded: u64,
-    /// Pairs of a window and a kind of part (spans, annotations) that now
-    /// have more than one live part: 0 means both kinds are settled.
+    /// Pairs of a window and a kind of part (spans, annotations, logs) that
+    /// now have more than one live part: 0 means every kind is settled. A
+    /// window of log parts of which no two can be merged without passing the
+    /// row cap or the piece ceiling is not counted, since nothing more will
+    /// happen to it; a window of span parts held back by the piece ceiling
+    /// is.
     pub windows_with_many_parts: usize,
     /// True while a merge is being written or replaced.
     pub merging: bool,
     /// The most recent compaction failure, if any, naming the window (and the
     /// part, for damage). A later success does not clear it.
     pub last_compaction_error: Option<String>,
+}
+
+/// The parts a replacement adds, by kind.
+#[derive(Default)]
+pub(crate) struct Added {
+    pub spans: Vec<LivePart>,
+    pub annotations: Vec<LiveAnnotationPart>,
+    pub logs: Vec<LiveLogPart>,
 }
 
 /// A live part of any kind: its metadata and an open reader.
@@ -1334,6 +1347,20 @@ impl Engine {
                 ))
                 .or_default() += 1;
         }
+        // A window of log parts no two of which can be merged (the row cap or
+        // the piece ceiling) is as settled as it will get: not counted.
+        let mut log_windows: HashMap<WindowKey, Vec<(u64, u64)>> = HashMap::new();
+        for p in c.vis.log_parts.iter() {
+            log_windows
+                .entry((p.meta.window_start_ns, p.meta.window_ns))
+                .or_default()
+                .push((p.meta.rows, p.meta.payload.pieces));
+        }
+        let max_pieces = self.inner().writer_options().max_pieces as u64;
+        let log_unsettled = log_windows
+            .values()
+            .filter(|w| crate::compaction::can_merge_more(w, log_part_rows() as u64, max_pieces))
+            .count();
         EngineStats {
             records_ingested: c.records,
             bytes_ingested: c.bytes,
@@ -1378,7 +1405,7 @@ impl Engine {
             merge_input_bytes: c.compaction.input_bytes,
             merge_output_bytes: c.compaction.output_bytes,
             annotations_superseded: c.compaction.annotations_superseded,
-            windows_with_many_parts: windows.values().filter(|&&n| n > 1).count(),
+            windows_with_many_parts: windows.values().filter(|&&n| n > 1).count() + log_unsettled,
             merging: c.compaction.merging,
             last_compaction_error: c.compaction.last_error.clone(),
         }

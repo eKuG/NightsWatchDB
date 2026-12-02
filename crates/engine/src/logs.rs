@@ -73,7 +73,16 @@ pub struct LogPage {
     pub searched_through_lsn: Option<u64>,
 }
 
-/// The bytes of the variable-length values of one row.
+/// What the seven keys of a row to its origin take: the part of the measure
+/// of a batch that is the same for every row.
+const ORIGIN_KEY_BYTES: u64 = 28;
+
+/// The bytes of the values of one row as a read of that row alone holds
+/// them, which is the measure of a page: its strings and binaries, the keys
+/// to its origin and the values of its origin, whatever rows come before or
+/// after it. A row of a part is measured by
+/// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes)
+/// one row at a time, so that it comes to the same.
 fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
     let r = c.record(row);
     let o = c.origin(row);
@@ -89,6 +98,7 @@ fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
     .map(|s| s.map_or(0, str::len));
     let blobs = [r.body, o.resource, o.scope].map(|b| b.map_or(0, <[u8]>::len));
     (strings.iter().sum::<usize>() + blobs.iter().sum::<usize>() + r.attrs.len()) as u64
+        + ORIGIN_KEY_BYTES
 }
 
 /// The work one [`Snapshot::list_logs_with_stats`] call did.
@@ -240,10 +250,13 @@ impl Snapshot {
     ///
     /// The page holds at most `limit` records and stops before the record
     /// that would take the values of its records past `max_bytes`, but holds
-    /// one record at least. The size of a buffered record is its body,
-    /// attributes, texts and origin as stored; of a record in a part, what
-    /// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes)
-    /// says, from the stored ropes. `next` is the key of the last record when
+    /// one record at least. The size of a record is its body, attributes,
+    /// texts and origin as a read of it alone holds them (the keys to its
+    /// origin and the values of its origin included, for every record), the
+    /// same for a buffered record and for one in a part, so a page is cut at
+    /// the same record wherever the records are; for a record in a part it is
+    /// what [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes)
+    /// says of that row alone, from the stored ropes. `next` is the key of the last record when
     /// more records match below it.
     ///
     /// With `text` set only parts are searched, as for
@@ -435,12 +448,11 @@ impl Snapshot {
                 Loc::Part { part, row } => by_part.entry(part).or_default().push((row, n)),
             }
         }
-        for (part, mut rows) in by_part {
-            rows.sort_unstable();
-            let wanted: Vec<u32> = rows.iter().map(|r| r.0).collect();
-            let got = parts[part as usize].reader.value_bytes(&wanted)?;
-            for ((_, n), size) in rows.into_iter().zip(got) {
-                sizes[n] = size;
+        for (part, rows) in by_part {
+            // One row at a time: a run of consecutive rows would count their
+            // shared origin once, and a buffered row counts it always.
+            for (row, n) in rows {
+                sizes[n] = parts[part as usize].reader.value_bytes(&[row])?[0];
             }
         }
 
