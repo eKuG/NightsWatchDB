@@ -409,10 +409,7 @@ impl Snapshot {
                     last = last.saturating_mul(2);
                 }
             } else {
-                for (range, max) in reader.groups_rev(query.from_ns, newest)? {
-                    if held.worst().is_some_and(|w| max < w.time_ns) {
-                        break;
-                    }
+                for (range, _) in reader.groups_rev(query.from_ns, newest)? {
                     stats.row_groups_read += 1;
                     let rows = Run {
                         first: range.start,
