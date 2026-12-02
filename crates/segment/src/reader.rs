@@ -701,7 +701,7 @@ impl Table {
 
     /// Uncompressed bytes per row of the row group that holds `row`, at least
     /// 1; 1 for a row past the end.
-    fn estimated_row_bytes(&self, row: u64) -> u64 {
+    pub(crate) fn estimated_row_bytes(&self, row: u64) -> u64 {
         let group = self.group_starts.partition_point(|&s| s <= row) - 1;
         if group >= self.row_group_count() {
             return 1;

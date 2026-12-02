@@ -27,12 +27,12 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn row_cap() -> u64 {
+pub(super) fn row_cap() -> u64 {
     ROW_CAP.with(|c| c.get())
 }
 
 #[cfg(not(test))]
-fn row_cap() -> u64 {
+pub(super) fn row_cap() -> u64 {
     MAX_LOG_PART_ROWS
 }
 
@@ -128,8 +128,6 @@ impl LogPartWriter {
     /// Like [`write`](Self::write), for a batch whose `body` and `attrs`
     /// already are ropes of this part's piece store; see
     /// [`add_references`](Self::add_references).
-    // Used by the merge of log parts.
-    #[allow(dead_code)]
     pub(crate) fn write_stored(&mut self, batch: &RecordBatch) -> Result<()> {
         self.write_batch(batch, false)
     }
@@ -192,16 +190,12 @@ impl LogPartWriter {
 
     /// Stores `bytes` as a piece of this part, or finds the piece that holds
     /// them, as [`RowsWriter::intern_piece`] does.
-    // Used by the merge of log parts.
-    #[allow(dead_code)]
     pub(crate) fn intern_piece(&mut self, bytes: &[u8]) -> Result<Option<u32>> {
         self.out.intern_piece(bytes)
     }
 
     /// Counts `bytes` more bytes of references to pieces, for ropes written
     /// with [`write_stored`](Self::write_stored).
-    // Used by the merge of log parts.
-    #[allow(dead_code)]
     pub(crate) fn add_references(&mut self, bytes: u64) {
         self.out.add_references(bytes);
     }

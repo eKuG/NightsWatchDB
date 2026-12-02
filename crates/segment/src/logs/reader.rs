@@ -16,7 +16,7 @@ use nwdb_textindex::Query;
 use std::fs::{self, File};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -53,6 +53,7 @@ fn key(record: &[u8]) -> (&[u8], u32) {
 /// Reads are positioned reads, so one reader serves many threads and keeps
 /// working after the part directory has been removed.
 pub struct LogPartReader {
+    dir: PathBuf,
     meta: PartMeta,
     footer: Footer,
     blocks: Blocks,
@@ -224,6 +225,7 @@ impl LogPartReader {
             ));
         }
         Ok(Self {
+            dir: dir.to_path_buf(),
             meta: meta.clone(),
             footer,
             blocks,
@@ -282,6 +284,17 @@ impl LogPartReader {
     /// This costs a sequential read of the part and a rebuild of every value,
     /// so [`open`](Self::open) does not do it; compaction and a scrubber should.
     pub fn verify(&self) -> Result<()> {
+        self.verify_files()?;
+        self.text.verify()?;
+        self.logs.verify_ropes()
+    }
+
+    /// The part of [`verify`](Self::verify) that reads the files and rebuilds
+    /// no value: `logs.parquet`, the piece store and the blocks of `logs.idx`.
+    /// The checksum of `logs.parquet` covers every rope, so a part that passes
+    /// holds the ropes it was written with, which is all a caller that carries
+    /// them over unchanged needs to know.
+    pub(crate) fn verify_files(&self) -> Result<()> {
         self.logs.verify(self.footer.logs)?;
         let (blk, idx) = self.store.file_sums()?;
         for (name, now, recorded) in [
@@ -291,9 +304,18 @@ impl LogPartReader {
             check_sum(name, LOG_INDEX_FILE, now.len, now, recorded)?;
         }
         self.store.verify()?;
-        self.text.verify()?;
-        self.logs.verify_ropes()?;
         self.verify_blocks()
+    }
+
+    /// The directory the part was opened from, to name it in an error.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// About how many bytes row `row` takes as stored: the average of its row
+    /// group. The merge sizes its runs with it before it has read anything.
+    pub(crate) fn estimated_row_bytes(&self, row: u64) -> u64 {
+        self.logs.estimated_row_bytes(row)
     }
 
     /// Reads every block of `logs.idx`.

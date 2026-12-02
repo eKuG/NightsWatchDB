@@ -14,6 +14,7 @@
 //! pieces are carried over, and the rows go to the part writer that a flush
 //! uses, through the same row groups, dictionaries, summary and index.
 
+use crate::carry::{self, Carrier};
 use crate::reader::PartReader;
 use crate::writer::{PartWriter, WriterOptions};
 use arrow_array::RecordBatch;
@@ -23,7 +24,6 @@ use nwdb_core::{
     BatchLimits, Error, PartMeta, PayloadTotals, Result, SpanBatchBuilder, SpanColumns, TraceId,
     col,
 };
-use nwdb_payload::rope::{self, Mapped, RopeError};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +31,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The default for [`MergeOptions::chunk_bytes`]: 32 MiB.
 pub const DEFAULT_MERGE_CHUNK_BYTES: usize = 32 << 20;
 
-/// Translation table entry of an input piece not yet carried over.
-const UNSET: u32 = u32::MAX;
 /// The most rows whose keys one chunk holds (40 bytes each), unless a single
 /// trace has more.
 const MAX_CHUNK_ROWS: usize = 1 << 19;
@@ -146,42 +144,13 @@ struct Loaded {
     batch: RecordBatch,
 }
 
-/// An error from reading input `i` with the input named. A library error that
-/// is neither an I/O failure nor a misuse of the reader comes from a file that
-/// does not decode, so it is damage too.
+/// An error from reading input `i` with the input named.
 fn named(inputs: &[&PartReader], i: usize, e: Error) -> Error {
-    let name = |m: String| {
-        Error::corrupt(format!(
-            "merge input {i} ({}): {m}",
-            inputs[i].dir().display()
-        ))
-    };
-    match e {
-        Error::Corrupt(m) => name(m),
-        Error::Other(e) => name(e.to_string()),
-        other => other,
-    }
+    carry::named(inputs[i].dir(), i, e)
 }
 
 fn damaged(inputs: &[&PartReader], i: usize, what: impl std::fmt::Display) -> Error {
     named(inputs, i, Error::corrupt(what))
-}
-
-fn rope_error(inputs: &[&PartReader], i: usize, e: RopeError) -> Error {
-    match e {
-        RopeError::Malformed(what) => damaged(
-            inputs,
-            i,
-            format!("spans.parquet: a stored value is malformed ({what})"),
-        ),
-        RopeError::Checksum => damaged(inputs, i, "spans.parquet: a stored value is damaged"),
-        RopeError::Length => damaged(
-            inputs,
-            i,
-            "spans.parquet: a stored value does not add up to the length it carries",
-        ),
-        RopeError::Piece(e) => named(inputs, i, e),
-    }
 }
 
 /// Merges `inputs` into one new part, `<parts_dir>/<part_id>`.
@@ -287,10 +256,10 @@ pub fn merge_parts(
     let mut merger = Merger {
         inputs,
         writer,
-        tables: inputs
-            .iter()
-            .map(|r| vec![UNSET; r.piece_store().totals().pieces as usize])
-            .collect(),
+        carrier: Carrier::new(
+            inputs.iter().map(|r| (r.piece_store(), r.dir())),
+            "spans.parquet",
+        ),
         builder: SpanBatchBuilder::new(BatchLimits {
             max_rows: OUTPUT_BATCH_ROWS,
             max_bytes: options.chunk_bytes.clamp(1 << 20, OUTPUT_BATCH_MAX_BYTES),
@@ -408,8 +377,7 @@ fn trace_order(inputs: &[&PartReader]) -> (Vec<OrderKey>, u64) {
 struct Merger<'a> {
     inputs: &'a [&'a PartReader],
     writer: PartWriter,
-    /// For each input, the id in the output of each of its pieces, or `UNSET`.
-    tables: Vec<Vec<u32>>,
+    carrier: Carrier<'a>,
     builder: SpanBatchBuilder,
     /// Numbers the batches read from inputs, for the builder's origin cache.
     next_source: usize,
@@ -603,15 +571,25 @@ impl Merger<'_> {
         let sources: Vec<usize> = (0..columns.len()).map(|n| self.next_source + n).collect();
         self.next_source += columns.len();
 
-        self.carry_pieces(unit, |u| {
-            let record = columns[loc[u].0 as usize].record(loc[u].1 as usize);
-            [Some(record.attrs), record.events, record.links]
-        })?;
+        let writer = &mut self.writer;
+        self.carrier.carry_pieces(
+            unit.iter().enumerate().map(|(u, key)| {
+                let record = columns[loc[u].0 as usize].record(loc[u].1 as usize);
+                (key.input, [Some(record.attrs), record.events, record.links])
+            }),
+            |bytes| writer.intern_piece(bytes),
+        )?;
 
         for (u, key) in unit.iter().enumerate() {
             let (b, row) = (loc[u].0 as usize, loc[u].1 as usize);
             let record = columns[b].record(row);
-            self.translate_ropes(key.input, [Some(record.attrs), record.events, record.links])?;
+            let writer = &mut self.writer;
+            self.carrier.translate_ropes(
+                key.input,
+                [Some(record.attrs), record.events, record.links],
+                &mut self.ropes,
+                |bytes| writer.add_references(bytes),
+            )?;
             self.builder.append_from_with_raw(
                 &columns[b],
                 sources[b],
@@ -624,133 +602,6 @@ impl Merger<'_> {
                 let batch = self.builder.finish();
                 self.writer.write_stored(&batch)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Makes sure every piece the rows of `unit` refer to is in the output.
-    /// The inputs' pieces add up to no more than the output may hold, so the
-    /// output always takes them. Each input's pieces are read in the order of their ids, which is
-    /// the order of its blocks, so a block is decompressed once.
-    ///
-    /// `ropes_of(u)` gives the rope of each rope column of the row `unit[u]`,
-    /// `None` where the row has no value.
-    fn carry_pieces<'c, const N: usize>(
-        &mut self,
-        unit: &[KeyRow],
-        ropes_of: impl Fn(usize) -> [Option<&'c [u8]>; N],
-    ) -> Result<()> {
-        let inputs = self.inputs;
-        let mut need: Vec<(u16, u32)> = Vec::new();
-        let mut compact_at = 1 << 16;
-        for (u, key) in unit.iter().enumerate() {
-            let i = usize::from(key.input);
-            for value in ropes_of(u).into_iter().flatten() {
-                for id in rope::piece_ids(value) {
-                    let id = id.map_err(|e| rope_error(inputs, i, e))?;
-                    match self.tables[i].get(id as usize) {
-                        None => {
-                            return Err(damaged(
-                                inputs,
-                                i,
-                                format!(
-                                    "spans.parquet: a stored value refers to piece {id} but the \
-                                     store has {}",
-                                    self.tables[i].len()
-                                ),
-                            ));
-                        }
-                        Some(&UNSET) => {
-                            need.push((key.input, id));
-                            // Many references name few pieces: keep the list
-                            // as long as the distinct pieces, not the references.
-                            if need.len() >= compact_at {
-                                need.sort_unstable();
-                                need.dedup();
-                                compact_at = (need.len() * 2).max(1 << 16);
-                            }
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
-        need.sort_unstable();
-        need.dedup();
-
-        let mut at = 0;
-        while at < need.len() {
-            let input = need[at].0;
-            let mut end = at;
-            while end < need.len() && need[end].0 == input {
-                end += 1;
-            }
-            let ids: Vec<u32> = need[at..end].iter().map(|n| n.1).collect();
-            let i = usize::from(input);
-            let table = &mut self.tables[i];
-            let writer = &mut self.writer;
-            let mut failure = None;
-            inputs[i]
-                .piece_store()
-                .read_sorted(ids.iter().copied(), |n, bytes| {
-                    if failure.is_some() {
-                        return;
-                    }
-                    let slot = &mut table[ids[n] as usize];
-                    if *slot == UNSET {
-                        match writer.intern_piece(bytes) {
-                            Ok(Some(out)) => *slot = out,
-                            Ok(None) => {
-                                failure = Some(Error::fatal(
-                                    "the output refused a piece below its piece ceiling",
-                                ));
-                            }
-                            Err(e) => failure = Some(e),
-                        }
-                    }
-                })
-                .map_err(|e| named(inputs, i, e))?;
-            if let Some(e) = failure {
-                return Err(e);
-            }
-            at = end;
-        }
-        Ok(())
-    }
-
-    /// Fills `self.ropes` with the translated ropes of one row, which came
-    /// from input `input` (`values` as `carry_pieces` takes them, at most as
-    /// many as `self.ropes` has), and counts the references.
-    fn translate_ropes<const N: usize>(
-        &mut self,
-        input: u16,
-        values: [Option<&[u8]>; N],
-    ) -> Result<()> {
-        let inputs = self.inputs;
-        let i = usize::from(input);
-        for (slot, value) in values.into_iter().enumerate() {
-            self.ropes[slot].clear();
-            let Some(value) = value else { continue };
-            let table = &self.tables[i];
-            let writer = &mut self.writer;
-            let unexpected = |id: u32| {
-                Error::corrupt(format!("piece {id} was not carried over before its rows"))
-            };
-            rope::translate(
-                value,
-                |id| {
-                    let len = inputs[i].piece_store().piece_len(id)?;
-                    match table.get(id as usize).copied() {
-                        Some(UNSET) | None => Err(unexpected(id)),
-                        Some(out) => {
-                            writer.add_references(len);
-                            Ok(Mapped::Piece(out))
-                        }
-                    }
-                },
-                &mut self.ropes[slot],
-            )
-            .map_err(|e| rope_error(inputs, i, e))?;
         }
         Ok(())
     }

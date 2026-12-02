@@ -5,9 +5,11 @@
 //! about log records: their order, `logs.idx` and the checks that bind the
 //! files together. The format is described in the crate's `README.md`.
 
+mod merge;
 mod reader;
 mod writer;
 
+pub use merge::merge_log_parts;
 pub use reader::LogPartReader;
 pub use writer::LogPartWriter;
 

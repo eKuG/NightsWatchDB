@@ -27,6 +27,7 @@
 
 mod annotation;
 mod blocks;
+mod carry;
 mod index;
 mod logs;
 mod merge;
@@ -46,7 +47,7 @@ pub use annotation::{
 pub use index::{FileChecksum, INDEX_FILE, TraceEntry};
 pub use logs::{
     LOG_FORMAT_VERSION, LOG_INDEX_FILE, LOGS_FILE, LogPartReader, LogPartWriter,
-    check_log_format_version,
+    check_log_format_version, merge_log_parts,
 };
 pub use merge::{DEFAULT_MERGE_CHUNK_BYTES, MergeOptions, MergeStats, merge_parts};
 pub use nwdb_payload::{PieceObserver, PieceReader};
