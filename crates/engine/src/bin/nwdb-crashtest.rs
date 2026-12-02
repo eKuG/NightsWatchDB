@@ -14,6 +14,8 @@
 //! - `ABORT <Stage>` immediately before the process aborts itself at a stage
 //!   (see `NWDB_ABORT_AT`), so the test can tell that abort from any other
 //!   way of dying;
+//! - `L <id>` for each log record of `NWDB_LOGS`, after the engine acknowledged
+//!   it;
 //! - `F 1` / `F 0` when a flush starts (the buffer is frozen) and when it ends
 //!   (the log is trimmed), from the engine's stage hook, so the interval
 //!   covers the whole flush.
@@ -34,6 +36,10 @@
 //!   period, so the maintenance thread merges the parts of a window as soon
 //!   as it has n of them (the first pass runs at start-up), and the stages of
 //!   a merge can be named by the abort variable.
+//! - `NWDB_LOGS=with` also ingests a log record for each record id (two rows,
+//!   with the bodies `<id>a` and `<id>b`, in a window that depends on the id,
+//!   and now and then far in the future) and prints `L <id>` once it is
+//!   acknowledged.
 //! - `NWDB_ANNOTATE=with` also annotates the trace of each acknowledged record
 //!   (name `q`, source `c`, value the record's id) and prints `N <id> <value>`
 //!   once the annotation is acknowledged. `NWDB_ANNOTATE=existing:<lo>:<hi>`
@@ -49,7 +55,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use common::{TAG, TSpan, decoders, encode, opts, to_batches};
+use common::{
+    LOG_TAG, TAG, TLog, TSpan, decoders, encode, encode_logs, opts, to_batches, to_log_batches,
+};
 use nwdb_core::{Error, TraceId};
 use nwdb_engine::{Annotation, Engine, Stage};
 use nwdb_wal::{SyncMode, WalOptions};
@@ -132,6 +140,7 @@ fn main() {
 
     say("READY");
     let mode = std::env::var("NWDB_ANNOTATE").unwrap_or_default();
+    let with_logs = std::env::var("NWDB_LOGS").is_ok_and(|v| v == "with");
     let annotated_in_flight = Arc::new(AtomicU64::new(0));
     let annotate = |engine: &Engine, id: u64, value: u64| -> bool {
         let counter = annotated_in_flight.clone();
@@ -216,6 +225,32 @@ fn main() {
         });
         match sent {
             Ok(()) => {
+                if with_logs {
+                    // Not acknowledged if the engine is full: no `L` line.
+                    let time = if id % 13 == 0 {
+                        1_000_000_000_000 + id as i64
+                    } else {
+                        (id % 11) as i64 * 10_000 + (id % 3) as i64
+                    };
+                    let rows: Vec<TLog> = ["a", "b"]
+                        .iter()
+                        .map(|suffix| TLog {
+                            body: format!("{id}{suffix}").into_bytes(),
+                            trace: Some(u128::from(id) + 1),
+                            ..TLog::new(time)
+                        })
+                        .collect();
+                    let _ = engine.ingest(
+                        LOG_TAG,
+                        encode_logs(&rows, 1),
+                        to_log_batches(&rows, 1),
+                        move |r| {
+                            if r.is_ok() {
+                                say(&format!("L {id}"));
+                            }
+                        },
+                    );
+                }
                 id += 1;
                 std::thread::sleep(pause);
             }
