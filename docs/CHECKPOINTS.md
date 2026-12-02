@@ -777,7 +777,7 @@ record, 1.46 times the zstd-3 stream (22.9 bytes). Medians over HTTP, newest
 to 4.03, a word 47.2 to 9.70, a phrase 88.5 to 9.66, the tenth page 15.0 to
 1.18. The traces are unchanged against checkpoint 7 beyond run-to-run noise:
 `d1` and `d2` load at 984 and 39,670 spans a second (960 and 38,990), take the
-same bytes on disk (88,073,326 and 431,488,917), and 22 and 24 of 25 query
+same bytes on disk (88,073,326 and 431,488,917), and 24 and 22 of 25 query
 medians are within 10%. Three rows of `d2` moved by more than that in one run
 each, `search_not` from 5.30 to 3.12 ms (back to its checkpoint 6 level),
 opening a trace from 0.55 to 0.66 ms and the list with a score from 1.82 to
