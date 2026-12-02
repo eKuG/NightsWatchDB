@@ -1096,11 +1096,15 @@ trace counts against the footer. It reads the handles the reader holds open.
 - `read_rows(first, count, projection)` returns the rows with `body` and `attrs`
   rebuilt, in batches within `BatchLimits::DEFAULT`; `read_rows_stored` returns the two
   columns as stored (ropes) and reads no piece.
+- `read_selected(rows, projection)` returns the strictly ascending rows in one pass over
+  the table: a page that holds none of them is not read, each other page is decoded once,
+  and `body` and `attrs` are rebuilt for the selected rows only. Memory is the selected
+  rows' values plus one page of each column read, never the rows skipped.
 - `value_bytes(rows)` returns, for strictly ascending rows, what each takes once
-  rebuilt, in the measure of `BatchLimits`: the lengths of the strings and binaries, 4
-  bytes for each origin key, and the origin values once for each batch the Parquet
-  reader returns for a run of consecutive rows, on its first row. It works on the ropes
-  and the piece lengths, so it reads no piece.
+  rebuilt, in one pass: the measure of `BatchLimits` for a row read alone, which is the
+  lengths of the strings and binaries, and for each origin key 4 bytes and the length of
+  the value it names. A row is measured the same whichever rows are asked for with it.
+  It works on the ropes and the piece lengths, so it reads no piece.
 - `trace_rows(trace, last)` returns the last `last` rows of a trace in ascending order,
   which are its newest. It binary-searches the table, reads the trace's blocks from the
   last and stops when it has `last` rows. Rows with no trace id are never listed. A

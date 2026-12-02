@@ -615,6 +615,48 @@ pub(crate) fn row_value_bytes(batch: &RecordBatch) -> Vec<u64> {
     out
 }
 
+/// Per-row sum of the lengths of every string and binary value, each row
+/// measured alone: a dictionary column counts its 4-byte key and the length of
+/// the value the key names, in every row.
+pub(crate) fn row_own_bytes(batch: &RecordBatch) -> Vec<u64> {
+    fn add<O: Copy + Into<i64>>(out: &mut [u64], offsets: &[O]) {
+        for (sum, w) in out.iter_mut().zip(offsets.windows(2)) {
+            *sum += (w[1].into() - w[0].into()) as u64;
+        }
+    }
+    let mut out = vec![0u64; batch.num_rows()];
+    for column in batch.columns() {
+        match column.data_type() {
+            DataType::Utf8 => add(&mut out, column.as_string::<i32>().value_offsets()),
+            DataType::LargeBinary => add(&mut out, column.as_binary::<i64>().value_offsets()),
+            DataType::Dictionary(_, _) => {
+                let dict = column.as_any_dictionary();
+                let values = dict.values();
+                // A dictionary with no value has only null rows.
+                let keys = if values.is_empty() {
+                    Vec::new()
+                } else {
+                    dict.normalized_keys()
+                };
+                for (row, sum) in out.iter_mut().enumerate() {
+                    *sum += KEY_BYTES;
+                    if !values.is_empty() && column.is_valid(row) {
+                        *sum += match values.data_type() {
+                            DataType::Utf8 => values.as_string::<i32>().value(keys[row]).len(),
+                            DataType::LargeBinary => {
+                                values.as_binary::<i64>().value(keys[row]).len()
+                            }
+                            _ => 0,
+                        } as u64;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

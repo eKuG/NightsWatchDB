@@ -487,21 +487,20 @@ fn value_bytes_are_the_rebuilt_sizes_and_read_no_piece() {
         .collect();
     assert_eq!(r.value_bytes(&apart).unwrap(), want);
 
-    // A run of rows holds each distinct origin value once, on its first row.
-    // (The origins of the model share no value, so a distinct origin is a
-    // distinct set of values.)
+    // A run of rows is measured the same: each row holds its own origin
+    // values, whichever rows are asked for with it.
     let run: Vec<u32> = (100..160).collect();
-    let got = r.value_bytes(&run).unwrap();
-    let own = |i: u32| {
-        let m = &model[i as usize];
-        m.value_bytes(&o) - o[m.origin].value_bytes()
-    };
-    let used: BTreeSet<usize> = run.iter().map(|&i| model[i as usize].origin).collect();
-    assert!(used.len() > 1);
-    let shared: u64 = used.iter().map(|&u| o[u].value_bytes()).sum();
-    assert_eq!(got[0], own(100) + shared);
-    for (g, &i) in got.iter().zip(&run).skip(1) {
-        assert_eq!(*g, own(i), "row {i}");
+    let want: Vec<u64> = run
+        .iter()
+        .map(|&i| model[i as usize].value_bytes(&o))
+        .collect();
+    assert_eq!(r.value_bytes(&run).unwrap(), want);
+    for &i in &run {
+        assert_eq!(
+            r.value_bytes(&[i]).unwrap(),
+            vec![model[i as usize].value_bytes(&o)],
+            "row {i}"
+        );
     }
     assert_eq!(r.payload_blocks_loaded(), 0, "a piece was read");
 
@@ -518,6 +517,54 @@ fn value_bytes_are_the_rebuilt_sizes_and_read_no_piece() {
     for bad in [&[3u32, 3][..], &[4, 3], &[500]] {
         assert!(
             matches!(r.value_bytes(bad), Err(Error::InvalidArgument(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+// -------------------------------------------------------- read_selected ---
+
+#[test]
+fn selected_rows_are_the_rows_asked_for_with_the_columns_asked_for() {
+    let (_, model) = data(53, 500, 10);
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, r) = write_part(tmp.path(), 1, &model, 100, options());
+
+    // Rows apart and in runs, over several pages and batches.
+    let rows: Vec<u32> = (0..500)
+        .filter(|i| i % 7 == 0 || (200..230).contains(i) || *i == 499)
+        .collect();
+    let got: Vec<Rec> = r
+        .read_selected(&rows, None)
+        .unwrap()
+        .iter()
+        .flat_map(recs_of)
+        .collect();
+    let want: Vec<Rec> = rows.iter().map(|&i| model[i as usize].clone()).collect();
+    assert_eq!(got, want);
+
+    let batches = r.read_selected(&rows, Some(&["seq", "time_ns"])).unwrap();
+    let mut at = 0;
+    for b in &batches {
+        assert_eq!(b.schema().field(0).name(), "seq");
+        assert_eq!(b.schema().field(1).name(), "time_ns");
+        assert_eq!(b.num_columns(), 2);
+        let (seq, time) = (
+            b.column(0).as_primitive::<arrow_array::types::UInt32Type>(),
+            b.column(1).as_primitive::<Int64Type>(),
+        );
+        for i in 0..b.num_rows() {
+            let m = &model[rows[at] as usize];
+            assert_eq!((seq.value(i), time.value(i)), (m.seq, m.time_ns));
+            at += 1;
+        }
+    }
+    assert_eq!(at, rows.len());
+
+    assert!(r.read_selected(&[], None).unwrap().is_empty());
+    for bad in [&[3u32, 3][..], &[4, 3], &[500]] {
+        assert!(
+            matches!(r.read_selected(bad, None), Err(Error::InvalidArgument(_))),
             "{bad:?}"
         );
     }

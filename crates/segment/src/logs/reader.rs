@@ -432,33 +432,34 @@ impl LogPartReader {
     }
 
     /// The value bytes each of `rows` takes once rebuilt, from the stored
-    /// ropes, without reading any piece. `rows` must be strictly ascending and
-    /// inside the part. The measure is that of
-    /// [`BatchLimits`](nwdb_core::BatchLimits): the lengths of the strings and
-    /// binaries of the row, and 4 bytes for each of its seven origin keys;
-    /// the origin values are counted once for each batch the Parquet reader
-    /// returns for a run of consecutive rows, on the run's first row, the way
-    /// [`read_rows`](Self::read_rows) holds them.
+    /// ropes, without reading any piece, in one pass over the table. `rows`
+    /// must be strictly ascending and inside the part. The measure is that of
+    /// [`BatchLimits`](nwdb_core::BatchLimits) for a row read alone: the
+    /// lengths of the strings and binaries of the row, and for each of its
+    /// seven origin keys 4 bytes and the length of the value it names. A row
+    /// is measured the same whichever rows are asked for with it.
     pub fn value_bytes(&self, rows: &[u32]) -> Result<Vec<u64>> {
-        if rows.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(Error::invalid_argument("rows must be strictly ascending"));
-        }
         let projection = self.logs.projection(Some(&VALUE_COLUMNS))?;
-        let mut out = Vec::with_capacity(rows.len());
-        let mut at = 0;
-        while at < rows.len() {
-            let mut end = at + 1;
-            while end < rows.len() && rows[end] == rows[end - 1] + 1 {
-                end += 1;
-            }
-            out.extend(self.logs.value_bytes(
-                u64::from(rows[at]),
-                (end - at) as u64,
-                projection.as_ref(),
-            )?);
-            at = end;
-        }
-        Ok(out)
+        self.logs.value_bytes(rows, projection.as_ref())
+    }
+
+    /// Reads `rows`, which must be strictly ascending and inside the part, in
+    /// one pass: a page that holds none of them is not read, every other page
+    /// is decoded once, and `body` and `attrs` are rebuilt for these rows
+    /// only. `projection` names the columns to return, in the order wanted;
+    /// `None` returns all of them. The batches hold the rows in order, and no
+    /// batch holds much more than the byte bound of
+    /// [`BatchLimits::DEFAULT`](nwdb_core::BatchLimits::DEFAULT) in values.
+    /// Memory is that of the rows selected plus one page of each column read,
+    /// whatever the rows skipped hold. Fails with [`Error::InvalidArgument`]
+    /// if the rows do not ascend or are not inside the part.
+    pub fn read_selected(
+        &self,
+        rows: &[u32],
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        let projection = self.logs.projection(projection)?;
+        self.logs.read_selected(rows, projection.as_ref(), true)
     }
 
     /// The last `last` rows of `trace`, ascending: the newest, since rows are
@@ -511,7 +512,7 @@ impl LogPartReader {
 
         let projection = self.logs.projection(Some(&[col::TRACE_ID]))?;
         let mut at = 0;
-        for batch in self.logs.read_selected(&rows, projection.as_ref())? {
+        for batch in self.logs.read_selected(&rows, projection.as_ref(), false)? {
             let ids = batch.column(0).as_fixed_size_binary();
             for i in 0..batch.num_rows() {
                 if ids.is_null(i) || ids.value(i) != &trace.0[..] {

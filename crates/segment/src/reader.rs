@@ -31,7 +31,7 @@
 
 use crate::index::{self, FileChecksum, FileChecksums, INDEX_FILE, TraceEntry};
 use crate::search::{TextFiles, TextRecord};
-use crate::writer::row_value_bytes;
+use crate::writer::{row_own_bytes, row_value_bytes};
 use crate::{PIECES_BLK, PIECES_IDX, SPANS_FILE, SUMMARY_FILE};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, LargeBinaryArray, RecordBatch};
@@ -599,9 +599,20 @@ impl Table {
     /// [`row_value_bytes`]), and the bytes of pieces the whole batch refers to,
     /// counting each reference. No piece is read.
     fn weights(&self, store: &PieceReader, stored: &RecordBatch) -> Result<(Vec<u64>, u64)> {
+        self.rebuilt_sizes(store, stored, row_value_bytes(stored))
+    }
+
+    /// `weight` (the size of each row of `stored` with its ropes counted at
+    /// their stored length) with each rope counted at the length of the value
+    /// it stands for, and the bytes of pieces the whole batch refers to.
+    fn rebuilt_sizes(
+        &self,
+        store: &PieceReader,
+        stored: &RecordBatch,
+        mut weight: Vec<u64>,
+    ) -> Result<(Vec<u64>, u64)> {
         let limit = store.totals().logical_bytes;
         let mut batch_refs = 0u64;
-        let mut weight = row_value_bytes(stored);
         for name in RAW_NAMES {
             let Ok(at) = stored.schema().index_of(name) else {
                 continue;
@@ -626,20 +637,22 @@ impl Table {
         Ok((weight, batch_refs))
     }
 
-    /// The value bytes of rows `first..first + count` once rebuilt, as
-    /// [`weights`](Self::weights) measures them over the batches the Parquet
-    /// reader returns for them, in the columns of `projection`. Reads no
+    /// The value bytes of each of `rows` (strictly ascending, inside the file)
+    /// once rebuilt, in the columns of `projection`, in one pass over the
+    /// table. A row is measured alone: its strings and binaries, the key it
+    /// holds for each dictionary column and the value that key names, so the
+    /// size of a row does not depend on which rows are read with it. Reads no
     /// piece.
     pub(crate) fn value_bytes(
         &self,
-        first: u64,
-        count: u64,
+        rows: &[u32],
         projection: Option<&Projection>,
     ) -> Result<Vec<u64>> {
         let store = self.store.as_ref().expect("a table with ropes has a store");
-        let mut out = Vec::new();
-        for batch in self.read_rows(first, count, projection, false)? {
-            out.extend(self.weights(store, &batch)?.0);
+        let mut out = Vec::with_capacity(rows.len());
+        for batch in self.read_selected(rows, projection, false)? {
+            let own = row_own_bytes(&batch);
+            out.extend(self.rebuilt_sizes(store, &batch, own)?.0);
         }
         Ok(out)
     }
@@ -650,12 +663,17 @@ impl Table {
     }
 
     /// Reads the rows in `rows`, which must be strictly ascending and inside
-    /// the file, as stored (no rope rebuilt). Pages that hold none of them are
-    /// not fetched.
+    /// the file, in one pass: a page that holds none of them is not fetched,
+    /// each other page is decoded once, and the raw columns of the rows
+    /// selected (and only of those) are rebuilt, or returned as stored if
+    /// `rebuild` is false. The batches hold the rows in order, none spans row
+    /// groups, and none holds much more than the byte bound of
+    /// [`BatchLimits::DEFAULT`] in values.
     pub(crate) fn read_selected(
         &self,
         rows: &[u32],
         projection: Option<&Projection>,
+        rebuild: bool,
     ) -> Result<Vec<RecordBatch>> {
         if rows.windows(2).any(|w| w[0] >= w[1])
             || rows.last().is_some_and(|&r| u64::from(r) >= self.rows())
@@ -685,7 +703,10 @@ impl Table {
             }
             let mut reader = self.group_reader(group, &ranges, projection)?;
             while let Some(batch) = self.next_batch(&mut reader, projection) {
-                out.push(batch?);
+                let mut pending = self.plan(batch?, projection, rebuild)?;
+                while let Some(batch) = pending.next(self) {
+                    out.push(compact_dictionaries(batch?)?);
+                }
             }
         }
         Ok(out)
