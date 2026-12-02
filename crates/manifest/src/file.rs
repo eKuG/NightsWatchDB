@@ -53,15 +53,24 @@ impl ManifestState {
         if stored != crc32c::crc32c(json.as_bytes()) {
             return Err(bad("checksum mismatch"));
         }
-        let state: Self =
-            serde_json::from_str(json).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
-        if !READABLE_VERSIONS.contains(&state.format_version) {
+        // The version alone first: a file of a newer format may hold what this
+        // build cannot parse (a part kind it does not know), and is refused by
+        // its version, not as damaged.
+        #[derive(serde::Deserialize)]
+        struct VersionOnly {
+            format_version: u32,
+        }
+        let found = serde_json::from_str::<VersionOnly>(json)
+            .map_err(|e| bad(&format!("invalid JSON: {e}")))?
+            .format_version;
+        if !READABLE_VERSIONS.contains(&found) {
             // Guessing at a newer layout could resurrect deleted parts.
             return Err(bad(&format!(
-                "unsupported format_version {}; this build reads versions 1, 2 and {FORMAT_VERSION}",
-                state.format_version
+                "unsupported format_version {found}; this build reads versions 1, 2 and {FORMAT_VERSION}"
             )));
         }
+        let state: Self =
+            serde_json::from_str(json).map_err(|e| bad(&format!("invalid JSON: {e}")))?;
         if state.version == 0 {
             return Err(bad("version 0 is never written"));
         }
