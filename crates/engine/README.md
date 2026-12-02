@@ -766,13 +766,15 @@ its own "quiet". The size of an annotation part is its file size from `PartMeta.
   It does not look at the event time of the window: data may be loaded long
   after it happened.
 - **Byte cap.** No merge takes more than `max_input_bytes` (4 GiB) of inputs:
-  the largest candidates are dropped until it fits, and a window with fewer
-  than two left is skipped.
+  the largest candidate is dropped until it fits, and a window with fewer
+  than two left is skipped. When more than one limit (row cap, piece ceiling,
+  byte cap) is passed at once, they are handled in that order, one candidate
+  at a time.
 - **Piece ceiling.** A part holds at most `max_pieces` pieces of text (the
   writer's ceiling, 16,777,216); text past it is stored inline and cannot be
   searched. A merge whose inputs have more pieces between them than that would
-  change what a search finds, so it is not chosen: the largest candidates are
-  dropped until the pieces fit, and a window with fewer than two left is
+  change what a search finds, so it is not chosen: the candidate with the most
+  pieces is dropped until the pieces fit, and a window with fewer than two left is
   skipped, as for the byte cap. Such a window stays in more than one part
   (`windows_with_many_parts` counts it), and nothing is retried, because
   nothing is attempted. The piece count of a part is `meta.payload.pieces`; the
@@ -781,7 +783,9 @@ its own "quiet". The size of an annotation part is its file size from `PartMeta.
   annotation parts, which have no pieces.
 - **Row cap.** A log part holds at most `MAX_LOG_PART_ROWS` (10,000,000) rows,
   so no merge takes log inputs whose rows add up to more: the same shape as the
-  piece ceiling, the largest candidates are dropped until the rows fit and a
+  piece ceiling, the candidate with the most rows is dropped until the rows
+  fit (so a few parts of many rows and small size on disk do not keep two small
+  ones from being joined) and a
   window with fewer than two left is skipped, nothing is attempted and nothing
   is retried. A window with more rows than the cap stays in several parts.
   `windows_with_many_parts` does not count a window of log parts of which no

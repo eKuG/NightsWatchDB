@@ -173,7 +173,8 @@ pub(crate) type MergeKey = (i64, i64, PartKind);
 /// holds no more; text past it is stored inline and cannot be searched, so a
 /// merge whose inputs have more pieces than that between them would change
 /// what a search finds. Such inputs are not chosen: the largest are left out
-/// until the rest fit, and a window where no two parts fit stays as it is.
+/// until the rest fit (see `window_plan` for which), and a window where no two
+/// parts fit stays as it is.
 ///
 /// What it does with one huge part and many tiny ones: the tiny ones are
 /// merged among themselves (the tiered rule only joins parts within
@@ -210,34 +211,9 @@ pub(crate) fn choose_merge(
         // Smallest first; the id makes the order total.
         ps.sort_by_key(|p| (p.size_bytes, p.id));
         let quiet = ps.iter().all(|p| p.live_for >= opts.quiet);
-        let (rule, mut chosen) = if quiet {
-            // The smallest, as many as one merge takes; the window becomes
-            // one part over as many merges as that needs.
-            let mut all = ps.clone();
-            all.truncate(opts.max_parts);
-            (Rule::Final, all)
-        } else if let Some(run) = tiered_run(opts, &ps) {
-            (Rule::Tiered, run)
-        } else {
+        let Some((rule, chosen)) = window_plan(opts, &ps, quiet, max_pieces, max_rows) else {
             continue;
         };
-        // The byte cap, the piece ceiling and the row cap drop the largest
-        // first.
-        let mut bytes: u64 = chosen.iter().map(|p| p.size_bytes).sum();
-        let mut pieces: u64 = chosen.iter().map(|p| p.pieces).sum();
-        let mut rows: u64 = chosen.iter().map(|p| p.rows).sum();
-        let over = |bytes, pieces, rows| {
-            bytes > opts.max_input_bytes || pieces > max_pieces || rows > max_rows
-        };
-        while over(bytes, pieces, rows) && chosen.len() >= 2 {
-            let last = chosen.pop().expect("two or more parts");
-            bytes -= last.size_bytes;
-            pieces -= last.pieces;
-            rows -= last.rows;
-        }
-        if chosen.len() < 2 || over(bytes, pieces, rows) {
-            continue;
-        }
         if best.is_none() || ps.len() > best_count {
             best_count = ps.len();
             best = Some(MergePlan {
@@ -250,6 +226,51 @@ pub(crate) fn choose_merge(
         }
     }
     best
+}
+
+/// The merge the policy would make in one window, parts sorted smallest first:
+/// the final rule if `quiet` (the window has stopped receiving parts), else the
+/// tiered rule; then the limits are applied. Each limit that is passed removes
+/// the part that holds most of what it limits: the row cap the one with the
+/// most rows, the piece ceiling the one with the most pieces, the byte cap the
+/// largest (the last of the run). The first limit passed, in that order, is
+/// the one acted on, and ties go to the later (larger by size) part. `None` if
+/// fewer than two parts are left.
+fn window_plan<'a>(
+    opts: &CompactionOptions,
+    sorted: &[&'a PartInfo],
+    quiet: bool,
+    max_pieces: u64,
+    max_rows: u64,
+) -> Option<(Rule, Vec<&'a PartInfo>)> {
+    let (rule, mut chosen) = if quiet {
+        // The smallest, as many as one merge takes; the window becomes
+        // one part over as many merges as that needs.
+        let mut all = sorted.to_vec();
+        all.truncate(opts.max_parts);
+        (Rule::Final, all)
+    } else {
+        (Rule::Tiered, tiered_run(opts, sorted)?)
+    };
+    while chosen.len() >= 2 {
+        let sum = |f: fn(&PartInfo) -> u64| chosen.iter().map(|p| f(p)).sum::<u64>();
+        let most = |f: fn(&PartInfo) -> u64| {
+            (0..chosen.len())
+                .max_by_key(|&i| (f(chosen[i]), i))
+                .expect("two or more parts")
+        };
+        let out = if sum(|p| p.rows) > max_rows {
+            most(|p| p.rows)
+        } else if sum(|p| p.pieces) > max_pieces {
+            most(|p| p.pieces)
+        } else if sum(|p| p.size_bytes) > opts.max_input_bytes {
+            chosen.len() - 1
+        } else {
+            return Some((rule, chosen));
+        };
+        chosen.remove(out);
+    }
+    None
 }
 
 /// Whether a window of log parts, given as `(rows, pieces)` of each, still
@@ -734,6 +755,23 @@ mod tests {
         assert!(can_merge_more(&[(50, 5), (50, 5), (90, 9)], 100, 100));
         assert!(!can_merge_more(&[(51, 5), (50, 5), (90, 9)], 100, 100));
         assert!(!can_merge_more(&[(5, 51), (5, 50), (9, 90)], 100, 100));
+    }
+
+    #[test]
+    fn the_limit_that_is_passed_decides_which_part_is_left_out() {
+        let o = CompactionOptions::default();
+        let with = |id, size, rows, pieces| PartInfo {
+            pieces,
+            ..log(id, 0, size, rows, 99)
+        };
+        // Rows passed (cap 10): the part of most rows goes, not the largest.
+        let parts = [with(1, 10, 6, 0), with(2, 20, 6, 0), with(3, 30, 1, 0)];
+        let m = choose_merge(&o, &parts, u64::MAX, 10, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![1, 3]);
+        // Pieces passed (ceiling 5): the part of most pieces goes.
+        let parts = [with(1, 10, 0, 3), with(2, 20, 0, 4), with(3, 30, 0, 1)];
+        let m = choose_merge(&o, &parts, 5, u64::MAX, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![1, 3]);
     }
 
     #[test]
