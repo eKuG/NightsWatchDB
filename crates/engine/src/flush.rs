@@ -19,8 +19,8 @@ use nwdb_segment::{
 };
 
 use crate::engine::{
-    AnnBuf, Inner, LiveAnnotationPart, LivePart, Stage, WindowKey, annotation_windows, run_hook,
-    window_order,
+    AnnBuf, Core, Inner, LOG_HOLD_FILE, LiveAnnotationPart, LivePart, LogBuf, Stage, WindowKey,
+    annotation_windows, oldest_log_record, run_hook, window_order,
 };
 use crate::lock;
 use crate::rows::group_traces;
@@ -83,12 +83,12 @@ impl Inner {
     /// [`do_flush`](Self::do_flush) for a caller that already holds the flush
     /// gate (shutdown, for its final flush).
     pub(crate) fn flush_locked(&self, trim: bool) -> Result<()> {
-        let (frozen, ann_frozen, lsn) = {
+        let (frozen, ann_frozen, log_frozen, lsn) = {
             let mut c = lock(&self.core);
             if let Some(f) = &c.fatal {
                 return Err(Error::fatal(f.clone()));
             }
-            if c.vis.frozen.is_some() || c.vis.ann_frozen.is_some() {
+            if c.vis.frozen.is_some() || c.vis.ann_frozen.is_some() || c.vis.log_frozen.is_some() {
                 // Freezing again would overwrite the buffer whose data may
                 // not be in a part, and the next commit would then cover
                 // records that are in neither a part nor the log.
@@ -110,17 +110,19 @@ impl Inner {
             c.vis.frozen = Some(frozen.clone());
             let ann_frozen = std::mem::take(&mut c.vis.ann_active);
             c.vis.ann_frozen = Some(ann_frozen.clone());
+            let log_frozen = std::mem::take(&mut c.vis.log_active);
+            c.vis.log_frozen = Some(log_frozen.clone());
             c.frozen_bytes = std::mem::take(&mut c.active_bytes);
             c.active_oldest = None;
             c.flushing = true;
-            (frozen, ann_frozen, c.applied_lsn)
+            (frozen, ann_frozen, log_frozen, c.applied_lsn)
         };
 
         // A panic after the freeze must not unwind past this point with the
         // frozen buffer in place: it is a fatal error, and a restart recovers
         // from the log.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.write_and_commit(&frozen, &ann_frozen, lsn)
+            self.write_and_commit(&frozen, &ann_frozen, &log_frozen, lsn)
         }))
         .unwrap_or_else(|panic| {
             Err(Error::fatal(format!(
@@ -176,6 +178,10 @@ impl Inner {
                     c.vis.ann_parts = Arc::new(ann_parts);
                     c.vis.ann_windows = ann_windows;
                     c.vis.ann_frozen = None;
+                    // INTERIM, replaced by the flush of log rows: there are no
+                    // log parts yet, so the frozen log rows go back to the
+                    // buffer, ahead of those that arrived meanwhile.
+                    thaw_logs(&mut c, &log_frozen);
                     c.annotations_written += ann_written;
                     c.annotations_dropped += ann_dropped;
                     c.vis.frozen = None;
@@ -218,6 +224,7 @@ impl Inner {
                     anns.extend(c.vis.ann_active.iter().cloned());
                     c.vis.ann_active = Arc::new(anns);
                     c.vis.ann_frozen = None;
+                    thaw_logs(&mut c, &log_frozen);
                     c.active_bytes += std::mem::take(&mut c.frozen_bytes);
                 }
                 Err(e)
@@ -261,7 +268,12 @@ impl Inner {
                 rotated = Err(e);
             }
         }
-        if let Err(e) = wal.truncate_before(flushed + 1) {
+        // Log rows are in no part yet: the log is kept from the oldest of
+        // them (see `persist_log_hold`).
+        let keep_from = lock(&self.core)
+            .log_hold
+            .map_or(flushed + 1, |h| h.min(flushed + 1));
+        if let Err(e) = wal.truncate_before(keep_from) {
             lock(&self.core).last_error = Some(format!("trimming the log failed: {e}"));
         }
         rotated
@@ -369,13 +381,47 @@ impl Inner {
         (out, dropped, epoch)
     }
 
+    /// INTERIM, replaced by the flush of log rows. Log parts do not exist
+    /// yet, so the log rows of the frozen buffer are in no part, and the log
+    /// records they came from must survive every trim and every restart. The
+    /// manifest's position still moves with the span and annotation parts
+    /// (a record is one table, so everything below it that is not a log
+    /// record is in a part, and replay must not read it again). What holds
+    /// the log records back is the hold file: the position of the oldest
+    /// buffered log record, written and synced before the commit that lets
+    /// the manifest's position pass it. Trims and `open` keep the log from
+    /// the lower of the two positions, and replay applies only the log records
+    /// below the manifest's position. The file is never removed or raised.
+    fn persist_log_hold(&self, log_frozen: &LogBuf) -> Result<()> {
+        let Some(oldest) = oldest_log_record(log_frozen) else {
+            return Ok(());
+        };
+        if lock(&self.core).log_hold.is_some_and(|h| h <= oldest) {
+            return Ok(());
+        }
+        let dir = &self.opts.data_dir;
+        let tmp = dir.join(format!("{LOG_HOLD_FILE}.tmp"));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(oldest.to_string().as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, dir.join(LOG_HOLD_FILE))?;
+        crate::engine::sync_dir(dir);
+        lock(&self.core).log_hold = Some(oldest);
+        Ok(())
+    }
+
     fn write_and_commit(
         &self,
         frozen: &[Arc<RecordBatch>],
         ann_frozen: &AnnBuf,
+        log_frozen: &LogBuf,
         lsn: u64,
     ) -> Result<Written<'_>> {
         run_hook(&self.opts.stage_hook, Stage::FlushFrozen)?;
+        self.persist_log_hold(log_frozen)?;
         let cols = frozen
             .iter()
             .map(|b| SpanColumns::try_new(b))
@@ -512,6 +558,14 @@ impl Inner {
             }
         }
     }
+}
+
+/// Puts the frozen log rows back in front of the active ones.
+fn thaw_logs(c: &mut Core, frozen: &LogBuf) {
+    let mut logs = frozen.as_ref().clone();
+    logs.extend(c.vis.log_active.iter().cloned());
+    c.vis.log_active = Arc::new(logs);
+    c.vis.log_frozen = None;
 }
 
 /// The text of a panic payload, for the error message.

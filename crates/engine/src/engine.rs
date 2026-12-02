@@ -10,10 +10,10 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use arrow_array::{RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use nwdb_core::{
-    BatchLimits, DEFAULT_WINDOW_NS, Error, PartKind, PayloadSplitter, RecordDecoder, Result,
-    SpanColumns, TraceId, TraceSummary, col,
+    BatchLimits, DEFAULT_WINDOW_NS, Error, LogColumns, PartKind, PayloadSplitter, RecordDecoder,
+    Result, SpanColumns, Table, TraceId, TraceSummary, col, table_of,
 };
 use nwdb_manifest::{
     Edit, Manifest, ManifestOptions, OpenMode, has_part_dirs, highest_part_dir_id,
@@ -27,6 +27,7 @@ use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
 use crate::compaction::CompactionOptions;
 use crate::lock;
+use crate::logs::{LogPage, LogQuery};
 use crate::query::{AggQuery, ListQuery, Snapshot, TokenAgg};
 use crate::search::{SearchQuery, SearchResults};
 use crate::split::SplitMap;
@@ -43,6 +44,24 @@ const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 /// `nwdb_segment::encode_batch`. [`Engine::open`] refuses a door decoder
 /// registered under it.
 pub const ANNOTATION_RECORD_TAG: u8 = 0xA1;
+
+/// The file in the data directory that holds the log position the log is kept
+/// from while log rows are buffered (see `flush.rs`).
+pub(crate) const LOG_HOLD_FILE: &str = "log-hold";
+
+/// Reads the hold file: the position of the oldest log record whose rows are
+/// in no part, or `None` if the file does not exist.
+fn read_log_hold(dir: &Path) -> Result<Option<Lsn>> {
+    match std::fs::read_to_string(dir.join(LOG_HOLD_FILE)) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| Error::corrupt(format!("{LOG_HOLD_FILE} does not hold a number"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// What the allocator keeps for a small allocation beyond the bytes asked
 /// for: its header and the rounding up to its size class.
@@ -322,12 +341,21 @@ pub struct EngineStats {
     /// Annotations that flushes dropped because no live part held their
     /// trace any more (retention removed it), since the engine was opened.
     pub annotations_dropped: u64,
+    /// Log rows in the active buffer and the buffer being flushed.
+    pub logs_buffered: usize,
+    /// Live log parts. Always 0: log parts are not written yet.
+    pub log_parts: usize,
+    /// Bytes on disk of the live log parts. Always 0, as `log_parts`.
+    pub log_bytes: u64,
+    /// Rows in the live log parts. Always 0, as `log_parts`.
+    pub log_rows: u64,
     /// Highest log position whose data is in the buffer or in a part, and
     /// whose sender has been (or is being) acknowledged.
     pub acked_lsn: u64,
     /// Highest log position whose data is in live parts, as the manifest says.
     pub flushed_lsn: u64,
-    /// Memory estimate of the active buffer plus the buffer being flushed.
+    /// Memory estimate of the active buffer plus the buffer being flushed,
+    /// and of the buffered log rows.
     pub buffered_bytes: usize,
     /// Number of live parts.
     pub parts: usize,
@@ -460,6 +488,21 @@ pub(crate) struct Visible {
     /// each window are. Replaced together, in the same step as `parts`.
     pub ann_parts: Arc<Vec<Arc<LiveAnnotationPart>>>,
     pub ann_windows: Arc<HashMap<WindowKey, Vec<u32>>>,
+    /// The log rows of the buffer being written out, until its parts are
+    /// live, and the log rows of the active buffer: log batches in log
+    /// order, rows stamped with `arrival` and `seq`.
+    pub log_frozen: Option<LogBuf>,
+    pub log_active: LogBuf,
+}
+
+/// Buffered log rows: batches of the log table, oldest first.
+pub(crate) type LogBuf = Arc<Vec<Arc<RecordBatch>>>;
+
+/// The log position of the oldest record in `buf`, if it holds any.
+pub(crate) fn oldest_log_record(buf: &LogBuf) -> Option<Lsn> {
+    let first = buf.first()?;
+    let arrival: &UInt64Array = crate::query::column(first, col::ARRIVAL).ok()?;
+    Some(arrival.value(0))
 }
 
 /// Buffered annotations: one entry per log record, so a snapshot copies a
@@ -478,6 +521,13 @@ pub(crate) struct Core {
     pub frozen_bytes: usize,
     /// Bytes of batches of requests accepted but not yet in the buffer.
     pub inflight_bytes: usize,
+    /// Memory of the buffered log rows (active and frozen together), which
+    /// the admission check counts like the other buffers.
+    pub log_bytes: usize,
+    /// The log position the log may not be trimmed past, because the log
+    /// rows buffered from there on are in no part: the oldest buffered log
+    /// record, as last written to the hold file (see `flush.rs`).
+    pub log_hold: Option<Lsn>,
     /// Requests accepted whose callback has not finished.
     pub outstanding: u64,
     /// Highest log position in the buffer or in parts: always a contiguous
@@ -508,6 +558,7 @@ pub(crate) struct Core {
 /// What one log record holds.
 enum Payload {
     Spans(Vec<RecordBatch>),
+    Logs(Vec<RecordBatch>),
     Annotations(Vec<Annotation>),
 }
 
@@ -638,25 +689,58 @@ fn decode_record(
         Error::Corrupt(m) => Error::corrupt(format!("log record {lsn}: {m}")),
         other => Error::corrupt(format!("log record {lsn} does not decode: {other}")),
     })?;
-    let mut bytes = 0;
-    for b in &batches {
-        SpanColumns::try_new(b).map_err(|e| {
-            Error::corrupt(format!("log record {lsn} decodes to a wrong table: {e}"))
-        })?;
-        bytes += b.get_array_memory_size();
+    let table = table_of_record(&batches)
+        .map_err(|e| Error::corrupt(format!("log record {lsn} decodes to a wrong table: {e}")))?;
+    let bytes = batches.iter().map(|b| b.get_array_memory_size()).sum();
+    Ok(match table {
+        Table::Spans => (Payload::Spans(batches), bytes),
+        Table::Logs => (Payload::Logs(batches), bytes),
+    })
+}
+
+/// The table every batch of one record is of, after checking each batch
+/// whole. Batches of two tables, or of neither, are `InvalidArgument`; a
+/// record with no batch counts as spans.
+fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
+    let mut table = None;
+    for b in batches {
+        let t = table_of(b)?;
+        if *table.get_or_insert(t) != t {
+            return Err(Error::invalid_argument(
+                "the batches of one record are not all of one table",
+            ));
+        }
+        match t {
+            Table::Spans => SpanColumns::try_new(b).map(drop)?,
+            Table::Logs => LogColumns::try_new(b).map(drop)?,
+        }
     }
-    Ok((Payload::Spans(batches), bytes))
+    Ok(table.unwrap_or(Table::Spans))
 }
 
 /// `batch` with its `arrival` column replaced by `lsn` in every row; the other
 /// columns are shared, not copied.
 fn stamp_arrival(batch: RecordBatch, lsn: Lsn) -> RecordBatch {
+    let column = Arc::new(UInt64Array::from(vec![lsn; batch.num_rows()]));
+    replace_column(batch, col::ARRIVAL, column)
+}
+
+/// `batch` with its `seq` column set to `first`, `first + 1`, ... down the
+/// rows.
+fn stamp_seq(batch: RecordBatch, first: u32) -> RecordBatch {
+    let column = Arc::new(UInt32Array::from_iter_values(
+        (0..batch.num_rows() as u32).map(|i| first + i),
+    ));
+    replace_column(batch, col::SEQ, column)
+}
+
+fn replace_column(batch: RecordBatch, name: &str, column: ArrayRef) -> RecordBatch {
     let at = batch
         .schema()
-        .index_of(col::ARRIVAL)
+        .index_of(name)
         .expect("decode_record checked the schema");
     let mut columns = batch.columns().to_vec();
-    columns[at] = Arc::new(UInt64Array::from(vec![lsn; batch.num_rows()]));
+    columns[at] = column;
     RecordBatch::try_new(batch.schema(), columns).expect("the same schema and row count")
 }
 
@@ -672,7 +756,8 @@ impl Engine {
     /// Opens the database in `options.data_dir`, recovering it first.
     ///
     /// `decoders` maps the one-byte tag that precedes every log record to the
-    /// decoder that turns such a record back into span batches.
+    /// decoder that turns such a record back into batches of the span table or of
+    /// the log table.
     ///
     /// Nothing under `manifest/` or `parts/` is created, committed, renamed
     /// or deleted until every check that can refuse the start has passed.
@@ -821,33 +906,50 @@ impl Engine {
         // must not end below it: the records in between were acknowledged
         // and are gone. The log may repair its own torn tail and remove
         // files that lie wholly inside parts; it changes nothing else.
-        let wal_options = WalOptions {
-            min_next_lsn: Some(flushed.saturating_add(1)),
-            allow_lost_log: options.accept_lost_log,
-            ..options.wal.clone()
+        //
+        // The log is read from `from`: the position after the manifest's,
+        // or the oldest buffered log record if the hold file says the log is
+        // kept from further back (see `flush.rs`).
+        let hold = read_log_hold(&dir)?;
+        let mut from = hold.map_or(flushed + 1, |h| h.min(flushed + 1));
+        let open_wal = |min: Lsn, allow: bool| {
+            let wal_options = WalOptions {
+                min_next_lsn: Some(min),
+                allow_lost_log: allow,
+                ..options.wal.clone()
+            };
+            Wal::open(dir.join("wal"), wal_options).map_err(|e| match e {
+                Error::Corrupt(m) if m.contains("allow_lost_log") => Error::corrupt(format!(
+                    "{m}; in the engine the option is EngineOptions::accept_lost_log"
+                )),
+                e => e,
+            })
         };
-        let (wal, recovery) = Wal::open(dir.join("wal"), wal_options).map_err(|e| match e {
-            Error::Corrupt(m) if m.contains("allow_lost_log") => Error::corrupt(format!(
-                "{m}; in the engine the option is EngineOptions::accept_lost_log"
-            )),
-            e => e,
-        })?;
-        if recovery.first_lsn > flushed + 1 {
+        let mut opened = open_wal(from, options.accept_lost_log && from > flushed);
+        if from <= flushed
+            && options.accept_lost_log
+            && matches!(&opened, Err(Error::Corrupt(m)) if m.contains("accept_lost_log"))
+        {
+            // The held records are gone with the rest: carry on above the
+            // parts' position, accepting the loss.
+            from = flushed + 1;
+            opened = open_wal(from, true);
+        }
+        let (wal, recovery) = opened?;
+        if recovery.first_lsn > from {
             return Err(Error::corrupt(format!(
                 "the log starts at record {} but the manifest says records up to {flushed} are in \
-                 parts: records {}..{} were acknowledged and are missing",
-                recovery.first_lsn,
-                flushed + 1,
-                recovery.first_lsn
+                 parts: records {from}..{} were acknowledged and are missing",
+                recovery.first_lsn, recovery.first_lsn
             )));
         }
         // The replay below can refuse too (an unknown tag, a record that does
         // not decode, a gap), and by then the disk would have changed. Read
         // every record once first and check what the replay would check; a
         // record's batches are dropped at once.
-        let expected = recovery.last_lsn.saturating_sub(flushed);
-        let mut next = flushed + 1;
-        let checked = wal.replay(flushed + 1, |lsn, payload| {
+        let expected = recovery.last_lsn.saturating_sub(from - 1);
+        let mut next = from;
+        let checked = wal.replay(from, |lsn, payload| {
             decode_record(&decoder_map, lsn, payload)?;
             if lsn != next {
                 return Err(Error::corrupt(format!(
@@ -910,11 +1012,15 @@ impl Engine {
                     ann_active: Arc::default(),
                     ann_windows: Arc::new(annotation_windows(&ann_parts)),
                     ann_parts: Arc::new(ann_parts),
+                    log_frozen: None,
+                    log_active: Arc::default(),
                 },
                 active_bytes: 0,
                 active_oldest: None,
                 frozen_bytes: 0,
                 inflight_bytes: 0,
+                log_bytes: 0,
+                log_hold: hold,
                 outstanding: 0,
                 applied_lsn: flushed,
                 flushed_lsn: flushed,
@@ -957,10 +1063,8 @@ impl Engine {
 
         // 5. Replay. The buffer is flushed whenever it fills, so a long log
         // does not need more memory than a running engine.
-        let replayed = wal.replay(flushed + 1, |lsn, payload| {
-            inner.replay_record(lsn, payload)
-        })?;
-        let expected = recovery.last_lsn.saturating_sub(flushed);
+        let replayed = wal.replay(from, |lsn, payload| inner.replay_record(lsn, payload))?;
+        let expected = recovery.last_lsn.saturating_sub(from - 1);
         if replayed != expected {
             return Err(Error::corrupt(format!(
                 "replayed {replayed} log records, expected {expected}"
@@ -1001,11 +1105,16 @@ impl Engine {
     /// `record` is the request in the door's own wire format and `tag` names
     /// that format; the engine logs `[tag] + record`. `batches` are the same
     /// request already decoded, and must decode from `record` identically, as
-    /// they are what replay will rebuild after a crash.
+    /// they are what replay will rebuild after a crash. The batches of one
+    /// record are all of the span table or all of the log table. The engine
+    /// sets `arrival` (the record's log position) on every row, and on a log
+    /// row also `seq`, the row's index in the record across its batches in
+    /// order, starting at 0.
     ///
     /// Returns an error at once, without calling `on_durable` and without
     /// changing anything, when: `tag` has no registered decoder or a batch
-    /// does not have the span schema ([`Error::InvalidArgument`]); the buffer
+    /// is not a span batch or a log batch, or the batches are not all of one
+    /// table ([`Error::InvalidArgument`]); the buffer
     /// or the log has too much waiting ([`Error::Unavailable`], retry later);
     /// the engine is shut down ([`Error::Unavailable`]); or it is in the
     /// fatal state ([`Error::Fatal`]).
@@ -1035,11 +1144,8 @@ impl Engine {
                 record.len()
             )));
         }
-        let mut bytes = 0;
-        for b in &batches {
-            SpanColumns::try_new(b)?;
-            bytes += b.get_array_memory_size();
-        }
+        let table = table_of_record(&batches)?;
+        let bytes = batches.iter().map(|b| b.get_array_memory_size()).sum();
 
         let wal_guard = inner.wal.read().unwrap_or_else(|e| e.into_inner());
         let Some(wal) = wal_guard.as_ref() else {
@@ -1056,7 +1162,10 @@ impl Engine {
         wal.append_owned(record, move |result| {
             lock(&queue.state).items.push_back(Pending {
                 result,
-                payload: Payload::Spans(batches),
+                payload: match table {
+                    Table::Spans => Payload::Spans(batches),
+                    Table::Logs => Payload::Logs(batches),
+                },
                 bytes,
                 done,
             });
@@ -1210,6 +1319,11 @@ impl Engine {
         self.snapshot().list_traces(query)
     }
 
+    /// [`Snapshot::list_logs`] on a fresh snapshot.
+    pub fn list_logs(&self, query: &LogQuery) -> Result<LogPage> {
+        self.snapshot().list_logs(query)
+    }
+
     /// [`Snapshot::search`] on a fresh snapshot, with the log position the
     /// search covered. Spans still in the memory buffer are not searched; see
     /// [`Snapshot::search`].
@@ -1261,6 +1375,13 @@ impl Engine {
         EngineStats {
             records_ingested: c.records,
             bytes_ingested: c.bytes,
+            logs_buffered: c
+                .vis
+                .log_active
+                .iter()
+                .chain(c.vis.log_frozen.iter().flat_map(|f| f.iter()))
+                .map(|b| b.num_rows())
+                .sum(),
             annotations_buffered: c
                 .vis
                 .ann_active
@@ -1268,9 +1389,12 @@ impl Engine {
                 .chain(c.vis.ann_frozen.iter().flat_map(|f| f.iter()))
                 .map(|b| b.len())
                 .sum(),
+            log_parts: 0,
+            log_bytes: 0,
+            log_rows: 0,
             acked_lsn: c.applied_lsn,
             flushed_lsn: c.flushed_lsn,
-            buffered_bytes: c.active_bytes + c.frozen_bytes,
+            buffered_bytes: c.active_bytes + c.frozen_bytes + c.log_bytes,
             parts: c.vis.parts.len(),
             annotation_parts: c.vis.ann_parts.len(),
             annotation_bytes: c.vis.ann_parts.iter().map(|p| p.meta.size_bytes()).sum(),
@@ -1356,7 +1480,7 @@ impl Inner {
         if c.closing {
             return Err(Error::unavailable("the engine is shutting down"));
         }
-        let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes;
+        let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes + c.log_bytes;
         if used > 0 && used + bytes > self.opts.max_buffered_bytes {
             return Err(Error::unavailable(format!(
                 "{used} bytes are buffered, the limit is {}",
@@ -1382,7 +1506,7 @@ impl Inner {
     /// The `arrival` of every span row and every annotation is set to `lsn`
     /// here, for live requests and log replay alike, so a replay gives the
     /// values the first run gave. The span column has the width the decoder's
-    /// had, so `bytes` is still right.
+    /// had, so `bytes` is still right. A log row also gets `seq`.
     fn push_active(&self, c: &mut Core, payload: Payload, bytes: usize, lsn: Lsn) {
         let was_empty = c.vis.active.is_empty() && c.vis.ann_active.is_empty();
         let added = match payload {
@@ -1398,6 +1522,26 @@ impl Inner {
                     Arc::make_mut(&mut c.vis.active).extend(batches);
                 }
                 added
+            }
+            Payload::Logs(batches) => {
+                let mut seq = 0u32;
+                let batches: Vec<Arc<RecordBatch>> = batches
+                    .into_iter()
+                    .filter(|b| b.num_rows() > 0)
+                    .map(|b| {
+                        let first = seq;
+                        seq += b.num_rows() as u32;
+                        Arc::new(stamp_seq(stamp_arrival(b, lsn), first))
+                    })
+                    .collect();
+                if !batches.is_empty() {
+                    Arc::make_mut(&mut c.vis.log_active).extend(batches);
+                    c.log_bytes += bytes;
+                }
+                // Log rows are not part of the active buffer that the flush
+                // trigger and the age clock watch: a flush does not write
+                // them yet.
+                false
             }
             Payload::Annotations(mut items) => {
                 for a in &mut items {
@@ -1416,7 +1560,9 @@ impl Inner {
             }
             c.active_bytes += bytes;
         }
-        c.applied_lsn = lsn;
+        // Replay also hands over old log records, below the position of the
+        // parts (see `replay_record`).
+        c.applied_lsn = c.applied_lsn.max(lsn);
         if c.active_bytes >= self.opts.buffer_bytes {
             self.flusher_cv.notify_all();
         }
@@ -1428,6 +1574,15 @@ impl Inner {
         let (content, bytes) = decode_record(&self.decoders, lsn, payload)?;
         let full = {
             let mut c = lock(&self.core);
+            if lsn <= c.flushed_lsn {
+                // The log is kept from the oldest buffered log record on (see
+                // `flush.rs`), so it holds records the parts already have.
+                // Only log rows are in no part.
+                if matches!(content, Payload::Logs(_)) {
+                    self.push_active(&mut c, content, bytes, lsn);
+                }
+                return Ok(());
+            }
             if lsn != c.applied_lsn + 1 {
                 return Err(Error::corrupt(format!(
                     "log record {lsn} follows {}",

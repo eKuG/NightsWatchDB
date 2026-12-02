@@ -145,9 +145,9 @@ pub struct ListStats {
 #[derive(Clone)]
 pub struct Snapshot {
     pub(crate) vis: Visible,
-    limits: BatchLimits,
+    pub(crate) limits: BatchLimits,
     /// The log position the parts of `vis` cover.
-    flushed_lsn: u64,
+    pub(crate) flushed_lsn: u64,
     /// See [`ANNOTATION_SET_CAP`]; tests lower it.
     set_cap: usize,
 }
