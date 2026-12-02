@@ -20,8 +20,8 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, UInt64Type};
 use nwdb_core::{
-    BatchLimits, Error, PartMeta, PayloadTotals, Result, SpanBatchBuilder, SpanColumns, SpanRecord,
-    TraceId, col,
+    BatchLimits, Error, PartMeta, PayloadTotals, Result, SpanBatchBuilder, SpanColumns, TraceId,
+    col,
 };
 use nwdb_payload::rope::{self, Mapped, RopeError};
 use std::path::Path;
@@ -603,12 +603,15 @@ impl Merger<'_> {
         let sources: Vec<usize> = (0..columns.len()).map(|n| self.next_source + n).collect();
         self.next_source += columns.len();
 
-        self.carry_pieces(unit, &loc, &columns)?;
+        self.carry_pieces(unit, |u| {
+            let record = columns[loc[u].0 as usize].record(loc[u].1 as usize);
+            [Some(record.attrs), record.events, record.links]
+        })?;
 
         for (u, key) in unit.iter().enumerate() {
             let (b, row) = (loc[u].0 as usize, loc[u].1 as usize);
             let record = columns[b].record(row);
-            self.translate_ropes(key.input, &record)?;
+            self.translate_ropes(key.input, [Some(record.attrs), record.events, record.links])?;
             self.builder.append_from_with_raw(
                 &columns[b],
                 sources[b],
@@ -629,22 +632,20 @@ impl Merger<'_> {
     /// The inputs' pieces add up to no more than the output may hold, so the
     /// output always takes them. Each input's pieces are read in the order of their ids, which is
     /// the order of its blocks, so a block is decompressed once.
-    fn carry_pieces(
+    ///
+    /// `ropes_of(u)` gives the rope of each rope column of the row `unit[u]`,
+    /// `None` where the row has no value.
+    fn carry_pieces<'c, const N: usize>(
         &mut self,
         unit: &[KeyRow],
-        loc: &[(u32, u32)],
-        columns: &[SpanColumns<'_>],
+        ropes_of: impl Fn(usize) -> [Option<&'c [u8]>; N],
     ) -> Result<()> {
         let inputs = self.inputs;
         let mut need: Vec<(u16, u32)> = Vec::new();
         let mut compact_at = 1 << 16;
         for (u, key) in unit.iter().enumerate() {
             let i = usize::from(key.input);
-            let record = columns[loc[u].0 as usize].record(loc[u].1 as usize);
-            for value in [Some(record.attrs), record.events, record.links]
-                .into_iter()
-                .flatten()
-            {
+            for value in ropes_of(u).into_iter().flatten() {
                 for id in rope::piece_ids(value) {
                     let id = id.map_err(|e| rope_error(inputs, i, e))?;
                     match self.tables[i].get(id as usize) {
@@ -717,12 +718,16 @@ impl Merger<'_> {
         Ok(())
     }
 
-    /// Fills `self.ropes` with the translated `attrs`, `events` and `links` of
-    /// `record`, which came from input `input`, and counts the references.
-    fn translate_ropes(&mut self, input: u16, record: &SpanRecord<'_>) -> Result<()> {
+    /// Fills `self.ropes` with the translated ropes of one row, which came
+    /// from input `input` (`values` as `carry_pieces` takes them, at most as
+    /// many as `self.ropes` has), and counts the references.
+    fn translate_ropes<const N: usize>(
+        &mut self,
+        input: u16,
+        values: [Option<&[u8]>; N],
+    ) -> Result<()> {
         let inputs = self.inputs;
         let i = usize::from(input);
-        let values = [Some(record.attrs), record.events, record.links];
         for (slot, value) in values.into_iter().enumerate() {
             self.ropes[slot].clear();
             let Some(value) = value else { continue };
