@@ -1022,8 +1022,11 @@ does not block, and is not blocked by, ingest or flush.
   buffers (the frozen and the active one) newest first, that is in descending
   `LogKey { time_ns, arrival, seq }`, one total order over both. A snapshot
   sees each acknowledged row exactly once, in a part or in a buffer, never both
-  and never neither, whatever flushes run. `time_ns` is in `[from_ns, to_ns)`
-  (an empty range is an empty page, as for `list_traces`); `before` keeps the
+  and never neither, whatever flushes run. `time_ns` is in `[from_ns, to_ns)`,
+  except that a `to_ns` of `i64::MAX` has no upper bound (a record at exactly
+  `i64::MAX` is accepted, so it must be listable; the buffer filter, the part
+  pruning and the row filter all use one helper for this) (an empty range is an
+  empty page, as for `list_traces`); `before` keeps the
   keys strictly below it; `service` is an exact match on `service_name`;
   `severity_min` keeps `severity_number >= n` and drops 0; `trace_id` is
   exact; `text` is a text query over the parts (below). `limit` is 1 to 1000

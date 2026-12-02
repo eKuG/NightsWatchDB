@@ -36,7 +36,8 @@ pub struct LogKey {
 pub struct LogQuery {
     /// Inclusive lower bound of `time_ns`.
     pub from_ns: i64,
-    /// Exclusive upper bound of `time_ns`.
+    /// Exclusive upper bound of `time_ns`; `i64::MAX` means no upper bound,
+    /// so a record at `i64::MAX` is included.
     pub to_ns: i64,
     /// Keep only records whose `service_name` equals this.
     pub service: Option<String>,
@@ -56,6 +57,25 @@ pub struct LogQuery {
     /// Stop the page before a record that would take the values of its
     /// records past this many bytes, but never return fewer than one record.
     pub max_bytes: u64,
+}
+
+impl LogQuery {
+    /// Whether a record at `t` is inside `[from_ns, to_ns)`, where a `to_ns`
+    /// of `i64::MAX` has no upper bound. Every filter and prune on the time
+    /// of a log query goes through this and `newest_time`.
+    pub(crate) fn time_in_range(&self, t: i64) -> bool {
+        t >= self.from_ns && (self.to_ns == i64::MAX || t < self.to_ns)
+    }
+
+    /// The newest time a record can have and match; only for a query for
+    /// which `time_in_range(from_ns)` holds.
+    pub(crate) fn newest_time(&self) -> i64 {
+        if self.to_ns == i64::MAX {
+            i64::MAX
+        } else {
+            self.to_ns - 1
+        }
+    }
 }
 
 /// One page of [`Snapshot::list_logs`].
@@ -335,7 +355,7 @@ impl Snapshot {
             next: None,
             searched_through_lsn,
         };
-        if query.to_ns <= query.from_ns {
+        if !query.time_in_range(query.from_ns) {
             return Ok((empty, stats));
         }
         let loaded_before = piece_blocks_loaded(self);
@@ -368,7 +388,7 @@ impl Snapshot {
                         arrival: r.arrival,
                         seq: r.seq,
                     };
-                    let keep = (query.from_ns..query.to_ns).contains(&key.time_ns)
+                    let keep = query.time_in_range(key.time_ns)
                         && query.before.is_none_or(|before| key < before)
                         && held.worst().is_none_or(|w| key > w)
                         && query
@@ -392,7 +412,9 @@ impl Snapshot {
 
         // The newest time a row can have and still match, and the parts that
         // can hold such a row, by their newest time.
-        let newest = (query.to_ns - 1).min(query.before.map_or(i64::MAX, |b| b.time_ns));
+        let newest = query
+            .newest_time()
+            .min(query.before.map_or(i64::MAX, |b| b.time_ns));
         let mut order: Vec<(i64, usize)> = Vec::new();
         for (i, p) in parts.iter().enumerate() {
             if p.meta.min_start_ns > newest || p.meta.max_end_ns < query.from_ns {
@@ -673,7 +695,7 @@ fn offer(
             if key.time_ns < q.from_ns || held.worst().is_some_and(|w| key < w) {
                 return Ok(true);
             }
-            if key.time_ns >= q.to_ns || q.before.is_some_and(|b| key >= b) {
+            if !q.time_in_range(key.time_ns) || q.before.is_some_and(|b| key >= b) {
                 continue;
             }
             if cols.keeps(r, q)? {
