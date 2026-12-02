@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -39,6 +40,8 @@ type grpcSink struct {
 	begin    time.Time
 	sent     uint64
 	accepted uint64
+	logs     bool // send to LogsService; rejected records are counted, not fatal
+	rejected uint64
 }
 
 // newGRPCSink connects lazily. compression is "none" or "gzip".
@@ -64,25 +67,44 @@ func (s *grpcSink) write(frame []byte, spans int) error {
 		due := s.begin.Add(time.Duration(float64(s.sent) / s.rate * float64(time.Second)))
 		time.Sleep(time.Until(due))
 	}
+	method, decode := "/opentelemetry.proto.collector.trace.v1.TraceService/Export", s.decodeTraces
+	if s.logs {
+		method, decode = "/opentelemetry.proto.collector.logs.v1.LogsService/Export", s.decodeLogs
+	}
 	var resp []byte
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	err := s.conn.Invoke(ctx, "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
-		frame[4:], &resp, grpc.ForceCodecV2(rawCodec{}))
+	err := s.conn.Invoke(ctx, method, frame[4:], &resp, grpc.ForceCodecV2(rawCodec{}))
 	if err != nil {
 		return fmt.Errorf("otlp export: %w", err)
 	}
-	er := ptraceotlp.NewExportResponse()
-	if err := er.UnmarshalProto(resp); err != nil {
-		return fmt.Errorf("decode export response: %w", err)
-	}
-	rejected := uint64(er.PartialSuccess().RejectedSpans())
-	if rejected > 0 {
-		return fmt.Errorf("server rejected %d spans: %s", rejected, er.PartialSuccess().ErrorMessage())
+	rejected, err := decode(resp)
+	if err != nil {
+		return err
 	}
 	s.sent += uint64(spans)
-	s.accepted += uint64(spans)
+	s.accepted += uint64(spans) - rejected
+	s.rejected += rejected
 	return nil
+}
+
+func (s *grpcSink) decodeTraces(resp []byte) (uint64, error) {
+	er := ptraceotlp.NewExportResponse()
+	if err := er.UnmarshalProto(resp); err != nil {
+		return 0, fmt.Errorf("decode export response: %w", err)
+	}
+	if n := er.PartialSuccess().RejectedSpans(); n > 0 {
+		return 0, fmt.Errorf("server rejected %d spans: %s", n, er.PartialSuccess().ErrorMessage())
+	}
+	return 0, nil
+}
+
+func (s *grpcSink) decodeLogs(resp []byte) (uint64, error) {
+	er := plogotlp.NewExportResponse()
+	if err := er.UnmarshalProto(resp); err != nil {
+		return 0, fmt.Errorf("decode export response: %w", err)
+	}
+	return uint64(er.PartialSuccess().RejectedLogRecords()), nil
 }
 
 func (s *grpcSink) close() error { return s.conn.Close() }

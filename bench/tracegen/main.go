@@ -38,6 +38,10 @@ type config struct {
 	batchSpans, batchBytes int
 	rate                   float64
 	sinks                  []sink
+	logsPerSpan            int
+	serviceLogs            int
+	batchLogs              int
+	logSinks               []sink
 }
 
 type sizeFlag int64
@@ -113,6 +117,7 @@ type enc struct {
 
 type chunk struct {
 	spans []enc
+	logs  []logRec
 	sess  *session
 	last  bool
 	acct  *acct // set on the last chunk of a trace
@@ -238,15 +243,20 @@ func worker(ctx context.Context, c *config, cp *corpus, agents []agent, work <-c
 				t.traceID[i] = byte(t.rng.Uint32())
 			}
 			var cur []enc
+			var curLogs []logRec
+			var lrng *rand.Rand
+			if c.logsPerSpan > 0 {
+				lrng = rand.New(rand.NewPCG(j.seed, 0x106106106))
+			}
 			size := 0
 			send := func(last bool) bool {
-				ch := chunk{spans: cur, sess: j.sess, last: last}
+				ch := chunk{spans: cur, logs: curLogs, sess: j.sess, last: last}
 				if last {
 					ch.acct = t.acct
 				}
 				select {
 				case j.out <- ch:
-					cur, size = nil, 0
+					cur, curLogs, size = nil, nil, 0
 					return true
 				case <-ctx.Done():
 					return false
@@ -264,6 +274,9 @@ func worker(ctx context.Context, c *config, cp *corpus, agents []agent, work <-c
 				t.acct.add(s, len(b))
 				cur = append(cur, enc{b, p, s.chat})
 				size += len(b)
+				if lrng != nil {
+					curLogs = spanLogs(curLogs, lrng, s, j.sess.service, c.logsPerSpan)
+				}
 				if len(cur) >= 256 || size >= 1<<20 {
 					ok = send(false)
 				}
@@ -278,6 +291,10 @@ func worker(ctx context.Context, c *config, cp *corpus, agents []agent, work <-c
 
 type batcher struct {
 	c      *config
+	sinks  []sink
+	scope  []byte
+	maxN   int
+	reqs   int
 	segs   []seg
 	spans  int
 	bytes  int
@@ -292,15 +309,21 @@ type seg struct {
 }
 
 func (b *batcher) add(sess *session, e []byte) error {
-	if b.spans > 0 && (b.spans >= b.c.batchSpans || b.bytes+len(e) > b.c.batchBytes) {
+	if b.spans > 0 && (b.spans >= b.maxN || b.bytes+len(e) > b.c.batchBytes) {
 		if err := b.flush(); err != nil {
 			return err
 		}
 	}
-	if n := len(b.segs); n == 0 || b.segs[n-1].sess != sess {
-		b.segs = append(b.segs, seg{sess: sess})
+	// A resource that comes back within one batch (service logs) joins its earlier group.
+	si := len(b.segs) - 1
+	for si >= 0 && b.segs[si].sess != sess {
+		si--
 	}
-	s := &b.segs[len(b.segs)-1]
+	if si < 0 {
+		b.segs = append(b.segs, seg{sess: sess})
+		si = len(b.segs) - 1
+	}
+	s := &b.segs[si]
 	s.spans = append(s.spans, e)
 	b.spans++
 	b.bytes += len(e)
@@ -313,7 +336,7 @@ func (b *batcher) flush() error {
 	}
 	buf := append(b.buf[:0], 0, 0, 0, 0)
 	for _, s := range b.segs {
-		in := len(scope)
+		in := len(b.scope)
 		for _, e := range s.spans {
 			in += len(e)
 		}
@@ -326,19 +349,20 @@ func (b *batcher) flush() error {
 		buf = append(buf, s.sess.resource...)
 		buf = append(buf, 0x12)
 		buf = appendVarint(buf, uint64(in))
-		buf = append(buf, scope...)
+		buf = append(buf, b.scope...)
 		for _, e := range s.spans {
 			buf = append(buf, e...)
 		}
 	}
 	binary.BigEndian.PutUint32(buf, uint32(len(buf)-4))
 	b.buf = buf
-	for _, s := range b.c.sinks {
+	for _, s := range b.sinks {
 		if err := s.write(buf, b.spans); err != nil {
 			return err
 		}
 	}
 	b.total += int64(len(buf))
+	b.reqs++
 	b.nspans += uint64(b.spans)
 	b.segs, b.spans, b.bytes = b.segs[:0], 0, 0
 	return nil
@@ -355,6 +379,7 @@ type summary struct {
 	crossRep, crossAll [2]uint64 // system instruction and tool definition bytes repeated from earlier traces, and total
 	overall            profStats
 	per                []profStats
+	logs               *logStats // nil unless logs were generated
 }
 
 func run(c *config) (*summary, error) {
@@ -377,7 +402,9 @@ func run(c *config) (*summary, error) {
 	}
 
 	sum := &summary{seed: c.seed, per: make([]profStats, len(profiles))}
-	b := &batcher{c: c}
+	b := &batcher{c: c, sinks: c.sinks, scope: scope, maxN: c.batchSpans}
+	lb := &batcher{c: c, sinks: c.logSinks, scope: logScope, maxN: c.batchLogs}
+	ls := newLogStats()
 	var last *session
 	seenAgent := map[int]bool{}
 	for j := range order {
@@ -387,6 +414,7 @@ func run(c *config) (*summary, error) {
 		}
 		var nspans, tbytes uint64
 		var a *acct
+		var tlogs traceLogCount
 		for ch := range j.out {
 			for _, e := range ch.spans {
 				if err := b.add(ch.sess, e.b); err != nil {
@@ -401,10 +429,18 @@ func run(c *config) (*summary, error) {
 					}
 				}
 			}
+			for i := range ch.logs {
+				if err := lb.add(ch.sess, ch.logs[i].b); err != nil {
+					return nil, err
+				}
+				ls.tally(&ch.logs[i])
+				ls.traceLogs(&ch.logs[i], &tlogs)
+			}
 			if ch.acct != nil {
 				a = ch.acct
 			}
 		}
+		ls.endTrace(&tlogs)
 		if ctx.Err() != nil {
 			break
 		}
@@ -443,6 +479,19 @@ func run(c *config) (*summary, error) {
 	if err := b.flush(); err != nil {
 		return nil, err
 	}
+	if c.serviceLogs > 0 {
+		if err := genServiceLogs(c, lb, ls); err != nil {
+			return nil, err
+		}
+	}
+	if err := lb.flush(); err != nil {
+		return nil, err
+	}
+	if c.logsPerSpan > 0 || c.serviceLogs > 0 {
+		ls.wire = uint64(lb.total) - 4*uint64(lb.reqs)
+		ls.reqs = lb.reqs
+		sum.logs = ls
+	}
 	sum.bytes = b.total
 	sum.begin = begin
 	return sum, nil
@@ -454,7 +503,7 @@ func (s *summary) json() []byte {
 		per[profiles[i].name] = s.per[i].summary()
 	}
 	sec := s.elapsed.Seconds()
-	out, _ := json.MarshalIndent(map[string]any{
+	doc := map[string]any{
 		"seed": s.seed, "sessions": s.sessions, "traces": s.traces, "spans": s.spans,
 		"encoded_bytes": s.bytes, "elapsed_seconds": math.Round(sec*1000) / 1000,
 		"mb_per_second": math.Round(float64(s.bytes)/1e6/sec*10) / 10,
@@ -463,7 +512,11 @@ func (s *summary) json() []byte {
 			"system_instructions": frac(s.crossRep[0], s.crossAll[0]),
 			"tool_definitions":    frac(s.crossRep[1], s.crossAll[1]),
 		},
-	}, "", "  ")
+	}
+	if s.logs != nil {
+		doc["logs"] = s.logs.summary()
+	}
+	out, _ := json.MarshalIndent(doc, "", "  ")
 	return out
 }
 
@@ -482,7 +535,7 @@ func realMain() error {
 	var byteLimit, corpusMax, ctxCap, maxPayload, batchBytes sizeFlag
 	corpusMax, ctxCap, maxPayload, batchBytes = 1<<30, 500_000, 1<<20, 3<<20
 	mix := "simple=0.50,chat=0.25,task=0.17,coding=0.08"
-	var startStr, outFile, endpoint, compression string
+	var startStr, outFile, endpoint, compression, logsOut string
 	flag.Uint64Var(&c.seed, "seed", 1, "seed for all randomness")
 	flag.IntVar(&traces, "traces", 0, "stop after N traces")
 	flag.Uint64Var(&c.spans, "spans", 0, "stop at the first trace boundary at or after N spans")
@@ -502,6 +555,10 @@ func realMain() error {
 	flag.Float64Var(&c.rate, "rate", 0, "gRPC spans per second (0 = unlimited)")
 	flag.StringVar(&outFile, "out-file", "", "write length-prefixed OTLP requests to PATH")
 	flag.StringVar(&endpoint, "otlp-endpoint", "", "send batches to HOST:PORT over OTLP gRPC (insecure)")
+	flag.IntVar(&c.logsPerSpan, "logs-per-span", 0, "log records emitted for every span (ERROR severity on spans with error status)")
+	flag.IntVar(&c.serviceLogs, "service-logs", 0, "plain service log records without trace ids, spread over --window")
+	flag.IntVar(&c.batchLogs, "batch-logs", 2000, "max log records per request")
+	flag.StringVar(&logsOut, "logs-out-file", "", "write length-prefixed OTLP log requests to PATH")
 	flag.StringVar(&compression, "compression", "none", "compression of OTLP gRPC requests: none or gzip")
 	flag.Parse()
 
@@ -513,6 +570,12 @@ func realMain() error {
 	}
 	if outFile == "" && endpoint == "" {
 		return errors.New("at least one of --out-file and --otlp-endpoint is required")
+	}
+	if c.logsPerSpan < 0 || c.serviceLogs < 0 || c.batchLogs < 1 {
+		return errors.New("--logs-per-span and --service-logs must be >= 0 and --batch-logs >= 1")
+	}
+	if logsOut != "" && c.logsPerSpan == 0 && c.serviceLogs == 0 {
+		return errors.New("--logs-out-file needs --logs-per-span or --service-logs")
 	}
 	if maxPayload < 4096 || c.batchSpans < 1 || c.tracesPerSession < 1 || batchBytes < 1<<16 {
 		return errors.New("--max-payload-bytes >= 4096, --batch-spans >= 1, --batch-bytes >= 64KiB, --traces-per-session >= 1 required")
@@ -534,21 +597,39 @@ func realMain() error {
 		}
 		c.sinks = append(c.sinks, newBufFileSink(f))
 	}
-	var gs *grpcSink
+	if logsOut != "" {
+		f, err := os.Create(logsOut)
+		if err != nil {
+			return err
+		}
+		c.logSinks = append(c.logSinks, newBufFileSink(f))
+	}
+	var gs, lgs *grpcSink
 	if endpoint != "" {
 		if gs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
 			return err
 		}
 		c.sinks = append(c.sinks, gs)
+		if c.logsPerSpan > 0 || c.serviceLogs > 0 {
+			if lgs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
+				return err
+			}
+			lgs.logs = true
+			c.logSinks = append(c.logSinks, lgs)
+		}
 	}
 	sum, err := run(c)
-	for _, s := range c.sinks {
+	for _, s := range append(c.sinks, c.logSinks...) {
 		if cerr := s.close(); err == nil {
 			err = cerr
 		}
 	}
 	if err != nil {
 		return err
+	}
+	if lgs != nil && sum.logs != nil {
+		sum.logs.rejected = lgs.rejected
+		fmt.Fprintf(os.Stderr, "server rejected %d of %d log records\n", lgs.rejected, sum.logs.records)
 	}
 	sum.elapsed = time.Since(sum.begin)
 	fmt.Println(string(sum.json()))

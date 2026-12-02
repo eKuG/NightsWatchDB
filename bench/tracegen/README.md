@@ -46,8 +46,15 @@ Memory use is the loaded corpus (up to `--corpus-max-bytes`) plus roughly 100 MB
 | `--subagent-prob` | 0 | Chance a tool call is a nested agent run (max 3 agent levels including the root) |
 | `--window`, `--start` | 24h, 2026-01-01T00:00:00Z | Trace start times are spread over the window with seeded jitter, non-decreasing. In `--bytes` mode the trace count is unknown, so spacing assumes about 1 MB per trace |
 | `--batch-spans`, `--batch-bytes` | 512, 3MiB | A batch closes at whichever limit hits first (bytes counts encoded spans) |
+| `--logs-per-span N` | 0 | Exactly N log records for every span, see Logs below |
+| `--service-logs N` | 0 | N plain service logs without trace ids, spread over `--window` |
+| `--logs-out-file PATH` | | Write framed OTLP log requests (same framing as `--out-file`, but `ExportLogsServiceRequest`) |
+| `--batch-logs` | 2000 | Max log records per request (the byte limit is `--batch-bytes`) |
 
-At least one of `--out-file` / `--otlp-endpoint` is required. gRPC sends are synchronous.
+At least one of `--out-file` / `--otlp-endpoint` is required. gRPC sends are synchronous. With `--otlp-endpoint`, logs go to the same address through
+`LogsService/Export`, with the same `--compression` and `--rate` (here counted in log records); a log record the
+server rejects through partial success is counted in the summary and does not stop the run, unlike a rejected span.
+`--logs-out-file` needs one of the log flags.
 
 ## Output file format
 
@@ -123,3 +130,51 @@ Not fully confirmed: the exact value `tool_calls` for finish reasons (the regist
 in the registry and are emitted here as strings (arguments as a JSON object string, result as plain text).
 The system prompt is emitted in `gen_ai.system_instructions`, not duplicated inside `gen_ai.input.messages`,
 as the registry intends.
+
+## Logs
+
+Both flags off (the default) leave the output byte-identical to a run without them. Logs use their own random
+streams, so turning them on does not change the traces either.
+
+- `--logs-per-span N`: N records per span, carrying the span's trace id and span id and its resource. Their times
+  are spread evenly and strictly between the span's start and end; severity is INFO, or ERROR (number 17, text
+  "ERROR") for a span with error status. Bodies come from seven short templates over the span name (lowercased,
+  underscores as spaces) and a number, for example `chat gpt-4o step 12 ok` or `execute tool search failed after 340 ms`.
+- `--service-logs N`: N records with no trace id from 5 services (`checkout-api`, `orders-svc`, `auth-gateway`,
+  `inventory-worker`, `billing-svc`), each with its own resource. 200 templates (20 subjects by 10 patterns) are
+  drawn with a Zipf-like skew inside their severity group; ids, durations, counts and paths vary, so bodies are
+  partly distinct. Severity is about 80% INFO, 8% DEBUG, 8% WARN, 4% ERROR. Every record has `http.method`,
+  `http.status_code` and `thread.id`. Times follow the window in order, in bursts of 1 to 6 records that share one
+  millisecond exactly; about 2% have `time_unix_nano` 0 and only `observed_time_unix_nano` set. Service logs are
+  generated after the traces.
+
+Bodies contain only lowercase letters, digits, spaces and the punctuation `/ - .` (never `_`).
+
+### Summary: `logs`
+
+Present when either flag is on:
+
+| Field | Meaning |
+|---|---|
+| `records`, `rejected`, `requests` | Records sent, records the server rejected (gRPC only), requests made |
+| `wire_bytes` | Uncompressed protobuf bytes of all requests, without the 4-byte file framing |
+| `by_severity`, `by_service` | Record counts |
+| `with_trace_id`, `zero_time_unix_nano`, `error_records` | Records with a trace id, with `time_unix_nano` 0, with severity ERROR |
+| `sample_traces` | Up to 5 `{trace_id, logs}`: the first traces and their exact log counts |
+| `sample_words` | 3 `{text, records}`: words at about the 30th, 60th and 90th percentile of body frequency; `records` is the exact number of records whose body contains the word |
+| `sample_phrase` | One `{text, records}`: two words separated by one space, with the exact number of records containing them |
+
+A word is a run of lowercase letters (3 or more) between non-alphanumeric characters, so counts hold for a
+search that splits on those. There is no zstd size, because the module has no zstd package.
+
+Example for `--logs-per-span 2 --service-logs 200000` over 30 traces (trimmed):
+
+    "logs": {"records": 200972, "rejected": 0, "requests": 101, "wire_bytes": 27763625,
+      "by_severity": {"DEBUG": 16106, "ERROR": 7886, "INFO": 160948, "WARN": 16032},
+      "by_service": {"auth-gateway": 39990, "checkout-api": 40000, "docs-qa": 8, "...": 0},
+      "with_trace_id": 972, "zero_time_unix_nano": 4017, "error_records": 7886,
+      "sample_traces": [{"trace_id": "e0cb9be709df61cace697560442c007e", "logs": 4}],
+      "sample_words": [{"text": "from", "records": 4018}, {"text": "web", "records": 34}, {"text": "ops", "records": 10}],
+      "sample_phrase": {"text": "report pool", "records": 168}}
+
+Service log records are about 140 bytes on the wire, span log records about 100.

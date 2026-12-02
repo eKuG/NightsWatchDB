@@ -109,6 +109,7 @@ var envs = []string{"production", "production", "production", "staging", "develo
 
 type session struct {
 	id, user string
+	service  string
 	resource []byte // encoded Resource message body
 }
 
@@ -139,8 +140,9 @@ func pickModel(r *rand.Rand) *model {
 
 func newSession(r *rand.Rand) *session {
 	s := &session{id: hexID(r, 16), user: "u_" + hexID(r, 6)}
+	s.service = serviceNames[pick(r, len(serviceNames))]
 	s.resource = encodeResource([]attr{
-		str("service.name", serviceNames[pick(r, len(serviceNames))]),
+		str("service.name", s.service),
 		str("service.version", versions[pick(r, len(versions))]),
 		str("deployment.environment.name", envs[pick(r, len(envs))]),
 		str("host.name", hostNames[pick(r, len(hostNames))]),
