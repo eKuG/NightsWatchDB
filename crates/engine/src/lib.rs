@@ -40,7 +40,7 @@ pub use compaction::CompactionOptions;
 pub use engine::{
     ANNOTATION_RECORD_TAG, Annotated, Clock, Engine, EngineOptions, EngineStats, Stage, StageHook,
 };
-pub use logs::{LogKey, LogPage, LogQuery, MAX_LOG_LIMIT};
+pub use logs::{LogKey, LogListStats, LogPage, LogQuery, MAX_LOG_LIMIT};
 pub use nwdb_segment::Annotation;
 pub use query::{
     AggQuery, AnnotationFilter, AnnotationStats, ListQuery, ListStats, Snapshot, TokenAgg,

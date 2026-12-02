@@ -1,5 +1,5 @@
-//! Log records in the engine up to the buffer: ingest and replay, the keys,
-//! the buffered read, the interim flush rule and admission.
+//! Log records in the engine: ingest and replay, the keys, the read over the
+//! buffer and the log parts, what a flush does with them, and admission.
 
 mod common;
 
@@ -168,9 +168,8 @@ impl World {
     }
 }
 
-/// Log records are in no part yet, so every flush and every restart must keep
-/// them in the log and bring them back once, while the spans flushed
-/// meanwhile must not come back as well.
+/// Every flush and every restart keeps each log record once, in a part or in
+/// the buffer, whatever the spans around them did.
 #[test]
 fn a_crash_loses_no_log_and_repeats_none_whatever_was_flushed() {
     let dir = tempfile::tempdir().unwrap();
@@ -220,7 +219,7 @@ fn a_crash_loses_no_log_and_repeats_none_whatever_was_flushed() {
 }
 
 /// The failure path of a flush puts the frozen log rows back, and a flush that
-/// fails after the hold was written changes nothing for a restart.
+/// failed changes nothing for a restart.
 #[test]
 fn a_failed_flush_keeps_the_logs() {
     let dir = tempfile::tempdir().unwrap();
@@ -335,13 +334,31 @@ impl LogModel {
     }
 }
 
-fn random_query(rng: &mut StdRng, model: &LogModel) -> LogQuery {
+/// Times in many windows of the test engine (1,000 ns wide): far past, near
+/// zero, and far future.
+const BASES: [i64; 6] = [
+    -9_000_000_000,
+    0,
+    1_000,
+    2_500,
+    1_000_000_000_000,
+    i64::MAX / 2,
+];
+
+/// A random query over the model. A byte bound other than the largest is
+/// chosen only if `finite_bytes`: rows in parts are measured as a part
+/// measures them (see `page_cap_over_parts`).
+fn random_query(rng: &mut StdRng, model: &LogModel, finite_bytes: bool) -> LogQuery {
     let mut q = all_logs();
+    let time = |rng: &mut StdRng| match model.rows.is_empty() {
+        true => 0,
+        false => model.rows[rng.random_range(0..model.rows.len())].1.time,
+    };
     if rng.random_bool(0.5) {
-        q.from_ns = rng.random_range(-1..8);
+        q.from_ns = time(rng).saturating_sub(rng.random_range(0..3));
     }
     if rng.random_bool(0.5) {
-        q.to_ns = rng.random_range(0..10);
+        q.to_ns = time(rng).saturating_add(rng.random_range(0..3));
     }
     if rng.random_bool(0.4) {
         q.service = Some(format!("s{}", rng.random_range(0..3)));
@@ -360,12 +377,15 @@ fn random_query(rng: &mut StdRng, model: &LogModel) -> LogQuery {
         q.before = Some(k);
     }
     q.limit = [1, 2, 3, 7, 50, 1000][rng.random_range(0..6)];
-    if rng.random_bool(0.5) {
+    if finite_bytes && rng.random_bool(0.5) {
         q.max_bytes = rng.random_range(0..60);
     }
     q
 }
 
+/// The model against the engine over parts and buffer together: random
+/// records in many windows with equal times common, flushes and restarts at
+/// random, and every filter, with `before` paging to the end.
 #[test]
 fn list_logs_agrees_with_a_model() {
     let dir = tempfile::tempdir().unwrap();
@@ -375,11 +395,12 @@ fn list_logs_agrees_with_a_model() {
     let mut rng = StdRng::seed_from_u64(0x10_65);
     let mut model = LogModel { rows: Vec::new() };
     let mut lsn = 0u64;
-    for step in 0..120 {
+    for step in 0..160 {
         let n = rng.random_range(1..9);
+        let base = BASES[rng.random_range(0..BASES.len())];
         let rows: Vec<TLog> = (0..n)
             .map(|_| {
-                let mut r = TLog::new(rng.random_range(0..8));
+                let mut r = TLog::new(base + rng.random_range(0..8));
                 r.severity = [0, 1, 5, 9, 13, 17, 21, 24][rng.random_range(0..8)];
                 r.service = rng
                     .random_bool(0.8)
@@ -398,15 +419,19 @@ fn list_logs_agrees_with_a_model() {
             ingest(&e, &one(step)).unwrap();
             lsn += 1;
         }
-        if rng.random_bool(0.1) {
+        if rng.random_bool(0.2) {
             e.flush().unwrap();
         }
-        if rng.random_bool(0.05) {
+        if rng.random_bool(0.07) {
+            if rng.random_bool(0.5) {
+                e.shutdown().unwrap();
+            }
             drop(e);
             e = open(o.clone());
         }
+        let in_parts = e.stats().log_parts > 0;
         for _ in 0..4 {
-            let q = random_query(&mut rng, &model);
+            let q = random_query(&mut rng, &model, !in_parts);
             let snap = e.snapshot();
             let page = snap.list_logs(&q).unwrap();
             let (want, more) = model.page(&q);
@@ -436,6 +461,11 @@ fn list_logs_agrees_with_a_model() {
             }
         }
     }
+    let stats = e.stats();
+    assert_eq!(
+        stats.log_rows as usize + stats.logs_buffered,
+        model.rows.len()
+    );
     e.shutdown().unwrap();
 }
 
@@ -527,12 +557,11 @@ fn text_does_not_search_the_buffer() {
     assert_eq!(page.searched_through_lsn, Some(1));
     // Without text it is there.
     assert_eq!(keys(&e), [key(1, 2, 0)]);
-    // A flush moves the manifest's position past the log record, which is
-    // still in the buffer, so the search does not claim it.
+    // A flush puts it in a part, which the search then covers.
     e.flush().unwrap();
     let page = e.list_logs(&q).unwrap();
-    assert!(page.batches.is_empty());
-    assert_eq!(page.searched_through_lsn, Some(1));
+    assert_eq!(from_log_batches(&page.batches).len(), 1);
+    assert_eq!(page.searched_through_lsn, Some(2));
     assert_eq!(keys(&e), [key(1, 2, 0)]);
     e.shutdown().unwrap();
 }
@@ -589,9 +618,13 @@ fn log_requests_are_admitted_like_span_requests() {
         ),
         Err(Error::Unavailable(_))
     ));
-    // A flush cannot make room for log rows yet (see the README), so the
-    // refusal stays and nothing changed.
+    // A flush makes room: the rows are in parts and nothing is counted as
+    // buffered any more.
     e.flush().unwrap();
-    assert_eq!(e.stats().logs_buffered, accepted as usize);
+    let stats = e.stats();
+    assert_eq!(stats.logs_buffered, 0);
+    assert_eq!(stats.log_rows, accepted as u64);
+    assert_eq!(stats.buffered_bytes, 0);
+    ingest(&e, &[TSpan::new(1, 1, 1).root()]).unwrap();
     e.shutdown().unwrap();
 }

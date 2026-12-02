@@ -1,7 +1,7 @@
 //! The engine handle: options, start-up, ingest, the applier and flusher
 //! threads, and shutdown.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, TryLockError};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,8 @@ use nwdb_manifest::{
     unreferenced_part_dirs,
 };
 use nwdb_segment::{
-    Annotation, AnnotationReader, MAX_BATCH_ITEMS, PartReader, check_annotation_format_version,
-    decode_batch, encode_batch,
+    Annotation, AnnotationReader, LogPartReader, MAX_BATCH_ITEMS, PartReader,
+    check_annotation_format_version, check_log_format_version, decode_batch, encode_batch,
 };
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
@@ -44,24 +44,6 @@ const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 /// `nwdb_segment::encode_batch`. [`Engine::open`] refuses a door decoder
 /// registered under it.
 pub const ANNOTATION_RECORD_TAG: u8 = 0xA1;
-
-/// The file in the data directory that holds the log position the log is kept
-/// from while log rows are buffered (see `flush.rs`).
-pub(crate) const LOG_HOLD_FILE: &str = "log-hold";
-
-/// Reads the hold file: the position of the oldest log record whose rows are
-/// in no part, or `None` if the file does not exist.
-fn read_log_hold(dir: &Path) -> Result<Option<Lsn>> {
-    match std::fs::read_to_string(dir.join(LOG_HOLD_FILE)) {
-        Ok(text) => text
-            .trim()
-            .parse()
-            .map(Some)
-            .map_err(|_| Error::corrupt(format!("{LOG_HOLD_FILE} does not hold a number"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
 
 /// What the allocator keeps for a small allocation beyond the bytes asked
 /// for: its header and the rounding up to its size class.
@@ -343,11 +325,11 @@ pub struct EngineStats {
     pub annotations_dropped: u64,
     /// Log rows in the active buffer and the buffer being flushed.
     pub logs_buffered: usize,
-    /// Live log parts. Always 0: log parts are not written yet.
+    /// Live log parts.
     pub log_parts: usize,
-    /// Bytes on disk of the live log parts. Always 0, as `log_parts`.
+    /// Bytes on disk of the live log parts.
     pub log_bytes: u64,
-    /// Rows in the live log parts. Always 0, as `log_parts`.
+    /// Rows in the live log parts.
     pub log_rows: u64,
     /// Highest log position whose data is in the buffer or in a part, and
     /// whose sender has been (or is being) acknowledged.
@@ -410,31 +392,45 @@ pub struct EngineStats {
     pub last_compaction_error: Option<String>,
 }
 
-/// A live part: its metadata and an open reader.
-pub(crate) struct LivePart {
+/// A live part of any kind: its metadata and an open reader.
+pub(crate) struct Live<R> {
     pub meta: nwdb_core::PartMeta,
-    pub reader: PartReader,
+    pub reader: R,
     /// When the part became live in this process (start-up for the parts the
     /// manifest listed): compaction waits for a window to be quiet by it.
     pub live_since: Instant,
 }
 
-/// A live annotation part: its metadata and an open reader.
-pub(crate) struct LiveAnnotationPart {
-    pub meta: nwdb_core::PartMeta,
-    pub reader: AnnotationReader,
-    /// When the part became live in this process, as for [`LivePart`].
-    pub live_since: Instant,
-}
-
-impl LiveAnnotationPart {
-    pub(crate) fn new(meta: nwdb_core::PartMeta, reader: AnnotationReader) -> Self {
+impl<R> Live<R> {
+    pub(crate) fn new(meta: nwdb_core::PartMeta, reader: R) -> Self {
         Self {
             meta,
             reader,
             live_since: Instant::now(),
         }
     }
+}
+
+pub(crate) type LivePart = Live<PartReader>;
+pub(crate) type LiveAnnotationPart = Live<AnnotationReader>;
+pub(crate) type LiveLogPart = Live<LogPartReader>;
+
+/// The list of live parts `old` without the parts of `remove`, with `add`,
+/// in part id order: what every kind of list becomes when a flush or a
+/// replacement publishes.
+pub(crate) fn rebuilt<R>(
+    old: &[Arc<Live<R>>],
+    remove: &HashSet<u64>,
+    add: impl IntoIterator<Item = Arc<Live<R>>>,
+) -> Vec<Arc<Live<R>>> {
+    let mut out: Vec<Arc<Live<R>>> = old
+        .iter()
+        .filter(|p| !remove.contains(&p.meta.part_id))
+        .cloned()
+        .chain(add)
+        .collect();
+    out.sort_by_key(|p| p.meta.part_id);
+    out
 }
 
 /// The window an annotation part belongs to: `(window_start_ns, window_ns)`.
@@ -460,16 +456,6 @@ pub(crate) fn annotation_windows(
     out
 }
 
-impl LivePart {
-    pub(crate) fn new(meta: nwdb_core::PartMeta, reader: PartReader) -> Self {
-        Self {
-            meta,
-            reader,
-            live_since: Instant::now(),
-        }
-    }
-}
-
 /// What queries can see, replaced whole under the core lock.
 #[derive(Clone, Default)]
 pub(crate) struct Visible {
@@ -493,17 +479,12 @@ pub(crate) struct Visible {
     /// order, rows stamped with `arrival` and `seq`.
     pub log_frozen: Option<LogBuf>,
     pub log_active: LogBuf,
+    /// The live log parts in part id order.
+    pub log_parts: Arc<Vec<Arc<LiveLogPart>>>,
 }
 
 /// Buffered log rows: batches of the log table, oldest first.
 pub(crate) type LogBuf = Arc<Vec<Arc<RecordBatch>>>;
-
-/// The log position of the oldest record in `buf`, if it holds any.
-pub(crate) fn oldest_log_record(buf: &LogBuf) -> Option<Lsn> {
-    let first = buf.first()?;
-    let arrival: &UInt64Array = crate::query::column(first, col::ARRIVAL).ok()?;
-    Some(arrival.value(0))
-}
 
 /// Buffered annotations: one entry per log record, so a snapshot copies a
 /// list of pointers, as for the span batches.
@@ -521,13 +502,6 @@ pub(crate) struct Core {
     pub frozen_bytes: usize,
     /// Bytes of batches of requests accepted but not yet in the buffer.
     pub inflight_bytes: usize,
-    /// Memory of the buffered log rows (active and frozen together), which
-    /// the admission check counts like the other buffers.
-    pub log_bytes: usize,
-    /// The log position the log may not be trimmed past, because the log
-    /// rows buffered from there on are in no part: the oldest buffered log
-    /// record, as last written to the hold file (see `flush.rs`).
-    pub log_hold: Option<Lsn>,
     /// Requests accepted whose callback has not finished.
     pub outstanding: u64,
     /// Highest log position in the buffer or in parts: always a contiguous
@@ -873,6 +847,7 @@ impl Engine {
         let flushed = state.as_ref().map_or(0, |s| s.wal_flushed_lsn);
         let mut parts = Vec::new();
         let mut ann_parts = Vec::new();
+        let mut log_parts = Vec::new();
         for meta in state.iter().flat_map(|s| s.parts.iter()) {
             // The version the manifest recorded is checked first, so an old
             // database is refused by version and not by what differs in its
@@ -894,62 +869,48 @@ impl Engine {
                     )));
                 }
                 PartKind::Logs => {
-                    return Err(Error::corrupt(
-                        "the database has log parts, which this build does not support",
-                    ));
+                    check_log_format_version(meta.format_version)?;
+                    log_parts.push(Arc::new(LiveLogPart::new(
+                        meta.clone(),
+                        LogPartReader::open(dir, meta)?,
+                    )));
                 }
             }
         }
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
+        log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
 
         // 3. The log, which must reach back to the manifest's position and
         // must not end below it: the records in between were acknowledged
         // and are gone. The log may repair its own torn tail and remove
         // files that lie wholly inside parts; it changes nothing else.
-        //
-        // The log is read from `from`: the position after the manifest's,
-        // or the oldest buffered log record if the hold file says the log is
-        // kept from further back (see `flush.rs`).
-        let hold = read_log_hold(&dir)?;
-        let mut from = hold.map_or(flushed + 1, |h| h.min(flushed + 1));
-        let open_wal = |min: Lsn, allow: bool| {
-            let wal_options = WalOptions {
-                min_next_lsn: Some(min),
-                allow_lost_log: allow,
-                ..options.wal.clone()
-            };
-            Wal::open(dir.join("wal"), wal_options).map_err(|e| match e {
-                Error::Corrupt(m) if m.contains("allow_lost_log") => Error::corrupt(format!(
-                    "{m}; in the engine the option is EngineOptions::accept_lost_log"
-                )),
-                e => e,
-            })
+        let wal_options = WalOptions {
+            min_next_lsn: Some(flushed.saturating_add(1)),
+            allow_lost_log: options.accept_lost_log,
+            ..options.wal.clone()
         };
-        let mut opened = open_wal(from, options.accept_lost_log && from > flushed);
-        if from <= flushed
-            && options.accept_lost_log
-            && matches!(&opened, Err(Error::Corrupt(m)) if m.contains("accept_lost_log"))
-        {
-            // The held records are gone with the rest: carry on above the
-            // parts' position, accepting the loss.
-            from = flushed + 1;
-            opened = open_wal(from, true);
-        }
-        let (wal, recovery) = opened?;
-        if recovery.first_lsn > from {
+        let (wal, recovery) = Wal::open(dir.join("wal"), wal_options).map_err(|e| match e {
+            Error::Corrupt(m) if m.contains("allow_lost_log") => Error::corrupt(format!(
+                "{m}; in the engine the option is EngineOptions::accept_lost_log"
+            )),
+            e => e,
+        })?;
+        if recovery.first_lsn > flushed + 1 {
             return Err(Error::corrupt(format!(
                 "the log starts at record {} but the manifest says records up to {flushed} are in \
-                 parts: records {from}..{} were acknowledged and are missing",
-                recovery.first_lsn, recovery.first_lsn
+                 parts: records {}..{} were acknowledged and are missing",
+                recovery.first_lsn,
+                flushed + 1,
+                recovery.first_lsn
             )));
         }
         // The replay below can refuse too (an unknown tag, a record that does
         // not decode, a gap), and by then the disk would have changed. Read
         // every record once first and check what the replay would check; a
         // record's batches are dropped at once.
-        let expected = recovery.last_lsn.saturating_sub(from - 1);
-        let mut next = from;
-        let checked = wal.replay(from, |lsn, payload| {
+        let expected = recovery.last_lsn.saturating_sub(flushed);
+        let mut next = flushed + 1;
+        let checked = wal.replay(flushed + 1, |lsn, payload| {
             decode_record(&decoder_map, lsn, payload)?;
             if lsn != next {
                 return Err(Error::corrupt(format!(
@@ -1014,13 +975,12 @@ impl Engine {
                     ann_parts: Arc::new(ann_parts),
                     log_frozen: None,
                     log_active: Arc::default(),
+                    log_parts: Arc::new(log_parts),
                 },
                 active_bytes: 0,
                 active_oldest: None,
                 frozen_bytes: 0,
                 inflight_bytes: 0,
-                log_bytes: 0,
-                log_hold: hold,
                 outstanding: 0,
                 applied_lsn: flushed,
                 flushed_lsn: flushed,
@@ -1063,8 +1023,10 @@ impl Engine {
 
         // 5. Replay. The buffer is flushed whenever it fills, so a long log
         // does not need more memory than a running engine.
-        let replayed = wal.replay(from, |lsn, payload| inner.replay_record(lsn, payload))?;
-        let expected = recovery.last_lsn.saturating_sub(from - 1);
+        let replayed = wal.replay(flushed + 1, |lsn, payload| {
+            inner.replay_record(lsn, payload)
+        })?;
+        let expected = recovery.last_lsn.saturating_sub(flushed);
         if replayed != expected {
             return Err(Error::corrupt(format!(
                 "replayed {replayed} log records, expected {expected}"
@@ -1389,12 +1351,12 @@ impl Engine {
                 .chain(c.vis.ann_frozen.iter().flat_map(|f| f.iter()))
                 .map(|b| b.len())
                 .sum(),
-            log_parts: 0,
-            log_bytes: 0,
-            log_rows: 0,
+            log_parts: c.vis.log_parts.len(),
+            log_bytes: c.vis.log_parts.iter().map(|p| p.meta.size_bytes()).sum(),
+            log_rows: c.vis.log_parts.iter().map(|p| p.meta.rows).sum(),
             acked_lsn: c.applied_lsn,
             flushed_lsn: c.flushed_lsn,
-            buffered_bytes: c.active_bytes + c.frozen_bytes + c.log_bytes,
+            buffered_bytes: c.active_bytes + c.frozen_bytes,
             parts: c.vis.parts.len(),
             annotation_parts: c.vis.ann_parts.len(),
             annotation_bytes: c.vis.ann_parts.iter().map(|p| p.meta.size_bytes()).sum(),
@@ -1480,7 +1442,7 @@ impl Inner {
         if c.closing {
             return Err(Error::unavailable("the engine is shutting down"));
         }
-        let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes + c.log_bytes;
+        let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes;
         if used > 0 && used + bytes > self.opts.max_buffered_bytes {
             return Err(Error::unavailable(format!(
                 "{used} bytes are buffered, the limit is {}",
@@ -1500,6 +1462,11 @@ impl Inner {
         Ok(())
     }
 
+    /// True if the active buffer holds no spans, annotations or log rows.
+    pub(crate) fn buffer_is_empty(&self, c: &Core) -> bool {
+        c.vis.active.is_empty() && c.vis.ann_active.is_empty() && c.vis.log_active.is_empty()
+    }
+
     /// Adds a record's content to the active buffer. `lsn` is the log
     /// position of the record.
     ///
@@ -1508,7 +1475,7 @@ impl Inner {
     /// values the first run gave. The span column has the width the decoder's
     /// had, so `bytes` is still right. A log row also gets `seq`.
     fn push_active(&self, c: &mut Core, payload: Payload, bytes: usize, lsn: Lsn) {
-        let was_empty = c.vis.active.is_empty() && c.vis.ann_active.is_empty();
+        let was_empty = self.buffer_is_empty(c);
         let added = match payload {
             Payload::Spans(batches) => {
                 let batches: Vec<Arc<RecordBatch>> = batches
@@ -1534,14 +1501,11 @@ impl Inner {
                         Arc::new(stamp_seq(stamp_arrival(b, lsn), first))
                     })
                     .collect();
-                if !batches.is_empty() {
+                let added = !batches.is_empty();
+                if added {
                     Arc::make_mut(&mut c.vis.log_active).extend(batches);
-                    c.log_bytes += bytes;
                 }
-                // Log rows are not part of the active buffer that the flush
-                // trigger and the age clock watch: a flush does not write
-                // them yet.
-                false
+                added
             }
             Payload::Annotations(mut items) => {
                 for a in &mut items {
@@ -1560,9 +1524,7 @@ impl Inner {
             }
             c.active_bytes += bytes;
         }
-        // Replay also hands over old log records, below the position of the
-        // parts (see `replay_record`).
-        c.applied_lsn = c.applied_lsn.max(lsn);
+        c.applied_lsn = lsn;
         if c.active_bytes >= self.opts.buffer_bytes {
             self.flusher_cv.notify_all();
         }
@@ -1574,15 +1536,6 @@ impl Inner {
         let (content, bytes) = decode_record(&self.decoders, lsn, payload)?;
         let full = {
             let mut c = lock(&self.core);
-            if lsn <= c.flushed_lsn {
-                // The log is kept from the oldest buffered log record on (see
-                // `flush.rs`), so it holds records the parts already have.
-                // Only log rows are in no part.
-                if matches!(content, Payload::Logs(_)) {
-                    self.push_active(&mut c, content, bytes, lsn);
-                }
-                return Ok(());
-            }
             if lsn != c.applied_lsn + 1 {
                 return Err(Error::corrupt(format!(
                     "log record {lsn} follows {}",
@@ -1691,9 +1644,7 @@ impl Inner {
                     }
                     let now = Instant::now();
                     let mut wake: Option<Instant> = None;
-                    if c.fatal.is_none()
-                        && !(c.vis.active.is_empty() && c.vis.ann_active.is_empty())
-                    {
+                    if c.fatal.is_none() && !self.buffer_is_empty(&c) {
                         // `None`: too far away to represent, so the buffer is
                         // never due by age (size, flush and shutdown still
                         // flush it).

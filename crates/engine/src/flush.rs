@@ -5,22 +5,25 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    Error, PartMeta, Result, SpanBatchBuilder, SpanColumns, TraceId, part_dir_name, window_start,
+    Error, LogBatchBuilder, LogColumns, PartMeta, Result, SpanBatchBuilder, SpanColumns, TraceId,
+    part_dir_name, window_start,
 };
 use nwdb_manifest::Edit;
 use nwdb_segment::{
-    Annotation, AnnotationReader, AnnotationWriter, PartReader, PartWriter, WriterOptions,
+    Annotation, AnnotationReader, AnnotationWriter, LogPartReader, LogPartWriter, PartReader,
+    PartWriter, WriterOptions,
 };
 
 use crate::engine::{
-    AnnBuf, Core, Inner, LOG_HOLD_FILE, LiveAnnotationPart, LivePart, LogBuf, Stage, WindowKey,
-    annotation_windows, oldest_log_record, run_hook, window_order,
+    AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LivePart, LogBuf, Stage, WindowKey,
+    annotation_windows, rebuilt, run_hook, window_order,
 };
 use crate::lock;
 use crate::rows::group_traces;
@@ -33,6 +36,8 @@ struct Written<'a> {
     readers: Vec<PartReader>,
     ann_metas: Vec<PartMeta>,
     ann_readers: Vec<AnnotationReader>,
+    log_metas: Vec<PartMeta>,
+    log_readers: Vec<LogPartReader>,
     /// Annotation records written into parts, and annotations dropped.
     ann_written: u64,
     ann_dropped: u64,
@@ -96,10 +101,7 @@ impl Inner {
                 self.set_fatal_locked(&mut c, msg.clone());
                 return Err(Error::fatal(msg));
             }
-            if c.vis.active.is_empty()
-                && c.vis.ann_active.is_empty()
-                && c.applied_lsn == c.flushed_lsn
-            {
+            if self.buffer_is_empty(&c) && c.applied_lsn == c.flushed_lsn {
                 drop(c);
                 return self.rotate_and_trim_log();
             }
@@ -141,26 +143,38 @@ impl Inner {
                     readers,
                     ann_metas,
                     ann_readers,
+                    log_metas,
+                    log_readers,
                     ann_written,
                     ann_dropped,
                     gate,
                 } = written;
-                let (old_parts, old_split, old_ann) = {
+                let (old_parts, old_split, old_ann, old_logs) = {
                     let c = lock(&self.core);
                     (
                         c.vis.parts.clone(),
                         c.vis.split.clone(),
                         c.vis.ann_parts.clone(),
+                        c.vis.log_parts.clone(),
                     )
                 };
-                let mut ann_parts: Vec<Arc<LiveAnnotationPart>> = old_ann.as_ref().clone();
-                ann_parts.extend(
+                let none = HashSet::new();
+                let ann_parts = rebuilt(
+                    &old_ann,
+                    &none,
                     ann_metas
                         .into_iter()
                         .zip(ann_readers)
                         .map(|(meta, reader)| Arc::new(LiveAnnotationPart::new(meta, reader))),
                 );
-                ann_parts.sort_by_key(|p| p.meta.part_id);
+                let log_parts = rebuilt(
+                    &old_logs,
+                    &none,
+                    log_metas
+                        .into_iter()
+                        .zip(log_readers)
+                        .map(|(meta, reader)| Arc::new(LiveLogPart::new(meta, reader))),
+                );
                 let ann_windows = Arc::new(annotation_windows(&ann_parts));
                 let added = metas
                     .into_iter()
@@ -178,10 +192,8 @@ impl Inner {
                     c.vis.ann_parts = Arc::new(ann_parts);
                     c.vis.ann_windows = ann_windows;
                     c.vis.ann_frozen = None;
-                    // INTERIM, replaced by the flush of log rows: there are no
-                    // log parts yet, so the frozen log rows go back to the
-                    // buffer, ahead of those that arrived meanwhile.
-                    thaw_logs(&mut c, &log_frozen);
+                    c.vis.log_parts = Arc::new(log_parts);
+                    c.vis.log_frozen = None;
                     c.annotations_written += ann_written;
                     c.annotations_dropped += ann_dropped;
                     c.vis.frozen = None;
@@ -224,7 +236,10 @@ impl Inner {
                     anns.extend(c.vis.ann_active.iter().cloned());
                     c.vis.ann_active = Arc::new(anns);
                     c.vis.ann_frozen = None;
-                    thaw_logs(&mut c, &log_frozen);
+                    let mut logs: Vec<_> = log_frozen.as_ref().clone();
+                    logs.extend(c.vis.log_active.iter().cloned());
+                    c.vis.log_active = Arc::new(logs);
+                    c.vis.log_frozen = None;
                     c.active_bytes += std::mem::take(&mut c.frozen_bytes);
                 }
                 Err(e)
@@ -268,12 +283,7 @@ impl Inner {
                 rotated = Err(e);
             }
         }
-        // Log rows are in no part yet: the log is kept from the oldest of
-        // them (see `persist_log_hold`).
-        let keep_from = lock(&self.core)
-            .log_hold
-            .map_or(flushed + 1, |h| h.min(flushed + 1));
-        if let Err(e) = wal.truncate_before(keep_from) {
+        if let Err(e) = wal.truncate_before(flushed + 1) {
             lock(&self.core).last_error = Some(format!("trimming the log failed: {e}"));
         }
         rotated
@@ -381,38 +391,6 @@ impl Inner {
         (out, dropped, epoch)
     }
 
-    /// INTERIM, replaced by the flush of log rows. Log parts do not exist
-    /// yet, so the log rows of the frozen buffer are in no part, and the log
-    /// records they came from must survive every trim and every restart. The
-    /// manifest's position still moves with the span and annotation parts
-    /// (a record is one table, so everything below it that is not a log
-    /// record is in a part, and replay must not read it again). What holds
-    /// the log records back is the hold file: the position of the oldest
-    /// buffered log record, written and synced before the commit that lets
-    /// the manifest's position pass it. Trims and `open` keep the log from
-    /// the lower of the two positions, and replay applies only the log records
-    /// below the manifest's position. The file is never removed or raised.
-    fn persist_log_hold(&self, log_frozen: &LogBuf) -> Result<()> {
-        let Some(oldest) = oldest_log_record(log_frozen) else {
-            return Ok(());
-        };
-        if lock(&self.core).log_hold.is_some_and(|h| h <= oldest) {
-            return Ok(());
-        }
-        let dir = &self.opts.data_dir;
-        let tmp = dir.join(format!("{LOG_HOLD_FILE}.tmp"));
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(oldest.to_string().as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, dir.join(LOG_HOLD_FILE))?;
-        crate::engine::sync_dir(dir);
-        lock(&self.core).log_hold = Some(oldest);
-        Ok(())
-    }
-
     fn write_and_commit(
         &self,
         frozen: &[Arc<RecordBatch>],
@@ -421,7 +399,6 @@ impl Inner {
         lsn: u64,
     ) -> Result<Written<'_>> {
         run_hook(&self.opts.stage_hook, Stage::FlushFrozen)?;
-        self.persist_log_hold(log_frozen)?;
         let cols = frozen
             .iter()
             .map(|b| SpanColumns::try_new(b))
@@ -453,16 +430,25 @@ impl Inner {
         let (ann_by_window, ann_dropped, decided_at) =
             self.annotation_windows_of_flush(ann_frozen, &flush_windows);
 
+        let log_cols = log_frozen
+            .iter()
+            .map(|b| LogColumns::try_new(b))
+            .collect::<Result<Vec<_>>>()?;
+        let log_refs = sorted_log_rows(&log_cols);
+        let log_cuts = log_cuts(&log_refs, window_ns, log_part_rows());
+
         // Ids come from the manifest and are never reused, even by a retry
         // after an error. Span parts take the first ids, annotation parts the
-        // next.
+        // next, log parts the last.
         let mut ids = self
             .manifest
-            .reserve_part_ids((windows.len() + ann_by_window.len()) as u64)?;
+            .reserve_part_ids((windows.len() + ann_by_window.len() + log_cuts.len()) as u64)?;
         let mut metas: Vec<PartMeta> = Vec::new();
         let mut readers: Vec<PartReader> = Vec::new();
         let mut ann_metas: Vec<PartMeta> = Vec::new();
         let mut ann_readers: Vec<AnnotationReader> = Vec::new();
+        let mut log_metas: Vec<PartMeta> = Vec::new();
+        let mut log_readers: Vec<LogPartReader> = Vec::new();
         let mut ann_written = 0u64;
         let mut gate = None;
         let result: Result<()> = (|| {
@@ -507,6 +493,37 @@ impl Inner {
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
+            for (w, range) in &log_cuts {
+                let id = ids.next().expect("an id was reserved for each log part");
+                let mut writer = LogPartWriter::create(
+                    &self.parts_dir,
+                    id,
+                    *w,
+                    window_ns,
+                    self.writer_options(),
+                )?;
+                let mut builder = LogBatchBuilder::new(self.opts.batch_limits);
+                for r in &log_refs[range.clone()] {
+                    builder.append_from(
+                        &log_cols[r.batch as usize],
+                        r.batch as usize,
+                        r.row as usize,
+                    );
+                    if builder.is_full() {
+                        writer.write(&builder.finish())?;
+                    }
+                }
+                if !builder.is_empty() {
+                    writer.write(&builder.finish())?;
+                }
+                let meta = writer.finish(0)?;
+                log_metas.push(meta);
+                log_readers.push(LogPartReader::open(
+                    self.parts_dir.join(part_dir_name(id)),
+                    log_metas.last().expect("just pushed"),
+                )?);
+                run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
+            }
             run_hook(&self.opts.stage_hook, Stage::AllPartsWritten)?;
             // From here to the publish no replacement may commit: its edit and
             // ours must each see the list the other left. Taken only now, so
@@ -526,7 +543,12 @@ impl Inner {
                 ));
             }
             self.manifest.commit(Edit {
-                add: metas.iter().chain(&ann_metas).cloned().collect(),
+                add: metas
+                    .iter()
+                    .chain(&ann_metas)
+                    .chain(&log_metas)
+                    .cloned()
+                    .collect(),
                 wal_flushed_lsn: Some(lsn),
                 ..Edit::default()
             })?;
@@ -539,6 +561,8 @@ impl Inner {
                 readers,
                 ann_metas,
                 ann_readers,
+                log_metas,
+                log_readers,
                 ann_written,
                 ann_dropped,
                 gate: gate.expect("the publish gate is taken before the commit"),
@@ -549,7 +573,7 @@ impl Inner {
                 if !matches!(e, Error::Fatal(_)) {
                     // Nothing was published, so the directories are garbage.
                     // If this fails they are removed at the next start-up.
-                    for m in metas.iter().chain(&ann_metas) {
+                    for m in metas.iter().chain(&ann_metas).chain(&log_metas) {
                         let _ =
                             std::fs::remove_dir_all(self.parts_dir.join(part_dir_name(m.part_id)));
                     }
@@ -560,12 +584,75 @@ impl Inner {
     }
 }
 
-/// Puts the frozen log rows back in front of the active ones.
-fn thaw_logs(c: &mut Core, frozen: &LogBuf) {
-    let mut logs = frozen.as_ref().clone();
-    logs.extend(c.vis.log_active.iter().cloned());
-    c.vis.log_active = Arc::new(logs);
-    c.vis.log_frozen = None;
+/// The most rows one log part holds: the cap of the segment crate's writer,
+/// which refuses more. A flush cuts a window into several parts above it.
+const MAX_LOG_PART_ROWS: usize = 10_000_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`MAX_LOG_PART_ROWS`] on this thread, so a test need not
+    /// flush millions of rows.
+    pub(crate) static LOG_PART_ROWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_LOG_PART_ROWS) };
+}
+
+#[cfg(test)]
+fn log_part_rows() -> usize {
+    LOG_PART_ROWS.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn log_part_rows() -> usize {
+    MAX_LOG_PART_ROWS
+}
+
+/// Where a buffered log row is and what it sorts by: 32 bytes a row, which
+/// is all a flush holds besides the buffer itself.
+#[derive(Clone, Copy)]
+struct LogRef {
+    time_ns: i64,
+    arrival: u64,
+    seq: u32,
+    batch: u32,
+    row: u32,
+}
+
+/// Every row of the log batches in the order of a log part:
+/// `(time_ns, arrival, seq)`, which is unique for each row.
+fn sorted_log_rows(cols: &[LogColumns<'_>]) -> Vec<LogRef> {
+    let mut refs = Vec::with_capacity(cols.iter().map(|c| c.len()).sum());
+    for (batch, c) in cols.iter().enumerate() {
+        for row in 0..c.len() {
+            let r = c.record(row);
+            refs.push(LogRef {
+                time_ns: r.time_ns,
+                arrival: r.arrival,
+                seq: r.seq,
+                batch: batch as u32,
+                row: row as u32,
+            });
+        }
+    }
+    refs.sort_unstable_by_key(|r| (r.time_ns, r.arrival, r.seq));
+    refs
+}
+
+/// Cuts sorted log rows into the parts they are written as: a part has the
+/// rows of one window, as `window_start` of each row's own time says, and at
+/// most `cap` rows. Each part is its window start and its rows.
+fn log_cuts(refs: &[LogRef], window_ns: i64, cap: usize) -> Vec<(i64, Range<usize>)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < refs.len() {
+        let w = window_start(refs[from].time_ns, window_ns);
+        let mut to = from + 1;
+        while to < refs.len() && to - from < cap && window_start(refs[to].time_ns, window_ns) == w {
+            to += 1;
+        }
+        out.push((w, from..to));
+        from = to;
+    }
+    out
 }
 
 /// The text of a panic payload, for the error message.

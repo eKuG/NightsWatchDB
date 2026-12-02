@@ -21,7 +21,7 @@ use nwdb_segment::{
 
 use crate::compaction::{MergeKey, MergePlan, PartInfo, Rule, choose_merge};
 use crate::engine::{
-    Inner, LiveAnnotationPart, LivePart, Stage, annotation_windows, run_hook, sync_dir,
+    Inner, LiveAnnotationPart, LivePart, Stage, annotation_windows, rebuilt, run_hook, sync_dir,
 };
 use crate::flush::panic_message;
 use crate::lock;
@@ -298,13 +298,7 @@ impl Inner {
             };
             // The annotation list is small: rebuilt from the list as it is
             // now, so parts a flush added meanwhile stay.
-            let mut ann: Vec<Arc<LiveAnnotationPart>> = old_ann
-                .iter()
-                .filter(|p| !removing.contains(&p.meta.part_id))
-                .cloned()
-                .chain(add_ann)
-                .collect();
-            ann.sort_by_key(|p| p.meta.part_id);
+            let ann = rebuilt(&old_ann, &removing, add_ann);
             let ann_windows = Arc::new(annotation_windows(&ann));
             {
                 let mut c = lock(&self.core);
@@ -591,6 +585,8 @@ impl Inner {
         ann: &[Arc<LiveAnnotationPart>],
         failed_now: &HashSet<MergeKey>,
     ) -> Option<MergePlan> {
+        // Log parts are not handed to the policy until a merge of them exists
+        // (`merge_one` refuses them): they are never chosen.
         let infos: Vec<PartInfo> = parts
             .iter()
             .map(|p| PartInfo {

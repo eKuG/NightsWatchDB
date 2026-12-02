@@ -1,14 +1,19 @@
-//! Reads of the log table over the buffered log rows of a snapshot.
+//! Reads of the log table over the log parts and the buffered log rows of a
+//! snapshot.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, HashMap};
 
-use arrow_array::RecordBatch;
-use nwdb_core::{Error, LogBatchBuilder, LogColumns, Result, TraceId};
+use arrow_array::types::Int32Type;
+use arrow_array::{
+    Array, ArrayAccessor, DictionaryArray, FixedSizeBinaryArray, Int32Array, Int64Array,
+    RecordBatch, StringArray, UInt32Array, UInt64Array,
+};
+use nwdb_core::{Error, LogBatchBuilder, LogColumns, Result, TraceId, col};
+use nwdb_segment::SearchLimits;
 use nwdb_textindex::Query;
 
-use crate::engine::oldest_log_record;
-use crate::query::Snapshot;
+use crate::query::{Snapshot, column};
 
 /// The most records one [`Snapshot::list_logs`] call may be asked for.
 pub const MAX_LOG_LIMIT: usize = 1000;
@@ -41,7 +46,7 @@ pub struct LogQuery {
     /// Keep only records with this trace id.
     pub trace_id: Option<TraceId>,
     /// Keep only records whose text matches. The buffer is not searched,
-    /// only flushed parts are.
+    /// only log parts are.
     pub text: Option<Query>,
     /// Keep only records whose key is below this one: the `next` of the
     /// previous page.
@@ -63,7 +68,8 @@ pub struct LogPage {
     /// Pass it as `before` to get the next page.
     pub next: Option<LogKey>,
     /// With `text` set: every log record up to this position that is in a
-    /// part was searched. `None` without `text`.
+    /// part was searched; records after it are in the buffer or arrived
+    /// later. `None` without `text`.
     pub searched_through_lsn: Option<u64>,
 }
 
@@ -85,61 +91,233 @@ fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
     (strings.iter().sum::<usize>() + blobs.iter().sum::<usize>() + r.attrs.len()) as u64
 }
 
+/// The work one [`Snapshot::list_logs_with_stats`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogListStats {
+    /// Log parts of the snapshot.
+    pub parts: u64,
+    /// Parts ruled out by their time bounds alone: outside the time range, or
+    /// wholly above `before`.
+    pub parts_out_of_range: u64,
+    /// Parts whose rows were read or searched.
+    pub parts_read: u64,
+    /// Parts left alone because they could not change the answer: enough
+    /// records were held and the part's newest time was below the worst held.
+    pub parts_skipped_early: u64,
+    /// Row groups of a part's table that were read, for a listing that walks
+    /// the table (not for `trace_id` or `text`).
+    pub row_groups_read: u64,
+    /// Rows whose key columns were read.
+    pub key_rows_read: u64,
+    /// Lookups of the trace index of a part, for `trace_id`.
+    pub trace_probes: u64,
+    /// Blocks of the piece stores of all the snapshot's parts that were read
+    /// and decompressed meanwhile: the counters belong to the parts, so
+    /// another reader of the same parts shows in them.
+    pub piece_blocks_loaded: u64,
+    /// The bytes of values (as a part measures them) of the rows read from
+    /// parts for the page.
+    pub value_bytes_read: u64,
+    /// Bytes of piece text read to confirm phrases and long words in all
+    /// parts together; the one budget [`SearchLimits::max_confirm_bytes`]
+    /// limits.
+    pub confirm_bytes: u64,
+}
+
+/// Where a candidate row is: in a buffered batch or in a log part.
+#[derive(Clone, Copy)]
+enum Loc {
+    Buffer { batch: u32, row: u32 },
+    Part { part: u32, row: u32 },
+}
+
+/// The best rows found so far: at most one more than a page holds, so that
+/// the page knows whether more match.
+struct Held {
+    cap: usize,
+    /// In key order, so the worst is first.
+    rows: BTreeMap<LogKey, Loc>,
+}
+
+impl Held {
+    /// The worst held key, once the set is full.
+    fn worst(&self) -> Option<LogKey> {
+        if self.rows.len() < self.cap {
+            return None;
+        }
+        self.rows.first_key_value().map(|(k, _)| *k)
+    }
+
+    fn insert(&mut self, key: LogKey, loc: Loc) {
+        if self.worst().is_some_and(|w| key <= w) || self.rows.contains_key(&key) {
+            return;
+        }
+        if self.rows.len() >= self.cap {
+            self.rows.pop_first();
+        }
+        self.rows.insert(key, loc);
+    }
+}
+
+/// Rows of a listed set closer than this are read in one range, the rows
+/// between them read and dropped.
+const GAP_ROWS: u32 = 64;
+
+/// The longest range read in one call for a listed set.
+const RANGE_ROWS: u32 = 16_384;
+
+/// The key columns of one batch read from a part, as far as the query needs
+/// them.
+struct KeyColumns<'a> {
+    time_ns: &'a Int64Array,
+    arrival: &'a UInt64Array,
+    seq: &'a UInt32Array,
+    severity: Option<&'a Int32Array>,
+    service: Option<&'a DictionaryArray<Int32Type>>,
+    trace: Option<&'a FixedSizeBinaryArray>,
+}
+
+impl<'a> KeyColumns<'a> {
+    fn new(batch: &'a RecordBatch, q: &LogQuery) -> Result<Self> {
+        Ok(Self {
+            time_ns: column(batch, col::TIME_NS)?,
+            arrival: column(batch, col::ARRIVAL)?,
+            seq: column(batch, col::SEQ)?,
+            severity: q
+                .severity_min
+                .map(|_| column(batch, col::SEVERITY_NUMBER))
+                .transpose()?,
+            service: q
+                .service
+                .as_ref()
+                .map(|_| column(batch, col::SERVICE_NAME))
+                .transpose()?,
+            trace: (q.text.is_some() && q.trace_id.is_some())
+                .then(|| column(batch, col::TRACE_ID))
+                .transpose()?,
+        })
+    }
+
+    /// Whether the row passes the filters that need a column.
+    fn keeps(&self, row: usize, q: &LogQuery) -> Result<bool> {
+        if let (Some(n), Some(sev)) = (q.severity_min, self.severity) {
+            let v = sev.value(row);
+            if v == 0 || v < n {
+                return Ok(false);
+            }
+        }
+        if let (Some(want), Some(dict)) = (q.service.as_deref(), self.service) {
+            let Some(names) = dict.downcast_dict::<StringArray>() else {
+                return Err(Error::corrupt(
+                    "column `service_name` does not hold strings",
+                ));
+            };
+            if !(names.is_valid(row) && names.value(row) == want) {
+                return Ok(false);
+            }
+        }
+        if let (Some(want), Some(ids)) = (q.trace_id, self.trace)
+            && (ids.is_null(row) || ids.value(row) != want.0)
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
 impl Snapshot {
     /// One page of log records, newest first.
     ///
-    /// The records are those of the buffers (the one being flushed and the
-    /// active one), visible from the moment their request was acknowledged,
-    /// whose `time_ns` is in `[from_ns, to_ns)`, whose key is below `before`
-    /// if given, and that pass every filter given: `service` (exact),
-    /// `severity_min`, `trace_id` (exact). They come in descending
-    /// [`LogKey`] order. Paging with the `next` of each page as the `before`
-    /// of the next returns every matching record once.
+    /// The records are those of the log parts and of the buffers (the one
+    /// being flushed and the active one), whose `time_ns` is in
+    /// `[from_ns, to_ns)`, whose key is below `before` if given, and that pass
+    /// every filter given: `service` (exact), `severity_min`, `trace_id`
+    /// (exact), `text`. A buffered record is visible from the moment its
+    /// request was acknowledged, a record in a part from the flush that wrote
+    /// it, and a snapshot sees each once whatever flushes run. They come in
+    /// descending [`LogKey`] order. Paging with the `next` of each page as
+    /// the `before` of the next returns every matching record once.
     ///
     /// The page holds at most `limit` records and stops before the record
-    /// that would take the values (body, attributes, texts and origin, as
-    /// stored) of its records past `max_bytes`, but holds one record at
-    /// least. `next` is the key of the last record when more records match
-    /// below it.
+    /// that would take the values of its records past `max_bytes`, but holds
+    /// one record at least. The size of a buffered record is its body,
+    /// attributes, texts and origin as stored; of a record in a part, what
+    /// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes)
+    /// says, from the stored ropes. `next` is the key of the last record when
+    /// more records match below it.
     ///
-    /// With `text` set the buffer is not searched, as for
-    /// [`search`](Self::search): only flushed parts are, and no log part
-    /// exists yet, so the page is empty and `searched_through_lsn` says how
-    /// far the log was searched.
+    /// With `text` set only parts are searched, as for
+    /// [`search`](Self::search): `searched_through_lsn` says how far the log
+    /// was searched, and the other filters apply to the matches. The limit on
+    /// the bytes read to confirm phrases and long words is one budget for the
+    /// whole call.
     ///
-    /// Memory: the keys of the `limit` best candidates and the page. No
-    /// value is read for a record that is not returned.
+    /// # How the walk stops early
     ///
-    /// [`Error::InvalidArgument`] if `limit` is not in `1..=1000`.
+    /// Parts are taken in descending order of their newest `time_ns`. Once
+    /// `limit` + 1 records are held and the next part's newest time is below
+    /// the time of the worst held key, no row of it or of a later part can
+    /// enter, and the parts left are counted in
+    /// [`LogListStats::parts_skipped_early`]. The test is strict: a row of an
+    /// equal time can still have a greater key. Rows of a part are in key
+    /// order, so its row groups are read newest first, a group from its
+    /// newest row, and the part is dropped at the first row below the worst
+    /// held key or below `from_ns`. A part or a group wholly above `before`
+    /// is not read: its statistics rule it out.
+    ///
+    /// # Cost
+    ///
+    /// The filters `service`, `severity_min`, the time range and `before` are
+    /// evaluated on the key columns of the rows walked, read a row group at a
+    /// time (16,384 rows at most); no value is read for a row that is not
+    /// returned. `trace_id` asks each part's trace index for the trace's
+    /// newest rows (as many as the page can still take, more if the other
+    /// filters reject them) and reads the key columns of those rows only.
+    /// `text` reads the key columns of the rows each part's search matched.
+    /// The values of the rows returned are read last, once the page is cut,
+    /// in ranges of consecutive rows. Memory is the keys of the `limit` + 1
+    /// best candidates, the row numbers of one part's matches or trace rows,
+    /// the key columns of one group, and the page.
+    ///
+    /// [`Error::InvalidArgument`] if `limit` is not in `1..=1000`, or the
+    /// query is over a limit of [`SearchLimits`].
     pub fn list_logs(&self, query: &LogQuery) -> Result<LogPage> {
+        self.list_logs_with_stats(query).map(|(page, _)| page)
+    }
+
+    /// [`list_logs`](Self::list_logs) and a count of the work it did.
+    pub fn list_logs_with_stats(&self, query: &LogQuery) -> Result<(LogPage, LogListStats)> {
+        self.list_logs_limited(query, SearchLimits::default())
+    }
+
+    pub(crate) fn list_logs_limited(
+        &self,
+        query: &LogQuery,
+        limits: SearchLimits,
+    ) -> Result<(LogPage, LogListStats)> {
         if !(1..=MAX_LOG_LIMIT).contains(&query.limit) {
             return Err(Error::invalid_argument(format!(
                 "limit must be 1 to {MAX_LOG_LIMIT}, got {}",
                 query.limit
             )));
         }
-        let empty = |searched_through_lsn| LogPage {
+        let parts = &self.vis.log_parts;
+        let mut stats = LogListStats {
+            parts: parts.len() as u64,
+            ..LogListStats::default()
+        };
+        let searched_through_lsn = query.text.is_some().then_some(self.flushed_lsn);
+        let empty = LogPage {
             batches: Vec::new(),
             next: None,
             searched_through_lsn,
         };
-        if query.text.is_some() {
-            // The newest records are in the buffer, which is not searched: the
-            // log is searched up to the record before the oldest buffered one.
-            let oldest = self
-                .vis
-                .log_frozen
-                .as_ref()
-                .and_then(oldest_log_record)
-                .or_else(|| oldest_log_record(&self.vis.log_active));
-            let through = oldest.map_or(self.flushed_lsn, |o| self.flushed_lsn.min(o - 1));
-            return Ok(empty(Some(through)));
-        }
         if query.to_ns <= query.from_ns {
-            return Ok(empty(None));
+            return Ok((empty, stats));
         }
+        let loaded_before = piece_blocks_loaded(self);
 
-        let batches: Vec<&RecordBatch> = self
+        let buffers: Vec<&RecordBatch> = self
             .vis
             .log_frozen
             .iter()
@@ -147,65 +325,200 @@ impl Snapshot {
             .chain(self.vis.log_active.iter())
             .map(|b| b.as_ref())
             .collect();
-        let columns = batches
+        let columns = buffers
             .iter()
             .map(|b| LogColumns::try_new(b))
             .collect::<Result<Vec<_>>>()?;
 
-        // The `limit` greatest keys of the matching rows, the least on top.
-        let mut best: BinaryHeap<Reverse<(LogKey, usize, usize)>> = BinaryHeap::new();
-        let mut matched = 0usize;
-        for (b, c) in columns.iter().enumerate() {
-            for row in 0..c.len() {
-                let r = c.record(row);
-                let key = LogKey {
-                    time_ns: r.time_ns,
-                    arrival: r.arrival,
-                    seq: r.seq,
-                };
-                let keep = (query.from_ns..query.to_ns).contains(&key.time_ns)
-                    && query.before.is_none_or(|before| key < before)
-                    && query
-                        .severity_min
-                        .is_none_or(|n| r.severity_number != 0 && r.severity_number >= n)
-                    && query.trace_id.is_none_or(|t| r.trace_id == Some(t))
-                    && query
-                        .service
-                        .as_deref()
-                        .is_none_or(|s| c.origin(row).service_name == Some(s));
-                if !keep {
-                    continue;
-                }
-                matched += 1;
-                best.push(Reverse((key, b, row)));
-                if best.len() > query.limit {
-                    best.pop();
+        let mut held = Held {
+            cap: query.limit + 1,
+            rows: BTreeMap::new(),
+        };
+        // The buffer is not searched.
+        if query.text.is_none() {
+            for (b, c) in columns.iter().enumerate() {
+                for row in 0..c.len() {
+                    let r = c.record(row);
+                    let key = LogKey {
+                        time_ns: r.time_ns,
+                        arrival: r.arrival,
+                        seq: r.seq,
+                    };
+                    let keep = (query.from_ns..query.to_ns).contains(&key.time_ns)
+                        && query.before.is_none_or(|before| key < before)
+                        && held.worst().is_none_or(|w| key > w)
+                        && query
+                            .severity_min
+                            .is_none_or(|n| r.severity_number != 0 && r.severity_number >= n)
+                        && query.trace_id.is_none_or(|t| r.trace_id == Some(t))
+                        && query
+                            .service
+                            .as_deref()
+                            .is_none_or(|s| c.origin(row).service_name == Some(s));
+                    if keep {
+                        let loc = Loc::Buffer {
+                            batch: b as u32,
+                            row: row as u32,
+                        };
+                        held.insert(key, loc);
+                    }
                 }
             }
         }
-        let mut winners: Vec<(LogKey, usize, usize)> =
-            best.into_iter().map(|Reverse(w)| w).collect();
-        winners.sort_unstable_by(|a, b| b.cmp(a));
+
+        // The newest time a row can have and still match, and the parts that
+        // can hold such a row, by their newest time.
+        let newest = (query.to_ns - 1).min(query.before.map_or(i64::MAX, |b| b.time_ns));
+        let mut order: Vec<(i64, usize)> = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            if p.meta.min_start_ns > newest || p.meta.max_end_ns < query.from_ns {
+                stats.parts_out_of_range += 1;
+                continue;
+            }
+            order.push((p.meta.max_end_ns, i));
+        }
+        order.sort_unstable_by_key(|&(upper, i)| (Reverse(upper), i));
+        for (n, &(upper, i)) in order.iter().enumerate() {
+            // Stop: see the comment on `list_logs`.
+            if held.worst().is_some_and(|w| upper < w.time_ns) {
+                stats.parts_skipped_early = (order.len() - n) as u64;
+                break;
+            }
+            stats.parts_read += 1;
+            let reader = &parts[i].reader;
+            let part = i as u32;
+            if let Some(text) = &query.text {
+                let left = SearchLimits {
+                    max_confirm_bytes: limits.max_confirm_bytes.saturating_sub(stats.confirm_bytes),
+                    ..limits
+                };
+                let (rows, spent) = reader.search_counted(text, &left)?;
+                stats.confirm_bytes += spent;
+                scan_rows(self, query, part, &rows, &mut held, &mut stats)?;
+            } else if let Some(trace) = query.trace_id {
+                // The newest rows of the trace, and more of them while the
+                // filters leave too few and older rows exist.
+                let mut last = query.limit + 1;
+                loop {
+                    stats.trace_probes += 1;
+                    let rows = reader.trace_rows(trace, last)?;
+                    let done = scan_rows(self, query, part, &rows, &mut held, &mut stats)?;
+                    if done || rows.len() < last {
+                        break;
+                    }
+                    last = last.saturating_mul(2);
+                }
+            } else {
+                for (range, max) in reader.groups_rev(query.from_ns, newest)? {
+                    if held.worst().is_some_and(|w| max < w.time_ns) {
+                        break;
+                    }
+                    stats.row_groups_read += 1;
+                    let rows = Run {
+                        first: range.start,
+                        count: range.end - range.start,
+                        wanted: None,
+                    };
+                    if scan_run(self, query, part, rows, &mut held, &mut stats)? {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // The candidates, newest first, and the size of each.
+        let candidates: Vec<(LogKey, Loc)> = held.rows.into_iter().rev().collect();
+        let mut sizes = vec![0u64; candidates.len()];
+        let mut by_part: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
+        for (n, (_, loc)) in candidates.iter().enumerate() {
+            match *loc {
+                Loc::Buffer { batch, row } => {
+                    sizes[n] = value_bytes(&columns[batch as usize], row as usize);
+                }
+                Loc::Part { part, row } => by_part.entry(part).or_default().push((row, n)),
+            }
+        }
+        for (part, mut rows) in by_part {
+            rows.sort_unstable();
+            let wanted: Vec<u32> = rows.iter().map(|r| r.0).collect();
+            let got = parts[part as usize].reader.value_bytes(&wanted)?;
+            for ((_, n), size) in rows.into_iter().zip(got) {
+                sizes[n] = size;
+            }
+        }
 
         // Cut where the values would pass the byte bound, keeping one record.
         let mut taken = 0;
         let mut bytes = 0u64;
-        for &(_, b, row) in &winners {
-            let size = value_bytes(&columns[b], row);
+        for &size in sizes.iter().take(query.limit) {
             if taken > 0 && bytes.saturating_add(size) > query.max_bytes {
                 break;
             }
             bytes = bytes.saturating_add(size);
             taken += 1;
         }
-        let more = taken < winners.len() || matched > winners.len();
-        winners.truncate(taken);
-        let next = more.then(|| winners[taken - 1].0);
+        if taken == 0 {
+            return Ok((empty, with_loaded(stats, self, loaded_before)));
+        }
+        let next = (taken < candidates.len()).then(|| candidates[taken - 1].0);
+        let kept = &candidates[..taken];
+
+        // Only now are values read: the rows kept, in ranges of consecutive
+        // rows of a part.
+        let mut wanted: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (n, (_, loc)) in kept.iter().enumerate() {
+            if let Loc::Part { part, row } = *loc {
+                wanted.entry(part).or_default().push(row);
+                stats.value_bytes_read += sizes[n];
+            }
+        }
+        let mut fetched: Vec<RecordBatch> = Vec::new();
+        let mut at: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+        for (part, mut rows) in wanted {
+            rows.sort_unstable();
+            let mut i = 0;
+            while i < rows.len() {
+                let mut j = i + 1;
+                while j < rows.len() && rows[j] == rows[j - 1] + 1 {
+                    j += 1;
+                }
+                let first = rows[i];
+                let batches = parts[part as usize].reader.read_rows(
+                    u64::from(first),
+                    (j - i) as u64,
+                    None,
+                )?;
+                let mut row = first;
+                for b in batches {
+                    for r in 0..b.num_rows() {
+                        at.insert((part, row), (fetched.len(), r));
+                        row += 1;
+                    }
+                    fetched.push(b);
+                }
+                i = j;
+            }
+        }
+        let read_cols = fetched
+            .iter()
+            .map(LogColumns::try_new)
+            .collect::<Result<Vec<_>>>()?;
 
         let mut out = Vec::new();
         let mut builder = LogBatchBuilder::new(self.limits);
-        for &(_, b, row) in &winners {
-            builder.append(&columns[b].record(row), &columns[b].origin(row));
+        for (_, loc) in kept {
+            let (source, number, row) = match *loc {
+                Loc::Buffer { batch, row } => {
+                    (&columns[batch as usize], batch as usize, row as usize)
+                }
+                Loc::Part { part, row } => {
+                    let &(b, r) = at.get(&(part, row)).ok_or_else(|| {
+                        Error::corrupt("a log part returned fewer rows than were asked for")
+                    })?;
+                    (&read_cols[b], columns.len() + b, r)
+                }
+            };
+            builder.append_from(source, number, row);
             if builder.is_full() {
                 out.push(builder.finish());
             }
@@ -213,10 +526,130 @@ impl Snapshot {
         if !builder.is_empty() {
             out.push(builder.finish());
         }
-        Ok(LogPage {
+        let page = LogPage {
             batches: out,
             next,
-            searched_through_lsn: None,
-        })
+            searched_through_lsn,
+        };
+        Ok((page, with_loaded(stats, self, loaded_before)))
     }
+}
+
+/// Piece blocks read so far by all log parts of the snapshot.
+fn piece_blocks_loaded(snap: &Snapshot) -> u64 {
+    snap.vis
+        .log_parts
+        .iter()
+        .map(|p| p.reader.payload_blocks_loaded())
+        .sum()
+}
+
+fn with_loaded(mut stats: LogListStats, snap: &Snapshot, before: u64) -> LogListStats {
+    stats.piece_blocks_loaded = piece_blocks_loaded(snap).saturating_sub(before);
+    stats
+}
+
+/// Rows `first..first + count` of a part, of which only those in `wanted`
+/// (ascending) matter, if it is given.
+struct Run<'a> {
+    first: u64,
+    count: u64,
+    wanted: Option<&'a [u32]>,
+}
+
+/// Reads the key columns of `rows` of a part (ascending) and offers the rows
+/// that pass every filter to `held`, newest first, in ranges of rows that lie
+/// close together. Returns true once nothing older in the part can enter.
+fn scan_rows(
+    snap: &Snapshot,
+    q: &LogQuery,
+    part: u32,
+    rows: &[u32],
+    held: &mut Held,
+    stats: &mut LogListStats,
+) -> Result<bool> {
+    let mut hi = rows.len();
+    while hi > 0 {
+        let last = rows[hi - 1];
+        let mut lo = hi - 1;
+        while lo > 0 && rows[lo] - rows[lo - 1] <= GAP_ROWS && last - rows[lo - 1] < RANGE_ROWS {
+            lo -= 1;
+        }
+        let run = Run {
+            first: u64::from(rows[lo]),
+            count: u64::from(last - rows[lo]) + 1,
+            wanted: Some(&rows[lo..hi]),
+        };
+        if scan_run(snap, q, part, run, held, stats)? {
+            return Ok(true);
+        }
+        hi = lo;
+    }
+    Ok(false)
+}
+
+/// Reads the key columns of a run of a part and offers its rows to `held`
+/// from the newest down. Returns true when a row shows that no older row of
+/// the part can enter: it is below `from_ns` or below the worst held key.
+fn scan_run(
+    snap: &Snapshot,
+    q: &LogQuery,
+    part: u32,
+    run: Run<'_>,
+    held: &mut Held,
+    stats: &mut LogListStats,
+) -> Result<bool> {
+    let mut projection = vec![col::TIME_NS, col::ARRIVAL, col::SEQ];
+    if q.severity_min.is_some() {
+        projection.push(col::SEVERITY_NUMBER);
+    }
+    if q.service.is_some() {
+        projection.push(col::SERVICE_NAME);
+    }
+    if q.text.is_some() && q.trace_id.is_some() {
+        projection.push(col::TRACE_ID);
+    }
+    let reader = &snap.vis.log_parts[part as usize].reader;
+    let batches = reader.read_rows(run.first, run.count, Some(&projection))?;
+    stats.key_rows_read += run.count;
+    let mut next = run.first;
+    let starts: Vec<u64> = batches
+        .iter()
+        .map(|b| {
+            let s = next;
+            next += b.num_rows() as u64;
+            s
+        })
+        .collect();
+    for (batch, &start) in batches.iter().zip(&starts).rev() {
+        let cols = KeyColumns::new(batch, q)?;
+        for r in (0..batch.num_rows()).rev() {
+            let row = start + r as u64;
+            if run
+                .wanted
+                .is_some_and(|w| w.binary_search(&(row as u32)).is_err())
+            {
+                continue;
+            }
+            let key = LogKey {
+                time_ns: cols.time_ns.value(r),
+                arrival: cols.arrival.value(r),
+                seq: cols.seq.value(r),
+            };
+            if key.time_ns < q.from_ns || held.worst().is_some_and(|w| key < w) {
+                return Ok(true);
+            }
+            if key.time_ns >= q.to_ns || q.before.is_some_and(|b| key >= b) {
+                continue;
+            }
+            if cols.keeps(r, q)? {
+                let loc = Loc::Part {
+                    part,
+                    row: row as u32,
+                };
+                held.insert(key, loc);
+            }
+        }
+    }
+    Ok(false)
 }
