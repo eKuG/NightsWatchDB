@@ -1132,6 +1132,13 @@ see such an index; `verify` does. It reads the handles the reader holds open.
   which are its newest. It binary-searches the table, reads the trace's blocks from the
   last and stops when it has `last` rows. Rows with no trace id are never listed. A
   trace in no block reads at most one block.
+- `trace_rows_below(trace, below, max)` returns the newest `max` rows of a trace whose row
+  is below `below` (all, if `None`), ascending: a window of the trace, walked newest first
+  by passing the first row of one window as `below` of the next. The rows of a trace are
+  consecutive in the index, so it finds the end of the window by a binary search over the
+  trace's blocks (one block read for each step; none without `below`), reads blocks
+  backwards from there and stops at `max` rows. `trace_rows(trace, last)` is the same with
+  no `below`.
 - `search_counted(query, limits)` is the search of a span part over the pieces of `body`
   and `attrs`, with rows of `logs.parquet`; see [Text search](#text-search).
 
@@ -1140,7 +1147,7 @@ see such an index; `verify` does. It reads the handles the reader holds open.
 block table of `logs.idx`: 36 bytes per block, about 0.04 bytes per row that has a trace
 id. It holds nothing per row. `trace_rows` holds one compressed and one decompressed
 block and the rows it returns (4 bytes each, and 16 more while it checks them), so its
-memory is bounded by `last`. Tests pin these: an open reader of 60,000 rows is no larger
+memory is bounded by `last`, or by `max` for `trace_rows_below`, whatever the trace holds. Tests pin these: an open reader of 60,000 rows is no larger
 than one of 2,000 rows by more than the growth of the table and of the page index, and a
 lookup of the newest 10 rows of a trace of 60,000 holds a small fraction of what the
 lookup of all of them does.

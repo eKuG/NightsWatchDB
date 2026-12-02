@@ -3,10 +3,13 @@
 //!
 //! A page holds its values once: the buffers of its batches are reserved for
 //! the rows the page keeps, so appending a row after a large one does not
-//! double a buffer of several MiB.
+//! double a buffer of several MiB. A listing for a trace or a text holds
+//! nothing for the matching rows beyond one window of a trace's rows, or the
+//! row numbers a search returns (4 bytes a row).
 
 mod common;
 mod search_model;
+mod support;
 
 use std::sync::Arc;
 
@@ -14,6 +17,7 @@ use common::*;
 use nwdb_engine::{Engine, LogQuery};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use search_model::Lines;
+use support::disk_state;
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -118,4 +122,172 @@ fn one_record_of_32_mib_from_a_part_costs_two_copies() {
         grown < 2 * values as isize + 2 * MIB,
         "{grown} for {values}"
     );
+}
+
+/// A trace of `n` records in one part. With `oldest_only` the record of the
+/// lowest time has the severity the query asks for and no other has; without
+/// it none has.
+fn trace_heap(n: usize, oldest_only: bool) -> isize {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    for chunk in (0..n).collect::<Vec<_>>().chunks(20_000) {
+        let rows: Vec<TLog> = chunk
+            .iter()
+            .map(|&i| TLog {
+                trace: Some(7),
+                severity: if oldest_only && i == 0 { 24 } else { 9 },
+                ..TLog::new(i as i64)
+            })
+            .collect();
+        ingest_logs(&e, &rows, 0).unwrap();
+    }
+    e.flush().unwrap();
+    assert_eq!(e.stats().log_parts, 1);
+    let q = LogQuery {
+        trace_id: Some(tid(7)),
+        severity_min: Some(24),
+        limit: 50,
+        ..all_logs()
+    };
+    let (grown, page) = grown_by(&e, &q);
+    if oldest_only {
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].1.time, 0);
+        // What it costs to read that one row, with no trace to walk.
+        let alone = LogQuery {
+            before: Some(nwdb_engine::LogKey {
+                time_ns: 1,
+                arrival: 0,
+                seq: 0,
+            }),
+            limit: 50,
+            ..all_logs()
+        };
+        let (read_only, page) = grown_by(&e, &alone);
+        assert_eq!(page.len(), 1);
+        e.shutdown().unwrap();
+        return grown - read_only;
+    }
+    assert!(page.is_empty());
+    e.shutdown().unwrap();
+    grown
+}
+
+/// The heap of a listing for a trace does not depend on how many records the
+/// trace has: with a filter that rejects all of them it is a fixed figure
+/// (one window), and when only the oldest record passes, the walk costs
+/// nothing beyond reading that record (`trace_heap` returns the difference).
+#[test]
+fn the_heap_of_a_trace_listing_does_not_grow_with_the_records_of_the_trace() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let small = trace_heap(50_000, false);
+    let large = trace_heap(400_000, false);
+    eprintln!("trace, all rejected: 50k {small}, 400k {large}");
+    // One window of 16,384 rows: the row numbers, the trace id column that
+    // checks them and a chunk of key columns (measured 0.6 MB).
+    assert!(large < MIB, "{large} bytes with 400k records");
+    assert!(
+        large < small + 128 * 1024,
+        "{small} bytes with 50k records and {large} with 400k"
+    );
+    for n in [50_000, 400_000] {
+        let extra = trace_heap(n, true);
+        eprintln!("trace, oldest passes: {n} records, {extra} above reading the row");
+        assert!(extra < 128 * 1024, "{extra} bytes with {n} records");
+    }
+}
+
+/// A search that matches `n` records and a filter that rejects them all:
+/// the heap is the row numbers of the matches, 4 bytes each.
+fn text_heap(n: usize) -> isize {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    for chunk in (0..n).collect::<Vec<_>>().chunks(20_000) {
+        let rows: Vec<TLog> = chunk
+            .iter()
+            .map(|&i| TLog {
+                body: format!("needle {i}").into_bytes(),
+                ..TLog::new(i as i64)
+            })
+            .collect();
+        ingest_logs(&e, &rows, 0).unwrap();
+    }
+    e.flush().unwrap();
+    assert_eq!(e.stats().log_parts, 1);
+    let q = LogQuery {
+        text: Some(nwdb_textindex::parse("needle").unwrap()),
+        severity_min: Some(24),
+        limit: 50,
+        ..all_logs()
+    };
+    let (grown, page) = grown_by(&e, &q);
+    assert!(page.is_empty());
+    e.shutdown().unwrap();
+    grown
+}
+
+fn log_metas(dir: &std::path::Path) -> Vec<nwdb_core::PartMeta> {
+    disk_state(dir)
+        .0
+        .parts
+        .iter()
+        .filter(|p| p.kind == nwdb_core::PartKind::Logs)
+        .cloned()
+        .collect()
+}
+
+fn part_dir(dir: &std::path::Path, id: u64) -> std::path::PathBuf {
+    dir.join("parts").join(nwdb_core::part_dir_name(id))
+}
+
+/// The heap the search of a part itself peaks at, for the same query as
+/// `text_heap`, which the engine call must not add to.
+fn search_only_heap(n: usize) -> isize {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    for chunk in (0..n).collect::<Vec<_>>().chunks(20_000) {
+        let rows: Vec<TLog> = chunk
+            .iter()
+            .map(|&i| TLog {
+                body: format!("needle {i}").into_bytes(),
+                ..TLog::new(i as i64)
+            })
+            .collect();
+        ingest_logs(&e, &rows, 0).unwrap();
+    }
+    e.flush().unwrap();
+    e.shutdown().unwrap();
+    let meta = log_metas(dir.path()).remove(0);
+    let reader =
+        nwdb_segment::LogPartReader::open(part_dir(dir.path(), meta.part_id), &meta).unwrap();
+    let text = nwdb_textindex::parse("needle").unwrap();
+    let limits = nwdb_segment::SearchLimits::default();
+    reader.search_counted(&text, &limits).unwrap();
+    let before = live();
+    reset_peak();
+    let (rows, _) = reader.search_counted(&text, &limits).unwrap();
+    let grown = peak() - before;
+    assert_eq!(rows.len(), n);
+    grown
+}
+
+#[test]
+fn a_search_adds_nothing_to_the_matches_the_search_layer_holds() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut extra = Vec::new();
+    for n in [50_000, 400_000] {
+        let listing = text_heap(n);
+        let search = search_only_heap(n);
+        eprintln!(
+            "text, {n} matches: listing {listing} ({:.1} bytes a row), search alone {search} \
+             ({:.1} a row)",
+            listing as f64 / n as f64,
+            search as f64 / n as f64
+        );
+        extra.push(listing - search);
+    }
+    // What the engine holds besides the search's own result is one chunk of
+    // key columns, whatever the number of matches.
+    assert!(extra[1] < 512 * 1024, "{extra:?}");
+    assert!(extra[1] < extra[0] + 128 * 1024, "{extra:?}");
 }

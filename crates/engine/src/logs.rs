@@ -18,6 +18,13 @@ use crate::query::{Snapshot, column};
 /// The most records one [`Snapshot::list_logs`] call may be asked for.
 pub const MAX_LOG_LIMIT: usize = 1000;
 
+/// The most rows of a trace in one part that a listing holds at once.
+const TRACE_WINDOW: usize = 16384;
+
+/// The most rows whose key columns are read in one call and held at once: a
+/// chunk doubles while the page is not full, up to this.
+const KEY_CHUNK_ROWS: usize = 4096;
+
 /// The place of a log record in the total order: its filing time, then the
 /// log record it arrived in, then its index in that record. Unique, and the
 /// same after a restart.
@@ -312,15 +319,20 @@ impl Snapshot {
     /// evaluated on the key columns of the rows walked, read a row group at a
     /// time (16,384 rows at most); no value is read for a row that is not
     /// returned. `trace_id` asks each part's trace index for the trace's
-    /// newest rows (as many as the page can still take, more if the other
-    /// filters reject them) and reads the key columns of those rows only.
-    /// `text` reads the key columns of the rows each part's search matched,
-    /// in chunks taken from the newest, and only while the page is not full.
+    /// newest rows in windows (the page plus one, doubling to 16,384, each
+    /// dropped before the next is asked for) and reads the key columns of
+    /// those rows only; when the other filters reject the rows of the trace the
+    /// walk reaches all of them, in time linear in them. `text` reads the key
+    /// columns of the rows each part's search matched, in chunks of at most
+    /// 4,096 taken from the newest, and only while the page is not full.
     /// The candidates of a part are sized in one call, and the values of the
     /// rows returned are read last, once the page is cut, in one call for each
-    /// part, whatever the distance between the rows. Memory is the keys of the `limit` + 1
-    /// best candidates, the row numbers of one part's matches or trace rows,
-    /// the key columns of one group, and the page.
+    /// part, whatever the distance between the rows. Memory is the keys of the
+    /// `limit` + 1 best candidates, one window of a trace's rows or one chunk
+    /// of key columns (or one group of them), the page, and for `text` 4 bytes
+    /// for every row the search of a part matched (the search layer's own
+    /// result, at most `max_leaf_rows` rows); the engine holds nothing else
+    /// for the matches.
     ///
     /// [`Error::InvalidArgument`] if `limit` is not in `1..=1000`, or the
     /// query is over a limit of [`SearchLimits`].
@@ -440,23 +452,28 @@ impl Snapshot {
                 };
                 let (rows, spent) = reader.search_counted(text, &left)?;
                 stats.confirm_bytes += spent;
-                scan_rows(self, query, part, &rows, &mut held, &mut stats)?;
+                scan_rows(self, query, part, &rows, 0, &mut held, &mut stats)?;
             } else if let Some(trace) = query.trace_id {
-                // The newest rows of the trace, and more of them while the
-                // filters leave too few and older rows exist. Each round
-                // offers only the rows the one before did not return.
-                let mut last = query.limit + 1;
-                let mut seen = 0;
+                // The trace's rows in windows, newest first: each window is
+                // offered to the page and dropped before the next is asked
+                // for, so memory is one window however many rows match. The
+                // first window is the page plus one; they double up to
+                // `TRACE_WINDOW`.
+                let mut want = query.limit + 1;
+                let mut below = None;
                 loop {
                     stats.trace_probes += 1;
-                    let rows = reader.trace_rows(trace, last)?;
-                    let fresh = &rows[..rows.len() - seen];
-                    let done = scan_rows(self, query, part, fresh, &mut held, &mut stats)?;
-                    if done || rows.len() < last {
+                    let rows = reader.trace_rows_below(trace, below, want)?;
+                    // A window after the first is read whole: the page
+                    // did not fill from the ones before.
+                    let first_chunk = if below.is_some() { rows.len() } else { 0 };
+                    let done =
+                        scan_rows(self, query, part, &rows, first_chunk, &mut held, &mut stats)?;
+                    if done || rows.len() < want {
                         break;
                     }
-                    seen = rows.len();
-                    last = last.saturating_mul(2);
+                    below = Some(rows[0]);
+                    want = (want * 2).min(TRACE_WINDOW);
                 }
             } else {
                 for (range, _) in reader.groups_rev(query.from_ns, newest)? {
@@ -648,7 +665,8 @@ fn key_projection(q: &LogQuery) -> Vec<&'static str> {
 
 /// Offers the rows of a part (ascending) to `held` from the newest, reading
 /// their key columns in chunks taken from the end: a chunk is four times the
-/// places the page still lacks, and doubles while the page is not full. The
+/// places the page still lacks, and doubles while the page is not full, up to
+/// `KEY_CHUNK_ROWS`. The
 /// rows come in key order, so the newest are at the end and the older ones
 /// are never read once the page is full of better ones. Returns true once
 /// nothing older in the part can enter.
@@ -657,19 +675,20 @@ fn scan_rows(
     q: &LogQuery,
     part: u32,
     rows: &[u32],
+    first_chunk: usize,
     held: &mut Held,
     stats: &mut LogListStats,
 ) -> Result<bool> {
     let projection = key_projection(q);
     let reader = &snap.vis.log_parts[part as usize].reader;
-    let (mut hi, mut grown) = (rows.len(), 0);
+    let (mut hi, mut grown) = (rows.len(), first_chunk);
     while hi > 0 {
         let lack = if held.rows.len() < held.cap {
             held.cap - held.rows.len()
         } else {
             held.cap
         };
-        grown = (4 * lack).max(grown * 2);
+        grown = (4 * lack).max(grown * 2).min(KEY_CHUNK_ROWS);
         let lo = hi.saturating_sub(grown);
         let chunk = &rows[lo..hi];
         let batches = reader.read_selected(chunk, Some(&projection))?;

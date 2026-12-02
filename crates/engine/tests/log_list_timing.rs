@@ -169,3 +169,76 @@ fn newest_hundred_over_many_log_parts() {
         );
     }
 }
+
+/// One part of 400,000 rows of one trace, all of the word `needle`, and
+/// filters that reject every row (or all but the oldest): the time the walk
+/// takes for each row it passes.
+#[test]
+#[ignore = "a timing, not a check; run by hand"]
+fn a_trace_and_a_search_that_match_every_row_of_a_part() {
+    const N: usize = 400_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    o.window_ns = 1 << 50;
+    o.splitter = Some(Arc::new(Lines));
+    let e = open(o);
+    for chunk in (0..N).collect::<Vec<_>>().chunks(20_000) {
+        let rows: Vec<TLog> = chunk
+            .iter()
+            .map(|&i| TLog {
+                trace: Some(7),
+                severity: if i == 0 { 24 } else { 9 },
+                body: format!("needle {i}").into_bytes(),
+                ..TLog::new(i as i64)
+            })
+            .collect();
+        ingest_logs(&e, &rows, 0).unwrap();
+    }
+    e.flush().unwrap();
+    let snap = e.snapshot();
+    let base = LogQuery {
+        limit: 100,
+        severity_min: Some(24),
+        ..all_logs()
+    };
+    let queries = [
+        (
+            "trace, all rejected",
+            LogQuery {
+                trace_id: Some(tid(7)),
+                severity_min: Some(25),
+                ..base.clone()
+            },
+        ),
+        (
+            "trace, oldest passes",
+            LogQuery {
+                trace_id: Some(tid(7)),
+                ..base.clone()
+            },
+        ),
+        (
+            "word, all rejected",
+            LogQuery {
+                text: Some(nwdb_textindex::parse("needle").unwrap()),
+                severity_min: Some(25),
+                ..base.clone()
+            },
+        ),
+    ];
+    for (name, q) in queries {
+        let mut ms = Vec::new();
+        let mut stats = Default::default();
+        for _ in 0..7 {
+            let t = Instant::now();
+            let (_, st) = snap.list_logs_with_stats(&q).unwrap();
+            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            stats = st;
+        }
+        let ms = p50(ms);
+        eprintln!(
+            "{name:22} p50 {ms:9.3} ms, {:.0} ns a row  {stats:?}",
+            ms * 1e6 / N as f64
+        );
+    }
+}

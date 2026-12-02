@@ -543,27 +543,60 @@ impl LogPartReader {
     }
 
     /// The last `last` rows of `trace`, ascending: the newest, since rows are
-    /// in time order. Rows with no trace id are never listed. It reads the
-    /// blocks of `logs.idx` that can hold the trace, from the last, and stops
-    /// as soon as it has `last` rows; memory is one block and the rows
-    /// returned, so it is bounded by `last`. Each row listed is then read from
-    /// `logs.parquet` to check that it holds `trace`; a row that does not is
-    /// [`Error::Corrupt`] naming `logs.idx`.
+    /// in time order. Rows with no trace id are never listed. It is
+    /// [`trace_rows_below`](Self::trace_rows_below) with no upper bound.
+    pub fn trace_rows(&self, trace: TraceId, last: usize) -> Result<Vec<u32>> {
+        self.trace_rows_below(trace, None, last)
+    }
+
+    /// The newest `max` rows of `trace` whose row number is below `below`
+    /// (all of them when it is `None`), ascending: a window of the trace's
+    /// rows, to be walked newest first by asking again with the first row of
+    /// the window as `below`. Rows with no trace id are never listed. The
+    /// rows of a trace are one run of consecutive records of the index, so it
+    /// reads only the blocks of `logs.idx` that hold the window, from the
+    /// last, and stops as soon as it has `max` rows; with `below` it first
+    /// finds the end of the window by a binary search over the blocks of the
+    /// trace (one block read for each step). Memory is one block and the rows
+    /// returned, so it is bounded by `max`, whatever the trace holds. Each row
+    /// listed is then read from `logs.parquet` to check that it holds `trace`;
+    /// a row that does not is [`Error::Corrupt`] naming `logs.idx`.
     ///
     /// Besides the checks of [`open`](Self::open), every block read is checked
     /// for its CRC, its decompression into exactly its declared length, that it
     /// holds whole records in strict order, that its first record is its table
     /// entry's trace, that it ends before the block read before it starts, and
     /// that every row is below the part's row count.
-    pub fn trace_rows(&self, trace: TraceId, last: usize) -> Result<Vec<u32>> {
+    pub fn trace_rows_below(
+        &self,
+        trace: TraceId,
+        below: Option<u32>,
+        max: usize,
+    ) -> Result<Vec<u32>> {
         let mut rows = Vec::new();
-        if last == 0 {
+        if max == 0 {
             return Ok(rows);
         }
         let (start, end) = self.blocks.range(Some(trace));
         let (mut comp, mut raw) = (Vec::new(), Vec::new());
+        // The blocks to walk are `start..top`: with `below`, those whose first
+        // record is before `(trace, below)`; the others hold nothing under it.
+        let mut top = end;
+        if let Some(below) = below {
+            let (mut lo, mut hi) = (start, end);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                self.block(mid, &mut comp, &mut raw)?;
+                if key(&raw[..RECORD_BYTES]) < (&trace.0[..], below) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            top = lo;
+        }
         let mut later: Option<[u8; RECORD_BYTES]> = None;
-        'blocks: for i in (start..end).rev() {
+        'blocks: for i in (start..top).rev() {
             self.block(i, &mut comp, &mut raw)?;
             let tail = &raw[raw.len() - RECORD_BYTES..];
             if let Some(l) = &later
@@ -580,8 +613,12 @@ impl LogPartReader {
                     // Everything before is smaller: the trace has no more rows.
                     std::cmp::Ordering::Less => break 'blocks,
                     std::cmp::Ordering::Equal => {
-                        rows.push(u32_at(r, 16));
-                        if rows.len() == last {
+                        let row = u32_at(r, 16);
+                        if below.is_some_and(|b| row >= b) {
+                            continue;
+                        }
+                        rows.push(row);
+                        if rows.len() == max {
                             break 'blocks;
                         }
                     }

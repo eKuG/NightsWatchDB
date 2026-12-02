@@ -106,4 +106,17 @@ fn an_open_reader_holds_nothing_per_row_and_a_lookup_holds_what_it_returns() {
     // of its trace id: the difference is what the rows cost, and none of it
     // is paid for rows not asked for.
     assert!(all > few + 60_000 * 4, "{all} against {few}");
+
+    // A window of 100 rows well inside the trace costs what a window of the
+    // newest 100 does, not what the rows above it hold.
+    let (_, r) = open(3);
+    let ids = r.trace_rows(trace, usize::MAX).unwrap();
+    let below = ids[ids.len() / 2];
+    let base = live();
+    reset_peak();
+    let window = r.trace_rows_below(trace, Some(below), 100).unwrap();
+    let held = peak() - base;
+    assert_eq!(window.len(), 100);
+    eprintln!("trace_rows_below: peak {held} bytes for a window of 100 from the middle");
+    assert!(held < 2 << 20, "a window of 100 held {held} bytes");
 }

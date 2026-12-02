@@ -369,6 +369,61 @@ fn trace_rows_equal_the_model() {
     assert_eq!(r.trace_rows(trace_of(0), 0).unwrap(), Vec::<u32>::new());
 }
 
+/// A window of a trace below a row is the newest rows of the model under it,
+/// and windows asked one after the other list the whole trace newest first.
+#[test]
+fn trace_rows_below_equal_the_model_and_walk_a_trace_in_windows() {
+    let model = traced(21);
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, r) = write_part(tmp.path(), 1, &model, 500, options());
+    let absent = [trace_of(41), TraceId([0; 16]), TraceId([0xff; 16])];
+    for t in [0, 1, 20, 40].map(trace_of).into_iter().chain(absent) {
+        let all = model_rows(&model, t, usize::MAX);
+        let mut belows = vec![
+            0u32,
+            1,
+            u32::MAX,
+            model.len() as u32,
+            model.len() as u32 + 1,
+        ];
+        for at in [0, 1, all.len() / 2, all.len().saturating_sub(1)] {
+            if let Some(&row) = all.get(at) {
+                belows.extend([row.saturating_sub(1), row, row + 1]);
+            }
+        }
+        for below in belows {
+            for max in [1usize, 2, 7, 820, 821, 3_000] {
+                let under: Vec<u32> = all.iter().copied().filter(|&r| r < below).collect();
+                let want = &under[under.len().saturating_sub(max)..];
+                assert_eq!(
+                    r.trace_rows_below(t, Some(below), max).unwrap(),
+                    want,
+                    "trace {t}, below {below}, max {max}"
+                );
+            }
+        }
+        assert_eq!(
+            r.trace_rows_below(t, None, 7).unwrap(),
+            r.trace_rows(t, 7).unwrap()
+        );
+        // Windows of 100 walk the trace newest first, each window below the
+        // first row of the one before.
+        let (mut seen, mut below) = (Vec::new(), None);
+        loop {
+            let window = r.trace_rows_below(t, below, 100).unwrap();
+            let Some(&first) = window.first() else { break };
+            seen.splice(0..0, window);
+            below = Some(first);
+        }
+        assert_eq!(seen, all, "trace {t}");
+    }
+    assert!(
+        r.trace_rows_below(trace_of(0), Some(5), 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_trace_that_starts_at_a_block_boundary_is_found_whole() {
     // Records of 20 bytes close a block at 16 KiB, after the 820th: make the

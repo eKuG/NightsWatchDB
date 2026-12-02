@@ -1061,24 +1061,38 @@ does not block, and is not blocked by, ingest or flush.
     (`time_ns`, `arrival`, `seq`, and the filter's own column), read a row
     group at a time. The values (body, attributes and the rest) are read last.
     A plain walk costs one read of the key columns for each row group walked.
-  - *`trace_id`* asks each part's trace index for the trace's newest `limit + 1`
-    rows (`trace_rows`), and for twice as many again while the other filters
-    reject them all and older rows exist, then reads the key columns of those
-    rows only, in one read for the rows of a part (chunks taken from the newest
-    if there are more than the page can use): `trace_probes` counts the asks and
-    no row group is walked. A part that holds no row of the trace costs the one
-    block of its index (`index_blocks_read`) and no read of its table. The
-    buffer is scanned as before.
+  - *`trace_id`* walks the trace's rows in a part newest first in windows
+    (`LogPartReader::trace_rows_below`): the first window is the newest
+    `limit + 1` rows, and while the other filters leave the page short and older
+    rows exist each next window is the newest rows below the first row of the
+    one before, twice as many, up to 16,384. Each window's key columns are read
+    (in one read, or in chunks taken from the newest if the page can use fewer)
+    and offered to the page, and the window is dropped before the next is asked
+    for: `trace_probes` counts the windows and no row group is walked. A page
+    filled from the newest rows is one window. A window below a row is found by
+    a binary search over the blocks of the trace's index, a few blocks read for
+    each window after the first (`index_blocks_read`). A part that holds no row
+    of the trace costs the one block of its index and no read of its table. The
+    buffer is scanned as before. The cost of what matches is time, not memory:
+    a filter that rejects every row of the trace walks all of them, about
+    33 ns a row (release, one part of 400,000 rows of one trace, the
+    time of `log_list_timing`), while the heap stays that of one window (the
+    same for 50,000 and 400,000 rows of the trace, `tests/log_list_heap.rs`).
   - *`text`* is searched in the parts only, as for spans (the buffer would
     answer differently once flushed): `search_counted` for each part under one
     budget for the whole call (`SearchLimits::max_confirm_bytes`, each part gets
     what the earlier ones left). The matches come back ascending by row, which
     is key order, so the newest are at the end: the key columns are read for
     chunks of them taken from the end (four times the places the page still
-    lacks, each chunk at least twice the one before), the other filters are
-    applied to each, and an older chunk is read only while the page is not
-    full. The key rows read are about the page, not the matches
-    (`key_rows_read`, `key_reads`). `searched_through_lsn` is the position of the last flush
+    lacks, each chunk at least twice the one before, at most 4,096 rows), the
+    other filters are applied to each and the chunk is dropped, and an older
+    chunk is read only while the page is not full. The key rows read are about
+    the page, not the matches, unless the filters reject them
+    (`key_rows_read`, `key_reads`). The search itself returns the row of every
+    match in the part before the engine takes the newest: 4 bytes for each
+    match, held until the part is done, at most 10 million matches (the
+    search's `max_leaf_rows`), 40 MB. The engine holds nothing else for the
+    matches. `searched_through_lsn` is the position of the last flush
     (`flushed_lsn`): every log row at or below it is in a part and was
     searched. It is `None` without `text`.
   - *The page cap* is decided before a value is read. The sizes of the
@@ -1101,20 +1115,21 @@ does not block, and is not blocked by, ingest or flush.
     piece blocks the parts
     of the snapshot decompressed during the call.
   - *Memory* of one call: the keys of `limit + 1` candidates, the row numbers
-    of one part's search matches or trace rows, the key columns of one row
-    group, and the page: the values read from parts (the rows kept, rebuilt)
-    and the batches built from them. The page's buffers are reserved for
-    exactly the values of the rows kept (`LogBatchBuilder::with_reserve`), so a
-    large record is not followed by the doubling of its buffer: a page whose
-    newest record is 4 MiB less 8 KiB and that has 20 small ones holds about
-    once its values from the buffer (4.2 MB for 4.19 MB of values, 8.4 MB
-    before) and twice from a part (8.4 MB, 12.6 MB before)
-    (`tests/log_list_heap.rs`). A record of 32 MiB read from a part costs
-    two copies of it: the value rebuilt from the stored pieces, and the copy
-    in the page (the decompressed piece block that the value is rebuilt from
-    is gone by then). Never a part's or the buffer's text. A test measures the
-    peak with a counting allocator over parts of 256 KiB bodies and finds it
-    the same for 20 and for 200 records stored.
+    of one part's search matches (4 bytes each, see above) or of one window of
+    a trace's rows (16,384 at most), one chunk of key columns (4,096 rows at
+    most) or one row group of them, and the page: the values read from parts
+    (the rows kept, rebuilt) and the batches built from them. The page's
+    buffers are reserved for exactly the values of the rows kept
+    (`LogBatchBuilder::with_reserve`), so a large record is not followed by the
+    doubling of its buffer: a page whose newest record is 4 MiB less 8 KiB
+    and that has 20 small ones holds about once its values from the buffer and
+    twice from a part (`tests/log_list_heap.rs`), where it held twice and three
+    times. A record of 32 MiB read from a part costs about two copies of it:
+    the value rebuilt from the stored pieces, and the copy in the page (the
+    decompressed piece block that the value is rebuilt from is gone by then).
+    Never a part's or the buffer's text. A test measures the peak with a
+    counting allocator over parts of 256 KiB bodies and finds it the same for
+    20 and for 200 records stored.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
@@ -1419,6 +1434,17 @@ lists of the parts a flush writes have the budgets
   hundred megabytes but are not an index.
 - `get_trace` holds a whole trace in memory (up to twice, while merging
   sources). Batches are byte-bounded, the trace as a whole is not.
+- What a log listing holds depends on what matches in one way, and its time
+  in another. A search (`text`) holds 4 bytes for every matching row of the
+  part it is searching, until the part is done: at most 40 MB by the search
+  limit of 10 million rows (`max_leaf_rows`), even when the page is empty
+  because another filter rejects every match (measured with 400,000 matches:
+  the search alone peaks at 4.2 MB, 10.5 bytes a row while it collects them,
+  and the engine adds one chunk of key columns, the same for 50,000 matches);
+  many concurrent searches of common words add up. A listing for a trace
+  holds one window of its rows (16,384) however many the trace has, but its
+  time is linear in the rows of the trace when the filters reject them
+  (about 33 ns a row).
 - Memory accounting of span and log batches uses Arrow's own memory estimate,
   including spare capacity of the builders, plus 190 bytes per column of each
   batch, which the estimate leaves out (the array structs, their `Arc`s and
