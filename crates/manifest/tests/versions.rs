@@ -25,9 +25,7 @@ fn json(format_version: u32, kind: &str) -> String {
 #[test]
 fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_version() {
     for (version, kind) in [(4, "metrics"), (4, "logs"), (9, "profiles")] {
-        let err = ManifestState::decode("m", &file(&json(version, kind)))
-            .err()
-            .expect("refused");
+        let err = ManifestState::decode("m", &file(&json(version, kind))).expect_err("refused");
         let msg = err.to_string();
         assert!(
             msg.contains(&format!("unsupported format_version {version}")),
@@ -39,9 +37,7 @@ fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_versi
 #[test]
 fn a_version_refuses_the_kinds_it_could_not_have_written() {
     for (version, kind) in [(1, "annotations"), (1, "logs"), (2, "logs")] {
-        let err = ManifestState::decode("m", &file(&json(version, kind)))
-            .err()
-            .expect("refused");
+        let err = ManifestState::decode("m", &file(&json(version, kind))).expect_err("refused");
         let msg = err.to_string();
         assert!(
             matches!(err, nwdb_core::Error::Corrupt(_))

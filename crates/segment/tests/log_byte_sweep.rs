@@ -217,8 +217,7 @@ fn sweep(name: &str, allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut verify_passed = Vec::new();
     let (mut opened, mut cases) = (0usize, 0usize);
     let big_before = max_single();
-    for at in 0..bytes.len() {
-        let old = bytes[at];
+    for (at, &old) in bytes.iter().enumerate() {
         for v in [0x00, 0xff, old.wrapping_add(1)] {
             if v == old {
                 continue;

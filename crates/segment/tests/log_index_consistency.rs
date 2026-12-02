@@ -173,7 +173,6 @@ fn silently_wrong(f: &Fixture, dir: &Path, meta: &PartMeta) -> Vec<String> {
             }
         }
     }
-    if !wrong.is_empty() {}
     wrong
 }
 
@@ -240,7 +239,8 @@ fn a_row_of_no_trace_listed_under_a_trace_is_refused() {
 #[test]
 fn metadata_that_disagrees_on_kind_version_or_other_lengths_is_refused() {
     let f = fixture();
-    let edits: [(&str, fn(&mut PartMeta), &str); 4] = [
+    type Case = (&'static str, fn(&mut PartMeta), &'static str);
+    let edits: [Case; 4] = [
         (
             "kind spans",
             |m| m.kind = nwdb_core::PartKind::Spans,

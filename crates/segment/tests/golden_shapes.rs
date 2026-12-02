@@ -63,7 +63,7 @@ fn text(rng: &mut Lcg, lines: u64) -> Vec<u8> {
         out.extend_from_slice(
             format!("line {n} of the shared text that is long enough to be a piece\n").as_bytes(),
         );
-        if rng.next() % 3 == 0 {
+        if rng.next().is_multiple_of(3) {
             out.extend_from_slice(format!("unique {} words here\n", rng.next()).as_bytes());
         }
     }
