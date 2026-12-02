@@ -1,21 +1,26 @@
 use crate::wire::{At, Cur, Fault, R, put_varint, utf8};
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    BatchLimits, Origin, OriginKeys, RecordDecoder, Result, SpanBatchBuilder, SpanId, SpanRecord,
-    TraceId,
+    BatchLimits, LogBatchBuilder, LogRecord, Origin, OriginKeys, RecordDecoder, Result,
+    SpanBatchBuilder, SpanId, SpanRecord, TraceId,
 };
 
 /// The tag byte stored in front of an OTLP trace request in the write-ahead
 /// log. The engine uses it to pick [`TraceDecoder`] on replay.
 pub const RECORD_TAG_OTLP_TRACES: u8 = 1;
 
-/// The default for [`TraceDecoder::with_max_origin_bytes`]: 64 KiB.
+/// The tag byte stored in front of an OTLP logs request in the write-ahead
+/// log. The engine uses it to pick [`LogDecoder`] on replay.
+pub const RECORD_TAG_OTLP_LOGS: u8 = 2;
+
+/// The default for [`TraceDecoder::with_max_origin_bytes`] and
+/// [`LogDecoder::with_max_origin_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_ORIGIN_BYTES: usize = 64 * 1024;
 
 /// What one decode did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecodeStats {
-    /// Rows converted and stored: one per span.
+    /// Rows converted and stored: one per span or log record.
     pub rows: u64,
     /// Bytes of variable-length values (strings and raw columns) written into
     /// the batches, as [`SpanBatchBuilder::value_bytes`] counts them: a
@@ -23,15 +28,16 @@ pub struct DecodeStats {
     /// share it, and every row adds a 4-byte key for each of the seven origin
     /// columns. Other fixed-width columns are not counted.
     pub bytes_copied: u64,
-    /// `ResourceSpans` messages seen.
+    /// `ResourceSpans` or `ResourceLogs` messages seen.
     pub resources: u64,
-    /// `ScopeSpans` messages seen.
+    /// `ScopeSpans` or `ScopeLogs` messages seen.
     pub scopes: u64,
-    /// Spans that were read and not stored: an id of the wrong length or all
-    /// zero, or an origin value over the limit. They are not in `rows`.
+    /// Spans or log records that were read and not stored: an id of the wrong
+    /// length (or all zero, for a span), an origin value over the limit, or a
+    /// log record without a time. They are not in `rows`.
     pub rejected: u64,
-    /// A short sentence about the first rejected span, for the reply to the
-    /// sender; `None` if no span was rejected.
+    /// A short sentence about the first rejected span or record, for the
+    /// reply to the sender; `None` if none was rejected.
     pub rejected_reason: Option<String>,
 }
 
@@ -88,22 +94,67 @@ impl TraceDecoder {
 
     /// Like [`decode`](Self::decode), and also reports what was converted.
     pub fn decode_with_stats(&self, request: &[u8]) -> Result<(Vec<RecordBatch>, DecodeStats)> {
-        let mut sink = Sink {
-            builder: SpanBatchBuilder::new(self.limits),
-            batches: Vec::new(),
-            stats: DecodeStats::default(),
-            scratch: Scratch::default(),
-            max_origin_bytes: self.max_origin_bytes,
-        };
-        export_request(request, &mut sink)?;
-        sink.flush();
-        Ok((sink.batches, sink.stats))
+        run::<SpanBatchBuilder>(self.limits, self.max_origin_bytes, request)
     }
 }
 
 impl RecordDecoder for TraceDecoder {
     fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
         TraceDecoder::decode(self, record)
+    }
+}
+
+/// Converts serialized OTLP logs requests into batches of the log table.
+///
+/// Like [`TraceDecoder`] it holds only its limits, and shares its walk over
+/// resources and scopes and its rules for origin values.
+#[derive(Debug, Clone, Copy)]
+pub struct LogDecoder {
+    limits: BatchLimits,
+    max_origin_bytes: usize,
+}
+
+impl LogDecoder {
+    /// Creates a decoder that closes a batch when `limits` is reached and
+    /// refuses origin values over [`DEFAULT_MAX_ORIGIN_BYTES`].
+    pub fn new(limits: BatchLimits) -> Self {
+        Self {
+            limits,
+            max_origin_bytes: DEFAULT_MAX_ORIGIN_BYTES,
+        }
+    }
+
+    /// Sets the largest size of one origin value, as for
+    /// [`TraceDecoder::with_max_origin_bytes`]: every record of a message
+    /// with a larger value is rejected and counted.
+    pub fn with_max_origin_bytes(mut self, max: usize) -> Self {
+        self.max_origin_bytes = max;
+        self
+    }
+
+    /// Decodes a serialized `ExportLogsServiceRequest`.
+    ///
+    /// Rows come out in the order the records appear in the request, with
+    /// `arrival` and `seq` zero for the engine to set. Batches are closed and
+    /// damaged input is handled as in [`TraceDecoder::decode`]. A record is
+    /// skipped, and the rest decoded, when its trace id is not 16 bytes or
+    /// empty, its span id is not 8 bytes or empty, both its times are zero,
+    /// or its resource or scope is over the origin limit. Replay of the
+    /// write-ahead log uses this call, and it skips exactly the records that
+    /// [`decode_with_stats`](Self::decode_with_stats) counts as rejected.
+    pub fn decode(&self, request: &[u8]) -> Result<Vec<RecordBatch>> {
+        self.decode_with_stats(request).map(|(batches, _)| batches)
+    }
+
+    /// Like [`decode`](Self::decode), and also reports what was converted.
+    pub fn decode_with_stats(&self, request: &[u8]) -> Result<(Vec<RecordBatch>, DecodeStats)> {
+        run::<LogBatchBuilder>(self.limits, self.max_origin_bytes, request)
+    }
+}
+
+impl RecordDecoder for LogDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        LogDecoder::decode(self, record)
     }
 }
 
@@ -239,15 +290,114 @@ fn push_prefixed(out: &mut Vec<u8>, msg: &[u8]) {
     out.extend_from_slice(msg);
 }
 
-struct Sink {
-    builder: SpanBatchBuilder,
+/// What the walk over request, resource and scope needs from a batch builder,
+/// and the reader of the record at the bottom. The two tables share the field
+/// numbers of the three messages above the records, so one walk, compiled for
+/// each builder, serves both.
+trait Table: Sized {
+    /// What a record is called in the reply to the sender.
+    const NOUN: &'static str;
+    /// The names of the repeated fields, for the path of a decoding failure.
+    const RESOURCES: &'static str;
+    const SCOPES: &'static str;
+    const RECORDS: &'static str;
+
+    fn new(limits: BatchLimits) -> Self;
+    fn intern_origin(&mut self, origin: &Origin<'_>) -> OriginKeys;
+    fn is_current(&self, keys: &OriginKeys) -> bool;
+    fn is_empty(&self) -> bool;
+    fn value_bytes(&self) -> usize;
+    fn finish(&mut self) -> RecordBatch;
+    /// Reads one record and stores it, or counts it as rejected.
+    fn record(
+        body: &[u8],
+        resource: &mut ResourceCtx<'_>,
+        scope: &mut ScopeCtx<'_>,
+        sink: &mut Sink<Self>,
+    ) -> R<()>;
+}
+
+macro_rules! builder_methods {
+    ($b:ty) => {
+        fn new(limits: BatchLimits) -> Self {
+            <$b>::new(limits)
+        }
+        fn intern_origin(&mut self, origin: &Origin<'_>) -> OriginKeys {
+            <$b>::intern_origin(self, origin)
+        }
+        fn is_current(&self, keys: &OriginKeys) -> bool {
+            <$b>::is_current(self, keys)
+        }
+        fn is_empty(&self) -> bool {
+            <$b>::is_empty(self)
+        }
+        fn value_bytes(&self) -> usize {
+            <$b>::value_bytes(self)
+        }
+        fn finish(&mut self) -> RecordBatch {
+            <$b>::finish(self)
+        }
+    };
+}
+
+impl Table for SpanBatchBuilder {
+    const NOUN: &'static str = "span";
+    const RESOURCES: &'static str = "resource_spans";
+    const SCOPES: &'static str = "scope_spans";
+    const RECORDS: &'static str = "spans";
+    builder_methods!(SpanBatchBuilder);
+    fn record(
+        body: &[u8],
+        resource: &mut ResourceCtx<'_>,
+        scope: &mut ScopeCtx<'_>,
+        sink: &mut Sink<Self>,
+    ) -> R<()> {
+        span(body, resource, scope, sink)
+    }
+}
+
+impl Table for LogBatchBuilder {
+    const NOUN: &'static str = "record";
+    const RESOURCES: &'static str = "resource_logs";
+    const SCOPES: &'static str = "scope_logs";
+    const RECORDS: &'static str = "log_records";
+    builder_methods!(LogBatchBuilder);
+    fn record(
+        body: &[u8],
+        resource: &mut ResourceCtx<'_>,
+        scope: &mut ScopeCtx<'_>,
+        sink: &mut Sink<Self>,
+    ) -> R<()> {
+        log_record(body, resource, scope, sink)
+    }
+}
+
+fn run<B: Table>(
+    limits: BatchLimits,
+    max_origin_bytes: usize,
+    request: &[u8],
+) -> Result<(Vec<RecordBatch>, DecodeStats)> {
+    let mut sink = Sink {
+        builder: B::new(limits),
+        batches: Vec::new(),
+        stats: DecodeStats::default(),
+        scratch: Scratch::default(),
+        max_origin_bytes,
+    };
+    export_request(request, &mut sink)?;
+    sink.flush();
+    Ok((sink.batches, sink.stats))
+}
+
+struct Sink<B> {
+    builder: B,
     batches: Vec<RecordBatch>,
     stats: DecodeStats,
     scratch: Scratch,
     max_origin_bytes: usize,
 }
 
-impl Sink {
+impl<B: Table> Sink<B> {
     fn flush(&mut self) {
         if !self.builder.is_empty() {
             self.stats.bytes_copied += self.builder.value_bytes() as u64;
@@ -257,13 +407,13 @@ impl Sink {
 }
 
 impl DecodeStats {
-    /// Counts a span that was read and not stored. Only the first reason is
-    /// kept, with the position of the span among all spans of the request.
-    fn reject(&mut self, why: &str) {
+    /// Counts a span or record that was read and not stored. Only the first
+    /// reason is kept, with the position among all of the request.
+    fn reject(&mut self, noun: &str, why: &str) {
         self.rejected += 1;
         if self.rejected_reason.is_none() {
             let n = self.rows + self.rejected;
-            self.rejected_reason = Some(format!("span {n} of the request: {why}"));
+            self.rejected_reason = Some(format!("{noun} {n} of the request: {why}"));
         }
     }
 }
@@ -295,8 +445,8 @@ struct ScopeCtx<'a> {
 
 /// The keys of `origin` in the builder's current batch: `cached` if they are
 /// still valid, otherwise interned now.
-fn current_keys(
-    builder: &mut SpanBatchBuilder,
+fn current_keys<B: Table>(
+    builder: &mut B,
     cached: &mut Option<OriginKeys>,
     origin: &Origin<'_>,
 ) -> OriginKeys {
@@ -306,12 +456,12 @@ fn current_keys(
     }
 }
 
-fn export_request(req: &[u8], sink: &mut Sink) -> R<()> {
+fn export_request<B: Table>(req: &[u8], sink: &mut Sink<B>) -> R<()> {
     let mut c = Cur::new(req);
     while let Some((f, w)) = c.next_field()? {
         if f == 1 {
-            let rs = c.expect_len(w).at("resource_spans")?;
-            resource_spans(rs, sink).at("resource_spans")?;
+            let rs = c.expect_len(w).at(B::RESOURCES)?;
+            resource_spans(rs, sink).at(B::RESOURCES)?;
         } else {
             c.skip(w)?;
         }
@@ -319,7 +469,7 @@ fn export_request(req: &[u8], sink: &mut Sink) -> R<()> {
     Ok(())
 }
 
-fn resource_spans(body: &[u8], sink: &mut Sink) -> R<()> {
+fn resource_spans<B: Table>(body: &[u8], sink: &mut Sink<B>) -> R<()> {
     // The resource may come after the scope spans on the wire, and every span
     // needs it, so find it before walking the spans.
     let mut resource = None;
@@ -356,8 +506,8 @@ fn resource_spans(body: &[u8], sink: &mut Sink) -> R<()> {
     let mut c = Cur::new(body);
     while let Some((f, w)) = c.next_field()? {
         if f == 2 {
-            let ss = c.expect_len(w).at("scope_spans")?;
-            scope_spans(ss, &mut ctx, sink).at("scope_spans")?;
+            let ss = c.expect_len(w).at(B::SCOPES)?;
+            scope_spans(ss, &mut ctx, sink).at(B::SCOPES)?;
         } else {
             c.skip(w)?;
         }
@@ -388,7 +538,7 @@ fn service_name(resource: &[u8]) -> R<Option<&str>> {
     Ok(found)
 }
 
-fn scope_spans(body: &[u8], resource: &mut ResourceCtx<'_>, sink: &mut Sink) -> R<()> {
+fn scope_spans<B: Table>(body: &[u8], resource: &mut ResourceCtx<'_>, sink: &mut Sink<B>) -> R<()> {
     // As with the resource, the scope may follow its spans.
     let mut scope = Origin::default();
     let mut too_big = false;
@@ -425,8 +575,8 @@ fn scope_spans(body: &[u8], resource: &mut ResourceCtx<'_>, sink: &mut Sink) -> 
     let mut c = Cur::new(body);
     while let Some((f, w)) = c.next_field()? {
         if f == 2 {
-            let sp = c.expect_len(w).at("spans")?;
-            span(sp, resource, &mut ctx, sink).at("spans")?;
+            let sp = c.expect_len(w).at(B::RECORDS)?;
+            B::record(sp, resource, &mut ctx, sink).at(B::RECORDS)?;
         } else {
             c.skip(w)?;
         }
@@ -525,7 +675,7 @@ fn span(
     body: &[u8],
     resource: &mut ResourceCtx<'_>,
     scope: &mut ScopeCtx<'_>,
-    sink: &mut Sink,
+    sink: &mut Sink<SpanBatchBuilder>,
 ) -> R<()> {
     let Sink {
         builder,
@@ -602,7 +752,7 @@ fn span(
     // Past this point the span was read whole. One that cannot be stored is
     // counted and skipped, so the rest of the request still is.
     if let Some(why) = resource.too_big.or(scope.too_big) {
-        stats.reject(why);
+        stats.reject(SpanBatchBuilder::NOUN, why);
         return Ok(());
     }
     // OTLP defines an all-zero id as invalid, like an empty one. Two spans
@@ -616,7 +766,7 @@ fn span(
     };
     let Ok((trace_id, span_id)) = ids else {
         if let Err(why) = ids {
-            stats.reject(why);
+            stats.reject(SpanBatchBuilder::NOUN, why);
         }
         return Ok(());
     };
@@ -667,6 +817,152 @@ fn span(
         batches.push(builder.finish());
     }
     Ok(())
+}
+
+fn log_record(
+    body: &[u8],
+    resource: &mut ResourceCtx<'_>,
+    scope: &mut ScopeCtx<'_>,
+    sink: &mut Sink<LogBatchBuilder>,
+) -> R<()> {
+    let Sink {
+        builder,
+        batches,
+        stats,
+        scratch,
+        max_origin_bytes: _,
+    } = sink;
+    scratch.clear();
+
+    let (mut time, mut observed) = (0u64, 0u64);
+    let mut severity = 0i32;
+    let mut severity_text = None;
+    let mut value = None;
+    let (mut trace_id, mut span_id): (&[u8], &[u8]) = (&[], &[]);
+    let mut event_name = None;
+    let mut flags = 0u32;
+    let mut dropped_attrs = 0u32;
+
+    let mut c = Cur::new(body);
+    while let Some((f, w)) = c.next_field()? {
+        match f {
+            1 => time = c.expect_fixed64(w).at("time_unix_nano")?,
+            2 => severity = c.expect_varint(w).at("severity_number")? as i32,
+            3 => {
+                severity_text =
+                    optional_str(c.expect_len(w).at("severity_text")?).at("severity_text")?
+            }
+            5 => value = Some(c.expect_len(w).at("body")?),
+            6 => push_prefixed(&mut scratch.attrs, c.expect_len(w).at("attributes")?),
+            7 => dropped_attrs = c.expect_varint(w).at("dropped_attributes_count")? as u32,
+            8 => flags = c.expect_fixed32(w).at("flags")?,
+            9 => trace_id = c.expect_len(w).at("trace_id")?,
+            10 => span_id = c.expect_len(w).at("span_id")?,
+            11 => observed = c.expect_fixed64(w).at("observed_time_unix_nano")?,
+            12 => event_name = optional_str(c.expect_len(w).at("event_name")?).at("event_name")?,
+            _ => c.skip(w)?,
+        }
+    }
+
+    // Past this point the record was read whole; see `span`.
+    if let Some(why) = resource.too_big.or(scope.too_big) {
+        stats.reject(LogBatchBuilder::NOUN, why);
+        return Ok(());
+    }
+    // An empty id is null, and so is an all-zero one, which OTLP defines as
+    // invalid. Any other length is damage.
+    let ids: std::result::Result<_, &str> = (|| {
+        let t = match trace_id {
+            [] => None,
+            b => Some(TraceId::from_slice(b).map_err(|_| "trace_id is not 16 bytes")?),
+        };
+        let s = match span_id {
+            [] => None,
+            b => Some(SpanId::from_slice(b).map_err(|_| "span_id is not 8 bytes")?),
+        };
+        Ok((t.filter(|t| !t.is_zero()), s.filter(|s| !s.is_zero())))
+    })();
+    let (trace_id, span_id) = match ids {
+        Ok(ids) => ids,
+        Err(why) => {
+            stats.reject(LogBatchBuilder::NOUN, why);
+            return Ok(());
+        }
+    };
+    // The record is filed by the time the sender gave, else by the time it
+    // was observed.
+    let filed = if time != 0 { time } else { observed };
+    if filed == 0 {
+        stats.reject(LogBatchBuilder::NOUN, NO_TIME);
+        return Ok(());
+    }
+
+    let keys = OriginKeys::combine(
+        &current_keys(builder, &mut resource.keys, &resource.origin),
+        &current_keys(builder, &mut scope.keys, &scope.origin),
+    );
+    builder.append_record(
+        &LogRecord {
+            time_ns: filed as i64,
+            time_unix_nano: time as i64,
+            observed_time_unix_nano: observed as i64,
+            severity_number: severity,
+            severity_text,
+            body: value,
+            attrs: &scratch.attrs,
+            dropped_attributes_count: dropped_attrs,
+            flags,
+            trace_id,
+            span_id,
+            event_name,
+            // The engine sets `arrival` and `seq`.
+            ..LogRecord::default()
+        },
+        &keys,
+    );
+    stats.rows += 1;
+    if builder.is_full() {
+        stats.bytes_copied += builder.value_bytes() as u64;
+        batches.push(builder.finish());
+    }
+    Ok(())
+}
+
+const NO_TIME: &str = "time_unix_nano and observed_time_unix_nano are both zero";
+
+/// Bytes of decoding memory to charge for each log record, on top of 16 times
+/// the size of the request: with `count_log_records`, `16 * len + records *
+/// LOG_ROW_CHARGE + 64 KiB` is never below the peak heap of
+/// [`LogDecoder::decode`]. The figure is measured; see the README.
+pub const LOG_ROW_CHARGE: usize = 64;
+
+/// The number of `LogRecord` messages in a serialized
+/// `ExportLogsServiceRequest`, found without allocating.
+///
+/// For a request that [`LogDecoder::decode_with_stats`] accepts, this is
+/// `rows + rejected` of its stats, so a caller can charge for the rows before
+/// decoding. Damaged framing is [`nwdb_core::Error::Corrupt`], as for the
+/// decoder. The walk does not look inside a record, so a request with a
+/// damaged field inside one can be counted and then refused by the decoder.
+pub fn count_log_records(request: &[u8]) -> Result<u64> {
+    Ok(count_in(request, 1, |resource| {
+        count_in(resource, 2, |scope| count_in(scope, 2, |_| Ok(1)))
+    })?)
+}
+
+/// Adds up `each` over the length-delimited fields numbered `field` of a
+/// message.
+fn count_in(msg: &[u8], field: u32, each: impl Fn(&[u8]) -> R<u64>) -> R<u64> {
+    let mut n = 0;
+    let mut c = Cur::new(msg);
+    while let Some((f, w)) = c.next_field()? {
+        if f == field {
+            n += each(c.expect_len(w)?)?;
+        } else {
+            c.skip(w)?;
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

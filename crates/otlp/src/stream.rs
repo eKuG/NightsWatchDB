@@ -104,6 +104,14 @@ pub fn write_attrs(out: &mut dyn Write, column: &[u8]) -> io::Result<()> {
     })
 }
 
+/// One serialized `AnyValue`, such as the `body` column of a log record, as
+/// JSON: a string, number, bool, array, object, a base64 string for bytes, or
+/// `null` for an empty value. Bytes that cannot be read as an `AnyValue` are
+/// written as `{"$unparsed": "<base64>"}`, as in the other writers.
+pub fn write_any_value(out: &mut dyn Write, value: &[u8]) -> io::Result<()> {
+    run(out, |s| any_value(s, value, 0))
+}
+
 /// The `resource` column (a `Resource` message) as a JSON object of its
 /// attributes. See [`resource_dropped_attributes`] for its dropped count.
 pub fn write_resource(out: &mut dyn Write, resource: &[u8]) -> io::Result<()> {

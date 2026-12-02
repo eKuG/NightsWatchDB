@@ -18,7 +18,7 @@ serde_json.workspace = true
 nwdb-segment = { path = "../segment" }
 tempfile.workspace = true
 prost.workspace = true
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs"] }
 rand.workspace = true
 nwdb-testkit = { path = "../testkit" }
 
