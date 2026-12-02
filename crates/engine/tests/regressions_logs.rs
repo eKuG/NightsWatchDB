@@ -283,7 +283,7 @@ fn a_mixed_walk_with_failing_flushes_equals_the_model() {
         }));
     }
     let mut e = open(o.clone());
-    let mut rng = StdRng::seed_from_u64(0x5eed_0f_1065);
+    let mut rng = StdRng::seed_from_u64(0x005e_ed0f_1065);
     let mut model = LogModel { rows: Vec::new() };
     let mut buffered: BTreeSet<u64> = BTreeSet::new();
     let mut all_flushed = true;
@@ -807,7 +807,6 @@ fn removing_a_span_part_and_a_log_part_still_fails_a_flush_of_annotations() {
     annotate(&e, vec![score(1, None, "q", "s", 1.0)]);
     armed.store(true, Ordering::SeqCst);
     let flushed = e.flush();
-    let s = e.stats();
     // The pass removed a span part and the log part: the flush is refused
     // and retried, as before.
     let s = e.stats();
