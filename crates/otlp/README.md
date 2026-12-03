@@ -456,13 +456,23 @@ request is decoded, when:
 - a histogram has a `bucket_counts` length other than `explicit_bounds` length
   plus one (both empty is accepted), or a bound that is NaN, +Inf or -Inf, or
   bounds that are not strictly increasing;
-- an exponential histogram has a scale outside -10 to 20, or a bucket offset
-  plus the number of its counts above 2^31 - 1.
+- an exponential histogram has a scale outside -10 to 20, a bucket offset
+  plus the number of its counts above 2^31 - 1, or a `zero_threshold` that is
+  negative, NaN, +Inf or -Inf (`zero_threshold is negative or not finite`; a
+  NaN threshold never equals itself, so every cumulative point of the series
+  would look like a reset); -0 is accepted;
+- the points are in a data field that a later data field of the same `Metric`
+  replaced (the last one on the wire wins): each such point is counted, with
+  the reason `a later data field of the same metric replaced the field holding
+  it`, and not stored.
 
 `DecodeStats::rejected_reason` holds the first reason, as
 `data point N of the request: <reason>`. Several reasons for one point report
 the first of the list above. `decode` skips exactly the same points, so replay
-gives the same rows, and `rows + rejected` is the number of points sent. A
+gives the same rows, and `rows + rejected` is the number of points sent, the
+points of a replaced data field included. (A repeated `Buckets` message of one
+point holds no points of its own: the last replaces the earlier buckets of
+that point, and the point is counted once.) A
 request of only rejected points is not an error.
 
 ### The series id
@@ -540,11 +550,13 @@ exemplar message, without the braces.
 `tests/metrics_memory.rs` measures the heap `MetricDecoder::decode` holds at its
 peak with the default batch limits, with a counting allocator, as the heap
 alive at the peak above what was alive before decoding, the batches included.
-It measures eight shapes at counts from 1 to at least 1,000,000, with counts
+It measures nineteen shapes at counts from 1 to at least 1,000,000, with counts
 just below and just past each power of two from 2^7 to 2^20 (the builders'
 buffers double there; the worst case is just past a power of two, as for logs).
-`METRICS_DECODE_FACTOR` (30) is the largest measured ratio, rounded up, after
-subtracting the fixed part, `METRICS_DECODE_FIXED` (96 KiB: a request of one
+`METRICS_DECODE_FACTOR` (42) is the smallest round value that leaves the worst
+measurement, in a request of 16 KiB or more, at 0.85 of the bound or less (the
+worst is 34.4 beyond the fixed part, which needs 41, and the test asserts the
+0.85); `METRICS_DECODE_FIXED` (96 KiB: a request of one
 point peaks at 90,000 bytes, which is more than the 64 KiB of the span and log
 bounds, because the metric builder has 37 columns). The test fails if any
 measurement exceeds `METRICS_DECODE_FACTOR` times the request plus
@@ -552,7 +564,15 @@ measurement exceeds `METRICS_DECODE_FACTOR` times the request plus
 
 | Shape | Points | Request | Peak heap | Per byte | Beyond fixed, per byte |
 |---|---|---|---|---|---|
-| tiny points (a time and a flag, 13 bytes), worst | 4,097 | 53 KB | 1.65 MB | 31.0 | **29.2** |
+| tiny histogram points (a time only, 11 bytes), worst | 4,097 | 45 KB | 1.65 MB | 36.6 | **34.4** |
+| tiny exponential histogram points (11 bytes), worst | 4,097 | 45 KB | 1.65 MB | 36.5 | 34.3 |
+| tiny summary points (11 bytes), worst | 4,097 | 45 KB | 1.65 MB | 36.6 | 34.4 |
+| one summary point of n empty quantiles, then a point of one, worst | 262,145 | 524 KB | 16.8 MB | 32.1 | 31.9 |
+| one exponential point of n zero buckets, then a point of one, worst | 1,000,000 | 1.00 MB | 24.1 MB | 24.1 | 24.0 |
+| a short name per tiny summary point, worst | 4,097 | 82 KB | 1.96 MB | 23.9 | 22.7 |
+| a short scope per tiny exponential point, worst | 4,097 | 119 KB | 2.27 MB | 19.2 | 18.4 |
+| one point, n empty resource (or scope) attributes, worst | 16,385 | 33 KB | 0.53 MB | 16.0 | 13.0 |
+| tiny points (a time and a flag, 13 bytes), worst | 4,097 | 53 KB | 1.65 MB | 31.0 | 29.2 |
 | the same, largest | 1,000,000 | 13.0 MB | 243 MB | 18.7 | 18.7 |
 | a metric of its own per point, worst | 4,097 | 122 KB | 2.04 MB | 16.8 | 15.9 |
 | the same, largest | 1,000,000 | 31.9 MB | 260 MB | 8.2 | 8.2 |
@@ -567,11 +587,12 @@ measurement exceeds `METRICS_DECODE_FACTOR` times the request plus
 | one point, n unsorted attributes, worst | 8,193 | 114 KB | 0.66 MB | 5.8 | 4.9 |
 | one point, n empty attributes (2 bytes each), worst | 262,145 | 524 KB | 6.76 MB | 12.9 | 12.7 |
 
-The worst shape is the tiny point: a row of the buffer table costs about 200
-bytes while its batch is being built against 13 bytes on the wire, and a batch
+The worst shape is the tiny point with no value field: a row of the buffer
+table costs about 200 bytes while its batch is being built against 11 bytes on
+the wire (the 13 of a gauge point before the others were tried), and a batch
 of 4,097 rows has just doubled its buffers (an 8,192-row batch is not doubled
 again, so a request of a million of them settles at 18.7). The compressed
-request, which the door also holds, is not in these numbers.
+request, which the door also holds, is not in these numbers; the door's own test (see the server README) adds it, and the compressed frames.
 
 ### Decode speed
 

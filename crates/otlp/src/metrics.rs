@@ -12,10 +12,12 @@ use twox_hash::{XxHash3_64, XxHash3_128};
 
 /// Heap the decoder needs at its peak per byte of decompressed request, as
 /// the test `decoding_metrics_stays_within_its_heap_bound` measures it: the
-/// largest ratio over the shapes and point counts it tries (29.2, for 4,097
-/// points of 13 bytes), rounded up. The bound is this times the request size
-/// plus [`METRICS_DECODE_FIXED`].
-pub const METRICS_DECODE_FACTOR: usize = 30;
+/// largest ratio over the shapes and point counts it tries (34.4 beyond the
+/// fixed part, for 4,097 histogram or summary points of 11 bytes, which hold
+/// a time and nothing else), with a margin: the worst measurement is 0.83 of
+/// the bound. The bound is this times the request size plus
+/// [`METRICS_DECODE_FIXED`].
+pub const METRICS_DECODE_FACTOR: usize = 42;
 
 /// The fixed part of the bound: what decoding a request of one point holds
 /// at its peak (about 90,000 bytes, the empty builders of 37 columns and the
@@ -194,6 +196,21 @@ fn read_point(kind: u32, body: &[u8], s: &mut MetricScratch) -> R<Point> {
     Ok(p)
 }
 
+/// How many points a data message holds; a damaged one counts what it has.
+fn count_points(data: &[u8]) -> u64 {
+    let mut c = Cur::new(data);
+    let mut n = 0;
+    while let Ok(Some((f, w))) = c.next_field() {
+        if f == 1 {
+            n += 1;
+        }
+        if c.skip(w).is_err() {
+            break;
+        }
+    }
+    n
+}
+
 /// The temporality and monotonic flag of the data message.
 fn data_header(kind: u32, data: &[u8]) -> R<(u64, bool)> {
     let (mut temporality, mut monotonic) = (0, false);
@@ -223,6 +240,8 @@ const COUNTS: &str = "bucket_counts is not one longer than explicit_bounds";
 const NOT_FINITE: &str = "explicit_bounds holds a value that is not finite";
 const NOT_INCREASING: &str = "explicit_bounds are not strictly increasing";
 const BAD_SCALE: &str = "the scale is outside -10 to 20";
+const BAD_THRESHOLD: &str = "zero_threshold is negative or not finite";
+const REPLACED: &str = "a later data field of the same metric replaced the field holding it";
 const OFFSET_OVERFLOW: &str = "a bucket offset plus its length does not fit in 32 bits";
 
 fn point_refusal(kind: u32, p: &Point, s: &MetricScratch) -> Option<&'static str> {
@@ -259,6 +278,8 @@ fn point_refusal(kind: u32, p: &Point, s: &MetricScratch) -> Option<&'static str
                 || end(p.negative_offset, s.negative.len()) > i64::from(i32::MAX)
             {
                 Some(OFFSET_OVERFLOW)
+            } else if !(p.zero_threshold >= 0.0 && p.zero_threshold.is_finite()) {
+                Some(BAD_THRESHOLD)
             } else {
                 None
             }
@@ -373,6 +394,7 @@ pub(crate) fn metric(
 
     let (mut name, mut description, mut unit) = ("", None, "");
     let mut data: Option<(u32, &[u8])> = None;
+    let mut replaced = 0;
     let mut c = Cur::new(body);
     while let Some((f, w)) = c.next_field()? {
         match f {
@@ -384,10 +406,15 @@ pub(crate) fn metric(
             12 => push_prefixed(&mut s.metadata, c.expect_len(w).at("metadata")?),
             // The data fields form a oneof: the last one on the wire wins.
             GAUGE | SUM | HISTOGRAM | EXPONENTIAL | SUMMARY => {
-                data = Some((f, c.expect_len(w).at("data")?))
+                if let Some((_, old)) = data.replace((f, c.expect_len(w).at("data")?)) {
+                    replaced += count_points(old);
+                }
             }
             _ => c.skip(w)?,
         }
+    }
+    for _ in 0..replaced {
+        stats.reject(<MetricBatchBuilder as crate::decode::Table>::NOUN, REPLACED);
     }
     let Some((kind, data)) = data else {
         return Ok(());

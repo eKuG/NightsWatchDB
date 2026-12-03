@@ -2,9 +2,14 @@
 //! decoding one never needs more heap than the door charges for it
 //! (`METRICS_DOOR_FACTOR` times the size plus `METRICS_DECODE_FIXED`), with
 //! the server's batch limits. The shapes are the ones that cost the most heap
-//! against their bytes on the wire: tiny points, a metric per point, a
-//! resource per point, one point with very many exponential buckets, and
-//! points with many exemplars.
+//! against their bytes on the wire: tiny points (a gauge point of 13 bytes,
+//! and histogram, exponential histogram and summary points of 11 bytes that
+//! hold a time and nothing else), a metric per point, a resource per point,
+//! one point with very many exponential buckets, points with many exemplars,
+//! and a point with many empty quantiles or zero buckets followed by a small
+//! one. The worst of them are also sent gzip and zstd compressed, with the
+//! decompressed request held as the door holds it (its capacity, not its
+//! length) and the compressed frame, which the door keeps while it decodes.
 //!
 //! It is the only test in this file because the allocator counts the whole
 //! process.
@@ -14,6 +19,7 @@ use nwdb_otlp::{METRICS_DECODE_FIXED, MetricDecoder};
 use nwdb_server::METRICS_DOOR_FACTOR;
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use nwdb_testkit::proto::{ld, varint};
+use std::io::{Read, Write};
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -81,9 +87,46 @@ fn exemplars(n: usize, k: usize) -> Vec<u8> {
     plain(&[gauge(b"m", &vec![point; n])])
 }
 
+/// A metric of `n` points of a kind that holds nothing but a time: 11 bytes
+/// framed. `field` is 9 (histogram), 10 (exponential histogram) or 11
+/// (summary).
+fn bare(name: &[u8], field: u32, n: usize) -> Vec<u8> {
+    let data: Vec<u8> = (0..n).flat_map(|_| ld(1, &f64f(3, T0))).collect();
+    let data = if field == 11 {
+        data
+    } else {
+        [data, vf(2, 1)].concat()
+    };
+    [ld(1, name), ld(field, &data)].concat()
+}
+
+/// A summary point of `k` empty quantile values, then one of a single one.
+fn empty_quantiles_then_one(k: usize) -> Vec<u8> {
+    let big = [f64f(3, T0), ld(6, &[]).repeat(k)].concat();
+    let small = [f64f(3, T0), ld(6, &[])].concat();
+    let data = [ld(1, &big), ld(1, &small)].concat();
+    plain(&[[ld(1, b"q"), ld(11, &data)].concat()])
+}
+
+/// An exponential histogram point of `k` zero buckets, then one of a single one.
+fn zero_buckets_then_one(k: usize) -> Vec<u8> {
+    let big = [f64f(3, T0), ld(8, &ld(2, &vec![0u8; k]))].concat();
+    let small = [f64f(3, T0), ld(8, &ld(2, &[0]))].concat();
+    let data = [ld(1, &big), ld(1, &small), vf(2, 1)].concat();
+    plain(&[[ld(1, b"e"), ld(10, &data)].concat()])
+}
+
 fn shapes(n: usize) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("tiny points", plain(&[gauge(b"m", &vec![tiny(); n])])),
+        ("tiny histogram points", plain(&[bare(b"h", 9, n)])),
+        ("tiny exponential points", plain(&[bare(b"e", 10, n)])),
+        ("tiny summary points", plain(&[bare(b"s", 11, n)])),
+        (
+            "empty quantiles, then one point",
+            empty_quantiles_then_one(n),
+        ),
+        ("zero buckets, then one point", zero_buckets_then_one(n)),
         (
             "a metric per point",
             plain(
@@ -140,6 +183,64 @@ fn decoding_never_needs_more_than_the_door_charges() {
     }
     for (shape, (ratio, n)) in worst {
         eprintln!("worst of {shape}: {ratio:.3} of the charge (n = {n})");
+    }
+
+    // The worst shapes compressed. The door reads the frame into a vector
+    // that grows as it is read (so its capacity can be up to twice the
+    // request), frees the inflate state, and decodes with the frame and that
+    // vector alive.
+    for n in [1_025usize, 4_097, 8_193] {
+        for (shape, req) in shapes(n) {
+            if !shape.starts_with("tiny ") && !shape.contains(", then one") {
+                continue;
+            }
+            for enc in ["gzip", "zstd"] {
+                let frame = if enc == "gzip" {
+                    let mut e =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    e.write_all(&req).unwrap();
+                    e.finish().unwrap()
+                } else {
+                    zstd::bulk::compress(&req, 3).unwrap()
+                };
+                let mut out = Vec::new();
+                let mut input = &frame[..];
+                if enc == "gzip" {
+                    flate2::bufread::GzDecoder::new(&mut input)
+                        .take(req.len() as u64 + 1)
+                        .read_to_end(&mut out)
+                        .unwrap();
+                } else {
+                    zstd::stream::read::Decoder::with_buffer(&mut input)
+                        .unwrap()
+                        .single_frame()
+                        .take(req.len() as u64 + 1)
+                        .read_to_end(&mut out)
+                        .unwrap();
+                }
+                assert_eq!(out, req, "{shape}, {enc}");
+                let base = live();
+                reset_peak();
+                let (batches, stats) = decoder.decode_with_stats(&out).unwrap();
+                let used = (peak() - base) + out.capacity() as isize + frame.len() as isize;
+                assert!(stats.rows > 0 && stats.rejected == 0, "{shape}, {n}");
+                drop(batches);
+                let charge = (METRICS_DOOR_FACTOR * req.len() + METRICS_DECODE_FIXED) as isize;
+                eprintln!(
+                    "{shape}, {n}, {enc}: request {} bytes, frame {}, vector {}, peak with \
+                     both {used}, charge {charge} ({:.3} of it)",
+                    req.len(),
+                    frame.len(),
+                    out.capacity(),
+                    used as f64 / charge as f64
+                );
+                if used > charge {
+                    over.push(format!(
+                        "{shape}, {n}, {enc}: {used} bytes at the peak, charged {charge}"
+                    ));
+                }
+            }
+        }
     }
     assert!(over.is_empty(), "{}", over.join("\n"));
 }

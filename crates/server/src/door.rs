@@ -50,9 +50,11 @@ pub const DECODE_FACTOR: usize = 16;
 pub const LOGS_DECODE_FACTOR: usize = 28;
 /// The factor for a metrics request: the decoder's own bound plus one more
 /// times the request, because a compressed message has its decompressed
-/// request in the pool while it is decoded. Without that one, the shape that
-/// is worst for the decoder (4,097 points of 13 bytes) needed 1.006 of the
-/// charge when the request was compressed.
+/// request in the pool while it is decoded. The shape that is worst for the
+/// decoder (4,097 histogram, exponential histogram or summary points of 11
+/// bytes) needs 0.83 of the charge, 0.84 with the request gzip or zstd
+/// compressed (the vector it is expanded into has up to twice its length, and
+/// the frame is kept).
 pub const METRICS_DOOR_FACTOR: usize = METRICS_DECODE_FACTOR + 1;
 /// The fixed part of the decoding charge, see [`DECODE_FACTOR`].
 pub const DECODE_FIXED: usize = 64 * 1024;

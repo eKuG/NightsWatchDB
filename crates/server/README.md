@@ -322,7 +322,7 @@ of one pool each:
   however small it is) needs a larger charge.
 
 **Metrics.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
-takes `METRICS_DOOR_FACTOR` (31: the decoder's 30 and one more for the
+takes `METRICS_DOOR_FACTOR` (43: the decoder's 42 and one more for the
 decompressed request, which a compressed message holds) times the decompressed
 size plus
 `METRICS_DECODE_FIXED` (96 KiB, not the 64 KiB of the other two: one point
@@ -331,13 +331,18 @@ other two services, a metrics request whose charge is more than the whole
 decoding pool is not run alone: it is `RESOURCE_EXHAUSTED` and nothing is
 stored, because a point is a few bytes on the wire and hundreds in memory.
 With the default pool (256 MiB) the largest decompressed request accepted is
-(256 MiB - 96 KiB) / 31 = 8,656,037 bytes, about 8.25 MiB (8,648,109 bytes in a
+(256 MiB - 96 KiB) / 43 = 6,240,398 bytes, about 5.95 MiB (6,234,683 bytes in a
 zstd frame); a sender with more points sends several requests. Rejected points
 come back in `partial_success` (`rejected_data_points`, `error_message`), and
 the reply follows durability as for the others. The test
 `decoding_never_needs_more_than_the_door_charges` in
 `tests/regressions_decode_peak_metrics.rs` checks the charge against the worst
-shapes.
+shapes, which are points of 11 bytes (a histogram, exponential histogram or
+summary point that holds only its time) at 4,097 points, and those requests
+sent gzip and zstd compressed, counting the vector the door expands into (its
+capacity, up to twice the request) and the compressed frame it keeps. The
+worst of them is 0.84 of the charge, so the compressed path needs no more
+than the one extra times the request.
 
 The zstd part is for the decoder's own memory, which zstd allocates in the C
 heap, where the factor was not measured: a context of about 96 KB (96,208
@@ -866,11 +871,12 @@ engine's functions compute (module `metric_math` of the engine, and its tests).
 **The door.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
 on the OTLP gRPC port, beside traces and logs. The WAL tag is 3. Rejected points
 come back in `ExportMetricsPartialSuccess` (`rejected_data_points`,
-`error_message`). The door charges `METRICS_DECODE_FACTOR` times the
+`error_message`). The door charges `METRICS_DOOR_FACTOR` (one more than
+`METRICS_DECODE_FACTOR`) times the
 decompressed size, measured as the logs factor was; the smallest stored point is
-13 bytes on the wire and about 200 bytes as a buffer row, so the factor is
-higher than for logs (30 to 48 expected). With the default pool the largest
-metrics request is then about 5 to 8 MiB decompressed, and a larger one gets
+11 bytes on the wire (a histogram, exponential histogram or summary point that holds only its time; a gauge point is 13) and about 200 bytes as a buffer row, so the factor is
+higher than for logs (42 as measured). With the default pool the largest
+metrics request is then about 5.95 MiB decompressed, and a larger one gets
 `RESOURCE_EXHAUSTED`.
 
 **What is in the first version**, from the bottom, which is where a shortfall

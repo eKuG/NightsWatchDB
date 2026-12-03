@@ -156,7 +156,15 @@ fn rand_exp_point(rng: &mut StdRng) -> ExponentialHistogramDataPoint {
         exemplars: rand_exemplars(rng),
         min: rng.random_bool(0.5).then(|| rand_f64(rng)),
         max: rng.random_bool(0.5).then(|| rand_f64(rng)),
-        zero_threshold: rand_f64(rng),
+        zero_threshold: {
+            // Mostly a threshold the decoder keeps; sometimes any of them.
+            let t = rand_f64(rng);
+            if t.is_finite() && rng.random_bool(0.8) {
+                t.abs()
+            } else {
+                t
+            }
+        },
     }
 }
 
@@ -463,6 +471,9 @@ fn expected(req: &ExportMetricsServiceRequest) -> (Vec<Row>, Vec<&'static str>) 
                                     Some("the scale is outside -10 to 20")
                                 } else if over(&pos) || over(&neg) {
                                     Some("a bucket offset plus its length does not fit in 32 bits")
+                                } else if !(p.zero_threshold >= 0.0 && p.zero_threshold.is_finite())
+                                {
+                                    Some("zero_threshold is negative or not finite")
                                 } else {
                                     None
                                 },
@@ -791,6 +802,61 @@ fn the_last_data_field_of_a_metric_wins() {
     assert_eq!((r[0].int, r[0].double), (Some(4), None));
 }
 
+/// Points in a data field that a later data field of the metric replaces are
+/// counted as rejected, with their own reason, so rows plus rejected is the
+/// number of points sent. A repeated `Buckets` message holds no points of
+/// its own: it replaces the buckets of one point and changes no count.
+#[test]
+fn points_of_a_replaced_data_field_are_counted_as_rejected() {
+    let gauge3 = ld(
+        5,
+        &[
+            ld(1, &gauge_point(T0, 1)),
+            ld(1, &gauge_point(T0 + 1, 2)),
+            ld(1, &gauge_point(T0 + 2, 3)),
+        ]
+        .concat(),
+    );
+    let sum2 = ld(
+        7,
+        &[
+            ld(1, &gauge_point(T0, 1)),
+            ld(1, &gauge_point(T0 + 1, 2)),
+            vf(2, 1),
+        ]
+        .concat(),
+    );
+    let last = ld(5, &ld(1, &gauge_point(T0 + 9, 9)));
+    let name = ld(1, b"m");
+    let go = |parts: &[&[u8]]| {
+        let metric = [name.as_slice(), &parts.concat()].concat();
+        let (b, s) = decoder().decode_with_stats(&raw_request(&metric)).unwrap();
+        assert_eq!(rows_of(&b).len() as u64, s.rows);
+        (s.rows, s.rejected, s.rejected_reason)
+    };
+    // Five points are sent, one is stored.
+    let (rows, rejected, why) = go(&[&gauge3, &sum2, &last]);
+    assert_eq!((rows, rejected), (1, 5));
+    assert!(
+        why.unwrap().ends_with("replaced the field holding it"),
+        "the reason names the replacement"
+    );
+    // Nothing is replaced when there is one data field.
+    assert_eq!(go(&[&gauge3]).0, 3);
+    assert_eq!(go(&[&gauge3]).1, 0);
+    // The same field twice: the first message's points are the replaced ones.
+    let (rows, rejected, _) = go(&[&gauge3, &gauge3]);
+    assert_eq!((rows, rejected), (3, 3));
+
+    // Two `Buckets` messages in one point: one point, the last buckets.
+    let bucket = |offset: u64, counts: &[u8]| ld(8, &[vf(1, offset), ld(2, counts)].concat());
+    let point = [f64f(3, T0), bucket(2, &[1, 2]), bucket(4, &[3])].concat();
+    let metric = [ld(1, b"e"), ld(10, &[ld(1, &point), vf(2, 1)].concat())].concat();
+    let (b, s) = decoder().decode_with_stats(&raw_request(&metric)).unwrap();
+    assert_eq!((s.rows, s.rejected), (1, 0));
+    assert_eq!(rows_of(&b)[0].positive_counts, Some(vec![3]));
+}
+
 // ---- damaged input ----
 
 fn check_never_panics(input: &[u8]) {
@@ -1011,6 +1077,23 @@ fn every_rejection_reason_is_counted_and_named() {
             "a bucket offset plus its length does not fit in 32 bits",
         ),
     ];
+    let mut cases = cases;
+    for (what, t) in [
+        ("threshold NaN", f64::NAN),
+        ("threshold +Inf", f64::INFINITY),
+        ("threshold -Inf", f64::NEG_INFINITY),
+        ("threshold negative", -1e-9),
+    ] {
+        cases.push((
+            what,
+            exp(
+                "e",
+                DELTA,
+                vec![exp_point(T0, 0, 0, &[1]).tap(|p| p.zero_threshold = t)],
+            ),
+            "zero_threshold is negative or not finite",
+        ));
+    }
     for (what, bad, reason) in cases {
         let points = points_sent(&at(vec![bad.clone()]));
         let (rows, rejected, why) = stats_of(&at(vec![good(), bad.clone()]));
@@ -1055,6 +1138,16 @@ fn every_rejection_reason_is_counted_and_named() {
     ]);
     assert_eq!(stats_of(&kept).1, 0);
     assert_eq!(stats_of(&kept).0, 7);
+    // Zero, minus zero and a huge threshold are kept.
+    let kept = at(vec![exp(
+        "e",
+        DELTA,
+        [0.0, -0.0, f64::MAX]
+            .map(|t| exp_point(T0, 0, 0, &[1]).tap(|p| p.zero_threshold = t))
+            .to_vec(),
+    )]);
+    assert_eq!(stats_of(&kept).0, 3);
+    assert_eq!(stats_of(&kept).1, 0);
 
     // A resource or scope over the origin limit rejects all its points.
     let big = one(
