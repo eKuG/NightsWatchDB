@@ -1,0 +1,5 @@
+b: plain vs primary-key bounds	identical	6 rows
+c: plain vs primary-key bounds	identical	60 rows
+d: plain vs primary-key bounds	identical	120 rows
+e: plain vs primary-key bounds	identical	180 rows
+f: plain vs primary-key bounds	identical	15 rows

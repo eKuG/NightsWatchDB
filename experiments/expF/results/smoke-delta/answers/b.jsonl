@@ -1,0 +1,6 @@
+{"id":7262014272173100823,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-b","gen_ai.response.model":"m-b-001","gen_ai.token.type":"output"}}
+{"id":8810617488588688780,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-b","gen_ai.response.model":"m-b-001","gen_ai.token.type":"input"}}
+{"id":9508011794240398972,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-c","gen_ai.response.model":"m-c-001","gen_ai.token.type":"input"}}
+{"id":14055121517838604661,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-a","gen_ai.response.model":"m-a-001","gen_ai.token.type":"output"}}
+{"id":15948720071708352131,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-a","gen_ai.response.model":"m-a-001","gen_ai.token.type":"input"}}
+{"id":17124404704165270516,"resource":{"service.name":"llmgen"},"scope":"fixture","attributes":{"gen_ai.operation.name":"chat","gen_ai.request.model":"m-c","gen_ai.response.model":"m-c-001","gen_ai.token.type":"output"}}

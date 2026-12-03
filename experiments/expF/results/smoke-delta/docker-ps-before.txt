@@ -1,0 +1,2 @@
+CONTAINER ID   IMAGE                   COMMAND                   CREATED          STATUS          PORTS     NAMES
+970e9bee6147   rust:1.100.0-bookworm   "sh -eu -c '\n    # T…"   11 minutes ago   Up 11 minutes             elegant_goodall

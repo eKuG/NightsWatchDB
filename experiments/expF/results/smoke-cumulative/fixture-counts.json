@@ -1,0 +1,1 @@
+{"gauge": {"system.memory.usage": 480}, "sum": {"system.network.io": 480}, "histogram": {"gen_ai.client.operation.duration": 360, "gen_ai.client.token.usage": 720}}

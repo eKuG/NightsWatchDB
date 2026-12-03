@@ -1,0 +1,50 @@
+# otelcol-contrib 0.166.0: OTLP gRPC in, ClickHouse exporter out, for metrics (and traces, if the generator sends spans).
+# The schema is created by the exporter (create_schema defaults to true) and is not touched.
+# Only the lines marked SET differ from the exporter's defaults.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  clickhouse:
+    endpoint: tcp://clickhouse:9000
+    database: otel
+    # ttl (0, no expiry), compress (lz4), async_insert (true), table names, table engine,
+    # timeout (5s): defaults.
+    sending_queue:
+      enabled: true
+      num_consumers: 10
+      # SET: the default queue_size is 1000 requests with block_on_overflow false, which drops data
+      # when the queue is full. The generator is synchronous, so blocking pushes back on it.
+      queue_size: 1000
+      block_on_overflow: true
+      # SET: the exporter README recommends batching inside the exporter's own queue (not the batch
+      # processor), with at least 5000 rows per insert. Metric points arrive in requests of a few thousand points.
+      batch:
+        sizer: items
+        min_size: 5000
+        max_size: 10000
+        flush_timeout: 200ms
+    # retry_on_failure: defaults (enabled, 5s to 30s, 300s in total).
+
+service:
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [clickhouse]
+    traces:
+      receivers: [otlp]
+      exporters: [clickhouse]

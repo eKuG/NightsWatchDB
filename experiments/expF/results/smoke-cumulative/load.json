@@ -1,0 +1,43 @@
+{
+ "run": "smoke-cumulative",
+ "source": "standin",
+ "temporality": "cumulative",
+ "gen_flags": "",
+ "metric_rows_total": 2741,
+ "spans": 0,
+ "generator_wall_s_from_docker_run_to_exit": 64.58699989318848,
+ "wall_s_to_all_points_in_clickhouse": 65.54499983787537,
+ "points_per_s_over_the_load": 41.81859801327065,
+ "clickhouse_cpu_s_load": {
+  "user": 4.792116,
+  "sys": 0.90428
+ },
+ "clickhouse_cpu_s_load_total": 5.696396,
+ "clickhouse_cpu_s_per_million_points": 2078.2181685516234,
+ "clickhouse_peak_memory_bytes_load": 908939264,
+ "collector_cpu_s_load": {
+  "user": 0.171508,
+  "sys": 0.078679
+ },
+ "collector_peak_memory_bytes": 70250496,
+ "settle_wait_s_incl_10s_idle": 12.138999938964844,
+ "clickhouse_cpu_s_settle": {
+  "user": 1.351217,
+  "sys": 0.440175
+ },
+ "optimize_wall_s": 1.0169999599456787,
+ "clickhouse_cpu_s_optimize": {
+  "user": 0.667754,
+  "sys": 0.231153
+ },
+ "data_dir_bytes_whole": 7429674,
+ "clickhouse_peak_memory_bytes_since_restart_after_queries": 662212608,
+ "collector_counts": {
+  "accepted": 718,
+  "refused": 0,
+  "send_failed": 0,
+  "enqueue_failed": 0,
+  "sent": 2741,
+  "warn_or_error_log_lines": 3
+ }
+}

@@ -1,0 +1,3 @@
+CONTAINER ID   IMAGE                                     COMMAND                   CREATED              STATUS          PORTS                          NAMES
+7aaf8b228065   clickhouse/clickhouse-server:26.11.7.10   "/entrypoint.sh"          About a minute ago   Up 7 seconds    8123/tcp, 9000/tcp, 9009/tcp   nwdb-expf-clickhouse
+970e9bee6147   rust:1.100.0-bookworm                     "sh -eu -c '\n    # T…"   13 minutes ago       Up 12 minutes                                  elegant_goodall

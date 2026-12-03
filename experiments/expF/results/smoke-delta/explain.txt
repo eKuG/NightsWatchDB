@@ -1,0 +1,272 @@
+-- c plain
+Output: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(argMax(Value, TimeUnix))
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: sum(argMax(Value, TimeUnix))
+   │  Skip merging: 0
+   └──Aggregating
+      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
+      │  Aggregates: argMax(Value, TimeUnix)
+      │  Skip merging: 0
+      └──ReadFromMergeTree (otel.otel_metrics_gauge)
+            Read type: Default
+            Parts: 1 | Granules: 1
+            Output: TimeUnix, Value, ResourceAttributes, ScopeName, Attributes
+            Prewhere filter
+            Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.memory.usage\'
+            Indexes:
+              Min-Max
+                Keys:
+                  TimeUnix
+                Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+                Parts: 1/2
+                Granules: 1/2
+              Partition
+                Keys:
+                  toDate(TimeUnix)
+                Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+                Parts: 1/1
+                Granules: 1/1
+              PrimaryKey
+                Keys:
+                  MetricName
+                  toStartOfHour(TimeUnix)
+                  TimeUnix
+                Condition: and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'system.memory.usage\', \'system.memory.usage\'])))
+                Parts: 1/1
+                Granules: 1/1
+                Search Algorithm: generic exclusion search
+              Skip
+                Name: idx_time_minmax
+                Description: minmax GRANULARITY 1
+                Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+                Parts: 1/1
+                Granules: 1/1
+              Ranges: 1
+-- c primary-key bounds
+Output: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(argMax(Value, TimeUnix))
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: sum(argMax(Value, TimeUnix))
+   │  Skip merging: 0
+   └──Aggregating
+      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
+      │  Aggregates: argMax(Value, TimeUnix)
+      │  Skip merging: 0
+      └──ReadFromMergeTree (otel.otel_metrics_gauge)
+            Read type: Default
+            Parts: 1 | Granules: 1
+            Output: TimeUnix, Value, ResourceAttributes, ScopeName, Attributes
+            Prewhere filter
+            Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.memory.usage\'
+            Indexes:
+              Min-Max
+                Keys:
+                  TimeUnix
+                Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+                Parts: 1/2
+                Granules: 1/2
+              Partition
+                Keys:
+                  toDate(TimeUnix)
+                Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+                Parts: 1/1
+                Granules: 1/1
+              PrimaryKey
+                Keys:
+                  MetricName
+                  toStartOfHour(TimeUnix)
+                  TimeUnix
+                Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'system.memory.usage\', \'system.memory.usage\'])))))
+                Parts: 1/1
+                Granules: 1/1
+                Search Algorithm: generic exclusion search
+              Skip
+                Name: idx_time_minmax
+                Description: minmax GRANULARITY 1
+                Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+                Parts: 1/1
+                Granules: 1/1
+              Ranges: 1
+-- d plain
+Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(Value) / 60
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: sum(Value)
+   │  Skip merging: 0
+   └──ReadFromMergeTree (otel.otel_metrics_sum)
+         Read type: Default
+         Parts: 1 | Granules: 1
+         Output: TimeUnix, Attributes, ResourceAttributes, Value
+         Prewhere filter
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.network.io\'
+         Indexes:
+           Min-Max
+             Keys:
+               TimeUnix
+             Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+             Parts: 1/2
+             Granules: 1/2
+           Partition
+             Keys:
+               toDate(TimeUnix)
+             Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           PrimaryKey
+             Keys:
+               MetricName
+               toStartOfHour(TimeUnix)
+               TimeUnix
+             Condition: and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'system.network.io\', \'system.network.io\'])))
+             Parts: 1/1
+             Granules: 1/1
+             Search Algorithm: generic exclusion search
+           Skip
+             Name: idx_time_minmax
+             Description: minmax GRANULARITY 1
+             Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           Ranges: 1
+-- d primary-key bounds
+Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(Value) / 60
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: sum(Value)
+   │  Skip merging: 0
+   └──ReadFromMergeTree (otel.otel_metrics_sum)
+         Read type: Default
+         Parts: 1 | Granules: 1
+         Output: TimeUnix, Attributes, ResourceAttributes, Value
+         Prewhere filter
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.network.io\'
+         Indexes:
+           Min-Max
+             Keys:
+               TimeUnix
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+             Parts: 1/2
+             Granules: 1/2
+           Partition
+             Keys:
+               toDate(TimeUnix)
+             Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           PrimaryKey
+             Keys:
+               MetricName
+               toStartOfHour(TimeUnix)
+               TimeUnix
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'system.network.io\', \'system.network.io\'])))))
+             Parts: 1/1
+             Granules: 1/1
+             Search Algorithm: generic exclusion search
+           Skip
+             Name: idx_time_minmax
+             Description: minmax GRANULARITY 1
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+             Parts: 1/1
+             Granules: 1/1
+           Ranges: 1
+-- e plain
+Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(BucketCounts)) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(BucketCounts)) / sumForEach(BucketCounts)[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) * (0.99 * arraySum(sumForEach(BucketCounts)) − arrayCumSum(sumForEach(BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) / sumForEach(BucketCounts)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))])
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(BucketCounts)
+   │  Skip merging: 0
+   └──ReadFromMergeTree (otel.otel_metrics_histogram)
+         Read type: Default
+         Parts: 1 | Granules: 1
+         Output: TimeUnix, Attributes, ResourceAttributes, ExplicitBounds, BucketCounts
+         Prewhere filter
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'gen_ai.client.operation.duration\'
+         Indexes:
+           Min-Max
+             Keys:
+               TimeUnix
+             Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           Partition
+             Keys:
+               toDate(TimeUnix)
+             Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           PrimaryKey
+             Keys:
+               MetricName
+               toStartOfHour(TimeUnix)
+               TimeUnix
+             Condition: and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'gen_ai.client.operation.duration\', \'gen_ai.client.operation.duration\'])))
+             Parts: 1/1
+             Granules: 1/1
+             Search Algorithm: generic exclusion search
+           Skip
+             Name: idx_time_minmax
+             Description: minmax GRANULARITY 1
+             Condition: and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           Ranges: 1
+-- e primary-key bounds
+Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(BucketCounts)) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(BucketCounts)) / sumForEach(BucketCounts)[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) * (0.99 * arraySum(sumForEach(BucketCounts)) − arrayCumSum(sumForEach(BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) / sumForEach(BucketCounts)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))])
+
+Sorting (Sorting for ORDER BY)
+│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+└──Aggregating
+   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(BucketCounts)
+   │  Skip merging: 0
+   └──ReadFromMergeTree (otel.otel_metrics_histogram)
+         Read type: Default
+         Parts: 1 | Granules: 1
+         Output: TimeUnix, Attributes, ResourceAttributes, ExplicitBounds, BucketCounts
+         Prewhere filter
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'gen_ai.client.operation.duration\'
+         Indexes:
+           Min-Max
+             Keys:
+               TimeUnix
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+             Parts: 1/1
+             Granules: 1/1
+           Partition
+             Keys:
+               toDate(TimeUnix)
+             Condition: and((toDate(TimeUnix) in (-Inf, 20454]), (toDate(TimeUnix) in [20454, +Inf)))
+             Parts: 1/1
+             Granules: 1/1
+           PrimaryKey
+             Keys:
+               MetricName
+               toStartOfHour(TimeUnix)
+               TimeUnix
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and(and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), (TimeUnix in (-Inf, 1767232740])), and(and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), (TimeUnix in [1767229141, +Inf))), (MetricName in [\'gen_ai.client.operation.duration\', \'gen_ai.client.operation.duration\'])))))
+             Parts: 1/1
+             Granules: 1/1
+             Search Algorithm: generic exclusion search
+           Skip
+             Name: idx_time_minmax
+             Description: minmax GRANULARITY 1
+             Condition: and((toStartOfHour(TimeUnix) in (-Inf, 1767229200]), and((toStartOfHour(TimeUnix) in [1767225600, +Inf)), and((TimeUnix in (-Inf, 1767232740]), (TimeUnix in [1767229141, +Inf)))))
+             Parts: 1/1
+             Granules: 1/1
+           Ranges: 1

@@ -1,0 +1,5 @@
+otel_metrics_exponential_histogram	MergeTree	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix	toDate(TimeUnix)	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix
+otel_metrics_gauge	MergeTree	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix	toDate(TimeUnix)	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix
+otel_metrics_histogram	MergeTree	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix	toDate(TimeUnix)	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix
+otel_metrics_sum	MergeTree	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix	toDate(TimeUnix)	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix
+otel_metrics_summary	MergeTree	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix	toDate(TimeUnix)	ServiceName, MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix

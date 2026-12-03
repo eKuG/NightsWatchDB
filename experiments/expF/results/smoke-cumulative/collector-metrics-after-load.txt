@@ -1,0 +1,72 @@
+# HELP otelcol_exporter_in_flight_requests Number of export requests currently in-flight (including retry backoff). [Development]
+# TYPE otelcol_exporter_in_flight_requests gauge
+otelcol_exporter_in_flight_requests{data_type="metrics",exporter="clickhouse"} 0
+# HELP otelcol_exporter_queue_capacity Fixed capacity of the retry queue (in batches). [Alpha]
+# TYPE otelcol_exporter_queue_capacity gauge
+otelcol_exporter_queue_capacity{data_type="metrics",exporter="clickhouse"} 1000
+otelcol_exporter_queue_capacity{data_type="traces",exporter="clickhouse"} 1000
+# HELP otelcol_exporter_queue_size Current size of the retry queue (in batches). [Alpha]
+# TYPE otelcol_exporter_queue_size gauge
+otelcol_exporter_queue_size{data_type="metrics",exporter="clickhouse"} 0
+otelcol_exporter_queue_size{data_type="traces",exporter="clickhouse"} 0
+# HELP otelcol_exporter_sent_metric_points Number of metric points successfully sent to destination. [Alpha]
+# TYPE otelcol_exporter_sent_metric_points counter
+otelcol_exporter_sent_metric_points{exporter="clickhouse"} 2741
+# HELP otelcol_fileconsumer_open_files Number of open files [Development]
+# TYPE otelcol_fileconsumer_open_files gauge
+otelcol_fileconsumer_open_files 1
+# HELP otelcol_fileconsumer_reading_files Number of open files that are being read [Development]
+# TYPE otelcol_fileconsumer_reading_files gauge
+otelcol_fileconsumer_reading_files 0
+# HELP otelcol_process_cpu_seconds Total CPU user and system time in seconds [Alpha]
+# TYPE otelcol_process_cpu_seconds counter
+otelcol_process_cpu_seconds 0.38
+# HELP otelcol_process_memory_rss Total physical memory (resident set size) [Alpha]
+# TYPE otelcol_process_memory_rss gauge
+otelcol_process_memory_rss 2.36900352e+08
+# HELP otelcol_process_runtime_heap_alloc_bytes Bytes of allocated heap objects (see 'go doc runtime.MemStats.HeapAlloc') [Alpha]
+# TYPE otelcol_process_runtime_heap_alloc_bytes gauge
+otelcol_process_runtime_heap_alloc_bytes 4.6038272e+07
+# HELP otelcol_process_runtime_total_alloc_bytes Cumulative bytes allocated for heap objects (see 'go doc runtime.MemStats.TotalAlloc') [Alpha]
+# TYPE otelcol_process_runtime_total_alloc_bytes counter
+otelcol_process_runtime_total_alloc_bytes 8.0056992e+07
+# HELP otelcol_process_runtime_total_sys_memory_bytes Total bytes of memory obtained from the OS (see 'go doc runtime.MemStats.Sys') [Alpha]
+# TYPE otelcol_process_runtime_total_sys_memory_bytes gauge
+otelcol_process_runtime_total_sys_memory_bytes 6.8548872e+07
+# HELP otelcol_process_uptime Uptime of the process [Alpha]
+# TYPE otelcol_process_uptime counter
+otelcol_process_uptime 68.728353795
+# HELP otelcol_receiver_accepted_metric_points Number of metric points successfully pushed into the pipeline. [Alpha]
+# TYPE otelcol_receiver_accepted_metric_points counter
+otelcol_receiver_accepted_metric_points{receiver="hostmetrics",transport=""} 210
+otelcol_receiver_accepted_metric_points{receiver="otlpjsonfile",transport="file"} 17
+otelcol_receiver_accepted_metric_points{receiver="prometheus",transport="http"} 491
+# HELP otelcol_receiver_failed_metric_points The number of metric points that failed to be processed by the receiver due to internal errors. [Alpha]
+# TYPE otelcol_receiver_failed_metric_points counter
+otelcol_receiver_failed_metric_points{receiver="hostmetrics",transport=""} 0
+otelcol_receiver_failed_metric_points{receiver="otlpjsonfile",transport="file"} 0
+otelcol_receiver_failed_metric_points{receiver="prometheus",transport="http"} 0
+# HELP otelcol_receiver_refused_metric_points Number of metric points that could not be pushed into the pipeline. [Alpha]
+# TYPE otelcol_receiver_refused_metric_points counter
+otelcol_receiver_refused_metric_points{receiver="hostmetrics",transport=""} 0
+otelcol_receiver_refused_metric_points{receiver="otlpjsonfile",transport="file"} 0
+otelcol_receiver_refused_metric_points{receiver="prometheus",transport="http"} 0
+# HELP otelcol_scraper_errored_metric_points Number of metric points that were unable to be scraped. [Alpha]
+# TYPE otelcol_scraper_errored_metric_points counter
+otelcol_scraper_errored_metric_points{receiver="hostmetrics",scraper="filesystem"} 0
+otelcol_scraper_errored_metric_points{receiver="hostmetrics",scraper="load"} 0
+otelcol_scraper_errored_metric_points{receiver="hostmetrics",scraper="paging"} 0
+otelcol_scraper_errored_metric_points{receiver="hostmetrics",scraper="processes"} 0
+# HELP otelcol_scraper_scraped_metric_points Number of metric points successfully scraped. [Alpha]
+# TYPE otelcol_scraper_scraped_metric_points counter
+otelcol_scraper_scraped_metric_points{receiver="hostmetrics",scraper="filesystem"} 0
+otelcol_scraper_scraped_metric_points{receiver="hostmetrics",scraper="load"} 42
+otelcol_scraper_scraped_metric_points{receiver="hostmetrics",scraper="paging"} 42
+otelcol_scraper_scraped_metric_points{receiver="hostmetrics",scraper="processes"} 28
+# HELP promhttp_metric_handler_errors_total Total number of internal errors encountered by the promhttp metric handler.
+# TYPE promhttp_metric_handler_errors_total counter
+promhttp_metric_handler_errors_total{cause="encoding"} 0
+promhttp_metric_handler_errors_total{cause="gathering"} 0
+# HELP target_info Target metadata
+# TYPE target_info gauge
+target_info{service_instance_id="777eaded-c65f-4641-9de4-b6477d0decfc",service_name="otelcol-contrib",service_version="0.166.0"} 1

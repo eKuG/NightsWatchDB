@@ -1,0 +1,4 @@
+c last: ok 60 buckets
+d rate: ok 120 cells
+e quantile: ok 180 cells
+f exemplars: ok 15 exemplars

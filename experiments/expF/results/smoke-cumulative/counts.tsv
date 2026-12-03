@@ -1,0 +1,5 @@
+otel_metrics_gauge system.memory.usage	480	480	equal
+otel_metrics_sum system.network.io	480	480	equal
+otel_metrics_histogram gen_ai.client.operation.duration	360	360	equal
+otel_metrics_histogram gen_ai.client.token.usage	720	720	equal
+standin: rows (2741) >= exporter sent (2741) read earlier			ok

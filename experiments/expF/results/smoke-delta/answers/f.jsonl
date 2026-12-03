@@ -1,0 +1,15 @@
+{"series":2419964669288631600,"point_time":1767232500,"time":1767232500,"value":0.28800000000000003,"trace_id":"02000073abababababababababababab","span_id":"02000073cdcdcdcd","attributes":{}}
+{"series":2419964669288631600,"point_time":1767232560,"time":1767232560,"value":0.5760000000000001,"trace_id":"02000074abababababababababababab","span_id":"02000074cdcdcdcd","attributes":{}}
+{"series":2419964669288631600,"point_time":1767232620,"time":1767232620,"value":1.1520000000000001,"trace_id":"02000075abababababababababababab","span_id":"02000075cdcdcdcd","attributes":{}}
+{"series":2419964669288631600,"point_time":1767232680,"time":1767232680,"value":2.3040000000000003,"trace_id":"02000076abababababababababababab","span_id":"02000076cdcdcdcd","attributes":{}}
+{"series":2419964669288631600,"point_time":1767232740,"time":1767232740,"value":4.6080000000000005,"trace_id":"02000077abababababababababababab","span_id":"02000077cdcdcdcd","attributes":{}}
+{"series":14588438772573785759,"point_time":1767232500,"time":1767232500,"value":0.07200000000000001,"trace_id":"00000073abababababababababababab","span_id":"00000073cdcdcdcd","attributes":{}}
+{"series":14588438772573785759,"point_time":1767232560,"time":1767232560,"value":0.14400000000000002,"trace_id":"00000074abababababababababababab","span_id":"00000074cdcdcdcd","attributes":{}}
+{"series":14588438772573785759,"point_time":1767232620,"time":1767232620,"value":0.28800000000000003,"trace_id":"00000075abababababababababababab","span_id":"00000075cdcdcdcd","attributes":{}}
+{"series":14588438772573785759,"point_time":1767232680,"time":1767232680,"value":0.5760000000000001,"trace_id":"00000076abababababababababababab","span_id":"00000076cdcdcdcd","attributes":{}}
+{"series":14588438772573785759,"point_time":1767232740,"time":1767232740,"value":1.1520000000000001,"trace_id":"00000077abababababababababababab","span_id":"00000077cdcdcdcd","attributes":{}}
+{"series":16138855247804379656,"point_time":1767232500,"time":1767232500,"value":0.14400000000000002,"trace_id":"01000073abababababababababababab","span_id":"01000073cdcdcdcd","attributes":{}}
+{"series":16138855247804379656,"point_time":1767232560,"time":1767232560,"value":0.28800000000000003,"trace_id":"01000074abababababababababababab","span_id":"01000074cdcdcdcd","attributes":{}}
+{"series":16138855247804379656,"point_time":1767232620,"time":1767232620,"value":0.5760000000000001,"trace_id":"01000075abababababababababababab","span_id":"01000075cdcdcdcd","attributes":{}}
+{"series":16138855247804379656,"point_time":1767232680,"time":1767232680,"value":1.1520000000000001,"trace_id":"01000076abababababababababababab","span_id":"01000076cdcdcdcd","attributes":{}}
+{"series":16138855247804379656,"point_time":1767232740,"time":1767232740,"value":2.3040000000000003,"trace_id":"01000077abababababababababababab","span_id":"01000077cdcdcdcd","attributes":{}}

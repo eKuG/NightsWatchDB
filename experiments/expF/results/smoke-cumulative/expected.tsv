@@ -1,0 +1,4 @@
+otel_metrics_gauge	system.memory.usage	480
+otel_metrics_sum	system.network.io	480
+otel_metrics_histogram	gen_ai.client.operation.duration	360
+otel_metrics_histogram	gen_ai.client.token.usage	720
