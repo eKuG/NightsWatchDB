@@ -313,8 +313,12 @@ does. The semantics of each function are in the server README, "Metrics API".
   with a part record that meets the range but no point in it answers with no
   group.
 - **How a query reads.** The read range is `(from, to]`, or `(max(0, from -
-  step), to]` for a cumulative `increase`, `rate` or `quantile`, where the
-  points at or before `from` serve only as predecessors. The buffered points of
+  max(step, LOOK_BACK_NS)), to]` for a cumulative `increase`, `rate` or
+  `quantile` (`metric_math::read_from`; `LOOK_BACK_NS` is 10 minutes), where
+  the points at or before `from` serve only as predecessors. With a step
+  shorter than the export interval the first point in range still finds its
+  predecessor, so the total over a range does not move with the step while
+  the sender exports at least every 10 minutes. The buffered points of
   the stream in the read range are counted first, and their 40-byte keys are
   made only when they fit the budget. The parts' windows and the buffered
   points' windows are joined in clusters where they overlap, and the query walks

@@ -33,6 +33,8 @@ const WINDOWS: i64 = 6;
 /// Point times and query edges are multiples of this, give or take one.
 const U: i64 = W / 8;
 const RETENTION: i64 = 2 * W;
+/// 10 minutes, as the read specification fixes it.
+const LOOK_BACK: i64 = 600_000_000_000;
 const SEEDS: u64 = 1_000;
 const STEPS: usize = 12;
 const SUMMARY: u8 = 11;
@@ -555,6 +557,18 @@ fn exp_quantile(vs: &[Exp], q: f64) -> Option<f64> {
 /// The cells, listed series and incompatible buckets of one listed group.
 type Group = (Vec<Option<f64>>, u64, Vec<u32>);
 
+/// R2: a cumulative `increase`, `rate` or `quantile` reads back the larger of
+/// one step and 10 minutes; every other read starts at `from`.
+fn model_read_from(d: &Def, f: MetricFn, from: i64, step: i64) -> i64 {
+    use MetricFn::*;
+    let chained = d.temporality == CUMULATIVE && matches!(f, Increase | Rate | Quantile(_));
+    if chained {
+        (from - step.max(LOOK_BACK)).max(0)
+    } else {
+        from
+    }
+}
+
 /// What the model answers for a query: the listed groups by key, and the
 /// fewest point rows the engine must read.
 fn model_query(
@@ -573,7 +587,7 @@ fn model_query(
     };
     let cumulative = d.temporality == CUMULATIVE;
     let chained = cumulative && matches!(f, Increase | Rate | Quantile(_));
-    let read_from = if chained { (from - step).max(0) } else { from };
+    let read_from = model_read_from(d, f, from, step);
     let cum_mono = d.kind == SUM && cumulative && d.monotonic;
     let flagged = |p: &TMetric| p.flags & NO_RECORDED_VALUE != 0;
     let valued = |p: &TMetric| {

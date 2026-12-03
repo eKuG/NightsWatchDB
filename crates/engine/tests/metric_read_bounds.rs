@@ -85,6 +85,41 @@ fn quantile_cells_of_one_series_are_refused_before_they_pass_the_budget() {
     e.shutdown().unwrap();
 }
 
+/// R2, R7: "Totals over the whole range are unaffected" by the step. A
+/// counter exported every 60 s from 1000 s to 1240 s (start 10 s, rising 1 a
+/// second), read over (1030 s, 1270 s]: the read starts 10 minutes before
+/// `from` whatever the step, so with step 60 and with step 15 it takes 1000
+/// as the predecessor of 1060. Before, a read one step back with step 15
+/// started at 1015, 1060 was a baseline and its 60 was lost: 180, not 240.
+#[test]
+fn the_total_increase_over_a_range_does_not_depend_on_the_step() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const S: i64 = 1_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let rows: Vec<TMetric> = (0..5)
+        .map(|k| TMetric::counter("c", "a", 10 * S, (1000 + 60 * k) * S, 60 * k))
+        .collect();
+    ingest_metrics(&e, &rows, 0).unwrap();
+    for place in ["buffer", "parts"] {
+        let s = e.snapshot();
+        let total = |step: i64| -> f64 {
+            query_all(&s, "c", (1030 * S, 1270 * S, step * S), MetricFn::Increase)
+                .unwrap()
+                .cells
+                .iter()
+                .map(|c| c.unwrap_or(0.0))
+                .sum()
+        };
+        for step in [60, 15, 1, 240] {
+            assert_eq!(total(step), 240.0, "{place}: step {step}");
+        }
+        drop(s);
+        e.flush().unwrap();
+    }
+    e.shutdown().unwrap();
+}
+
 /// R21, R29: a chain per distinct start. One cumulative series whose every
 /// point has start = time (an unknown start, R22) holds one chain per point.
 /// The chains are counted as they are made, so a 1 MiB budget refuses the

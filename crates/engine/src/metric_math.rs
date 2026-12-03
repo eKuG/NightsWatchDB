@@ -66,6 +66,10 @@ pub const MAX_BUCKETS: u32 = 2000;
 pub(crate) const NO_RECORDED_VALUE: u32 = 1;
 /// 60 s, the smallest default step.
 const MIN_DEFAULT_STEP_NS: i128 = 60_000_000_000;
+/// 10 minutes: the least a cumulative `increase`, `rate` or `quantile` reads
+/// back before `from` (R2), so that with a step shorter than the export
+/// interval the first point in range still finds its predecessor.
+pub const LOOK_BACK_NS: i64 = 600_000_000_000;
 
 /// A query function (R8 to R19).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,6 +177,23 @@ pub enum GridError {
     TooManyBuckets,
 }
 
+/// R2: where a read of `func` on a stream of `temporality` starts. A
+/// cumulative `increase`, `rate` or `quantile` reads back the larger of one
+/// step and [`LOOK_BACK_NS`], never below 0, for the predecessors of its
+/// first points; every other read starts at `from`.
+pub fn read_from(temporality: u8, func: MetricFn, from: i64, step: i64) -> i64 {
+    let back = temporality == TEMPORALITY_CUMULATIVE
+        && matches!(
+            func,
+            MetricFn::Increase | MetricFn::Rate | MetricFn::Quantile(_)
+        );
+    if back {
+        from.saturating_sub(step.max(LOOK_BACK_NS)).max(0)
+    } else {
+        from
+    }
+}
+
 /// R1: the step used when the request has none.
 pub fn default_step(from: i64, to: i64) -> i64 {
     let d = i128::from(to) - i128::from(from);
@@ -278,17 +299,12 @@ impl Plan {
             MetricFn::Rate | MetricFn::Increase if cumulative => Class::CumNumber,
             _ => Class::Pooled,
         };
-        let read_from = if cumulative && !matches!(class, Class::Last | Class::Pooled) {
-            grid.from.saturating_sub(grid.step).max(0)
-        } else {
-            grid.from
-        };
         Ok(Plan {
             stream,
             func,
             grid,
             class,
-            read_from,
+            read_from: read_from(stream.temporality, func, grid.from, grid.step),
         })
     }
 

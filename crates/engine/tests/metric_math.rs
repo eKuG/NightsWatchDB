@@ -205,14 +205,15 @@ fn cumulative_increase_resets_on_start_change_and_on_decrease() {
 #[test]
 fn a_first_point_counts_fully_only_when_its_start_is_inside_the_read() {
     let range = (1000, 1200, 100);
-    // Case 3 (R22): start 920 is after read_from = 900.
+    // Case 3 (R2, R22): start 920 is after read_from = 1000 - max(100, 600)
+    // = 400.
     let pts = [int(1050, 920, 7), int(1150, 920, 9)];
     assert_eq!(
         vals(CUM_SUM, MetricFn::Increase, range, &[&pts]),
         [Some(7.0), Some(2.0)]
     );
-    // Case 4 (R22): start 850 is older than the read, so 1050 is a baseline.
-    let pts = [int(1050, 850, 7), int(1150, 850, 9)];
+    // Case 4 (R22): start 350 is older than the read, so 1050 is a baseline.
+    let pts = [int(1050, 350, 7), int(1150, 350, 9)];
     assert_eq!(
         vals(CUM_SUM, MetricFn::Increase, range, &[&pts]),
         [None, Some(2.0)]
@@ -395,12 +396,18 @@ fn rate_is_increase_over_the_bucket_width() {
         [None, None, Some(0.2)]
     );
     // Case 13 (R2, R7, R14): a counter rising 1 a second, exported every 60 s.
-    // read_from = 1000 - 90 = 910, and the point at 1000 only serves as the
-    // predecessor of 1060.
+    // read_from = 1000 - max(90, 600) = 400, and the point at 1000 only
+    // serves as the predecessor of 1060.
     let g = Grid::new(1000 * S, 1270 * S, 90 * S).unwrap();
     assert_eq!(
         Plan::new(CUM_SUM, MetricFn::Rate, g).unwrap().read_from(),
-        910 * S
+        400 * S
+    );
+    // A step longer than the look back reads one step back.
+    let g = Grid::new(1000 * S, 3000 * S, 900 * S).unwrap();
+    assert_eq!(
+        Plan::new(CUM_SUM, MetricFn::Rate, g).unwrap().read_from(),
+        100 * S
     );
     let pts = [
         int(1000, 10, 0),

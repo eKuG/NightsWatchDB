@@ -48,7 +48,7 @@ pub use crate::metric_math::MetricFn;
 use crate::metric_math::{
     Grid, GridError, GroupCells, KIND_EXPONENTIAL_HISTOGRAM, KIND_GAUGE, KIND_HISTOGRAM, KIND_SUM,
     KIND_SUMMARY, NO_RECORDED_VALUE, Plan, Scratch, SeriesState, Stream, TEMPORALITY_CUMULATIVE,
-    TEMPORALITY_DELTA,
+    TEMPORALITY_DELTA, read_from,
 };
 use crate::query::Snapshot;
 
@@ -1283,7 +1283,7 @@ impl Snapshot {
         let buf = self.metric_buffer()?;
         let mut touched = Touched::default();
         // The earliest a read can start; the plan says where this one does.
-        let look_from = q.from_ns.saturating_sub(q.step_ns).max(0);
+        let look_from = read_from(TEMPORALITY_CUMULATIVE, q.func, q.from_ns, q.step_ns);
         let r = self.resolve(&q.stream, q.from_ns, q.to_ns, look_from, &buf, &mut touched)?;
         let (kind, temporality, monotonic) = (r.identity.1, r.identity.2, r.identity.3);
         let stream = Stream {
