@@ -3,8 +3,10 @@
 //! that several inputs hold, a k-way merge of their points on `time_ns`.
 //!
 //! Each input is read once, front to back, in ranges of its two tables whose
-//! size follows `chunk_bytes` divided by the number of inputs: its series rows
-//! in order, and its points in order, which is the order of its series rows.
+//! size follows `chunk_bytes` divided by the number of inputs, in bytes as the
+//! input's own row groups report them (never fewer than a fixed minimum per
+//! row): its series rows in order, and its points in order, which is the
+//! order of its series rows.
 //! No series is ever looked up on its own.
 
 use super::{MetricPartReader, MetricPartWriter, POINTS_FILE, SERIES_FILE, SeriesRow};
@@ -19,15 +21,16 @@ use nwdb_core::{Error, Origin, PartMeta, Result, col, points_schema};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-/// Bytes a series row is taken to hold when a range of series rows is sized.
-const SERIES_ROW_BYTES: usize = 256;
-/// Bytes a point is taken to hold when a range of points is sized.
-const POINT_ROW_BYTES: usize = 64;
+/// The fewest bytes a series row is taken to hold when a range is sized, and
+/// the same for a point: Parquet stores a column of nearly equal values in a
+/// few bits, but in memory every column of a row takes its width.
+const SERIES_ROW_BYTES: u64 = 256;
+const POINT_ROW_BYTES: u64 = 64;
 /// Points go to the writer in batches of about this many rows ...
 const OUTPUT_BATCH_ROWS: usize = 8_192;
 /// ... and in batches of at most this many runs of points: where inputs
 /// alternate point by point a run is one row, and a slice of a batch costs
-/// kilobytes of its own.
+/// kilobytes of its own, and of about `chunk_bytes` by the size of the rows.
 const OUTPUT_BATCH_RUNS: usize = 64;
 
 /// What orders series: the identity of the stream, then the id.
@@ -70,9 +73,11 @@ fn required<T>(v: Option<T>) -> Result<T> {
 struct Input<'a> {
     reader: &'a MetricPartReader,
     index: usize,
-    /// Rows of one range of `series.parquet` and of `points.parquet`.
-    series_chunk: u64,
-    point_chunk: u64,
+    /// Bytes of one range of `series.parquet` and of `points.parquet`.
+    run_bytes: u64,
+    /// Bytes of a point of the range of points in hand, as estimated when it
+    /// was read.
+    point_row_bytes: u64,
     /// The batches of the current range of series rows, and the series in
     /// hand (batch, row). The batch is past the end when a range is used up.
     series: Vec<RecordBatch>,
@@ -93,8 +98,8 @@ impl<'a> Input<'a> {
         Self {
             reader,
             index,
-            series_chunk: (run_bytes / SERIES_ROW_BYTES).max(1) as u64,
-            point_chunk: (run_bytes / POINT_ROW_BYTES).max(1) as u64,
+            run_bytes: run_bytes as u64,
+            point_row_bytes: POINT_ROW_BYTES,
             series: Vec::new(),
             series_at: (0, 0),
             next_series_row: 0,
@@ -149,7 +154,12 @@ impl<'a> Input<'a> {
         if stopped() {
             return Err(Error::unavailable("the merge was stopped"));
         }
-        let n = self.series_chunk.min(total - self.next_series_row);
+        let at = self.next_series_row;
+        let row_bytes = self
+            .reader
+            .estimated_series_row_bytes(at)
+            .max(SERIES_ROW_BYTES);
+        let n = (self.run_bytes / row_bytes).clamp(1, total - at);
         self.series = self.read(
             SERIES_FILE,
             || self.reader.series_rows(self.next_series_row, n, None),
@@ -264,7 +274,12 @@ impl<'a> Input<'a> {
             if stopped() {
                 return Err(Error::unavailable("the merge was stopped"));
             }
-            let n = self.point_chunk.min(total - self.next_point_row);
+            let at = self.next_point_row;
+            self.point_row_bytes = self
+                .reader
+                .estimated_point_row_bytes(at)
+                .max(POINT_ROW_BYTES);
+            let n = (self.run_bytes / self.point_row_bytes).clamp(1, total - at);
             self.points = self.read(
                 POINTS_FILE,
                 || self.reader.point_rows(self.next_point_row, n, None),
@@ -336,11 +351,14 @@ fn flush(writer: &mut MetricPartWriter, pending: &mut Vec<RecordBatch>) -> Resul
 /// - Every value reads back as the input returns it.
 ///
 /// Memory: one range of series rows and one of points for each input, each of
-/// about `chunk_bytes` divided by the number of inputs (a series row counts for
-/// 256 bytes and a point for 64, an estimate: rows that are larger make the
-/// range larger), the points waiting to go to the writer (at most 8,192 rows or 64
-/// runs, besides the ranges they come from), and what the part writer holds. It does
-/// not grow with the size of the inputs.
+/// about `chunk_bytes` divided by the number of inputs (the rows of a range
+/// are that many bytes at the average row of the row group the range starts
+/// in, uncompressed, and at least 256 for a series row and 64 for a point), the points waiting to go to the writer
+/// (at most 8,192 rows, 64 runs or about `chunk_bytes`, besides the ranges
+/// they come from), and what the part writer holds. It does not grow with the
+/// size of the inputs or of a point. A row larger than a whole range is read
+/// alone, one row per range, so then a range, and the output batch, is that
+/// row.
 ///
 /// The inputs are never modified. Any error removes the temporary directory
 /// and leaves nothing behind (after [`Error::Fatal`] the part may exist, as for
@@ -452,6 +470,7 @@ pub fn merge_metric_parts(
         }
 
         let mut rows = 0;
+        let mut bytes = 0u64;
         let mut last: Option<i64> = None;
         loop {
             // The smallest `(time, input)` among the points to come, and the
@@ -478,6 +497,7 @@ pub fn merge_metric_parts(
             let (b, r) = ins[i].points_at;
             pending.push(ins[i].points[b].slice(r, n));
             rows += n;
+            bytes += n as u64 * ins[i].point_row_bytes;
             let end = ins[i].times().value(r + n - 1);
             last = Some(end);
             ins[i].skip(n);
@@ -489,9 +509,13 @@ pub fn merge_metric_parts(
                     dropped += 1;
                 }
             }
-            if rows >= OUTPUT_BATCH_ROWS || pending.len() >= OUTPUT_BATCH_RUNS {
+            if rows >= OUTPUT_BATCH_ROWS
+                || pending.len() >= OUTPUT_BATCH_RUNS
+                || bytes >= options.chunk_bytes as u64
+            {
                 flush(&mut writer, &mut pending)?;
                 rows = 0;
+                bytes = 0;
             }
         }
         flush(&mut writer, &mut pending)?;

@@ -1285,10 +1285,12 @@ against the footer, its schema, and its row count equal to `series` and `points`
 **Read checks.** Per directory block: checksum, exact `ulen`, records that parse
 exactly to the block's end, order across blocks, ranges within the totals. Per
 stream read: every series row's identity columns equal the record's,
-`series_id` strictly increasing, `first_point` chained, point times strictly
-increasing within a series and inside the window. Any mismatch is `Corrupt`
-naming the file. `verify` checks the checksums of every file, walks the
-directory, and checks the series-to-points chain over all rows.
+`series_id` strictly increasing, `first_point` chained. A read of points
+(`point_rows`) checks only that each `time_ns` is inside the part's time range;
+that point times strictly increase within a series and stay inside the window
+is checked by `verify`. Any mismatch is `Corrupt` naming the file. `verify`
+checks the checksums of every file, walks the directory, and checks the
+series-to-points chain over all rows.
 
 ### The API
 
@@ -1436,13 +1438,29 @@ ranges through `series_rows`, and its points in ranges through `point_rows`,
 the first row of each range following the last of the one before
 (`merge_reads_each_input_front_to_back_in_chunks` counts the ranges and the rows
 read, which is each row once). A range is about `chunk_bytes` divided by the
-number of inputs, counting a series row as 256 bytes and a point as 64; each
-range is copied to exact size, because the Parquet reader's batches keep
-buffers of about 1 MiB for a handful of rows. Memory is therefore one range of
-each table for each input, the points waiting for the writer (at most 8,192 rows
-or 64 runs) and what the writer holds; it does not depend on the size of the
-inputs (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points dealt
-over 1 to 16 inputs, with the chunk and the writer fixed, peak within 10%).
+number of inputs in bytes: its rows are that many bytes at the average
+uncompressed row of the Parquet row group the range starts in (as the log
+merge sizes its runs), counting a series row as at least 256 bytes and a point
+as at least 64 because Parquet encodes near-equal columns in a few bits and
+memory does not, and at least one row. Each range is copied to exact size,
+because the Parquet reader's batches keep buffers of about 1 MiB for a handful
+of rows. The points waiting for the writer are closed at 8,192 rows, 64 runs or
+about `chunk_bytes`, whichever comes first, so that joining them never copies
+more than that. Memory is therefore one range of each table for each input,
+the points waiting for the writer and what the writer holds; it follows
+`chunk_bytes`, not the number of inputs, the size of the inputs or the size of
+a point (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points
+dealt over 1 to 16 inputs, with the chunk and the writer fixed, peak within 10%
+at a chunk of 256 KiB; at 4 MiB the five peaks differ by about 20%, which this
+does not claim; `merge_peak_follows_the_chunk_whatever_a_point_weighs`: points
+of 160 and 640 buckets peak within a few chunks and a few row groups of the
+peak of number points). The bound is an estimate from the row group
+averages: a row that is far larger than the average of its row group, or a
+group of rows that Parquet encodes much smaller than memory holds them, makes
+a range larger. A row larger than a whole range is read alone, one row per
+range, so then the bound is a few rows (one per input, the waiting batch and
+its copy) besides the writer, not `chunk_bytes`
+(`a_point_larger_than_the_chunk_still_merges_one_row_per_range`).
 The stop flag is checked before each input is verified and before each range is
 read; a stopped merge leaves no directory and returns `Unavailable`. Damage in
 an input is `Corrupt` naming the input by its position and directory. With

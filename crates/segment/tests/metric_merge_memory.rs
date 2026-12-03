@@ -123,12 +123,11 @@ fn merge_peak(
     ((peak() - before) as usize, meta, stats)
 }
 
-#[test]
-fn metric_merge_peak_memory_is_flat_as_inputs_grow() {
+fn peaks_as_inputs_grow(chunk: usize) {
     let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // Held fixed: the number of series (200), the points of each (4,000) so
-    // 800,000 points in all, the points' times, the chunk (256 KiB, whole
-    // for one input and a sixteenth each for sixteen) and the writer's options
+    // 800,000 points in all, the points' times, the chunk (whole for one
+    // input and a sixteenth each for sixteen) and the writer's options
     // (row groups of 4 MiB). Only the number of inputs changes: the points of a
     // series are dealt to them in turn, so every input holds every series
     // and the merge of a series is always as wide as the number of inputs.
@@ -150,11 +149,12 @@ fn metric_merge_peak_memory_is_flat_as_inputs_grow() {
                     .sum::<u64>()
             })
             .sum();
-        let (used, meta, stats) = merge_peak(&readers, parts, 100, CHUNK);
+        let (used, meta, stats) = merge_peak(&readers, parts, 100, chunk);
         assert_eq!(meta.rows, SERIES as u64 * PER_SERIES as u64);
         assert_eq!(stats.duplicates_dropped, 0);
         eprintln!(
-            "{n:>2} inputs of {} points, {} KiB on disk: the merge held {} KiB at its peak",
+            "chunk {} KiB, {n:>2} inputs of {} points, {} KiB on disk: the merge held {} KiB at its peak",
+            chunk / 1024,
             meta.rows / n,
             bytes / 1024,
             used / 1024
@@ -171,8 +171,155 @@ fn metric_merge_peak_memory_is_flat_as_inputs_grow() {
     );
     assert!(
         high <= low * 1.10,
-        "peaks from 1 to 16 inputs differ by more than 10%: {peaks:?}"
+        "peaks from 1 to 16 inputs differ by more than 10% at a chunk of {chunk}: {peaks:?}"
     );
+}
+
+#[test]
+fn metric_merge_peak_memory_is_flat_as_inputs_grow() {
+    peaks_as_inputs_grow(CHUNK);
+}
+
+// Points of an exponential histogram with 160 buckets (the default bucket limit
+// of the OpenTelemetry SDKs) hold over 1 KiB, and one may hold thousands of
+// buckets. Ranges are sized by the bytes of a row, so the peak must follow the
+// chunk, not the size of a point.
+mod point_size {
+    use super::*;
+
+    const SERIES: usize = 40;
+    const PER_SERIES: i64 = 500;
+
+    fn writer_options() -> WriterOptions {
+        WriterOptions {
+            row_group_bytes: MIB,
+            ..WriterOptions::default()
+        }
+    }
+
+    fn point(k: i64, buckets: usize) -> Pt {
+        let time_ns = WINDOW_START + k * 1_000_000;
+        if buckets > 0 {
+            Pt {
+                time_ns,
+                count: Some(buckets as u64),
+                scale: Some(0),
+                zero_count: Some(0),
+                zero_threshold: Some(0.0),
+                positive_offset: Some(0),
+                negative_offset: Some(0),
+                positive_counts: Some(vec![1; buckets]),
+                negative_counts: Some(vec![]),
+                ..Pt::default()
+            }
+        } else {
+            Pt {
+                time_ns,
+                int_value: Some(k),
+                ..Pt::default()
+            }
+        }
+    }
+
+    fn write_input(
+        parts: &Path,
+        id: u64,
+        ids: &[[u8; 16]],
+        per_series: i64,
+        j: i64,
+        buckets: usize,
+    ) -> PartMeta {
+        let histogram = buckets > 0;
+        let mut w =
+            MetricPartWriter::create(parts, id, WINDOW_START, WINDOW_NS, writer_options()).unwrap();
+        for sid in ids {
+            w.series(&SeriesRow {
+                name: "m",
+                kind: if histogram { 10 } else { 5 },
+                temporality: if histogram { 1 } else { 0 },
+                monotonic: false,
+                unit: "1",
+                series_id: *sid,
+                description: None,
+                metadata: None,
+                origin: Origin::default(),
+                attrs: &[0x0a, 1, 1, 7],
+            })
+            .unwrap();
+            let pts: Vec<Pt> = (0..per_series)
+                .filter(|k| k % 2 == j)
+                .map(|k| point(k, buckets))
+                .collect();
+            for c in pts.chunks(64) {
+                w.points(&batch(c)).unwrap();
+            }
+        }
+        w.finish(0).unwrap()
+    }
+
+    /// The peak of merging two inputs that hold `SERIES` series of
+    /// `per_series` points of `buckets` buckets between them, at `chunk`.
+    pub fn merge_peak_of(buckets: usize, per_series: i64, chunk: usize) -> usize {
+        let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = tmp.path();
+        let mut rng = StdRng::seed_from_u64(7);
+        let ids = ids(&mut rng, SERIES, &[[1, 2, 3, 4]]);
+        let readers: Vec<MetricPartReader> = (0..2)
+            .map(|j| {
+                let meta = write_input(parts, j as u64 + 1, &ids, per_series, j, buckets);
+                MetricPartReader::open(part_dir(parts, meta.part_id), &meta).unwrap()
+            })
+            .collect();
+        let (used, meta, _) = merge_peak(&readers, parts, 100, chunk);
+        assert_eq!(meta.rows, SERIES as u64 * per_series as u64);
+        MetricPartReader::open(part_dir(parts, 100), &meta)
+            .unwrap()
+            .verify()
+            .unwrap();
+        used
+    }
+
+    #[test]
+    pub fn merge_peak_follows_the_chunk_whatever_a_point_weighs() {
+        // Same series, same point count, same times, same chunk and writer:
+        // only the size of a point changes. The peak stays near that of
+        // number points plus a few chunks (a range of each of two inputs, the
+        // output batch and its copy) plus what the writer holds for bigger
+        // rows (four times its 1 MiB row group: the rows buffered, the
+        // columns being encoded and the pages).
+        let numbers = merge_peak_of(0, PER_SERIES, CHUNK);
+        let bound = numbers + 4 * CHUNK + 4 * MIB;
+        let mut over = Vec::new();
+        for buckets in [160usize, 640] {
+            let used = merge_peak_of(buckets, PER_SERIES, CHUNK);
+            eprintln!(
+                "chunk {CHUNK}: number points {numbers} B, {buckets}-bucket points {used} B \
+                 ({:.1}x), bound {bound} B",
+                used as f64 / numbers as f64
+            );
+            if used > bound {
+                over.push(format!("{buckets} buckets: {used} > {bound}"));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+
+    #[test]
+    pub fn a_point_larger_than_the_chunk_still_merges_one_row_per_range() {
+        // A point of 20,000 buckets is about 160 KiB as stored, more than the
+        // whole chunk of 16 KiB: every range is then one row. The bound is
+        // then not the chunk but the rows that must be in hand at once: one
+        // range of one row for each input, an output batch of one run and its
+        // copy, and what the writer holds. It must not grow with the number
+        // of points (tripling them may not double the peak).
+        let few = merge_peak_of(20_000, 20, 16 * 1024);
+        let many = merge_peak_of(20_000, 60, 16 * 1024);
+        eprintln!(
+            "chunk 16 KiB, 20,000-bucket points: 20 per series {few} B, 60 per series {many} B"
+        );
+        assert!(many <= few * 2, "{few} -> {many}");
+    }
 }
 
 // Takes about two and a half minutes in a debug build, most of it writing the

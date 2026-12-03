@@ -454,6 +454,17 @@ impl MetricPartReader {
         &self.dir
     }
 
+    /// About how many bytes series row `row` takes, uncompressed: the average
+    /// of its row group, at least 1. The merge sizes its ranges with it.
+    pub(crate) fn estimated_series_row_bytes(&self, row: u64) -> u64 {
+        self.series.estimated_row_bytes(row)
+    }
+
+    /// The same for point row `row`.
+    pub(crate) fn estimated_point_row_bytes(&self, row: u64) -> u64 {
+        self.points.estimated_row_bytes(row)
+    }
+
     /// The metadata the part was opened with.
     pub fn meta(&self) -> &PartMeta {
         &self.meta

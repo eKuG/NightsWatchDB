@@ -246,6 +246,18 @@ fn duplicates_keep_the_earliest_input_and_are_counted() {
     );
 }
 
+/// The bytes per row the merge sizes a range of a table of part `id` with: the
+/// uncompressed bytes per row of its one row group, but not fewer than `least`
+/// (256 for a series row, 64 for a point).
+fn bytes_per_row(parts: &Path, id: u64, file: &str, least: u64) -> u64 {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let f = std::fs::File::open(part_dir(parts, id).join(file)).unwrap();
+    let meta = SerializedFileReader::new(f).unwrap().metadata().clone();
+    assert_eq!(meta.num_row_groups(), 1);
+    let g = meta.row_group(0);
+    (g.total_byte_size() as u64 / g.num_rows() as u64).max(least)
+}
+
 #[test]
 fn merge_reads_each_input_front_to_back_in_chunks() {
     const SERIES: usize = 600;
@@ -276,9 +288,11 @@ fn merge_reads_each_input_front_to_back_in_chunks() {
     let parts = tmp.path();
     let readers = write_inputs(parts, &inputs);
     let before: Vec<_> = readers.iter().map(|r| r.reads()).collect();
-    // Three inputs: a range of 100 series rows (256 bytes each) or 400
-    // points (64 bytes each) per input.
-    let chunk_bytes = 3 * 100 * 256;
+    // Three inputs: a range of 100 series rows per input, at the bytes a row
+    // takes in the first input's series table; a range of points is as many
+    // rows as fit the same bytes at the bytes a point takes.
+    let series_row = bytes_per_row(parts, 1, "series.parquet", 256);
+    let chunk_bytes = (3 * 100 * series_row) as usize;
     let (meta, stats) = merge(
         &readers,
         parts,
@@ -291,16 +305,24 @@ fn merge_reads_each_input_front_to_back_in_chunks() {
     .unwrap();
     assert_eq!(stats.duplicates_dropped, 0);
     assert_eq!(meta.rows, 3 * SERIES as u64 * POINTS as u64);
-    for (r, before) in readers.iter().zip(before) {
+    for (i, (r, before)) in readers.iter().zip(before).enumerate() {
         let (series_ranges, point_ranges) = (
             r.reads().series_ranges - before.series_ranges,
             r.reads().point_ranges - before.point_ranges,
         );
         eprintln!("series ranges {series_ranges}, point ranges {point_ranges}");
-        // 600 series rows in ranges of 100; 2,400 points in ranges of 400.
-        // A read of each series on its own would be 600 ranges of each.
-        assert_eq!(series_ranges, 6);
-        assert_eq!(point_ranges, 6);
+        let id = i as u64 + 1;
+        let run = chunk_bytes as u64 / 3;
+        let series_range = run / bytes_per_row(parts, id, "series.parquet", 256);
+        let point_range = run / bytes_per_row(parts, id, "points.parquet", 64);
+        // 600 series rows and 2,400 points in ranges of that many rows. A
+        // read of each series on its own would be 600 ranges of each.
+        assert_eq!(series_ranges, (SERIES as u64).div_ceil(series_range));
+        assert_eq!(
+            point_ranges,
+            (SERIES as u64 * POINTS as u64).div_ceil(point_range)
+        );
+        assert!(series_ranges > 1 && point_ranges > 1 && point_ranges < 100);
         // Each row exactly once.
         assert_eq!(
             r.reads().series_rows_read - before.series_rows_read,
