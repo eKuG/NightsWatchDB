@@ -1,8 +1,8 @@
 //! The gRPC door's metrics service: `MetricsService/Export` is served by the
 //! same code as the other two services, so these tests check the routing, the
 //! reply, the charge against the pool and that the reply waits for the log.
-//! The engine buffers metric points and does not write them to parts yet, so
-//! what was stored is read from `metrics_buffered` and from a restart.
+//! What was stored is read from `metrics_buffered`, and from the buffer or the
+//! parts after a restart.
 
 use bytes::Bytes;
 use common::{connect, opts};
@@ -221,10 +221,13 @@ async fn metrics_export_replies_only_after_the_record_is_durable() {
         server.shutdown().await.unwrap();
 
         let server = Server::start(opts(dir.path())).await.unwrap();
+        // A clean stop flushes the buffer into a part, so the points are in a
+        // part or, after a crash, replayed into the buffer.
+        let stats = server.engine().stats();
         assert_eq!(
-            server.engine().stats().metrics_buffered,
+            stats.metrics_buffered as u64 + stats.metric_points,
             3,
-            "{encoding:?}: not replayed"
+            "{encoding:?}: not stored"
         );
         server.shutdown().await.unwrap();
     }
