@@ -1,9 +1,11 @@
-//! The heap of a metric flush and of a metric query.
+//! The heap of a metric flush, of a merge of metric parts and of a metric
+//! query.
 //!
 //! A flush holds the frozen buffer, a sort key per point, the batch of series
 //! rows being made and the row group being filled; it does not copy the
-//! points. A query whose state would pass its budget is refused before the
-//! state grows past it.
+//! points. A merge holds a range of each input and the row groups being
+//! filled, whatever the size of its inputs. A query whose state would pass its
+//! budget is refused before the state grows past it.
 
 mod common;
 
@@ -65,6 +67,81 @@ fn metric_flush_peak_is_the_buffer_plus_keys() {
     assert!(
         grown < buffer,
         "a flush grew {grown} bytes, more than the {buffer} bytes of the buffer it writes"
+    );
+    e.shutdown().unwrap();
+}
+
+/// A million series of one point each, as series churn makes them, in four
+/// flushes into one window and then one merge of the four parts. A flush grows
+/// by its keys and the writer's row groups, less than the buffer it writes;
+/// the merge by its ranges and the row groups, a bound that does not depend
+/// on how many series there are, and far less than the points it merges.
+#[test]
+fn series_churn_of_a_million_one_point_series_flushes_and_merges_in_bounded_memory() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 1_000_000;
+    const FLUSHES: usize = 4;
+    const PER_FLUSH: usize = N / FLUSHES;
+    const CHUNK: usize = 10_000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(compact_opts(dir.path()));
+    let mut buffers = 0;
+    for f in 0..FLUSHES {
+        let empty = live();
+        for c in 0..PER_FLUSH / CHUNK {
+            let rows: Vec<TMetric> = (0..CHUNK)
+                .map(|i| {
+                    let s = f * PER_FLUSH + c * CHUNK + i;
+                    let attrs = format!("pod=pod-{s:07}.example.internal,region=north");
+                    TMetric::gauge("m", &attrs, (s % 1_000) as i64 + 1, s as i64)
+                })
+                .collect();
+            ingest_metrics(&e, &rows, 2_048).unwrap();
+        }
+        let buffer = live() - empty;
+        buffers += buffer;
+        assert_eq!(e.stats().metrics_buffered, PER_FLUSH);
+
+        let before = live();
+        reset_peak();
+        e.flush().unwrap();
+        let grown = peak() - before;
+        // Keys of 48 bytes a point, and the two row groups of at most 64 MiB
+        // each that the writer counts.
+        let bound = 48 * PER_FLUSH as isize + 2 * 64 * MIB + 8 * MIB;
+        eprintln!("flush {f}: buffer {buffer} bytes, grew {grown} bytes, bound {bound}");
+        assert!(grown <= bound, "flush {f} grew {grown} bytes");
+        assert!(
+            grown < buffer,
+            "flush {f} grew {grown} bytes, the buffer is {buffer}"
+        );
+    }
+    let s = e.stats();
+    assert_eq!((s.metric_parts, s.metric_points), (FLUSHES, N as u64));
+
+    let before = live();
+    reset_peak();
+    e.run_maintenance().unwrap();
+    let grown = peak() - before;
+    let s = e.stats();
+    assert_eq!(s.last_compaction_error, None);
+    assert_eq!((s.merges_done, s.metric_parts), (1, 1));
+    assert_eq!(
+        (s.metric_points, s.metric_points_deduplicated),
+        (N as u64, 0)
+    );
+    // The 32 MiB of ranges, the points waiting for the writer, and the two
+    // row groups of the writer.
+    let bound = 32 * MIB + 2 * 64 * MIB + 16 * MIB;
+    eprintln!("merge of {N} series grew {grown} bytes, bound {bound}; the buffers were {buffers}");
+    assert!(grown <= bound, "the merge grew {grown} bytes");
+    assert!(grown < buffers / 2, "the merge grew {grown} bytes");
+    assert_eq!(
+        e.snapshot()
+            .list_metrics(0, METRIC_WINDOW_NS, None, 10)
+            .unwrap()[0]
+            .points,
+        N as u64
     );
     e.shutdown().unwrap();
 }

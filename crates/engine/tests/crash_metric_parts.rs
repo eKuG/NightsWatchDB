@@ -1,18 +1,22 @@
-//! Deterministic crash injection for flushes and start-ups that carry metric
-//! points: the crash-test child ingests a metric record (two points, in one of
-//! three metric windows) for each span record, aborts itself at a named
-//! stage, and the test checks that every acknowledged point is read once
-//! after the restart (a `count` over the whole range), that no part of a
-//! flush that did not commit survives, and that no directory is left over.
+//! Deterministic crash injection for flushes, start-ups, merges and retention
+//! that carry metric points: the crash-test child ingests a metric record (two
+//! points, in one of three metric windows) for each span record, aborts itself
+//! at a named stage, and the test checks that every acknowledged point is read
+//! once after the restart (a `count` over the whole range), that no part of a
+//! flush or merge that did not commit survives, and that no directory is left
+//! over.
 
 mod common;
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use common::*;
-use nwdb_core::PartKind;
+use nwdb_core::{METRIC_WINDOW_NS, PartKind, PartMeta, part_dir_name};
+use nwdb_segment::MetricPartReader;
 use support::{check_metrics, copy_dir, disk_state, present_ids, recover_and_check, run_child};
 
 fn env(stage: &str, n: u64) -> Vec<(&'static str, String)> {
@@ -170,5 +174,284 @@ fn abort_at_every_flush_and_startup_stage_keeps_each_acknowledged_point_once() {
             stage,
             100 + i as u128,
         );
+    }
+}
+
+/// The parts of a manifest by window and kind, in the order the merge policy
+/// takes windows with as many parts: the older window first, then the kind.
+fn groups(state: &nwdb_manifest::ManifestState) -> BTreeMap<(i64, PartKind), Vec<PartMeta>> {
+    let mut out: BTreeMap<(i64, PartKind), Vec<PartMeta>> = BTreeMap::new();
+    for p in &state.parts {
+        out.entry((p.window_start_ns, p.kind))
+            .or_default()
+            .push(p.clone());
+    }
+    out
+}
+
+/// The metric record ids whose points are in the metric parts `metas` of
+/// `dir`: the child puts the points of record `id` at `metric_time(id)`.
+fn metric_ids_in(dir: &Path, metas: &[&PartMeta]) -> BTreeSet<u64> {
+    let mut out = BTreeSet::new();
+    for m in metas {
+        let part = dir.join("parts").join(part_dir_name(m.part_id));
+        let r = MetricPartReader::open(&part, m).unwrap();
+        for b in r.point_rows(0, m.rows, Some(&["time_ns"])).unwrap() {
+            for &t in b.column(0).as_primitive::<Int64Type>().values() {
+                let id = 3 * (t % METRIC_WINDOW_NS - 1) as u64 + (t / METRIC_WINDOW_NS) as u64;
+                assert_eq!(metric_time(id), t);
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+/// An abort at every stage of a merge of metric parts and of its replacement,
+/// and at every stage of a retention pass that removes metric parts with the
+/// span parts of their time. Before a commit the manifest lists every input
+/// (or every expired part) and a merged part is a leftover; after it the
+/// merged part replaces its inputs with all their points, or the expired
+/// parts are gone in one manifest version. The reopened database reads every
+/// acknowledged point once (except the points of a committed retention's
+/// expired parts, which never come back) and leaves no directory behind.
+#[test]
+fn abort_at_every_merge_and_retention_stage_holding_metric_parts() {
+    let base = tempfile::tempdir().unwrap();
+    let (acked_before, metrics_before) = crash_at(base.path(), 0, "Trimmed", 8);
+    let (base_state, _) = disk_state(base.path());
+
+    // Merges: the policy takes the window with the most parts first, the
+    // older window and then the kind among equals; with no quiet period a
+    // merge takes the whole window.
+    let mut merges: Vec<((i64, PartKind), Vec<PartMeta>)> = groups(&base_state)
+        .into_iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .collect();
+    merges.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let at = merges
+        .iter()
+        .position(|((_, kind), _)| *kind == PartKind::Metrics)
+        .expect("the base has no window with two metric parts");
+    let (window, inputs) = (merges[at].0.0, merges[at].1.clone());
+    let input_ids: BTreeSet<u64> = inputs.iter().map(|m| m.part_id).collect();
+    let input_points: u64 = inputs.iter().map(|m| m.rows).sum();
+    let deleted_before: usize = merges[..at].iter().map(|(_, v)| v.len()).sum();
+    let committed: BTreeSet<u64> = merges[..at]
+        .iter()
+        .flat_map(|(_, v)| v.iter().map(|m| m.part_id))
+        .collect();
+    let merge_env = |stage: &str, n: u64| {
+        let mut env = env(stage, n);
+        env.push(("NWDB_COMPACT", "2".to_string()));
+        // No flush of the child's own while the merge runs.
+        env.push(("NWDB_BUFFER_BYTES", (1u64 << 30).to_string()));
+        env
+    };
+    let n = at as u64 + 1;
+    for (i, (stage, n)) in [
+        ("MergeStarting", n),
+        ("MergeWritten", n),
+        ("ReplaceMapBuilt", n),
+        ("BeforeReplaceCommit", n),
+        ("ReplaceCommitted", n),
+        ("ReplacePublished", n),
+        ("PartDirDeleted", deleted_before as u64 + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        let run = run_child(dir.path(), 5_000_000, 0, &merge_env(stage, n), None);
+        run.assert_aborted_at(stage);
+
+        let (state, unreferenced) = disk_state(dir.path());
+        let live: BTreeSet<u64> = state.parts.iter().map(|p| p.part_id).collect();
+        let merged = |state: &nwdb_manifest::ManifestState| -> Vec<PartMeta> {
+            state
+                .parts
+                .iter()
+                .filter(|p| p.kind == PartKind::Metrics && p.window_start_ns == window)
+                .filter(|p| p.level > 0)
+                .cloned()
+                .collect()
+        };
+        assert!(
+            committed.iter().all(|id| !live.contains(id)),
+            "{stage}: an earlier merge did not commit"
+        );
+        match stage {
+            "MergeStarting" | "MergeWritten" | "ReplaceMapBuilt" | "BeforeReplaceCommit" => {
+                assert!(input_ids.is_subset(&live), "{stage}");
+                assert!(merged(&state).is_empty(), "{stage}");
+                let leftovers = metric_dirs(dir.path())
+                    .into_iter()
+                    .filter(|d| unreferenced.contains(d))
+                    .count();
+                match stage {
+                    "MergeStarting" => assert!(unreferenced.is_empty(), "{unreferenced:?}"),
+                    _ => assert_eq!(leftovers, 1, "{stage}: {unreferenced:?}"),
+                }
+            }
+            "ReplaceCommitted" | "ReplacePublished" => {
+                assert!(input_ids.is_disjoint(&live), "{stage}");
+                let merged = merged(&state);
+                assert_eq!(merged.len(), 1, "{stage}");
+                assert_eq!(merged[0].rows, input_points, "{stage}");
+                assert!(merged[0].part_id > *input_ids.last().unwrap(), "{stage}");
+                let mut names: Vec<String> =
+                    input_ids.iter().map(|id| part_dir_name(*id)).collect();
+                names.sort();
+                assert_eq!(unreferenced, names, "{stage}");
+            }
+            _ => {
+                assert!(input_ids.is_disjoint(&live), "{stage}");
+                assert_eq!(merged(&state).len(), 1, "{stage}");
+                assert_eq!(unreferenced.len(), input_ids.len() - 1, "{stage}");
+            }
+        }
+
+        let acked: BTreeSet<u64> = acked_before.iter().chain(&run.acked).copied().collect();
+        let metrics: BTreeSet<u64> = metrics_before.iter().chain(&run.metrics).copied().collect();
+        let what = format!("merge, {stage}");
+        recover_all(
+            dir.path(),
+            &acked,
+            &metrics,
+            i % 2 == 0,
+            &what,
+            400 + i as u128,
+        );
+        // A merge interrupted after its commit is complete after the restart.
+        if i >= 4 {
+            let after = merged(&disk_state(dir.path()).0);
+            assert_eq!(after.len(), 1, "{stage}");
+            assert_eq!(after[0].rows, input_points, "{stage}");
+        }
+    }
+
+    // Retention: a clock at which the first metric window, and with it every
+    // span window of the base, is expired when the child opens the directory.
+    let cutoff_end = METRIC_WINDOW_NS;
+    let retention_ns = 1_000;
+    let expired: Vec<&PartMeta> = base_state
+        .parts
+        .iter()
+        .filter(|p| p.window_start_ns + p.window_ns <= cutoff_end)
+        .collect();
+    let expired_ids: BTreeSet<u64> = expired.iter().map(|p| p.part_id).collect();
+    for kind in [PartKind::Spans, PartKind::Metrics] {
+        assert!(
+            expired.iter().any(|p| p.kind == kind),
+            "no expired {kind:?}"
+        );
+    }
+    assert!(expired.len() < base_state.parts.len(), "nothing is kept");
+    let expired_metric_parts: Vec<&PartMeta> = expired
+        .iter()
+        .copied()
+        .filter(|p| p.kind == PartKind::Metrics)
+        .collect();
+    let in_expired_metrics = metric_ids_in(base.path(), &expired_metric_parts);
+    assert!(!in_expired_metrics.is_empty());
+    let in_expired_spans: BTreeSet<u64> = {
+        let copy = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), copy.path());
+        let e = open(opts(copy.path()));
+        let ids: BTreeSet<u64> = e
+            .snapshot()
+            .part_traces()
+            .into_iter()
+            .filter(|(id, _)| expired_ids.contains(id))
+            .flat_map(|(_, traces)| traces)
+            .map(|t| u128::from_be_bytes(t.0) as u64 - 1)
+            .collect();
+        e.shutdown().unwrap();
+        ids
+    };
+    let retention_env = |stage: &str| {
+        let mut env = env(stage, 1);
+        env.push(("NWDB_RETENTION_NS", retention_ns.to_string()));
+        env.push(("NWDB_CLOCK_NS", (cutoff_end + retention_ns).to_string()));
+        env.push(("NWDB_BUFFER_BYTES", (1u64 << 30).to_string()));
+        env
+    };
+    let mut version_before_commit = None;
+    for (i, stage) in [
+        "RetentionDecided",
+        "ReplaceMapBuilt",
+        "BeforeReplaceCommit",
+        "ReplaceCommitted",
+        "ReplacePublished",
+        "PartDirDeleted",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(base.path(), dir.path());
+        let run = run_child(dir.path(), 5_000_000, 0, &retention_env(stage), None);
+        run.assert_aborted_at(stage);
+
+        let (state, unreferenced) = disk_state(dir.path());
+        let live: BTreeSet<u64> = state.parts.iter().map(|p| p.part_id).collect();
+        let left = expired_ids
+            .iter()
+            .filter(|id| unreferenced.contains(&part_dir_name(**id)))
+            .count();
+        let committed = i >= 3;
+        match stage {
+            "RetentionDecided" | "ReplaceMapBuilt" | "BeforeReplaceCommit" => {
+                assert!(expired_ids.is_subset(&live), "{stage}");
+                assert!(unreferenced.is_empty(), "{stage}: {unreferenced:?}");
+                version_before_commit = Some(state.version);
+            }
+            "ReplaceCommitted" | "ReplacePublished" => {
+                // One manifest version removed the expired parts of every
+                // kind, and no others.
+                assert_eq!(Some(state.version), version_before_commit.map(|v| v + 1));
+                assert!(expired_ids.is_disjoint(&live), "{stage}");
+                assert_eq!(left, expired_ids.len(), "{stage}: {unreferenced:?}");
+            }
+            _ => {
+                assert!(expired_ids.is_disjoint(&live), "{stage}");
+                assert_eq!(left, expired_ids.len() - 1, "{stage}: {unreferenced:?}");
+            }
+        }
+
+        // Before the commit the expired parts are still live and their points
+        // are read until a later pass removes them.
+        let keep = |id: &u64, gone: &BTreeSet<u64>| !committed || !gone.contains(id);
+        let acked: BTreeSet<u64> = acked_before
+            .iter()
+            .chain(&run.acked)
+            .copied()
+            .filter(|id| keep(id, &in_expired_spans))
+            .collect();
+        let metrics: BTreeSet<u64> = metrics_before
+            .iter()
+            .chain(&run.metrics)
+            .copied()
+            .filter(|id| keep(id, &in_expired_metrics))
+            .collect();
+        let what = format!("retention, {stage}");
+        let e = recover_and_check(dir.path(), &acked, i % 2 == 0, &what, 500 + i as u128);
+        check_metrics(&e, &metrics, &what);
+        if committed {
+            assert!(present_ids(&e).is_disjoint(&in_expired_spans), "{what}");
+            let to = 3 * METRIC_WINDOW_NS;
+            let series: BTreeSet<String> =
+                series_of(&e.snapshot(), "m", 0, to).into_iter().collect();
+            for id in &in_expired_metrics {
+                assert!(
+                    !series.contains(&format!("{id}a")),
+                    "{what}: expired metric record {id} came back"
+                );
+            }
+        }
+        e.shutdown().unwrap();
+        let (_, unreferenced) = disk_state(dir.path());
+        assert!(unreferenced.is_empty(), "{what}: {unreferenced:?}");
     }
 }

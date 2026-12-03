@@ -5,8 +5,10 @@
 mod common;
 mod support;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow_array::Array;
 use common::*;
@@ -678,5 +680,240 @@ fn a_merge_keeps_the_copy_the_reads_kept_when_parts_disagree() {
     e.shutdown().unwrap();
     let e = open(opts(dir.path()));
     assert_eq!(answers(&e.snapshot()), want);
+    e.shutdown().unwrap();
+}
+
+/// A flush publishes a newer part of a window after a merge of metric parts
+/// chose its inputs. Were the merge to go on, its output, with an id above
+/// that part, would put the older copies after the newer ones; it chooses
+/// again instead and takes the new part too. The answers stay those of one
+/// buffer holding every request.
+#[test]
+fn a_merge_chooses_again_when_a_flush_publishes_a_newer_part_of_its_window() {
+    let with = |add: i64| -> Vec<TMetric> {
+        spread()
+            .into_iter()
+            .map(|mut p| {
+                p.int = p.int.map(|v| v + add);
+                p
+            })
+            .collect()
+    };
+    let (dir, one) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let slot: Arc<Mutex<Option<Engine>>> = Arc::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut o = compact_opts(dir.path());
+    o.stage_hook = Some({
+        let (slot, armed, late) = (slot.clone(), armed.clone(), with(1000));
+        Arc::new(move |s| {
+            if s == Stage::MergeStarting && armed.swap(false, Ordering::SeqCst) {
+                let e = slot.lock().unwrap().clone().unwrap();
+                ingest_metrics(&e, &late, 0).unwrap();
+                e.flush().unwrap();
+            }
+            Ok(())
+        })
+    });
+    let e = open(o);
+    *slot.lock().unwrap() = Some(e.clone());
+    let b = open(opts(one.path()));
+    for request in [with(0), with(100)] {
+        ingest_metrics(&e, &request, 0).unwrap();
+        e.flush().unwrap();
+        ingest_metrics(&b, &request, 0).unwrap();
+    }
+    ingest_metrics(&b, &with(1000), 0).unwrap();
+    assert_eq!(e.stats().metric_parts, 6);
+
+    armed.store(true, Ordering::SeqCst);
+    e.run_maintenance().unwrap();
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    let s = e.stats();
+    assert_eq!((s.merges_done, s.metric_parts), (3, 3));
+    assert_eq!(s.metric_points_deduplicated, 2 * 27);
+    assert_eq!(s.last_compaction_error, None);
+    assert_eq!(answers(&e.snapshot()), answers(&b.snapshot()));
+    slot.lock().unwrap().take();
+    e.shutdown().unwrap();
+    b.shutdown().unwrap();
+}
+
+/// Options with retention of one metric window and a clock the test moves.
+fn retention_opts(dir: &std::path::Path, now: &Arc<AtomicI64>) -> nwdb_engine::EngineOptions {
+    let mut o = opts(dir);
+    o.retention = Some(Duration::from_nanos(W as u64));
+    o.maintenance_interval = Duration::from_secs(3600);
+    o.wal.sync = nwdb_wal::SyncMode::Data;
+    let now = now.clone();
+    o.clock = Some(Arc::new(move || now.load(Ordering::SeqCst)));
+    o
+}
+
+/// The part kinds live in each window, by its start, from the manifest.
+fn kinds_by_window(dir: &std::path::Path) -> BTreeMap<i64, Vec<PartKind>> {
+    let mut out: BTreeMap<i64, Vec<PartKind>> = BTreeMap::new();
+    for p in &disk_state(dir).0.parts {
+        out.entry(p.window_start_ns).or_default().push(p.kind);
+    }
+    for v in out.values_mut() {
+        v.sort();
+    }
+    out
+}
+
+/// The span, annotation, log and metric parts of an expired time go in one
+/// manifest version, and the statistics and reads follow.
+#[test]
+fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicI64::new(0));
+    let e = open(retention_opts(dir.path(), &now));
+    ingest(
+        &e,
+        &[
+            TSpan::new(1, 1, 10).root(),
+            TSpan::new(2, 1, 5 * W + 10).root(),
+        ],
+    )
+    .unwrap();
+    e.flush().unwrap();
+    annotate(
+        &e,
+        vec![score(1, None, "q", "s", 1.0), score(2, None, "q", "s", 1.0)],
+    );
+    ingest_logs(&e, &[TLog::new(10), TLog::new(5 * W + 10)], 0).unwrap();
+    ingest_metrics(
+        &e,
+        &[
+            TMetric::gauge("g", "a", 10, 1),
+            TMetric::gauge("g", "a", 5 * W + 10, 2),
+        ],
+        0,
+    )
+    .unwrap();
+    e.flush().unwrap();
+    // A second metric part in the window that expires.
+    ingest_metrics(&e, &[TMetric::gauge("g", "b", 20, 3)], 0).unwrap();
+    e.flush().unwrap();
+    use PartKind::*;
+    assert_eq!(
+        kinds_by_window(dir.path()),
+        BTreeMap::from([
+            (0, vec![Spans, Annotations, Logs, Metrics, Metrics]),
+            (5 * W, vec![Spans, Annotations, Logs, Metrics]),
+        ])
+    );
+    let (before, _) = disk_state(dir.path());
+    assert_eq!(e.stats().metric_parts, 3);
+
+    // Nothing is expired yet.
+    e.run_maintenance().unwrap();
+    assert_eq!(disk_state(dir.path()).0.version, before.version);
+
+    now.store(2 * W, Ordering::SeqCst);
+    e.run_maintenance().unwrap();
+    let (after, unreferenced) = disk_state(dir.path());
+    assert_eq!(after.version, before.version + 1, "one manifest version");
+    assert!(unreferenced.is_empty(), "{unreferenced:?}");
+    assert_eq!(
+        kinds_by_window(dir.path()),
+        BTreeMap::from([(5 * W, vec![Spans, Annotations, Logs, Metrics])])
+    );
+    let s = e.stats();
+    assert_eq!(
+        (
+            s.parts,
+            s.annotation_parts,
+            s.log_parts,
+            s.metric_parts,
+            s.retention_parts_removed
+        ),
+        (1, 1, 1, 1, 5)
+    );
+    assert_eq!((s.metric_points, s.metrics_buffered), (1, 0));
+    assert_eq!(s.metric_bytes, metric_metas(dir.path())[0].size_bytes());
+    let count = query_all(&e.snapshot(), "g", (0, 6 * W, 6 * W), MetricFn::Count).unwrap();
+    assert_eq!((count.cells, count.points_read), (vec![Some(1.0)], 1));
+    assert_eq!(series_of(&e.snapshot(), "g", 0, 6 * W).len(), 1);
+    e.shutdown().unwrap();
+}
+
+/// A flush that publishes metric parts into an expired window while retention
+/// prepares its replacement: the replacement removes them too. A point that
+/// arrives for that window later is read until the next pass removes it.
+#[test]
+fn a_flush_publishing_metric_parts_into_an_expired_window_is_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Arc::new(AtomicI64::new(0));
+    let slot: Arc<Mutex<Option<Engine>>> = Arc::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    let mut o = retention_opts(dir.path(), &now);
+    o.stage_hook = Some({
+        let (slot, armed, fired) = (slot.clone(), armed.clone(), fired.clone());
+        Arc::new(move |s| {
+            if s == Stage::ReplaceMapBuilt && armed.swap(false, Ordering::SeqCst) {
+                // Late points of the expiring window, flushed meanwhile.
+                let e = slot.lock().unwrap().clone().unwrap();
+                ingest_metrics(
+                    &e,
+                    &[
+                        TMetric::gauge("g", "a", 20, 2),
+                        TMetric::gauge("g", "b", 30, 3),
+                    ],
+                    0,
+                )
+                .unwrap();
+                e.flush().unwrap();
+                fired.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+    });
+    let e = open(o);
+    *slot.lock().unwrap() = Some(e.clone());
+    ingest_metrics(
+        &e,
+        &[
+            TMetric::gauge("g", "a", 10, 1),
+            TMetric::gauge("g", "a", 5 * W, 5),
+        ],
+        0,
+    )
+    .unwrap();
+    e.flush().unwrap();
+    assert_eq!(e.stats().metric_parts, 2);
+
+    armed.store(true, Ordering::SeqCst);
+    now.store(2 * W, Ordering::SeqCst);
+    // The maintenance thread may run the pass first; either way it is over
+    // when this returns.
+    let _ = e.run_maintenance();
+    assert!(fired.load(Ordering::SeqCst), "the hook did not run");
+    let s = e.stats();
+    assert_eq!((s.metric_parts, s.metric_points), (1, 1), "{s:?}");
+    assert_eq!(s.retention_parts_removed, 2);
+    assert_eq!(
+        kinds_by_window(dir.path()),
+        BTreeMap::from([(5 * W, vec![PartKind::Metrics])])
+    );
+    assert!(disk_state(dir.path()).1.is_empty());
+    let count = |e: &Engine| {
+        query_all(&e.snapshot(), "g", (0, 6 * W, 6 * W), MetricFn::Count)
+            .unwrap()
+            .cells
+    };
+    assert_eq!(count(&e), [Some(1.0)]);
+
+    // A late point after the pass is read until it is flushed and a pass
+    // removes its part (the maintenance thread may run that pass first).
+    ingest_metrics(&e, &[TMetric::gauge("g", "c", 40, 4)], 0).unwrap();
+    assert_eq!(count(&e), [Some(2.0)]);
+    e.flush().unwrap();
+    e.run_maintenance().unwrap();
+    let s = e.stats();
+    assert_eq!((s.metric_parts, s.retention_parts_removed), (1, 3));
+    assert_eq!(count(&e), [Some(1.0)]);
+    slot.lock().unwrap().take();
     e.shutdown().unwrap();
 }

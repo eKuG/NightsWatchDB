@@ -233,9 +233,11 @@ pub enum Stage {
     LogRotated,
     /// The log was trimmed (only in a flush that trims).
     Trimmed,
-    /// A merge has its inputs and its part id and is about to call
+    /// A merge has its inputs and is about to take its part id and call
     /// `merge_parts`; nothing is written. An error returned here is the
-    /// merge's own error: it fails as any merge does, and nothing changes.
+    /// merge's own error: it fails as any merge does, and nothing changes. A
+    /// flush may publish after this point; a merge of metric parts then
+    /// chooses again if it published into the merge's window.
     MergeStarting,
     /// A merge wrote and opened its output part; nothing is replaced yet. An
     /// error returned here abandons the merge: the output is deleted and

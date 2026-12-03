@@ -776,6 +776,7 @@ impl Inner {
             return Err(Error::other("a part chosen for a merge is not live"));
         }
         let _busy = Merging::new(self);
+        run_hook(&self.opts.stage_hook, Stage::MergeStarting)?;
         let id = if plan.kind == PartKind::Metrics {
             // A metric point carries no arrival: of two copies of a point a
             // read keeps the one in the part with the lowest id. The policy
@@ -810,7 +811,6 @@ impl Inner {
         // The same writer settings a flush uses. `stop` is set at shutdown:
         // the merge then ends at its next chunk, and the pass treats the
         // error that arrives as no failure.
-        run_hook(&self.opts.stage_hook, Stage::MergeStarting)?;
         let (meta, duplicates, superseded) = match plan.kind {
             PartKind::Spans => {
                 let readers: Vec<&PartReader> = inputs.iter().map(|p| &p.reader).collect();
