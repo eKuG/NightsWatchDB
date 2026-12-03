@@ -170,9 +170,12 @@ parts):
 ### Metrics
 
 > Status: the specification for checkpoint 9 (metrics), in progress. The engine
-> stores no metrics yet (it refuses a metric batch, and a manifest that lists a
-> metric part); what is built is the table, the part kind and the frozen
-> interfaces below.
+> accepts metric batches into its buffer and rebuilds that buffer from the log,
+> but stores no metric part yet (it refuses a manifest that lists one). While
+> any metric point is buffered a flush does nothing, so no record is lost and
+> none is released from the log; `EngineStats::metrics_buffered` counts the
+> points and `Snapshot::buffered_metric_batches` returns them. The rest is the
+> specification of what is still to come.
 
 A metrics request is a request like the others, with batches of the metric
 buffer table (`nwdb_core::metric_schema`), one row per data point. The WAL tag

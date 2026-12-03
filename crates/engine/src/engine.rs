@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use nwdb_core::{
-    BatchLimits, DEFAULT_WINDOW_NS, Error, LogColumns, PartKind, PayloadSplitter, RecordDecoder,
-    Result, SpanColumns, Table, TraceId, TraceSummary, col, table_of,
+    BatchLimits, DEFAULT_WINDOW_NS, Error, LogColumns, MetricColumns, PartKind, PayloadSplitter,
+    RecordDecoder, Result, SpanColumns, Table, TraceId, TraceSummary, col, table_of,
 };
 use nwdb_manifest::{
     Edit, Manifest, ManifestOptions, OpenMode, has_part_dirs, highest_part_dir_id,
@@ -348,6 +348,8 @@ pub struct EngineStats {
     pub annotations_dropped: u64,
     /// Log rows in the active buffer and the buffer being flushed.
     pub logs_buffered: usize,
+    /// Metric points in the buffer. They stay there until metric parts exist.
+    pub metrics_buffered: usize,
     /// Live log parts.
     pub log_parts: usize,
     /// Bytes on disk of the live log parts.
@@ -518,7 +520,14 @@ pub(crate) struct Visible {
     pub log_active: LogBuf,
     /// The live log parts in part id order.
     pub log_parts: Arc<Vec<Arc<LiveLogPart>>>,
+    /// The metric points of the active buffer: metric batches in arrival
+    /// order. Nothing writes them to parts yet, so a flush leaves them here
+    /// (see `flush_locked`) and there is no frozen counterpart.
+    pub metric_active: MetricBuf,
 }
+
+/// Buffered metric points: batches of the metric buffer table, oldest first.
+pub(crate) type MetricBuf = Arc<Vec<Arc<RecordBatch>>>;
 
 /// Buffered log rows: batches of the log table, oldest first.
 pub(crate) type LogBuf = Arc<Vec<Arc<RecordBatch>>>;
@@ -570,6 +579,7 @@ pub(crate) struct Core {
 enum Payload {
     Spans(Vec<RecordBatch>),
     Logs(Vec<RecordBatch>),
+    Metrics(Vec<RecordBatch>),
     Annotations(Vec<Annotation>),
 }
 
@@ -675,6 +685,14 @@ impl Drop for Handle {
     }
 }
 
+impl Snapshot {
+    /// The metric batches in the buffer at the instant of the snapshot,
+    /// oldest first. Replaced by the metric read once metric parts exist.
+    pub fn buffered_metric_batches(&self) -> Vec<Arc<RecordBatch>> {
+        self.vis.metric_active.as_ref().clone()
+    }
+}
+
 /// Decodes one log record (`[tag] + bytes`), refusing with `Corrupt` what
 /// start-up cannot replay. Returns what it holds and its memory size.
 fn decode_record(
@@ -706,7 +724,7 @@ fn decode_record(
     Ok(match table {
         Table::Spans => (Payload::Spans(batches), bytes),
         Table::Logs => (Payload::Logs(batches), bytes),
-        Table::Metrics => unreachable!("table_of_record refuses metrics"),
+        Table::Metrics => (Payload::Metrics(batches), bytes),
     })
 }
 
@@ -725,11 +743,7 @@ fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
         match t {
             Table::Spans => SpanColumns::try_new(b).map(drop)?,
             Table::Logs => LogColumns::try_new(b).map(drop)?,
-            Table::Metrics => {
-                return Err(Error::invalid_argument(
-                    "this engine does not store metrics yet",
-                ));
-            }
+            Table::Metrics => MetricColumns::try_new(b).map(drop)?,
         }
     }
     Ok(table.unwrap_or(Table::Spans))
@@ -1024,6 +1038,7 @@ impl Engine {
                     ann_parts: Arc::new(ann_parts),
                     log_frozen: None,
                     log_active: Arc::default(),
+                    metric_active: Arc::default(),
                     log_parts: Arc::new(log_parts),
                 },
                 active_bytes: 0,
@@ -1176,7 +1191,7 @@ impl Engine {
                 payload: match table {
                     Table::Spans => Payload::Spans(batches),
                     Table::Logs => Payload::Logs(batches),
-                    Table::Metrics => unreachable!("table_of_record refuses metrics"),
+                    Table::Metrics => Payload::Metrics(batches),
                 },
                 bytes,
                 done,
@@ -1426,6 +1441,7 @@ impl Engine {
                 .chain(c.vis.log_frozen.iter().flat_map(|f| f.iter()))
                 .map(|b| b.num_rows())
                 .sum(),
+            metrics_buffered: c.vis.metric_active.iter().map(|b| b.num_rows()).sum(),
             annotations_buffered: c
                 .vis
                 .ann_active
@@ -1544,9 +1560,13 @@ impl Inner {
         Ok(())
     }
 
-    /// True if the active buffer holds no spans, annotations or log rows.
+    /// True if the active buffer holds no spans, annotations, log rows or
+    /// metric points.
     pub(crate) fn buffer_is_empty(&self, c: &Core) -> bool {
-        c.vis.active.is_empty() && c.vis.ann_active.is_empty() && c.vis.log_active.is_empty()
+        c.vis.active.is_empty()
+            && c.vis.ann_active.is_empty()
+            && c.vis.log_active.is_empty()
+            && c.vis.metric_active.is_empty()
     }
 
     /// Adds a record's content to the active buffer. `lsn` is the log
@@ -1586,6 +1606,19 @@ impl Inner {
                 let added = !batches.is_empty();
                 if added {
                     Arc::make_mut(&mut c.vis.log_active).extend(batches);
+                }
+                added
+            }
+            Payload::Metrics(batches) => {
+                // No arrival or seq: buffer order is arrival order.
+                let batches: Vec<Arc<RecordBatch>> = batches
+                    .into_iter()
+                    .filter(|b| b.num_rows() > 0)
+                    .map(Arc::new)
+                    .collect();
+                let added = !batches.is_empty();
+                if added {
+                    Arc::make_mut(&mut c.vis.metric_active).extend(batches);
                 }
                 added
             }
@@ -1726,7 +1759,13 @@ impl Inner {
                     }
                     let now = Instant::now();
                     let mut wake: Option<Instant> = None;
-                    if c.fatal.is_none() && !self.buffer_is_empty(&c) {
+                    // Metric points cannot be flushed yet, so they never make
+                    // the buffer due: a flush would do nothing and this loop
+                    // would spin.
+                    if c.fatal.is_none()
+                        && !self.buffer_is_empty(&c)
+                        && c.vis.metric_active.is_empty()
+                    {
                         // `None`: too far away to represent, so the buffer is
                         // never due by age (size, flush and shutdown still
                         // flush it).

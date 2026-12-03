@@ -93,6 +93,15 @@ impl Inner {
             if let Some(f) = &c.fatal {
                 return Err(Error::fatal(f.clone()));
             }
+            // Metric points have no part format yet, and the log records that
+            // hold them must stay in the log. Committing a position past them
+            // would release those records, and committing one before them
+            // would replay records already in parts. So while any are
+            // buffered a flush does nothing: everything stays buffered and in
+            // the log. Replace with the metric part writer.
+            if !c.vis.metric_active.is_empty() {
+                return Ok(());
+            }
             if c.vis.frozen.is_some() || c.vis.ann_frozen.is_some() || c.vis.log_frozen.is_some() {
                 // Freezing again would overwrite the buffer whose data may
                 // not be in a part, and the next commit would then cover
