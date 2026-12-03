@@ -361,7 +361,8 @@ pub struct EngineStats {
     /// Points in the live metric parts.
     pub metric_points: u64,
     /// Points that flushes dropped because the same `(series id, time)` came
-    /// earlier in the same flush, since the engine was opened.
+    /// earlier in the same flush, and that merges dropped because it was in
+    /// an earlier input, since the engine was opened.
     pub metric_points_deduplicated: u64,
     /// Live log parts.
     pub log_parts: usize,
@@ -420,14 +421,14 @@ pub struct EngineStats {
     /// Annotation records dropped by merges because a newer record of the
     /// same identity (trace, span, name, source) was in the same window.
     pub annotations_superseded: u64,
-    /// Pairs of a window and a kind of part (spans, annotations, logs) that
-    /// now have more than one live part: 0 means every kind is settled. A
-    /// window of log parts counts only if the compaction policy would find a
-    /// merge for it, ignoring quiet time and back-off (it asks the policy
-    /// itself); one in which no two parts can be joined under the row cap,
-    /// the piece ceiling and the byte cap is not counted, since nothing more
-    /// will happen to it. A window of span parts held back by the piece
-    /// ceiling is counted, and so is one of annotation parts.
+    /// Pairs of a window and a kind of part (spans, annotations, logs,
+    /// metrics) that now have more than one live part: 0 means every kind is
+    /// settled. A window of log or metric parts counts only if the compaction
+    /// policy would find a merge for it, ignoring quiet time and back-off (it
+    /// asks the policy itself); one in which no two parts can be joined under
+    /// the row cap, the piece ceiling and the byte cap is not counted, since
+    /// nothing more will happen to it. A window of span parts held back by the
+    /// piece ceiling is counted, and so is one of annotation parts.
     pub windows_with_many_parts: usize,
     /// True while a merge is being written or replaced.
     pub merging: bool,
@@ -442,6 +443,7 @@ pub(crate) struct Added {
     pub spans: Vec<LivePart>,
     pub annotations: Vec<LiveAnnotationPart>,
     pub logs: Vec<LiveLogPart>,
+    pub metrics: Vec<LiveMetricPart>,
 }
 
 /// A live part of any kind: its metadata and an open reader.
@@ -1454,23 +1456,30 @@ impl Engine {
                 ))
                 .or_default() += 1;
         }
-        // A window of log parts for which the policy finds no merge (the row
-        // cap, the piece ceiling or the byte cap) is as settled as it will
-        // get: not counted.
-        let mut log_windows: HashMap<WindowKey, Vec<PartInfo>> = HashMap::new();
-        for p in c.vis.log_parts.iter() {
+        // A window of log or metric parts for which the policy finds no merge
+        // (the row cap, the piece ceiling or the byte cap) is as settled as it
+        // will get: not counted.
+        let mut log_windows: HashMap<(i64, i64, PartKind), Vec<PartInfo>> = HashMap::new();
+        let logs = c.vis.log_parts.iter().map(|p| (&p.meta, PartKind::Logs));
+        let metrics = c
+            .vis
+            .metric_parts
+            .iter()
+            .map(|p| (&p.meta, PartKind::Metrics));
+        for (meta, kind) in logs.chain(metrics) {
             log_windows
-                .entry((p.meta.window_start_ns, p.meta.window_ns))
+                .entry((meta.window_start_ns, meta.window_ns, kind))
                 .or_default()
                 .push(PartInfo {
-                    id: p.meta.part_id,
-                    kind: PartKind::Logs,
-                    window_start_ns: p.meta.window_start_ns,
-                    window_ns: p.meta.window_ns,
-                    size_bytes: p.meta.size_bytes(),
-                    pieces: p.meta.payload.pieces,
-                    rows: p.meta.rows,
-                    level: p.meta.level,
+                    id: meta.part_id,
+                    kind,
+                    window_start_ns: meta.window_start_ns,
+                    window_ns: meta.window_ns,
+                    size_bytes: meta.size_bytes(),
+                    pieces: meta.payload.pieces,
+                    // A metric part's rows are points, which nothing caps.
+                    rows: if kind == PartKind::Logs { meta.rows } else { 0 },
+                    level: meta.level,
                     live_for: Duration::ZERO,
                 });
         }

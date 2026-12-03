@@ -13,15 +13,19 @@
 //!   never about the event time of the data, which may be loaded long after it
 //!   happened.
 //!
-//! Span parts, annotation parts and log parts are never merged together: the policy
-//! groups parts by kind and window, and what it says about a window it says
-//! about one kind of it.
+//! Span parts, annotation parts, log parts and metric parts are never merged
+//! together: the policy groups parts by kind and window, and what it says about
+//! a window it says about one kind of it.
+//!
+//! Metric parts are walked newest first instead of smallest first, so a merge
+//! of them always takes the newest parts of its window (see [`policy_order`]).
 //!
 //! A merge never crosses a window or a kind, never takes more than `max_parts` inputs
 //! or a fixed number of input bytes, and never takes inputs whose pieces of
 //! text or (log parts) rows add up to more than a part can hold. At most one merge is chosen at a
 //! time.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -122,7 +126,7 @@ pub(crate) struct PartInfo {
     /// annotation part, which has none.
     pub pieces: u64,
     /// Rows the part holds, for a log part; zero for the other kinds, which
-    /// have no cap on rows.
+    /// have no cap on rows (metric parts included).
     pub rows: u64,
     /// Compaction level: 0 for a flush, one more than the highest input for
     /// a merge.
@@ -140,7 +144,7 @@ pub(crate) enum Rule {
     Final,
 }
 
-/// One merge to do: parts of one window, smallest first.
+/// One merge to do: parts of one window, in the order of [`policy_order`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MergePlan {
     /// The kind of the parts.
@@ -151,19 +155,19 @@ pub(crate) struct MergePlan {
     pub window_ns: i64,
     /// The rule that chose it.
     pub rule: Rule,
-    /// Ids of the parts to merge, smallest first.
+    /// Ids of the parts to merge, in the order of [`policy_order`].
     pub parts: Vec<u64>,
 }
 
 /// The identity of what a merge works on: a window (start, width) and the
-/// kind of part in it. The span parts, the annotation parts and the log parts
-/// of one window are three of these.
+/// kind of part in it. The span parts, the annotation parts, the log parts and
+/// the metric parts of one window are four of these.
 pub(crate) type MergeKey = (i64, i64, PartKind);
 
 /// Chooses the merge to do now, or none. `skip` names the (window, kind)
 /// pairs that must not be chosen (backing off or damaged). Among the ones that
 /// qualify the one with the most parts goes first, the oldest window on a tie
-/// (spans, annotations, logs within one window).
+/// (spans, annotations, logs, metrics within one window).
 ///
 /// `max_rows` is the most rows one log part holds (a part is searched with a
 /// limit on the rows of a leaf, so a larger one could not be): inputs whose
@@ -208,8 +212,7 @@ pub(crate) fn choose_merge(
         if ps.len() < 2 || skip((start, width, kind)) {
             continue;
         }
-        // Smallest first; the id makes the order total.
-        ps.sort_by_key(|p| (p.size_bytes, p.id));
+        policy_order(&mut ps);
         let quiet = ps.iter().all(|p| p.live_for >= opts.quiet);
         let Some((rule, chosen)) = window_plan(opts, &ps, quiet, max_pieces, max_rows) else {
             continue;
@@ -228,7 +231,24 @@ pub(crate) fn choose_merge(
     best
 }
 
-/// The merge the policy would make in one window, parts sorted smallest first:
+/// The order the rules walk the parts of one window in: smallest first, the id
+/// making it total. Metric parts go newest first (by id) instead. A read keeps
+/// the first copy of a metric point in part id order, and a metric point
+/// carries nothing else to order copies by (span and log rows carry their
+/// arrival), so a merge of metric parts must take the newest parts of its
+/// window: its output gets a higher id than every live part, which is then the
+/// place its inputs had. The rules keep that: the tiered run must start at the
+/// newest part, the final rule and the byte cap keep the newest, and there is
+/// no pair to fall back to.
+fn policy_order(ps: &mut [&PartInfo]) {
+    if ps.first().is_some_and(|p| p.kind == PartKind::Metrics) {
+        ps.sort_by_key(|p| Reverse(p.id));
+    } else {
+        ps.sort_by_key(|p| (p.size_bytes, p.id));
+    }
+}
+
+/// The merge the policy would make in one window, parts in [`policy_order`]:
 /// the final rule if `quiet` (the window has stopped receiving parts), else the
 /// tiered rule; then the limits are applied. Each limit that is passed removes
 /// the part that holds most of what it limits: the row cap the one with the
@@ -239,7 +259,8 @@ pub(crate) fn choose_merge(
 /// two parts although a pair of the candidates is legal: then the pair of
 /// fewest bytes (the one of the earlier parts on a tie) is the merge. `None`
 /// only if no pair of the candidates fits every limit, which is when the
-/// window cannot be merged.
+/// window cannot be merged. For metric parts the last of the run is the oldest
+/// and there is no such pair: `None` when the newest two do not fit.
 fn window_plan<'a>(
     opts: &CompactionOptions,
     sorted: &[&'a PartInfo],
@@ -247,14 +268,19 @@ fn window_plan<'a>(
     max_pieces: u64,
     max_rows: u64,
 ) -> Option<(Rule, Vec<&'a PartInfo>)> {
+    let metrics = sorted.first().is_some_and(|p| p.kind == PartKind::Metrics);
     let (rule, mut chosen) = if quiet {
-        // The smallest, as many as one merge takes; the window becomes
-        // one part over as many merges as that needs.
+        // The smallest (the newest, for metric parts), as many as one merge
+        // takes; the window becomes one part over as many merges as that
+        // needs. A metric step takes the output of the step before again, so
+        // a window of n metric parts is rewritten about n / max_parts times:
+        // fine for what a window collects between passes; smallest-first steps
+        // would need an order key stored with each part.
         let mut all = sorted.to_vec();
         all.truncate(opts.max_parts);
         (Rule::Final, all)
     } else {
-        (Rule::Tiered, tiered_run(opts, sorted)?)
+        (Rule::Tiered, tiered_run(opts, sorted, metrics)?)
     };
     let candidates = chosen.clone();
     while chosen.len() >= 2 {
@@ -274,6 +300,12 @@ fn window_plan<'a>(
             return Some((rule, chosen));
         };
         chosen.remove(out);
+    }
+    // Metric parts have no rows or pieces here, so only the byte cap cut the
+    // run, from its oldest end: the newest two did not fit, and any other pair
+    // would leave a newer part out.
+    if metrics {
+        return None;
     }
     legal_pair(opts, &candidates, max_pieces, max_rows).map(|pair| (rule, pair))
 }
@@ -314,14 +346,21 @@ pub(crate) fn can_merge_more(
     max_rows: u64,
 ) -> bool {
     let mut sorted: Vec<&PartInfo> = parts.iter().collect();
-    sorted.sort_by_key(|p| (p.size_bytes, p.id));
+    policy_order(&mut sorted);
     sorted.len() > 1 && window_plan(opts, &sorted, true, max_pieces, max_rows).is_some()
 }
 
 /// The first (smallest) run of at least `min_parts` parts, in size order, whose
-/// largest is at most `size_ratio` times its smallest, cut to `max_parts`.
-fn tiered_run<'a>(opts: &CompactionOptions, sorted: &[&'a PartInfo]) -> Option<Vec<&'a PartInfo>> {
-    for (i, first) in sorted.iter().enumerate() {
+/// largest is at most `size_ratio` times its smallest, cut to `max_parts`. With
+/// `newest_only` (metric parts, newest first) only the run that starts at the
+/// newest part, of parts at most `size_ratio` times its size.
+fn tiered_run<'a>(
+    opts: &CompactionOptions,
+    sorted: &[&'a PartInfo],
+    newest_only: bool,
+) -> Option<Vec<&'a PartInfo>> {
+    let starts = if newest_only { 1 } else { sorted.len() };
+    for (i, first) in sorted.iter().enumerate().take(starts) {
         // A size of zero must not make every other size "too big".
         let limit = first.size_bytes.max(1).saturating_mul(opts.size_ratio);
         let end = i + sorted[i..]
@@ -1082,5 +1121,103 @@ mod tests {
         let logs = quiet_logs(&[(10, 6, 1), (20, 6, 1), (30, 6, 1)]);
         assert_eq!(choose_merge(&o, &logs, u64::MAX, 10, &|_| false), None);
         assert!(!can_merge_more(&o, &logs, u64::MAX, 10));
+    }
+
+    fn metric(id: u64, window: i64, size: u64, live_secs: u64) -> PartInfo {
+        PartInfo {
+            kind: PartKind::Metrics,
+            ..p(id, window, size, live_secs)
+        }
+    }
+
+    /// Whether the plan holds every part of its window and kind that is newer
+    /// than its oldest input.
+    fn is_newest(parts: &[PartInfo], m: &MergePlan) -> bool {
+        let oldest = *m.parts.iter().min().unwrap();
+        parts
+            .iter()
+            .filter(|p| p.kind == m.kind && p.window_start_ns == m.window_start_ns)
+            .all(|p| p.id < oldest || m.parts.contains(&p.id))
+    }
+
+    #[test]
+    fn a_merge_of_metric_parts_takes_the_newest_parts_of_its_window() {
+        let o = CompactionOptions::default();
+        // Tiered: four old parts of 40 bytes and three new ones of 1. Span
+        // parts would merge the four old ones; metric parts wait for a fourth
+        // new one, because the run must start at the newest part.
+        let shape = [(1, 40), (2, 40), (3, 40), (4, 40), (5, 1), (6, 1), (7, 1)];
+        let spans: Vec<_> = shape.iter().map(|&(i, s)| p(i, 0, s, 1)).collect();
+        assert_eq!(pick(&o, &spans), Some((Rule::Tiered, 0, vec![1, 2, 3, 4])));
+        let mut parts: Vec<_> = shape.iter().map(|&(i, s)| metric(i, 0, s, 1)).collect();
+        assert_eq!(pick(&o, &parts), None);
+        parts.push(metric(8, 0, 1, 1));
+        assert_eq!(pick(&o, &parts), Some((Rule::Tiered, 0, vec![8, 7, 6, 5])));
+        // Older parts within the ratio of the newest are taken with it.
+        parts.push(metric(9, 0, 10, 1));
+        let m = choose(&o, &parts, u64::MAX, &|_| false).unwrap();
+        assert_eq!(m.parts, vec![9, 8, 7, 6, 5, 4, 3, 2, 1]);
+
+        // Final: the newest, at most `max_parts`.
+        let five = CompactionOptions {
+            max_parts: 5,
+            ..o.clone()
+        };
+        let parts: Vec<_> = (1..=9).map(|i| metric(i, 0, 100 - i, 99)).collect();
+        assert_eq!(
+            pick(&five, &parts),
+            Some((Rule::Final, 0, vec![9, 8, 7, 6, 5]))
+        );
+
+        // The byte cap drops the oldest, and there is no other pair.
+        let capped = CompactionOptions {
+            max_input_bytes: 100,
+            ..o.clone()
+        };
+        let parts = [
+            metric(1, 0, 60, 99),
+            metric(2, 0, 30, 99),
+            metric(3, 0, 30, 99),
+        ];
+        assert_eq!(pick(&capped, &parts), Some((Rule::Final, 0, vec![3, 2])));
+        let parts = [
+            metric(1, 0, 10, 99),
+            metric(2, 0, 10, 99),
+            metric(3, 0, 95, 99),
+        ];
+        assert_eq!(pick(&capped, &parts), None);
+        assert!(!can_merge_more(&capped, &parts, u64::MAX, u64::MAX));
+        let spans = [p(1, 0, 10, 99), p(2, 0, 10, 99), p(3, 0, 95, 99)];
+        assert_eq!(pick(&capped, &spans), Some((Rule::Final, 0, vec![1, 2])));
+    }
+
+    #[test]
+    fn a_long_ingest_of_metric_parts_merges_newest_first_about_log_times() {
+        let o = CompactionOptions::default();
+        let (mut parts, mut next_id) = (Vec::<PartInfo>::new(), 1u64);
+        let (mut ingested, mut rewritten, mut most_parts) = (0u64, 0u64, 0usize);
+        for i in 0..4096u64 {
+            let size = 1_000 + (i * 7_919) % 3_000;
+            parts.push(metric(next_id, 0, size, 0));
+            next_id += 1;
+            ingested += size;
+            while let Some(m) = choose(&o, &parts, u64::MAX, &|_| false) {
+                assert!(is_newest(&parts, &m), "{m:?} of {parts:?}");
+                let bytes: u64 = parts
+                    .iter()
+                    .filter(|p| m.parts.contains(&p.id))
+                    .map(|p| p.size_bytes)
+                    .sum();
+                parts.retain(|p| !m.parts.contains(&p.id));
+                parts.push(metric(next_id, 0, bytes, 0));
+                next_id += 1;
+                rewritten += bytes;
+            }
+            most_parts = most_parts.max(parts.len());
+        }
+        let ratio = rewritten as f64 / ingested as f64;
+        eprintln!("metric parts: {ratio:.2} bytes rewritten per byte, at most {most_parts} parts");
+        assert!(ratio <= 7.0, "{ratio}");
+        assert!(most_parts <= 3 * 7 + 4, "{most_parts}");
     }
 }

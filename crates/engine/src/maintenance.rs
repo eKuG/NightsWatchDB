@@ -16,14 +16,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use nwdb_core::{Error, PartKind, Result, part_dir_name};
 use nwdb_manifest::Edit;
 use nwdb_segment::{
-    AnnotationReader, LogPartReader, MergeOptions, PartReader, merge_annotation_parts,
-    merge_log_parts, merge_parts,
+    AnnotationReader, LogPartReader, MergeOptions, MetricPartReader, PartReader,
+    merge_annotation_parts, merge_log_parts, merge_metric_parts, merge_parts,
 };
 
 use crate::compaction::{MergeKey, MergePlan, PartInfo, Rule, choose_merge};
 use crate::engine::{
-    Added, Inner, Live, LiveAnnotationPart, LiveLogPart, LivePart, Stage, annotation_windows,
-    rebuilt, run_hook, sync_dir,
+    Added, Inner, Live, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, Stage,
+    annotation_windows, rebuilt, run_hook, sync_dir,
 };
 use crate::flush::{log_part_rows, panic_message};
 use crate::lock;
@@ -86,7 +86,7 @@ pub(crate) struct Replaced {
     /// gone from the manifest and from queries either way; the next pass
     /// retries, and a restart deletes them too.
     pub deletion_errors: Vec<String>,
-    /// How many parts the commit removed, of either kind, those a retention
+    /// How many parts the commit removed, of any kind, those a retention
     /// replacement picked included.
     pub removed: u64,
 }
@@ -100,12 +100,6 @@ impl Replaced {
             ))),
         }
     }
-}
-
-/// The error of a merge plan for metric parts, which the policy never makes:
-/// metric parts are not merged by this build.
-fn metrics_not_merged() -> Error {
-    Error::other("metric parts are not merged by this build")
 }
 
 /// The error of an annotation merge that found damage, with the damaged input
@@ -137,21 +131,22 @@ fn name_damaged_input(inputs: &[&Arc<LiveAnnotationPart>], stop: &AtomicBool, e:
 
 impl Inner {
     /// Replaces the live parts `remove`, of any kind, by the parts `add`
-    /// (span, annotation and log parts), which are already written to
+    /// (span, annotation, log and metric parts), which are already written to
     /// `parts/` (each with its metadata and an open reader, ids reserved from
     /// the manifest). Every id in `remove` is live in exactly one of the
-    /// three lists. In this order:
+    /// four lists. In this order:
     ///
     /// 1. one manifest commit that removes and adds them;
     /// 2. the new span list, a split map that matches it, the new annotation
-    ///    list and its window index are published in one step under the core
+    ///    list and its window index, and the new log and metric lists are
+    ///    published in one step under the core
     ///    lock, so a snapshot never sees a list and a map that disagree, nor a
     ///    removed part and its replacement both present or both absent, nor
     ///    one kind changed without the other. The span list and the map are
     ///    built before the gate is taken, from the list seen then; under the
     ///    gate only the parts a flush published since are added to them. The
-    ///    annotation list is small and is rebuilt under the gate from the list
-    ///    as it is then, so annotation parts a flush published since stay;
+    ///    other lists are small and are rebuilt under the gate from the lists
+    ///    as they are then, so parts a flush published since stay;
     /// 3. the directories of the removed parts are deleted and `parts/` is
     ///    synced.
     ///
@@ -182,8 +177,8 @@ impl Inner {
     /// empty. The parts to remove are decided here and nowhere else: every
     /// live part, of any kind, in an expired window, from the span list
     /// the replacement is built on and, under the gate, from the parts a flush
-    /// published since and from the annotation and log lists as they are
-    /// then. So a
+    /// published since and from the annotation, log and metric lists as they
+    /// are then. So a
     /// window goes whole, whatever a flush publishes while the replacement is
     /// prepared. A retention replacement that removes a span part moves
     /// `retention_epoch` in the step that publishes it.
@@ -205,6 +200,7 @@ impl Inner {
         let add_ann: Vec<Arc<LiveAnnotationPart>> =
             add.annotations.into_iter().map(Arc::new).collect();
         let add_logs: Vec<Arc<LiveLogPart>> = add.logs.into_iter().map(Arc::new).collect();
+        let add_metrics: Vec<Arc<LiveMetricPart>> = add.metrics.into_iter().map(Arc::new).collect();
         let add: Vec<Arc<LivePart>> = add.spans.into_iter().map(Arc::new).collect();
 
         // The long work, before the gate: the list and the split map that the
@@ -229,7 +225,7 @@ impl Inner {
         let removed;
         {
             let gate = lock(&self.publish_gate);
-            let (old_parts, old_ann, old_logs) = {
+            let (old_parts, old_ann, old_logs, old_metrics) = {
                 let c = lock(&self.core);
                 if let Some(f) = &c.fatal {
                     return Err(Error::fatal(f.clone()));
@@ -238,6 +234,7 @@ impl Inner {
                     c.vis.parts.clone(),
                     c.vis.ann_parts.clone(),
                     c.vis.log_parts.clone(),
+                    c.vis.metric_parts.clone(),
                 )
             };
             let live: HashSet<u64> = old_parts
@@ -245,6 +242,7 @@ impl Inner {
                 .map(|p| p.meta.part_id)
                 .chain(old_ann.iter().map(|p| p.meta.part_id))
                 .chain(old_logs.iter().map(|p| p.meta.part_id))
+                .chain(old_metrics.iter().map(|p| p.meta.part_id))
                 .collect();
             let mut seen_twice = HashSet::new();
             for id in &remove {
@@ -276,20 +274,27 @@ impl Inner {
             // yet, so they are only left out of what is patched in.
             let (swept, later): (Vec<_>, Vec<_>) =
                 later.into_iter().partition(|p| expired(&p.meta));
-            // Annotation and log parts are all taken from the lists as they
-            // are now, whenever they were published.
+            // Annotation, log and metric parts are all taken from the lists as
+            // they are now, whenever they were published.
             let swept_ann = expired_ids(&old_ann, &removing, &expired);
             let swept_logs = expired_ids(&old_logs, &removing, &expired);
+            let swept_metrics = expired_ids(&old_metrics, &removing, &expired);
             for id in swept
                 .iter()
                 .map(|p| p.meta.part_id)
                 .chain(swept_ann)
                 .chain(swept_logs)
+                .chain(swept_metrics)
             {
                 dirs.push(self.parts_dir.join(part_dir_name(id)));
                 remove.push(id);
             }
-            if remove.is_empty() && add.is_empty() && add_ann.is_empty() && add_logs.is_empty() {
+            if remove.is_empty()
+                && add.is_empty()
+                && add_ann.is_empty()
+                && add_logs.is_empty()
+                && add_metrics.is_empty()
+            {
                 return Ok(Replaced::default());
             }
             let removing: HashSet<u64> = remove.iter().copied().collect();
@@ -305,6 +310,7 @@ impl Inner {
                     .map(|p| p.meta.clone())
                     .chain(add_ann.iter().map(|p| p.meta.clone()))
                     .chain(add_logs.iter().map(|p| p.meta.clone()))
+                    .chain(add_metrics.iter().map(|p| p.meta.clone()))
                     .collect(),
                 remove: remove.clone(),
                 ..Edit::default()
@@ -329,6 +335,7 @@ impl Inner {
             // now, so parts a flush added meanwhile stay.
             let ann = rebuilt(&old_ann, &removing, add_ann);
             let logs = rebuilt(&old_logs, &removing, add_logs);
+            let metrics = rebuilt(&old_metrics, &removing, add_metrics);
             let ann_windows = Arc::new(annotation_windows(&ann));
             {
                 let mut c = lock(&self.core);
@@ -337,6 +344,7 @@ impl Inner {
                 c.vis.ann_parts = Arc::new(ann);
                 c.vis.ann_windows = ann_windows;
                 c.vis.log_parts = Arc::new(logs);
+                c.vis.metric_parts = Arc::new(metrics);
                 // Where an annotation is stored depends only on which span
                 // parts exist, so only removing one of them moves the epoch.
                 if expire_before.is_some() && spans_removed {
@@ -514,8 +522,8 @@ impl Inner {
         self.delete_dirs(dirs).into_result()
     }
 
-    /// Removes every part, of either kind, whose whole window is older than
-    /// the retention, in one replacement.
+    /// Removes every part, of any kind, whose whole window is older than the
+    /// retention, in one replacement.
     fn apply_retention(&self) -> Result<()> {
         let Some(retention) = self.opts.retention else {
             return Ok(());
@@ -534,6 +542,7 @@ impl Inner {
                 .map(|p| &p.meta)
                 .chain(c.vis.ann_parts.iter().map(|p| &p.meta))
                 .chain(c.vis.log_parts.iter().map(|p| &p.meta))
+                .chain(c.vis.metric_parts.iter().map(|p| &p.meta))
                 .any(|m| i128::from(m.window_start_ns) + i128::from(m.window_ns) <= cutoff)
         };
         if !any {
@@ -578,18 +587,19 @@ impl Inner {
                     break;
                 }
             }
-            let (parts, ann, logs) = {
+            let (parts, ann, logs, metrics) = {
                 let c = lock(&self.core);
                 (
                     c.vis.parts.clone(),
                     c.vis.ann_parts.clone(),
                     c.vis.log_parts.clone(),
+                    c.vis.metric_parts.clone(),
                 )
             };
-            let Some(plan) = self.next_merge(&parts, &ann, &logs, &failed_now) else {
+            let Some(plan) = self.next_merge(&parts, &ann, &logs, &metrics, &failed_now) else {
                 break;
             };
-            match self.merge_one(&parts, &ann, &logs, &plan) {
+            match self.merge_one(&parts, &ann, &logs, &metrics, &plan) {
                 Ok(replaced) => {
                     if let Err(e) = replaced.into_result() {
                         first_error.get_or_insert(e);
@@ -622,6 +632,7 @@ impl Inner {
         parts: &[Arc<LivePart>],
         ann: &[Arc<LiveAnnotationPart>],
         logs: &[Arc<LiveLogPart>],
+        metrics: &[Arc<LiveMetricPart>],
         failed_now: &HashSet<MergeKey>,
     ) -> Option<MergePlan> {
         let infos: Vec<PartInfo> = parts
@@ -656,6 +667,18 @@ impl Inner {
                 size_bytes: p.meta.size_bytes(),
                 pieces: p.meta.payload.pieces,
                 rows: p.meta.rows,
+                level: p.meta.level,
+                live_for: p.live_since.elapsed(),
+            }))
+            // A metric part's rows are points, which nothing caps.
+            .chain(metrics.iter().map(|p| PartInfo {
+                id: p.meta.part_id,
+                kind: PartKind::Metrics,
+                window_start_ns: p.meta.window_start_ns,
+                window_ns: p.meta.window_ns,
+                size_bytes: p.meta.size_bytes(),
+                pieces: 0,
+                rows: 0,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             }))
@@ -701,13 +724,16 @@ impl Inner {
         live: &[Arc<LivePart>],
         live_ann: &[Arc<LiveAnnotationPart>],
         live_logs: &[Arc<LiveLogPart>],
+        live_metrics: &[Arc<LiveMetricPart>],
         plan: &MergePlan,
     ) -> Result<Replaced> {
         // Oldest first: ids grow with time. Which copy of a span a merge keeps
         // does not depend on this order; it matters only for equal arrivals.
+        // Which copy of a metric point it keeps does: the earliest input's.
         let mut inputs: Vec<&Arc<LivePart>> = Vec::new();
         let mut ann_inputs: Vec<&Arc<LiveAnnotationPart>> = Vec::new();
         let mut log_inputs: Vec<&Arc<LiveLogPart>> = Vec::new();
+        let mut metric_inputs: Vec<&Arc<LiveMetricPart>> = Vec::new();
         match plan.kind {
             PartKind::Spans => {
                 inputs.extend(live.iter().filter(|p| plan.parts.contains(&p.meta.part_id)))
@@ -726,25 +752,54 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
-            // `next_merge` offers only spans, annotations and logs: metric
-            // parts are not merged by this build.
-            PartKind::Metrics => return Err(metrics_not_merged()),
+            PartKind::Metrics => {
+                metric_inputs.extend(
+                    live_metrics
+                        .iter()
+                        .filter(|p| plan.parts.contains(&p.meta.part_id)),
+                );
+            }
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
         log_inputs.sort_by_key(|p| p.meta.part_id);
+        metric_inputs.sort_by_key(|p| p.meta.part_id);
         // What the steps below need of an input, whatever its kind.
         let metas: Vec<&nwdb_core::PartMeta> = inputs
             .iter()
             .map(|p| &p.meta)
             .chain(ann_inputs.iter().map(|p| &p.meta))
             .chain(log_inputs.iter().map(|p| &p.meta))
+            .chain(metric_inputs.iter().map(|p| &p.meta))
             .collect();
         if metas.len() != plan.parts.len() {
             return Err(Error::other("a part chosen for a merge is not live"));
         }
         let _busy = Merging::new(self);
-        let id = self.manifest.reserve_part_ids(1)?.start;
+        let id = if plan.kind == PartKind::Metrics {
+            // A metric point carries no arrival: of two copies of a point a
+            // read keeps the one in the part with the lowest id. The policy
+            // chose the newest parts of the window, so the output, whose id
+            // is above every live part's, takes their place in that order.
+            // That holds only if no flush published a newer part of the
+            // window since: checked, and the id taken, with the flush gate
+            // held, so no flush is between taking its ids and publishing.
+            // When one did, nothing is merged and the pass chooses again.
+            let _flushes = lock(&self.flush_gate);
+            let oldest = metas.iter().map(|m| m.part_id).min().unwrap_or(0);
+            let newer = lock(&self.core).vis.metric_parts.iter().any(|p| {
+                p.meta.window_start_ns == plan.window_start_ns
+                    && p.meta.window_ns == plan.window_ns
+                    && p.meta.part_id > oldest
+                    && !plan.parts.contains(&p.meta.part_id)
+            });
+            if newer {
+                return Ok(Replaced::default());
+            }
+            self.manifest.reserve_part_ids(1)?.start
+        } else {
+            self.manifest.reserve_part_ids(1)?.start
+        };
         let dir = self.parts_dir.join(part_dir_name(id));
         let level = metas
             .iter()
@@ -808,7 +863,25 @@ impl Inner {
                 )?;
                 (meta, 0, 0)
             }
-            PartKind::Metrics => return Err(metrics_not_merged()),
+            PartKind::Metrics => {
+                let readers: Vec<&MetricPartReader> =
+                    metric_inputs.iter().map(|p| &p.reader).collect();
+                let options = MergeOptions {
+                    writer: self.writer_options(),
+                    level,
+                    stop: Some(self.merge_stop.clone()),
+                    ..MergeOptions::default()
+                };
+                let (meta, stats) = merge_metric_parts(
+                    &readers,
+                    &self.parts_dir,
+                    id,
+                    plan.window_start_ns,
+                    plan.window_ns,
+                    options,
+                )?;
+                (meta, stats.duplicates_dropped, 0)
+            }
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -838,6 +911,7 @@ impl Inner {
                 .map(|p| p.live_since)
                 .chain(ann_inputs.iter().map(|p| p.live_since))
                 .chain(log_inputs.iter().map(|p| p.live_since))
+                .chain(metric_inputs.iter().map(|p| p.live_since))
                 .max()
         } else {
             None
@@ -856,7 +930,10 @@ impl Inner {
                 let reader = LogPartReader::open(&dir, &meta).map_err(abandon)?;
                 add.logs.push(LiveLogPart::new(meta, reader));
             }
-            PartKind::Metrics => return Err(abandon(metrics_not_merged())),
+            PartKind::Metrics => {
+                let reader = MetricPartReader::open(&dir, &meta).map_err(abandon)?;
+                add.metrics.push(LiveMetricPart::new(meta, reader));
+            }
         }
         if let Some(since) = quiet_since {
             if let Some(p) = add.spans.first_mut() {
@@ -868,6 +945,9 @@ impl Inner {
             if let Some(p) = add.logs.first_mut() {
                 p.live_since = since;
             }
+            if let Some(p) = add.metrics.first_mut() {
+                p.live_since = since;
+            }
         }
         run_hook(&self.opts.stage_hook, Stage::MergeWritten).map_err(abandon)?;
         let remove: Vec<u64> = metas.iter().map(|m| m.part_id).collect();
@@ -877,7 +957,11 @@ impl Inner {
         let mut c = lock(&self.core);
         c.compaction.merges_done += 1;
         c.compaction.parts_merged_away += remove.len() as u64;
-        c.compaction.duplicates_dropped += duplicates;
+        if plan.kind == PartKind::Metrics {
+            c.metric_points_deduplicated += duplicates;
+        } else {
+            c.compaction.duplicates_dropped += duplicates;
+        }
         c.compaction.annotations_superseded += superseded;
         c.compaction.input_bytes += input_bytes;
         c.compaction.output_bytes += output_bytes;

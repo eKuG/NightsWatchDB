@@ -554,11 +554,11 @@ fn mixed_signals_in_one_wal_replay_to_the_same_answers() {
     }
 }
 
-/// Maintenance leaves metric parts alone: merging does not plan them, a
-/// window of several metric parts is not counted as unsettled, and the reads
-/// are unchanged.
+/// Maintenance merges the metric parts of each window into one: a window of
+/// several metric parts counts as unsettled until then, the statistics follow
+/// the merges, and the reads are unchanged, also after a restart.
 #[test]
-fn maintenance_does_not_merge_metric_parts() {
+fn maintenance_merges_the_metric_parts_of_each_window_into_one() {
     let dir = tempfile::tempdir().unwrap();
     let e = open(compact_opts(dir.path()));
     for p in spread() {
@@ -566,12 +566,117 @@ fn maintenance_does_not_merge_metric_parts() {
         e.flush().unwrap();
     }
     let want = answers(&e.snapshot());
-    assert_eq!(e.stats().metric_parts, 27);
-    e.run_maintenance().unwrap();
+    let before = e.stats();
+    assert_eq!(before.metric_parts, 27);
+    assert_eq!(before.windows_with_many_parts, 3);
+    compact_fully(&e);
     let s = e.stats();
-    assert_eq!(s.metric_parts, 27);
+    assert_eq!(s.metric_parts, 3);
+    assert_eq!(s.metric_points, 27);
+    assert_eq!(s.metric_points_deduplicated, 0);
     assert_eq!(s.windows_with_many_parts, 0);
     assert_eq!(s.last_compaction_error, None);
+    assert!(s.merges_done >= 3, "{}", s.merges_done);
+    assert!(s.metric_bytes < before.metric_bytes);
+    assert_eq!(answers(&e.snapshot()), want);
+    e.shutdown().unwrap();
+
+    let metas = metric_metas(dir.path());
+    assert_eq!(metas.len(), 3);
+    assert_eq!(
+        metas.iter().map(|m| m.size_bytes()).sum::<u64>(),
+        s.metric_bytes
+    );
+    assert_eq!(metas.iter().map(|m| m.rows).sum::<u64>(), 27);
+    assert!(metas.iter().all(|m| m.level >= 1));
+    let e = open(compact_opts(dir.path()));
+    assert_eq!(answers(&e.snapshot()), want);
+    e.shutdown().unwrap();
+}
+
+/// The same points in several parts with other values, flags and exemplars:
+/// a read keeps the copy in the oldest part, and so does every merge. With
+/// merges of two parts at a time, the newest two each time, most steps leave
+/// older parts beside a merged one; no answer changes at any step, and the
+/// copies the merges drop are counted.
+#[test]
+fn a_merge_keeps_the_copy_the_reads_kept_when_parts_disagree() {
+    let rounds = |reverse: bool| {
+        let mut out: Vec<Vec<TMetric>> = (0..5i64)
+            .map(|r| {
+                spread()
+                    .into_iter()
+                    .enumerate()
+                    // Each point is left out of one round, so its first copy
+                    // is in the first part for some points, later for others.
+                    .filter(|(i, _)| (*i as i64 + r) % 5 != 0)
+                    .map(|(i, mut p)| {
+                        let i = i as i64;
+                        p.int = Some(p.int.unwrap() * 10 + r);
+                        p.exemplars = ((i + r) % 3 == 0).then(|| exemplar(r as u8 + 1));
+                        if (i + r) % 4 == 0 { p.flagged() } else { p }
+                    })
+                    .collect()
+            })
+            .collect();
+        if reverse {
+            out.reverse();
+        }
+        out
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let engine: Arc<Mutex<Option<Engine>>> = Arc::default();
+    let mut o = compact_opts(dir.path());
+    o.compaction.min_parts = 2;
+    o.compaction.max_parts = 2;
+    let (s2, e2) = (seen.clone(), engine.clone());
+    o.stage_hook = Some(Arc::new(move |stage| {
+        if stage == Stage::ReplacePublished
+            && let Some(e) = e2.lock().unwrap().clone()
+        {
+            s2.lock().unwrap().push(answers(&e.snapshot()));
+        }
+        Ok(())
+    }));
+    let e = open(o);
+    *engine.lock().unwrap() = Some(e.clone());
+    for round in rounds(false) {
+        ingest_metrics(&e, &round, 0).unwrap();
+        e.flush().unwrap();
+    }
+    let want = answers(&e.snapshot());
+    assert_eq!(e.stats().metric_parts, 15);
+    assert_eq!(e.stats().metric_points, 5 * 27 - 27);
+    assert_eq!(e.stats().metric_points_deduplicated, 0);
+
+    // The same points in the other order answer otherwise, so the answers
+    // below tell the copies apart.
+    let other = tempfile::tempdir().unwrap();
+    let b = open(opts(other.path()));
+    for round in rounds(true) {
+        ingest_metrics(&b, &round, 0).unwrap();
+    }
+    assert_ne!(answers(&b.snapshot()), want);
+    b.shutdown().unwrap();
+
+    compact_fully(&e);
+    *engine.lock().unwrap() = None;
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    // Five parts in each of three windows, two at a time.
+    assert_eq!(seen.len(), 3 * 4);
+    for (i, got) in seen.iter().enumerate() {
+        assert_eq!(*got, want, "after merge {i}");
+    }
+    let s = e.stats();
+    assert_eq!(s.merges_done, 12);
+    assert_eq!(s.metric_parts, 3);
+    assert_eq!(s.metric_points, 27);
+    assert_eq!(s.metric_points_deduplicated, 4 * 27 - 27);
+    assert_eq!(answers(&e.snapshot()), want);
+    e.shutdown().unwrap();
+    let e = open(opts(dir.path()));
     assert_eq!(answers(&e.snapshot()), want);
     e.shutdown().unwrap();
 }
