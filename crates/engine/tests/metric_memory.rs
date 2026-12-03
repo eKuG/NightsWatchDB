@@ -2,8 +2,8 @@
 //! query.
 //!
 //! A flush holds the frozen buffer, a sort key per point, the batch of series
-//! rows being made and the row group being filled; it does not copy the
-//! points. A merge holds a range of each input and the row groups being
+//! rows being made, the batch the points are copied into and the row group
+//! being filled. A merge holds a range of each input and the row groups being
 //! filled, whatever the size of its inputs. A query whose state would pass its
 //! budget is refused before the state grows past it.
 
@@ -60,10 +60,65 @@ fn metric_flush_peak_is_the_buffer_plus_keys() {
 
     // The keys are 48 bytes a point. Each part's row group of points is
     // counted by the writer as 64 bytes a point at most, here a third of the
-    // points; the series rows are one batch of at most 4 MiB.
+    // points; the series rows are one batch of at most 4 MiB, and the batch
+    // the points are copied into, 8,192 gauge points of a few hundred bytes,
+    // fits the last 4 MiB.
     let bound = 48 * N as isize + 64 * (N / 3) as isize + 4 * MIB + 4 * MIB;
     eprintln!("buffer {buffer} bytes, flush grew {grown} bytes, bound {bound}");
     assert!(grown <= bound, "a flush of {N} points grew {grown} bytes");
+    assert!(
+        grown < buffer,
+        "a flush grew {grown} bytes, more than the {buffer} bytes of the buffer it writes"
+    );
+    e.shutdown().unwrap();
+}
+
+/// A flush of explicit histograms with 100 bounds, where the batch the points
+/// are copied into is a large part of the flush: 8,192 points of about 1.7 KB
+/// each. The bound adds that batch, at twice its values for the growth of
+/// its builders, to the keys, the row group being filled (64 bytes a point
+/// and 8 a list element as the writer counts it) and the series rows.
+#[test]
+fn metric_flush_of_histograms_is_bounded_with_the_batch_it_copies_into() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const SERIES: usize = 240;
+    const PER_SERIES: usize = 100;
+    const N: usize = SERIES * PER_SERIES;
+    const BOUNDS: usize = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let bounds: Vec<f64> = (0..BOUNDS).map(|b| b as f64).collect();
+    let counts: Vec<u64> = (0..=BOUNDS as u64).collect();
+    let empty = live();
+    for s in 0..SERIES {
+        let attrs = format!("host=host-{s:06}.example.internal,region=north,zone=a-{s:04}");
+        let rows: Vec<TMetric> = (0..PER_SERIES)
+            .map(|k| {
+                let t = (k % 3) as i64 * METRIC_WINDOW_NS + k as i64 + 1;
+                TMetric::histogram("h", &attrs, 1, t, &bounds, &counts)
+            })
+            .collect();
+        ingest_metrics(&e, &rows, 2_048).unwrap();
+    }
+    let buffer = live() - empty;
+    assert_eq!(e.stats().metrics_buffered, N);
+
+    let before = live();
+    reset_peak();
+    e.flush().unwrap();
+    let grown = peak() - before;
+    assert_eq!(e.stats().metric_points, N as u64);
+    assert_eq!(e.stats().metric_parts, 3);
+
+    let elements = 2 * BOUNDS + 1;
+    let point = 64 + 8 * elements as isize;
+    let batch = 2 * 8_192 * point;
+    let bound = 48 * N as isize + point * (N / 3) as isize + 4 * MIB + batch + 4 * MIB;
+    eprintln!("buffer {buffer} bytes, flush grew {grown} bytes, batch {batch}, bound {bound}");
+    assert!(
+        grown <= bound,
+        "a flush of {N} histogram points grew {grown} bytes"
+    );
     assert!(
         grown < buffer,
         "a flush grew {grown} bytes, more than the {buffer} bytes of the buffer it writes"

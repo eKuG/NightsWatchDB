@@ -197,8 +197,10 @@ everything below works on batches and on the opaque `attrs`, `exemplars` and
   is kept and the rest are counted in `metric_points_deduplicated`. One metric
   part per window, by the point's own time and `METRIC_WINDOW_NS`, is written
   after the log parts and listed in the same single manifest commit. A series
-  row takes its description and origin from the series' first point. Points are
-  written as slices of the frozen batches, not copied. The new parts and the
+  row takes its description and origin from the series' first point. The kept
+  points are copied in key order into one batch at a time
+  (`BatchLimits::DEFAULT`: 8,192 points or 32 MiB of values as the builder
+  counts them), and the writer takes slices of that batch. The new parts and the
   empty frozen buffer are published in one step, so a snapshot sees each point
   once. Late points for a window already flushed form a new part of that
   window. The log is trimmed by the same rule as for spans and logs.
@@ -404,7 +406,7 @@ are not in the module.
 | Path | Bound |
 |---|---|
 | Buffer | counted by `buffered_bytes` like spans and logs; back-pressure unchanged |
-| Flush | the frozen buffer, 48 bytes a point of sort keys, one batch of series rows (at most 8,192 rows or 4 MiB) and the row group being filled; points are written as slices of the frozen batches (`metric_flush_peak_is_the_buffer_plus_keys`) |
+| Flush | the frozen buffer, 48 bytes a point of sort keys, one batch of series rows (at most 8,192 rows or 4 MiB), the row group being filled (64 bytes a point and 8 a list element as the writer counts it) and the batch the points are copied into (8,192 points or 32 MiB of values, up to twice that while its builders grow): 11.6 MB for 100,000 gauge points (`metric_flush_peak_is_the_buffer_plus_keys`) and 37.2 MB for 24,000 explicit histograms with 100 bounds, of which the batch is the largest share, in a debug build (`metric_flush_of_histograms_is_bounded_with_the_batch_it_copies_into`) |
 | Merge | one range of series rows and one of points per input, 32 MiB in all as the merge estimates them, up to 8,192 points waiting for the writer, and the writer's row groups (at most 64 MiB each as it counts them); nothing grows with the number of series or points: a merge of four parts holding a million one-point series grows by about 126 MB in a debug build (`series_churn_of_a_million_one_point_series_flushes_and_merges_in_bounded_memory`) |
 | Open part | the Parquet footers and offset indexes of two tables, and 36 bytes per 16 KiB directory block; nothing per series or point |
 | Query | a state budget (`state_bytes`): 40 bytes per buffered point of the stream in the read range, the carried state per series with its map entry, the cells, and a slot per group number up to the highest, plus 8,192 series rows and 8,192 points shared by the parts of a cluster (at least one of each per part). Over budget is an error, never growth (`metric_query_over_budget_is_refused_not_grown`) |
