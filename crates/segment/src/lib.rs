@@ -20,6 +20,11 @@
 //! `logs.parquet` is the table and `logs.idx` the index of the records of each
 //! trace ([`LogPartWriter`], [`LogPartReader`]).
 //!
+//! Metric points are stored in a part of their own kind, three files: the
+//! series table (`series.parquet`), the points (`points.parquet`) and the
+//! directory of streams (`metrics.idx`) ([`MetricPartWriter`],
+//! [`MetricPartReader`]).
+//!
 //! [`PartWriter`] builds a part in a temporary directory and renames it into
 //! place when it is complete; [`PartReader`] reads one; [`merge_parts`] writes
 //! one part from several without rebuilding their text. The file formats are
@@ -31,6 +36,7 @@ mod carry;
 mod index;
 mod logs;
 mod merge;
+mod metrics;
 mod reader;
 mod rows;
 mod search;
@@ -50,6 +56,11 @@ pub use logs::{
     LogPartWriter, MAX_LOG_PART_ROWS, check_log_format_version, merge_log_parts,
 };
 pub use merge::{DEFAULT_MERGE_CHUNK_BYTES, MergeOptions, MergeStats, merge_parts};
+pub use metrics::{
+    MAX_METRIC_NAME_BYTES, MAX_METRIC_UNIT_BYTES, METRIC_FORMAT_VERSION, METRIC_INDEX_FILE,
+    METRIC_INDEX_FOOTER_BYTES, MetricPartReader, MetricPartWriter, POINTS_FILE, ReadCounters,
+    SERIES_FILE, SeriesRow, StreamEntry, check_metric_format_version,
+};
 pub use nwdb_payload::{PieceObserver, PieceReader};
 /// The text-index crate: [`textindex::Query`] and [`textindex::parse`] build the
 /// queries [`PartReader::search`] takes.

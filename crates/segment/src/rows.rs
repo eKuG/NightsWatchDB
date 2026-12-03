@@ -12,12 +12,14 @@ use crate::writer::{
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::SchemaRef;
-use nwdb_core::{Error, PayloadSplitter, PayloadTotals, RawColumn, Result, part_dir_name};
+use arrow_schema::{Schema, SchemaRef};
+use nwdb_core::{Error, PayloadSplitter, PayloadTotals, RawColumn, Result, col, part_dir_name};
 use nwdb_payload::{MAX_PIECE_BYTES, PieceObserver, PieceWriter, PieceWriterOptions, rope};
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::properties::{
+    DeltaBinaryPackedEncoderOptions, EnabledStatistics, WriterProperties, WriterPropertiesBuilder,
+};
 use parquet::schema::types::ColumnPath;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -131,6 +133,132 @@ pub(crate) fn parquet_props(row_group_rows: usize) -> WriterProperties {
     builder.build()
 }
 
+/// Rows a metric table's row group is closed at.
+pub(crate) const METRIC_ROW_GROUP_ROWS: usize = 1 << 20;
+/// Rows a data page of a metric table is closed at.
+const METRIC_PAGE_ROWS: usize = 65_536;
+/// Size at which the dictionary of a column of a metric table stops growing
+/// and the column falls back to its other encoding. Larger than the 1 MiB of
+/// the span and log tables, so `start_ns` rarely falls back.
+pub(crate) const METRIC_DICTIONARY_PAGE_BYTES: usize = 4 << 20;
+/// The Parquet writer checks its page limits between groups of this many
+/// values.
+const METRIC_WRITE_BATCH_VALUES: usize = 1024;
+
+/// The two Parquet tables of a metric part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetricTable {
+    Series,
+    Points,
+}
+
+/// Writer settings of `series.parquet` and `points.parquet` of a metric part,
+/// the ones a measurement on generated metric data chose (see the
+/// crate's `README.md`). Columns are matched by the name of their top-level
+/// field, so the elements of a list column are covered too. Settings by name
+/// of the span and log tables do not apply: in a table ordered by series the
+/// time goes back at every series boundary, which a delta encoding handles
+/// badly.
+///
+/// `time_ns` is byte-stream-split with no dictionary. `start_ns` uses a
+/// dictionary, with byte-stream-split as the encoding a dictionary that
+/// outgrows [`METRIC_DICTIONARY_PAGE_BYTES`] falls back to, not PLAIN.
+///
+/// # Panics
+///
+/// Panics on a column of `schema` that has no decided encoding.
+pub(crate) fn metric_parquet_props(table: MetricTable, schema: &Schema) -> WriterProperties {
+    let level = |n| Compression::ZSTD(ZstdLevel::try_new(n).expect("level is within zstd's range"));
+    let mut b = WriterProperties::builder()
+        .set_compression(level(ZSTD_LEVEL))
+        // No dictionary unless a column asks for it below.
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(false)
+        .set_bloom_filter_enabled(false)
+        .set_max_row_group_row_count(Some(METRIC_ROW_GROUP_ROWS))
+        .set_data_page_row_count_limit(METRIC_PAGE_ROWS)
+        .set_data_page_size_limit(DATA_PAGE_BYTES)
+        .set_dictionary_page_size_limit(METRIC_DICTIONARY_PAGE_BYTES)
+        .set_write_batch_size(METRIC_WRITE_BATCH_VALUES);
+    let parquet_schema = ArrowSchemaConverter::new()
+        .convert(schema)
+        .expect("a metric schema converts");
+    for column in parquet_schema.columns() {
+        let path: ColumnPath = column.path().clone();
+        let name = path.parts()[0].as_str();
+        let dict = |b: WriterPropertiesBuilder| b.set_column_dictionary_enabled(path.clone(), true);
+        let split = |b: WriterPropertiesBuilder| {
+            b.set_column_encoding(path.clone(), Encoding::BYTE_STREAM_SPLIT)
+        };
+        b = match (table, name) {
+            // Adjacent series share their times: byte-stream-split and page
+            // compression beat a dictionary, and have no dictionary size to outgrow.
+            (_, col::TIME_NS) => split(b),
+            (_, col::START_NS) => split(dict(b)),
+            (_, col::FLAGS) => dict(b),
+            (_, col::INT_VALUE | col::DOUBLE_VALUE | col::SUM | col::MIN | col::MAX) => split(b),
+            (
+                _,
+                col::BOUNDS
+                | col::SCALE
+                | col::ZERO_THRESHOLD
+                | col::POSITIVE_OFFSET
+                | col::NEGATIVE_OFFSET,
+            ) => dict(b),
+            // Counts, exemplars and the flag stay PLAIN: page compression does
+            // the rest.
+            (
+                _,
+                col::COUNT
+                | col::ZERO_COUNT
+                | col::BUCKET_COUNTS
+                | col::POSITIVE_COUNTS
+                | col::NEGATIVE_COUNTS
+                | col::QUANTILES
+                | col::QUANTILE_VALUES
+                | col::EXEMPLARS
+                | col::MONOTONIC,
+            ) => b,
+            (MetricTable::Series, col::SERIES_ID | col::METADATA | col::ATTRS) => b,
+            (MetricTable::Series, col::FIRST_POINT) => b
+                .set_column_encoding(path.clone(), Encoding::DELTA_BINARY_PACKED)
+                .set_column_delta_binary_packed_encoder_options(
+                    path.clone(),
+                    DeltaBinaryPackedEncoderOptions::try_new(256, 4).expect("a valid block layout"),
+                ),
+            (
+                MetricTable::Series,
+                col::NAME
+                | col::UNIT
+                | col::DESCRIPTION
+                | col::KIND
+                | col::TEMPORALITY
+                | col::POINTS
+                | col::RESOURCE
+                | col::SCOPE
+                | col::SERVICE_NAME
+                | col::RESOURCE_SCHEMA_URL
+                | col::SCOPE_NAME
+                | col::SCOPE_VERSION
+                | col::SCOPE_SCHEMA_URL,
+            ) => dict(b),
+            _ => panic!("column {name} has no decided encoding"),
+        };
+        // Raw binary columns are never pruned by value.
+        if matches!(
+            name,
+            col::RESOURCE | col::SCOPE | col::ATTRS | col::METADATA | col::EXEMPLARS
+        ) {
+            b = b.set_column_statistics_enabled(path.clone(), EnabledStatistics::None);
+        }
+        if name == col::ATTRS {
+            b = b.set_column_compression(path, level(ATTRS_ZSTD_LEVEL));
+        }
+    }
+    b.build()
+}
+
 /// Length and CRC-32C of everything written to a file so far.
 #[derive(Default)]
 pub(crate) struct Digest {
@@ -217,6 +345,26 @@ fn table_tail_start(file: &File, index_start: Option<u64>) -> Result<u64> {
     let mut tail = [0u8; 8];
     file.read_exact_at(&mut tail, len.saturating_sub(8))?;
     footer_start(len, tail)
+}
+
+/// Closes a Parquet writer made by [`new_parquet_writer`] and syncs its file.
+/// Returns the length and checksum of the file and where its tail starts.
+pub(crate) fn close_table(
+    writer: FileWriter,
+    file: &File,
+    digest: &Digest,
+) -> Result<(FileChecksum, u64)> {
+    let metadata = writer.close().map_err(Error::other)?;
+    file.sync_all()?;
+    let index_start = metadata
+        .row_groups()
+        .iter()
+        .flat_map(|g| g.columns())
+        .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
+        .flatten()
+        .min()
+        .map(|o| o as u64);
+    Ok((digest.get(), table_tail_start(file, index_start)?))
 }
 
 /// Where the Parquet footer starts in a file of `len` bytes whose last eight
@@ -497,23 +645,14 @@ impl RowsWriter {
     /// text files.
     pub(crate) fn finish_rows(&mut self) -> Result<RowsFinished> {
         let table = self.table.take().expect("writer is open");
-        let metadata = table.close().map_err(Error::other)?;
-        self.table_file.sync_all()?;
-        let index_start = metadata
-            .row_groups()
-            .iter()
-            .flat_map(|g| g.columns())
-            .flat_map(|c| [c.column_index_offset(), c.offset_index_offset()])
-            .flatten()
-            .min()
-            .map(|o| o as u64);
-        let table_tail_offset = table_tail_start(&self.table_file, index_start)?;
+        let (table_sum, table_tail_offset) =
+            close_table(table, &self.table_file, &self.table_digest)?;
 
         let PayloadSink { pieces, text, .. } = self.sink.take().expect("writer is open");
         let store = pieces.finish()?;
         let text = text.finish(store.totals.pieces)?;
         Ok(RowsFinished {
-            table: self.table_digest.get(),
+            table: table_sum,
             table_tail_offset,
             pieces_blk: store.blocks,
             pieces_idx: store.index,
