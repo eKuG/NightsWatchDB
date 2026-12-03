@@ -441,7 +441,7 @@ impl LogPartReader {
                 raw.len()
             )));
         }
-        if raw[..16] != self.blocks.first_key(i).0 {
+        if raw[..16] != self.blocks.first_key(i) {
             return Err(bad(format!(
                 "block {i} does not start with the trace id its table entry names"
             )));
@@ -577,7 +577,7 @@ impl LogPartReader {
         if max == 0 {
             return Ok(rows);
         }
-        let (start, end) = self.blocks.range(Some(trace));
+        let (start, end) = self.blocks.range(Some(trace.0));
         let (mut comp, mut raw) = (Vec::new(), Vec::new());
         // The blocks to walk are `start..top`: with `below`, those whose first
         // record is before `(trace, below)`; the others hold nothing under it.

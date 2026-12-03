@@ -182,12 +182,12 @@ impl Write for SharedFile {
 
 pub(crate) type FileWriter = ArrowWriter<BufWriter<SharedFile>>;
 
-/// Creates the Parquet file at `path`, with the writer settings of
-/// [`parquet_props`].
+/// Creates the Parquet file at `path` with the writer settings `props`, for
+/// the tables of a kind of part that has its own (see [`parquet_props`]).
 pub(crate) fn new_parquet_writer(
     path: &Path,
     schema: SchemaRef,
-    rows: usize,
+    props: WriterProperties,
 ) -> Result<(FileWriter, Arc<File>, Arc<Digest>)> {
     let file = Arc::new(File::create_new(path)?);
     let digest = Arc::new(Digest::default());
@@ -198,8 +198,7 @@ pub(crate) fn new_parquet_writer(
             digest: digest.clone(),
         },
     );
-    let writer =
-        ArrowWriter::try_new(sink, schema, Some(parquet_props(rows))).map_err(Error::other)?;
+    let writer = ArrowWriter::try_new(sink, schema, Some(props)).map_err(Error::other)?;
     Ok((writer, file, digest))
 }
 
@@ -246,15 +245,93 @@ pub(crate) struct RowsFinished {
     pub totals: PayloadTotals,
 }
 
+/// The directory a part is built in: `<parts_dir>/<part_dir_name(part_id)>.tmp`,
+/// which appears under its final name only at [`commit`](Self::commit).
+/// Dropping a `PartDir` that did not commit removes the temporary directory.
+pub(crate) struct PartDir {
+    tmp_dir: PathBuf,
+    final_dir: PathBuf,
+    part_id: u64,
+    committed: bool,
+}
+
+impl PartDir {
+    /// Makes the temporary directory, and `parts_dir` if it does not exist.
+    /// Fails with [`Error::InvalidArgument`] if the final or the temporary
+    /// directory already exists.
+    pub(crate) fn create(parts_dir: &Path, part_id: u64) -> Result<Self> {
+        let name = part_dir_name(part_id);
+        let final_dir = parts_dir.join(&name);
+        let tmp_dir = parts_dir.join(format!("{name}.tmp"));
+        for dir in [&final_dir, &tmp_dir] {
+            if dir.exists() {
+                return Err(Error::invalid_argument(format!(
+                    "part directory {} already exists",
+                    dir.display()
+                )));
+            }
+        }
+        create_dir_all_synced(parts_dir)?;
+        fs::create_dir(&tmp_dir)?;
+        Ok(Self {
+            tmp_dir,
+            final_dir,
+            part_id,
+            committed: false,
+        })
+    }
+
+    /// The temporary directory the part is built in.
+    pub(crate) fn tmp_dir(&self) -> &Path {
+        &self.tmp_dir
+    }
+
+    /// Makes the directory durable and moves it to its final name, and returns
+    /// the length of each of `names`, the files of the part. On any failure
+    /// before the rename nothing is left behind. If a step after the rename
+    /// fails (syncing the parts directory), the part may or may not be durable
+    /// and the result is [`Error::Fatal`]: the part id must not be reused.
+    pub(crate) fn commit(&mut self, names: &[&str]) -> Result<BTreeMap<String, u64>> {
+        let mut files = BTreeMap::new();
+        for name in names {
+            files.insert(
+                name.to_string(),
+                fs::metadata(self.tmp_dir.join(name))?.len(),
+            );
+        }
+        sync_dir(&self.tmp_dir)?;
+        fs::rename(&self.tmp_dir, &self.final_dir)?;
+        self.committed = true;
+        // The rename has happened: from here on the part may exist, so a
+        // failure must not look like one that left nothing behind.
+        sync_after_rename(parent_of(&self.final_dir)).map_err(|e| {
+            Error::fatal(format!(
+                "part {} was renamed into place but syncing {} failed ({e}); it may or may not \
+                 be durable: do not reuse the part id and restart",
+                self.part_id,
+                parent_of(&self.final_dir).display()
+            ))
+        })?;
+        Ok(files)
+    }
+}
+
+impl Drop for PartDir {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Best effort: the directory may already be gone.
+            let _ = fs::remove_dir_all(&self.tmp_dir);
+        }
+    }
+}
+
 /// Writes the main table of a part and everything its raw columns feed:
 /// `pieces.blk`, `pieces.idx`, `text.idx` and `text.rows`, in a directory that
 /// appears under its final name only when the writer of the kind of part has
 /// called [`commit`](Self::commit). Dropping a writer that did not commit
 /// removes the temporary directory.
 pub(crate) struct RowsWriter {
-    tmp_dir: PathBuf,
-    final_dir: PathBuf,
-    part_id: u64,
+    dir: PartDir,
     options: WriterOptions,
     table: Option<FileWriter>,
     sink: Option<PayloadSink>,
@@ -267,7 +344,6 @@ pub(crate) struct RowsWriter {
     rows: u64,
     /// Set when a failure left the files in an unknown state.
     broken: bool,
-    committed: bool,
 }
 
 impl RowsWriter {
@@ -285,39 +361,16 @@ impl RowsWriter {
         schema: SchemaRef,
         raw_columns: &'static [(&'static str, RawColumn)],
     ) -> Result<Self> {
-        let name = part_dir_name(part_id);
-        let final_dir = parts_dir.join(&name);
-        let tmp_dir = parts_dir.join(format!("{name}.tmp"));
-        for dir in [&final_dir, &tmp_dir] {
-            if dir.exists() {
-                return Err(Error::invalid_argument(format!(
-                    "part directory {} already exists",
-                    dir.display()
-                )));
-            }
-        }
-        create_dir_all_synced(parts_dir)?;
-        fs::create_dir(&tmp_dir)?;
-
-        let (table, table_file, table_digest) =
-            match new_parquet_writer(&tmp_dir.join(table_file), schema, options.row_group_rows) {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    return Err(e);
-                }
-            };
-        let sink = match PayloadSink::create(&tmp_dir, &options, raw_columns) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(e);
-            }
-        };
+        // A failure below drops `dir`, which removes the directory.
+        let dir = PartDir::create(parts_dir, part_id)?;
+        let (table, table_file, table_digest) = new_parquet_writer(
+            &dir.tmp_dir().join(table_file),
+            schema,
+            parquet_props(options.row_group_rows),
+        )?;
+        let sink = PayloadSink::create(dir.tmp_dir(), &options, raw_columns)?;
         Ok(Self {
-            tmp_dir,
-            final_dir,
-            part_id,
+            dir,
             options,
             table: Some(table),
             sink: Some(sink),
@@ -327,7 +380,6 @@ impl RowsWriter {
             group_bytes: 0,
             rows: 0,
             broken: false,
-            committed: false,
         })
     }
 
@@ -342,7 +394,7 @@ impl RowsWriter {
 
     /// The temporary directory the part is built in.
     pub(crate) fn tmp_dir(&self) -> &Path {
-        &self.tmp_dir
+        self.dir.tmp_dir()
     }
 
     /// Fails if an earlier write left the files in an unknown state.
@@ -473,7 +525,7 @@ impl RowsWriter {
     /// Checks that each file is as long on disk as the writer says it wrote.
     pub(crate) fn check_lengths(&self, files: &[(&str, FileChecksum)]) -> Result<()> {
         for (name, sum) in files {
-            let on_disk = fs::metadata(self.tmp_dir.join(name))?.len();
+            let on_disk = fs::metadata(self.dir.tmp_dir().join(name))?.len();
             if on_disk != sum.len {
                 return Err(Error::other(format!(
                     "{name} has {on_disk} bytes on disk but {} were written",
@@ -484,42 +536,9 @@ impl RowsWriter {
         Ok(())
     }
 
-    /// Makes the directory durable and moves it to its final name, and returns
-    /// the length of each of `names`, the files of the part. On any failure
-    /// before the rename nothing is left behind. If a step after the rename
-    /// fails (syncing the parts directory), the part may or may not be durable
-    /// and the result is [`Error::Fatal`]: the part id must not be reused.
+    /// Commits the part directory; see [`PartDir::commit`].
     pub(crate) fn commit(&mut self, names: &[&str]) -> Result<BTreeMap<String, u64>> {
-        let mut files = BTreeMap::new();
-        for name in names {
-            files.insert(
-                name.to_string(),
-                fs::metadata(self.tmp_dir.join(name))?.len(),
-            );
-        }
-        sync_dir(&self.tmp_dir)?;
-        fs::rename(&self.tmp_dir, &self.final_dir)?;
-        self.committed = true;
-        // The rename has happened: from here on the part may exist, so a
-        // failure must not look like one that left nothing behind.
-        sync_after_rename(parent_of(&self.final_dir)).map_err(|e| {
-            Error::fatal(format!(
-                "part {} was renamed into place but syncing {} failed ({e}); it may or may not \
-                 be durable: do not reuse the part id and restart",
-                self.part_id,
-                parent_of(&self.final_dir).display()
-            ))
-        })?;
-        Ok(files)
-    }
-}
-
-impl Drop for RowsWriter {
-    fn drop(&mut self) {
-        if !self.committed {
-            // Best effort: the directory may already be gone.
-            let _ = fs::remove_dir_all(&self.tmp_dir);
-        }
+        self.dir.commit(names)
     }
 }
 
@@ -769,7 +788,8 @@ mod tests {
             DataType::LargeBinary,
             true,
         )]));
-        let (mut writer, file, _) = new_parquet_writer(&path, schema.clone(), 100).unwrap();
+        let (mut writer, file, _) =
+            new_parquet_writer(&path, schema.clone(), parquet_props(100)).unwrap();
         let values: Vec<Vec<u8>> = (0..500u32).map(|i| i.to_le_bytes().to_vec()).collect();
         let array = LargeBinaryArray::from_iter_values(values.iter());
         writer

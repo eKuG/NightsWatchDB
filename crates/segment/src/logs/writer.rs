@@ -8,9 +8,7 @@ use crate::spill::SpillSort;
 use crate::writer::WriterOptions;
 use crate::{PIECES_BLK, PIECES_IDX, TEXT_INDEX_FILE, TEXT_ROWS_FILE};
 use arrow_array::RecordBatch;
-use nwdb_core::{
-    Error, LogColumns, PartKind, PartMeta, RawColumn, Result, TraceId, col, log_schema,
-};
+use nwdb_core::{Error, LogColumns, PartKind, PartMeta, RawColumn, Result, col, log_schema};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -235,7 +233,7 @@ impl LogPartWriter {
                 previous = Some(trace);
             }
             entries += 1;
-            blocks.record(TraceId(trace), |b| {
+            blocks.record(trace, |b| {
                 b.extend_from_slice(&trace);
                 b.extend_from_slice(&row.to_le_bytes());
             })

@@ -5,15 +5,19 @@
 //!
 //! A block is a zstd frame of whole records, closed once it holds
 //! [`BLOCK_TARGET_BYTES`] uncompressed bytes. The table has [`ENTRY_BYTES`]
-//! per block: `first_trace_id[16] | offset u64 | clen u32 | ulen u32 | crc32c
+//! per block: `first_key[16] | offset u64 | clen u32 | ulen u32 | crc32c
 //! u32` of the compressed bytes, all little-endian. A file is the blocks, the
-//! table, then the footer.
+//! table, then the footer. A key is 16 bytes compared as bytes: a trace id, or
+//! whatever else the file's records are ordered by.
 
-use nwdb_core::{Error, Result, TraceId};
+use nwdb_core::{Error, Result};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The key records are ordered by: 16 bytes, compared as bytes.
+pub(crate) type Key = [u8; 16];
 
 /// Bytes of a block's entry in the table.
 pub(crate) const ENTRY_BYTES: usize = 36;
@@ -45,7 +49,7 @@ pub(crate) struct BlockWriter {
     written: u64,
     /// The open block: whole records, uncompressed.
     block: Vec<u8>,
-    block_first: Option<TraceId>,
+    block_first: Option<Key>,
     /// [`ENTRY_BYTES`] for each closed block.
     table: Vec<u8>,
 }
@@ -61,9 +65,9 @@ impl BlockWriter {
         }
     }
 
-    /// Adds one record of trace `key` to the open block, `encode` appending its
+    /// Adds one record with `key` to the open block, `encode` appending its
     /// bytes, and closes the block if it has reached its size.
-    pub(crate) fn record(&mut self, key: TraceId, encode: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+    pub(crate) fn record(&mut self, key: Key, encode: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
         if self.block.is_empty() {
             self.block_first = Some(key);
         }
@@ -86,7 +90,7 @@ impl BlockWriter {
         };
         let packed = zstd::bulk::compress(&self.block, ZSTD_LEVEL).map_err(Error::other)?;
         (&self.file).write_all(&packed)?;
-        self.table.extend_from_slice(first.as_bytes());
+        self.table.extend_from_slice(&first);
         self.table.extend_from_slice(&self.written.to_le_bytes());
         self.table
             .extend_from_slice(&(packed.len() as u32).to_le_bytes());
@@ -115,7 +119,7 @@ impl BlockWriter {
 }
 
 struct Entry {
-    first: TraceId,
+    first: Key,
     offset: u64,
     clen: u32,
     ulen: u32,
@@ -176,7 +180,7 @@ impl Blocks {
             return Err(bad("block table checksum mismatch".into()));
         }
         let mut next_offset = 0u64;
-        let mut prev_first: Option<TraceId> = None;
+        let mut prev_first: Option<Key> = None;
         for i in 0..blocks as usize {
             let e = r.entry(i);
             if e.offset != next_offset {
@@ -213,7 +217,7 @@ impl Blocks {
     fn entry(&self, i: usize) -> Entry {
         let b = &self.table[i * ENTRY_BYTES..(i + 1) * ENTRY_BYTES];
         Entry {
-            first: TraceId(b[0..16].try_into().expect("16 bytes")),
+            first: b[0..16].try_into().expect("16 bytes"),
             offset: u64_at(b, 16),
             clen: u32_at(b, 24),
             ulen: u32_at(b, 28),
@@ -221,13 +225,11 @@ impl Blocks {
         }
     }
 
-    /// The first trace id of block `i`, from the table.
-    pub(crate) fn first_key(&self, i: usize) -> TraceId {
-        TraceId(
-            self.table[i * ENTRY_BYTES..i * ENTRY_BYTES + 16]
-                .try_into()
-                .expect("16 bytes"),
-        )
+    /// The first key of block `i`, from the table.
+    pub(crate) fn first_key(&self, i: usize) -> Key {
+        self.table[i * ENTRY_BYTES..i * ENTRY_BYTES + 16]
+            .try_into()
+            .expect("16 bytes")
     }
 
     /// Blocks loaded since open.
@@ -235,11 +237,11 @@ impl Blocks {
         self.read.load(Ordering::Relaxed)
     }
 
-    /// The blocks to read for the records of `trace`, or for all of them when
+    /// The blocks to read for the records of `key`, or for all of them when
     /// it is `None`, as a range of block numbers.
-    pub(crate) fn range(&self, trace: Option<TraceId>) -> (usize, usize) {
+    pub(crate) fn range(&self, key: Option<Key>) -> (usize, usize) {
         let blocks = self.len();
-        match trace {
+        match key {
             None => (0, blocks),
             Some(t) => {
                 // The first block whose successor starts at or after `t`:
@@ -312,7 +314,7 @@ mod tests {
         let mut row = 0u32;
         for t in 1..=traces {
             for _ in 0..per_trace {
-                w.record(TraceId((t * 1000).to_be_bytes()), |b| {
+                w.record((t * 1000).to_be_bytes(), |b| {
                     b.extend_from_slice(&(t * 1000).to_be_bytes());
                     b.extend_from_slice(&row.to_le_bytes());
                 })
@@ -346,7 +348,7 @@ mod tests {
         for i in 0..b.len() {
             b.load(i, &mut comp, &mut raw).unwrap();
             assert_eq!(raw.len() % 20, 0);
-            assert_eq!(raw[..16], b.first_key(i).0);
+            assert_eq!(raw[..16], b.first_key(i));
             rows.extend(raw.chunks(20).map(|r| u32_at(r, 16)));
         }
         assert_eq!(rows, (0..3000).collect::<Vec<_>>());
@@ -354,14 +356,14 @@ mod tests {
 
         // Every trace's rows are in the blocks `range` names, and only there.
         for t in 1..=300u128 {
-            let key = TraceId((t * 1000).to_be_bytes());
+            let key = (t * 1000).to_be_bytes();
             let (start, end) = b.range(Some(key));
             let mut found = Vec::new();
             for i in start..end {
                 b.load(i, &mut comp, &mut raw).unwrap();
                 found.extend(
                     raw.chunks(20)
-                        .filter(|r| r[..16] == key.0)
+                        .filter(|r| r[..16] == key)
                         .map(|r| u32_at(r, 16)),
                 );
             }
@@ -370,8 +372,8 @@ mod tests {
         }
         // A trace between two others, and one past the last, have no blocks to
         // read or none that hold it.
-        assert_eq!(b.range(Some(TraceId(5u128.to_be_bytes()))).0, 0);
-        let (start, end) = b.range(Some(TraceId(u128::MAX.to_be_bytes())));
+        assert_eq!(b.range(Some(5u128.to_be_bytes())).0, 0);
+        let (start, end) = b.range(Some(u128::MAX.to_be_bytes()));
         assert_eq!(start, end - 1);
     }
 
@@ -383,7 +385,7 @@ mod tests {
         let mut w = BlockWriter::new(file);
         for (t, n) in [(1u128, 2000u32), (2, 3)] {
             for row in 0..n {
-                w.record(TraceId(t.to_be_bytes()), |b| {
+                w.record(t.to_be_bytes(), |b| {
                     b.extend_from_slice(&t.to_be_bytes());
                     b.extend_from_slice(&row.to_le_bytes());
                 })
@@ -394,8 +396,8 @@ mod tests {
         let len = w.finish(&[0u8; FOOTER]).unwrap();
         let b = open(tmp.path(), len, w.blocks_written(), w.table_crc()).unwrap();
         assert_eq!(b.len(), 3);
-        assert_eq!(b.range(Some(TraceId(1u128.to_be_bytes()))), (0, 3));
-        assert_eq!(b.range(Some(TraceId(2u128.to_be_bytes()))), (2, 3));
+        assert_eq!(b.range(Some(1u128.to_be_bytes())), (0, 3));
+        assert_eq!(b.range(Some(2u128.to_be_bytes())), (2, 3));
     }
 
     #[test]
@@ -407,7 +409,7 @@ mod tests {
         let b = open(tmp.path(), len, 0, w.table_crc()).unwrap();
         assert_eq!(b.len(), 0);
         assert_eq!(b.range(None), (0, 0));
-        assert_eq!(b.range(Some(TraceId([1; 16]))), (0, 0));
+        assert_eq!(b.range(Some([1; 16])), (0, 0));
     }
 
     #[test]

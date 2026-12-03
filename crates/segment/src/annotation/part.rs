@@ -103,7 +103,7 @@ impl AnnotationWriter {
             ));
         }
         self.blocks
-            .record(a.trace_id, |block| encode_record(a, true, block))?;
+            .record(a.trace_id.0, |block| encode_record(a, true, block))?;
         if self.last.as_ref().is_none_or(|l| l.trace_id != a.trace_id) {
             self.traces += 1;
         }
@@ -333,7 +333,7 @@ impl AnnotationReader {
     /// The records in identity order: all of them, or those of one trace. A
     /// lookup reads only the blocks that can hold the trace.
     pub fn cursor(&self, trace: Option<TraceId>) -> AnnotationCursor<'_> {
-        let (start, end) = self.blocks.range(trace);
+        let (start, end) = self.blocks.range(trace.map(|t| t.0));
         AnnotationCursor {
             reader: self,
             trace,
@@ -396,7 +396,7 @@ impl AnnotationCursor<'_> {
             let mut cur = Cursor(&self.raw[self.pos..]);
             let a = decode_record(&mut cur, true)?;
             self.pos = self.raw.len() - cur.0.len();
-            if block_start && a.trace_id != self.reader.blocks.first_key(self.next_block - 1) {
+            if block_start && a.trace_id.0 != self.reader.blocks.first_key(self.next_block - 1) {
                 return Err(bad(format!(
                     "block {} does not start with the trace id its table entry names",
                     self.next_block - 1

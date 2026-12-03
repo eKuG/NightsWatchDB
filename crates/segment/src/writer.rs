@@ -1,7 +1,7 @@
 //! Writing one part.
 
 use crate::index::{self, FileChecksum, FileChecksums, INDEX_FILE, TraceEntry};
-use crate::rows::{RowsWriter, new_parquet_writer};
+use crate::rows::{RowsWriter, new_parquet_writer, parquet_props};
 use crate::text::{DEFAULT_ROW_LIST_BUDGET_BYTES, DEFAULT_TEXT_INDEX_BUDGET_BYTES};
 use crate::{PIECES_BLK, PIECES_IDX, SPANS_FILE, SUMMARY_FILE, TEXT_INDEX_FILE, TEXT_ROWS_FILE};
 use arrow_array::cast::AsArray;
@@ -493,7 +493,7 @@ impl PartWriter {
         let (mut writer, file, digest) = new_parquet_writer(
             &self.out.tmp_dir().join(SUMMARY_FILE),
             summary_schema(),
-            self.out.options().summary_row_group_rows,
+            parquet_props(self.out.options().summary_row_group_rows),
         )?;
         let mut builder = SummaryBatchBuilder::new();
         for summary in &self.summaries {
