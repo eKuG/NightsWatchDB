@@ -79,3 +79,91 @@ dictionary key outside its dictionary), a span batch included.
 
 No file or network I/O, no async, no protobuf. See the crate docs
 (`cargo doc -p nwdb-core --open`) for the encoding of the raw columns.
+
+## Metrics
+
+> Status: the specification for checkpoint 9 (metrics), in progress. The
+> schemas, `MetricBatchBuilder`, `MetricColumns`, `Table::Metrics`,
+> `PartKind::Metrics` and `METRIC_WINDOW_NS` exist; the crates above core build
+> on them as the checkpoint goes on.
+
+Three schemas describe metric data. They share one point layout, so nothing is
+converted between the buffer and a part.
+
+- `metric_schema()` is the buffer: one row per data point. It is never written
+  to disk, so it can change at no format cost.
+- `series_schema()` is `series.parquet` of a metric part: one row per series.
+- `points_schema()` is `points.parquet`: one row per point, with no series
+  column. The columns of `points_schema()` are the last columns of
+  `metric_schema()`, in the same order (a test pins this), so a flush builds
+  point batches by selecting buffer rows.
+
+`kind` is the field number of the data oneof of the OTLP `Metric`: 5 gauge, 7
+sum, 9 histogram, 10 exponential histogram, 11 summary. `temporality` is 0 for
+gauge and summary and else 1 (delta) or 2 (cumulative), as sent.
+
+**The buffer, `metric_schema()`**, in order: `name`, `unit` (dictionary `Utf8`),
+`description` (dictionary `Utf8`, nullable), `metadata` (dictionary
+`LargeBinary`, nullable: `Metric.metadata` as received), `kind` and
+`temporality` (`UInt8`), `monotonic` (`Boolean`), the seven origin columns as in
+the span table, `attrs` (`LargeBinary`: the point's attributes as received,
+length-prefixed `KeyValue` messages), `series_id` (`FixedSizeBinary(16)`), then
+the point columns.
+
+**Points, `points_schema()`:**
+
+| Column | Type | Kinds |
+|---|---|---|
+| `time_ns` | `Int64` | all; `time_unix_nano` as sent |
+| `start_ns` | `Int64` | all; `start_time_unix_nano` as sent, 0 if absent |
+| `flags` | `UInt32` | all; bit 1 means no recorded value |
+| `int_value` | `Int64`, nullable | gauge, sum |
+| `double_value` | `Float64`, nullable | gauge, sum |
+| `count` | `UInt64`, nullable | histogram, exponential, summary |
+| `sum`, `min`, `max` | `Float64`, nullable | histogram and exponential; summary has `sum` |
+| `bounds` | `List<Float64>`, nullable | histogram |
+| `bucket_counts` | `List<UInt64>`, nullable | histogram |
+| `scale` | `Int32`, nullable | exponential |
+| `zero_count` | `UInt64`, nullable | exponential |
+| `zero_threshold` | `Float64`, nullable | exponential |
+| `positive_offset`, `negative_offset` | `Int32`, nullable | exponential |
+| `positive_counts`, `negative_counts` | `List<UInt64>`, nullable | exponential |
+| `quantiles`, `quantile_values` | `List<Float64>`, nullable | summary |
+| `exemplars` | `LargeBinary`, nullable | all but summary: `Exemplar` messages as received, each preceded by its length as a varint |
+
+A column that does not belong to the kind of a point is null. An int and a
+double value in one series are both kept, by which column is not null. Core
+never parses `exemplars`; the server renders it. Exemplars have no table of
+their own: a point row already has the series id and the time they would need.
+
+**The series, `series_schema()`**, in order: `name`, `kind`, `temporality`,
+`monotonic`, `unit`, `series_id`, `description`, `metadata` (`LargeBinary`,
+nullable), the seven origin columns, `attrs`, `first_point` (`UInt64`: the row of
+the series' first point in `points.parquet`) and `points` (`UInt64`: how many it
+has). `description` and `metadata` come from the first point of the series in
+the part and are not part of its identity.
+
+**Series identity.** `series_id` is the XXH3-128 hash of a canonical encoding
+that does not depend on the order of attributes: a digest of the resource
+attributes, a digest of the scope (name, version, attributes), the name, unit,
+kind, temporality and monotonic flag, and the sorted attribute messages of the
+point. Description, metadata, schema URLs and dropped counts are not part of it.
+The hash and its encoding are frozen once data is written; the OTLP crate
+computes it, core only stores it.
+
+**Builder and reader.** `MetricBatchBuilder` has the interface of
+`LogBatchBuilder` (`new`, `with_reserve`, `intern_origin`, `append_record`,
+`append`, `append_from`, `value_bytes`, `is_full`, `is_full_with`, `finish`) and
+shares its origin dictionaries. `name`, `unit`, `description` and `metadata` are
+dictionary columns too, so each distinct value is stored once per batch.
+`value_bytes` counts `attrs`, `exemplars`, 8 bytes for each element of a list
+column and the keys of the dictionary columns, so a batch of histograms is
+bounded by what it holds and not by its row count. `MetricRecord` is one row;
+`MetricColumns::try_new` refuses a batch that is not the buffer table, as the
+log reader does.
+
+`METRIC_WINDOW_NS` is the width of a metric part's time window, 2 hours. It is
+a constant and not an option: every part repeats the series row of each series
+in it (about 30 to 60 bytes), and at a 60-second export interval a 15-minute
+window would add 50 to 100 percent to the points, against about 10 percent at 2
+hours.

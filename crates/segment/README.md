@@ -1211,3 +1211,142 @@ open `LogPartReader`s and writes one log part with all their rows, with the
   `chunk_bytes`, between 1 and 16 MiB), 4 bytes per piece of every input for the
   translation tables, and what the writer holds. Nothing per row, whatever the size of
   the inputs; a test measures the resident peak of a child process for inputs of two sizes.
+
+## Metrics: the part
+
+> Status: the specification for checkpoint 9 (metrics), in progress. What is
+> built so far is what the part will share with the others: `PartDir` (the
+> temporary directory and its commit, split out of `RowsWriter`),
+> `new_parquet_writer` taking the writer properties, and block keys of 16 bytes.
+> The writer, reader and merge below are not written yet. The column encodings
+> are not decided: a measurement on generated metric data decides them before
+> the writer is built.
+
+A metric part holds the points of one metric window (`METRIC_WINDOW_NS`, 2
+hours) in three files. `PartMeta.kind` is `Metrics`; `rows` is the number of
+points, `traces` the number of series rows, `min_start_ns` and `max_end_ns` the
+smallest and largest point time, and `payload` is empty. The code will be in
+`src/metrics/`, mirroring `src/logs/`.
+
+| File | What it is |
+|---|---|
+| `series.parquet` | `nwdb_core::series_schema()`, one row per series, in strictly increasing order of `(name, kind, temporality, monotonic, unit, series_id)` |
+| `points.parquet` | `nwdb_core::points_schema()`, one row per point, with no series column: the rows follow the series rows, then time strictly increasing within a series |
+| `metrics.idx` | the stream directory: blocks, the block table and a footer that binds the other two files to the part |
+
+There is no piece store and no text index: attributes stay in `attrs` as
+received. `first_point` of a series row is the running sum of the `points` of
+the rows before it, from 0; the writer refuses anything else. A series is
+listed once per part; the same series in two parts needs nothing beyond its
+hash, and reads merge parts by `series_id`.
+
+**Why sorted by name first.** One metric is then contiguous in both files, so
+a query reads one range, and a listing needs only the directory. Sorting by the
+hash alone would scatter a metric.
+
+**Duplicates.** A point has an identity, `(series_id, time_ns)`. Equal keys are
+duplicates: one copy is kept, at flush, at merge and on every read. A merge keeps
+the copy of the earliest input (by part id) and counts the others in
+`MergeStats::duplicates_dropped`.
+
+### `metrics.idx`
+
+A stream is a metric of one name, kind, temporality, monotonic flag and unit. The
+file is zstd-3 blocks of directory records (the block layer of `logs.idx`,
+unchanged, keyed by 16 bytes), the block table, then a footer. All integers are
+little-endian.
+
+```
+record: name_len u16 | name | kind u8 | temporality u8 | monotonic u8 | unit_len u16 | unit |
+        first_series u64 | series u64 | first_point u64 | points u64 | min_time i64 | max_time i64
+key of a record: the first 16 bytes of name, zero-padded
+table:  one 36-byte entry per block: key[16] | offset u64 | clen u32 | ulen u32 | crc32c u32
+footer: 136 bytes
+   0 "NWMT"      4 version u32 = 1   8 part_id u64     16 window_start i64   24 window_ns i64
+  32 points u64  40 series u64       48 streams u64    56 blocks u64         64 min_time i64
+  72 max_time i64
+  80 series.parquet length u64 + crc32c u32   92 points.parquet length u64 + crc32c u32
+ 104 table crc u32
+ 108 series.parquet tail offset u64 + tail crc u32
+ 120 points.parquet tail offset u64 + tail crc u32
+ 132 crc32c of footer[0..132]
+```
+
+A name and a unit are at most 1,024 bytes each (the decoder rejects longer
+ones), so a record is at most 2,103 bytes and always fits a block. Records are
+strictly increasing by `(name, kind, temporality, monotonic, unit)`; the series
+and point ranges are contiguous from 0 and cover the files.
+
+**Open checks**, in this order: magic; version (before anything else, with a
+message naming the version found and the one read); footer checksum; part id and
+window equal the `PartMeta`'s; the length equals `meta.files`; blocks, table and
+footer add up to the file; table checksum; blocks contiguous; keys do not
+decrease; every `ulen` and `clen` in bounds; points, series, minimum and maximum
+time equal the `PartMeta`'s; then each Parquet file's length and tail checksum
+against the footer, its schema, and its row count equal to `series` and `points`.
+
+**Read checks.** Per directory block: checksum, exact `ulen`, records that parse
+exactly to the block's end, order across blocks, ranges within the totals. Per
+stream read: every series row's identity columns equal the record's,
+`series_id` strictly increasing, `first_point` chained, point times strictly
+increasing within a series and inside the window. Any mismatch is `Corrupt`
+naming the file. `verify` checks the checksums of every file, walks the
+directory, and checks the series-to-points chain over all rows.
+
+### The API (frozen)
+
+```rust
+pub const METRIC_FORMAT_VERSION: u32 = 1;
+pub const SERIES_FILE: &str = "series.parquet"; pub const POINTS_FILE: &str = "points.parquet";
+pub const METRIC_INDEX_FILE: &str = "metrics.idx";
+pub fn check_metric_format_version(found: u32) -> Result<()>;
+pub struct SeriesRow<'a> { pub name: &'a str, pub kind: u8, pub temporality: u8, pub monotonic: bool,
+    pub unit: &'a str, pub series_id: [u8; 16], pub description: Option<&'a str>,
+    pub metadata: Option<&'a [u8]>, pub origin: Origin<'a>, pub attrs: &'a [u8] }
+pub struct MetricPartWriter;
+impl MetricPartWriter {
+    pub fn create(parts_dir: &Path, part_id: u64, window_start_ns: i64, window_ns: i64,
+        options: WriterOptions) -> Result<Self>;
+    pub fn series(&mut self, row: &SeriesRow<'_>) -> Result<()>;   // starts the next series
+    pub fn points(&mut self, batch: &RecordBatch) -> Result<()>;   // points_schema; appends to the current series
+    pub fn finish(self, level: u8) -> Result<PartMeta>;
+}
+pub struct StreamEntry { pub name: String, pub kind: u8, pub temporality: u8, pub monotonic: bool,
+    pub unit: String, pub first_series: u64, pub series: u64, pub first_point: u64, pub points: u64,
+    pub min_time_ns: i64, pub max_time_ns: i64 }
+pub struct MetricPartReader;
+impl MetricPartReader {
+    pub fn open(part_dir: &Path, meta: &PartMeta) -> Result<Self>;
+    pub fn meta(&self) -> &PartMeta;  pub fn verify(&self) -> Result<()>;
+    pub fn streams(&self, after: Option<&str>, each: &mut dyn FnMut(StreamEntry) -> Result<bool>) -> Result<()>;
+    pub fn find(&self, name: &str) -> Result<Vec<StreamEntry>>;
+    pub fn series_rows(&self, first: u64, count: u64, projection: Option<&[&str]>) -> Result<Vec<RecordBatch>>;
+    pub fn point_rows(&self, first: u64, count: u64, projection: Option<&[&str]>) -> Result<Vec<RecordBatch>>;
+    pub fn reads(&self) -> ReadCounters;  // blocks, series reads, point reads, rows read
+}
+pub fn merge_metric_parts(inputs: &[&MetricPartReader], parts_dir: &Path, part_id: u64,
+    window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>;
+```
+
+### Writer and merge
+
+The metric tables get their own writer properties (`metric_parquet_props`),
+because the properties of a span or log table are set by column name and would
+apply to `time_ns` and `start_ns` here: in a table ordered by series, the time
+jumps back at every series boundary, which a delta encoding handles badly. The
+metric writer also measures a row group's bytes with the list values counted
+(a point is 64 bytes plus 8 per list element plus its exemplar bytes), as the
+span measure ignores lists.
+
+A merge is a nested k-way merge: streams by key, series by `series_id` within a
+stream, points by time within a series. Each input is already in output order,
+so each is read front to back in chunks of `chunk_bytes` divided by the number of
+inputs, never one series at a time. A series row is taken from the first input
+that has the series. The stop flag is checked before each input is verified and
+before each chunk. Damage in an input is `Corrupt` naming it.
+
+### Format version
+
+`METRIC_FORMAT_VERSION` is 1. It must be raised on any change to the columns of
+the two tables, their types, order or encodings, or the layout of `metrics.idx`.
+There is no migration.

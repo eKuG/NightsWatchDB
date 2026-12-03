@@ -835,6 +835,143 @@ regressions_logs_snapshot.rs` shows that a client that has read nothing but
 the headers does not keep the snapshot: the memory of the buffered rows is
 freed by a flush while it waits.
 
+## Metrics API
+
+> Status: the specification for checkpoint 9 (metrics), in progress. Neither the
+> metrics door nor these routes exist yet. This section is what they will do;
+> the semantics table is what the engine's functions compute.
+
+**The door.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
+on the OTLP gRPC port, beside traces and logs. The WAL tag is 3. Rejected points
+come back in `ExportMetricsPartialSuccess` (`rejected_data_points`,
+`error_message`). The door charges `METRICS_DECODE_FACTOR` times the
+decompressed size, measured as the logs factor was; the smallest stored point is
+13 bytes on the wire and about 200 bytes as a buffer row, so the factor is
+higher than for logs (30 to 48 expected). With the default pool the largest
+metrics request is then about 5 to 8 MiB decompressed, and a larger one gets
+`RESOURCE_EXHAUSTED`.
+
+All routes are GET behind the existing `Host` check. POST is 405. Unknown
+parameters are 400. Times are Unix nanoseconds; `from` and `to` default to the
+last hour.
+
+**What is in the first version**, from the bottom, which is where a shortfall
+cuts: list streams; query with `last`, `min`, `max`, `avg`, `sum`, `count`,
+`rate`, `increase` and `by`; explicit histogram quantile; exemplars; series
+listing; exponential quantile. **What waits for SQL**: joins with spans and
+logs, arithmetic between metrics, top-k, gap filling, regex and negative
+filters, offsets, summary quantiles, rollups.
+
+A query names a **stream**, not just a metric: `name=` is a parameter (instrument
+names may contain `/`), and `kind`, `unit` and `temporality` narrow it. If more
+than one stream remains the answer is 400, listing up to 10.
+
+### `GET /api/v1/metrics?from&to&limit&after`
+
+Lists the streams with points in range, from the parts and the buffer, ordered by
+`(name, kind, temporality, monotonic, unit)`, names by bytes. `limit` counts
+names (1 to 1000, default 100); a page never splits a name. `next` is the last
+name, and `after=<name>` resumes after it.
+
+```json
+{"metrics":[{"name":"...","kind":"gauge|sum|histogram|exponential_histogram|summary",
+  "temporality":"delta|cumulative","monotonic":true,"unit":"...","points":123,"series_max":45}],
+ "next":"..."}
+```
+
+`points` is summed over parts and the buffer, before de-duplication.
+`series_max` is the most series in one part or in the buffer: series cannot be
+summed across windows. `temporality` and `monotonic` are left out where they do
+not apply.
+
+### `GET /api/v1/metrics/series?name&[kind&unit&temporality]&from&to&limit&after&attr.<k>=<v>...`
+
+Lists the series of one stream, by `series_id` ascending, each once.
+`after=<32 hex>` resumes after that id. `limit` is 1 to 1000, default 100. The
+page is capped at 4 MiB of values plus one series.
+
+```json
+{"series":[{"id":"<32 hex>","resource":{...},"scope":{...},"attributes":{...}}],"next":"<32 hex>"}
+```
+
+### `GET /api/v1/metrics/query?name&[kind&unit&temporality]&from&to&step&fn&[q]&[by]&attr.<k>=<v>...`
+
+`step` is in nanoseconds, at least 1; the default is `ceil((to - from) / 100)`.
+Buckets are `[from + i*step, from + (i+1)*step)`, the last one cut at `to`; at
+most 2,000 buckets, or 400. `fn` is required; `q` is required only with
+`quantile`, in [0, 1]. `by` is up to 3 comma-separated keys, and at most 100
+groups come back, or 400.
+
+```json
+{"name":"...","kind":"...","unit":"...","temporality":"...","fn":"rate","step":60000000000,
+ "from":0,"to":0,"by":["k"],
+ "groups":[{"key":{"k":"v"},"series":12,"values":[1.5,null,"NaN"],"incompatible":0}],
+ "points_read":123456}
+```
+
+`values` has one entry per bucket. It is null when no point counted in the
+bucket. Non-finite results are the strings `"NaN"`, `"+Inf"` and `"-Inf"`,
+because JSON has no such numbers. Groups are sorted by their key text.
+
+### `GET /api/v1/metrics/exemplars?name&[kind&unit&temporality]&from&to&limit&attr.<k>=<v>...`
+
+Returns the exemplars of the points whose time is in range, by series id, then
+point time, up to `limit` (1 to 1000, default 100) and 4 MiB. There is no
+newest-first order and no paging: `truncated` says that more exist; narrow the
+range to the bucket of interest. An exemplar that cannot be parsed renders as
+`$unparsed`, as a span event does.
+
+```json
+{"exemplars":[{"series":"<32 hex>","point_time":0,"time":0,"value":1.5,
+  "trace_id":"<32 hex>","span_id":"<16 hex>","attributes":{...}}],"truncated":false}
+```
+
+### Errors
+
+Each is 400 with a short message, unless marked: a missing or bad parameter; more
+than one stream matching; a function the kind does not allow; more than 2,000
+buckets or 100 groups; a query that needs more than the 64 MiB state budget
+("narrow the range, add filters or group by fewer keys"). No stream of that name
+in range is 404.
+
+### Semantics
+
+| Question | Rule |
+|---|---|
+| **Functions by kind** | Gauge: `last` `min` `max` `avg` `sum` `count`. Sum: those six; if monotonic also `rate` `increase`. Histogram and exponential histogram: `rate` `increase` (of the observation count) and `quantile`. Summary: none at this checkpoint (400 saying so). |
+| **Which points** | A point counts in the bucket that holds its `time_unix_nano`. Duplicates by `(series_id, time)` count once. A point with the no-recorded-value flag is skipped and breaks the chain of its series. |
+| **Values** | int or double become f64. Values above 2^53 lose precision in arithmetic, but are stored exactly. |
+| **`min` `max` `avg` `sum` `count`** | Pooled over every counted point of every series in the group in the bucket. `avg` is sum divided by count. |
+| **`last`** | For each series, its last counted point in the bucket. The group value is the sum of those over the group's series. No look back into earlier buckets. |
+| **Cumulative `increase`** | Per series, in time order, each point p with predecessor r: if `p.start != 0` and `p.start != r.start`, or `p.value < r.value`, it is a reset and adds `p.value`; else it adds `p.value - r.value`. A point with no predecessor adds `p.value` if `p.start != 0` and `p.start >= read_from`, else nothing (it is the baseline). The amount goes to p's bucket. The group value is the sum over series. |
+| **Look back** | Cumulative reads start at `read_from = from - step`. Points before `from` serve only as baselines. |
+| **Delta `increase`** | The sum of counted values in the bucket. No reset logic, no look back: a delta point already is the increase over its interval. |
+| **`rate`** | `increase` divided by the bucket's width in seconds (the last bucket may be shorter). No extrapolation to the bucket edges, so the result differs from Prometheus `rate()`. Allowed only on monotonic sums and on histogram counts. |
+| **Explicit quantile** | Delta: add the bucket counts of every counted point of the group in the bucket. Cumulative: per series, subtract the predecessor's counts, under the reset rules above; changed bounds count as a reset. Bounds that differ within one (group, bucket) make that cell null and add to `incompatible`. Then rank = q x total. Take the first bucket i with count > 0 whose running total reaches the rank, and frac = (rank - total before i) / count_i. Bucket i is (bound[i-1], bound[i]]. Bucket 0 interpolates from 0 if bound[0] > 0, else returns bound[0]. The last (overflow) bucket returns the highest finite bound. A total of 0 gives null. |
+| **Exponential quantile** | Bring all points of a (group, bucket) to the smallest scale t: index i at scale s becomes `i >> (s - t)`, an arithmetic shift. Different zero thresholds make the cell null and add to `incompatible`. Bucket i is (b^i, b^(i+1)] with b = 2^(2^-scale). Rank order: negative buckets from the most negative, then the zero bucket (value 0), then positive buckets ascending. Within a bucket, interpolate on the log scale: lower x (upper / lower)^frac, mirrored for negative buckets. Cumulative series subtract the predecessor after both are brought to the lower scale. |
+| **`by` and `attr.` keys** | Looked up in the point attributes, then in the resource attributes. Compared as text: a string as is, a number or bool as its JSON text, other values as their JSON. A missing key groups as null and never matches a filter. |
+| **Visibility** | Buffered points are read with parts from the moment of acknowledgement, de-duplicated with them. |
+
+A cumulative reset shows as a new `start_time_unix_nano` or a value that goes
+down. Rate and increase on a gauge or a non-monotonic sum have no meaning and are
+refused.
+
+### Known limits
+
+- A query reads the whole 2-hour window of a stream, even for a 5-minute range:
+  up to 24 times the needed points in the newest window.
+- Attribute filters cost one pass over the series of the stream in each part.
+  There is no label index.
+- `rate` has no extrapolation, and look back is one step. A series that exports
+  less often than the step loses the increase before its first point in range.
+- Arithmetic is in f64. Integers above 2^53 are exact on disk only.
+- Metrics requests above about 5 to 8 MiB decompressed are refused at the
+  default pool.
+- When duplicates hold different values, which copy is kept may change after a
+  merge. Retries hold equal copies, so answers do not change for them.
+- Metric names and units above 1,024 bytes are rejected.
+- Exemplars list by series, not newest first.
+
 ## Shutdown
 
 On SIGTERM or SIGINT the server stops accepting connections and asks every
@@ -855,7 +992,7 @@ acknowledged, and their senders retry.
 
 ## What is missing
 
-- OTLP over HTTP, and metrics (only trace and log export over gRPC).
+- OTLP over HTTP, and metrics (only trace and log export over gRPC; metrics are specified under "Metrics API" and in progress).
 - Authentication and TLS.
 - Writing spans or traces through the API (it takes annotations only), and
   annotating a trace before its spans have arrived.

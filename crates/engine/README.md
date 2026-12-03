@@ -167,6 +167,92 @@ parts):
   expired log parts are taken, under the publish gate, from the list as it is
   then.
 
+### Metrics
+
+> Status: the specification for checkpoint 9 (metrics), in progress. The engine
+> stores no metrics yet (it refuses a metric batch, and a manifest that lists a
+> metric part); what is built is the table, the part kind and the frozen
+> interfaces below.
+
+A metrics request is a request like the others, with batches of the metric
+buffer table (`nwdb_core::metric_schema`), one row per data point. The WAL tag
+is 3 (`RECORD_TAG_OTLP_METRICS`) and the record is the decompressed
+`ExportMetricsServiceRequest` exactly as received. The engine cannot parse OTLP:
+everything below works on batches and on the opaque `attrs`, `exemplars` and
+`series_id` columns.
+
+- **Ingest and replay.** As for logs: `table_of` classifies the batches, a mix
+  of tables is `InvalidArgument` (`Corrupt` on replay). The rows go to their own
+  buffer, active and frozen, visible when `on_durable` is called. There is no
+  `arrival` or `seq`: buffer order is arrival order, and the duplicate rule needs
+  nothing more. Their memory counts toward `buffered_bytes` and back-pressure
+  like the others, and `value_bytes` of the builder counts list values.
+- **Duplicates.** `(series_id, time_ns)` is a point's identity. Equal keys are
+  duplicates and one copy is kept: at flush, at merge and on every read over
+  parts and buffer. The first in input order wins (parts by id, then the frozen
+  buffer, then the active buffer). It differs from keeping the last only for
+  unequal copies, which only a misconfigured sender makes. A retried request
+  would otherwise double every sum, count and increase.
+- **Flush.** One metric part per window, by the point's own time and
+  `METRIC_WINDOW_NS`, written after the log parts in the same single manifest
+  commit. The rows are sorted by 48-byte keys (window, stream ordinal, series id,
+  time, batch, row); duplicates are adjacent and the first is kept. Late points
+  for an already flushed window form a new part, which merges later.
+- **Start-up** opens metric parts by kind and checks their format version.
+  **Compaction** merges per `(window, kind)`; `rows` and `pieces` are 0 in the
+  planner's view, which means no row cap. **Retention** sweeps metric parts with
+  the others, by each part's own window, which makes retention coarse at 2
+  hours.
+- **Stats**, new in `EngineStats`: `metric_parts`, `metric_bytes`,
+  `metric_points`, `metrics_buffered` and `metric_points_deduplicated`. A metric
+  window that can still merge counts in `windows_with_many_parts`.
+
+**Reads (frozen).** The engine cannot parse attributes, and core must not, so a
+read takes a function from the server that maps a series to a group number or to
+"filtered out". It is called once per series per part, never once per point.
+
+```rust
+pub struct StreamSel<'a> { pub name: &'a str, pub kind: Option<u8>, pub unit: Option<&'a str>,
+    pub temporality: Option<u8> }
+pub struct SeriesView<'a> { pub series_id: [u8; 16], pub origin: Origin<'a>, pub attrs: &'a [u8] }
+pub enum MetricFn { Last, Min, Max, Avg, Sum, Count, Rate, Increase, Quantile(f64) }
+pub struct MetricQuery<'a> { pub stream: StreamSel<'a>, pub from_ns: i64, pub to_ns: i64, pub step_ns: i64,
+    pub func: MetricFn, pub group_of: &'a mut dyn FnMut(&SeriesView<'_>) -> Result<Option<u32>>,
+    pub max_groups: u32, pub state_bytes: usize }
+pub struct MetricAnswer { pub stream: StreamEntry, pub groups: u32, pub cells: Vec<Option<f64>>, // group-major
+    pub series: Vec<u64>, pub incompatible: Vec<u64>, pub points_read: u64, pub reads: MetricReadStats }
+impl Snapshot {
+    pub fn list_metrics(&self, from_ns: i64, to_ns: i64, after: Option<&str>, limit: usize) -> Result<Vec<StreamInfo>>;
+    pub fn metric_series(&self, q: &SeriesQuery<'_>) -> Result<SeriesPage>;
+    pub fn metric_query(&self, q: &mut MetricQuery<'_>) -> Result<MetricAnswer>;
+    pub fn metric_exemplars(&self, q: &ExemplarQuery<'_>) -> Result<ExemplarPage>;
+}
+```
+
+`Engine` gets the same four methods, each taking a snapshot, as `list_logs`
+does. The semantics of each function are in the server README, "Metrics API".
+
+**How a query reads.** Every part whose window overlaps `[from - step, to)` is a
+candidate. Parts are grouped in clusters of overlapping windows (one window
+each, until a later build changes `METRIC_WINDOW_NS`). Within a cluster a k-way
+merge runs by `series_id` over the stream's series rows in each part plus the
+buffer's matching rows (sorted once per query with 40-byte keys). The group
+function is called once per series per part. Points of kept series are read in
+runs, and the ranges of filtered-out series are skipped when they are longer
+than one chunk. The state a cumulative series carries to the next cluster is
+held in a map. Only the needed columns are read: `exemplars` never in a query,
+value columns never in an exemplar read.
+
+**Memory bounds that must hold.**
+
+| Path | Bound |
+|---|---|
+| Buffer | counted by `buffered_bytes` like spans and logs; back-pressure unchanged |
+| Flush | the frozen buffer, 48 bytes a row of keys, one output batch of 8,192 points and one row group (bytes measured with lists) |
+| Open part | the Parquet footers and offset indexes of two tables, and 36 bytes per 16 KiB directory block; nothing per series or point |
+| Merge | one read chunk per input and one output row group |
+| Query | a state budget (`state_bytes`; the server sets 64 MiB): 40 bytes per matching buffered point, the carried state per series, and the cells, plus one chunk per input. Over budget is an error, never growth |
+
 ## Directory layout
 
 ```
