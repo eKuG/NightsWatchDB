@@ -3,6 +3,7 @@
 //! code that shares work between kinds of part cannot change a file unseen.
 //! Only `PartMeta::created_unix_ms` (the clock) is left out.
 
+mod metric_support;
 mod support;
 
 use arrow_array::RecordBatch;
@@ -275,6 +276,34 @@ fn annotation_parts_are_byte_for_byte_as_pinned() {
         &[
             "annotations.nwa 73737 62ff1c00",
             r#"PartMeta { part_id: 3, level: 1, window_start_ns: 1700000000000000000, window_ns: 900000000000, rows: 180, traces: 60, min_start_ns: 1700000004114174954, max_end_ns: 1700000895196984377, files: {"annotations.nwa": 73737}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Annotations }"#,
+        ],
+    );
+}
+
+#[test]
+fn metric_parts_are_byte_for_byte_as_pinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parts = tmp.path();
+    let mut rng = StdRng::seed_from_u64(21);
+    let model = metric_support::generate(&mut rng, 6, 8, 20);
+    let meta = metric_support::write_part(
+        parts,
+        1,
+        &model,
+        7,
+        WriterOptions {
+            row_group_bytes: 3_000,
+            ..WriterOptions::default()
+        },
+    );
+    check(
+        "metric part",
+        fingerprint(parts, meta),
+        &[
+            "metrics.idx 452 847008f9",
+            "points.parquet 27405 6b941821",
+            "series.parquet 5804 1853f709",
+            r#"PartMeta { part_id: 1, level: 0, window_start_ns: 1700000000000000000, window_ns: 7200000000000, rows: 248, traces: 27, min_start_ns: 1700000000000000000, max_end_ns: 1700007080000000000, files: {"metrics.idx": 452, "points.parquet": 27405, "series.parquet": 5804}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Metrics }"#,
         ],
     );
 }

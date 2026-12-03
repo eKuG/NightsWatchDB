@@ -1214,19 +1214,16 @@ open `LogPartReader`s and writes one log part with all their rows, with the
 
 ## Metrics: the part
 
-> Status: the specification for checkpoint 9 (metrics), in progress. What is
-> built so far is what the part will share with the others: `PartDir` (the
-> temporary directory and its commit, split out of `RowsWriter`),
-> `new_parquet_writer` taking the writer properties, and block keys of 16 bytes.
-> The writer, reader and merge below are not written yet. The column encodings
-> are not decided: a measurement on generated metric data decides them before
-> the writer is built.
+> Status: the writer and the reader are built (`src/metrics/`, mirroring
+> `src/logs/`) and pinned by tests; the merge is not written yet. The column
+> encodings are the ones a measurement on generated metric data chose
+> (`experiments/expE`), with one change made since: `time_ns` has no
+> dictionary (see "Writer properties").
 
 A metric part holds the points of one metric window (`METRIC_WINDOW_NS`, 2
 hours) in three files. `PartMeta.kind` is `Metrics`; `rows` is the number of
 points, `traces` the number of series rows, `min_start_ns` and `max_end_ns` the
-smallest and largest point time, and `payload` is empty. The code will be in
-`src/metrics/`, mirroring `src/logs/`.
+smallest and largest point time, and `payload` is empty.
 
 | File | What it is |
 |---|---|
@@ -1293,19 +1290,20 @@ increasing within a series and inside the window. Any mismatch is `Corrupt`
 naming the file. `verify` checks the checksums of every file, walks the
 directory, and checks the series-to-points chain over all rows.
 
-### The API (frozen)
+### The API
 
 ```rust
 pub const METRIC_FORMAT_VERSION: u32 = 1;
 pub const SERIES_FILE: &str = "series.parquet"; pub const POINTS_FILE: &str = "points.parquet";
 pub const METRIC_INDEX_FILE: &str = "metrics.idx";
+pub const MAX_METRIC_NAME_BYTES: usize = 1024; pub const MAX_METRIC_UNIT_BYTES: usize = 1024;
 pub fn check_metric_format_version(found: u32) -> Result<()>;
 pub struct SeriesRow<'a> { pub name: &'a str, pub kind: u8, pub temporality: u8, pub monotonic: bool,
     pub unit: &'a str, pub series_id: [u8; 16], pub description: Option<&'a str>,
     pub metadata: Option<&'a [u8]>, pub origin: Origin<'a>, pub attrs: &'a [u8] }
 pub struct MetricPartWriter;
 impl MetricPartWriter {
-    pub fn create(parts_dir: &Path, part_id: u64, window_start_ns: i64, window_ns: i64,
+    pub fn create(parts_dir: impl AsRef<Path>, part_id: u64, window_start_ns: i64, window_ns: i64,
         options: WriterOptions) -> Result<Self>;
     pub fn series(&mut self, row: &SeriesRow<'_>) -> Result<()>;   // starts the next series
     pub fn points(&mut self, batch: &RecordBatch) -> Result<()>;   // points_schema; appends to the current series
@@ -1314,29 +1312,109 @@ impl MetricPartWriter {
 pub struct StreamEntry { pub name: String, pub kind: u8, pub temporality: u8, pub monotonic: bool,
     pub unit: String, pub first_series: u64, pub series: u64, pub first_point: u64, pub points: u64,
     pub min_time_ns: i64, pub max_time_ns: i64 }
+pub struct ReadCounters { pub files_opened: u64, pub blocks_read: u64, pub series_ranges: u64,
+    pub point_ranges: u64, pub series_rows_read: u64, pub point_rows_read: u64 }
 pub struct MetricPartReader;
 impl MetricPartReader {
-    pub fn open(part_dir: &Path, meta: &PartMeta) -> Result<Self>;
+    pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self>;
     pub fn meta(&self) -> &PartMeta;  pub fn verify(&self) -> Result<()>;
     pub fn streams(&self, after: Option<&str>, each: &mut dyn FnMut(StreamEntry) -> Result<bool>) -> Result<()>;
     pub fn find(&self, name: &str) -> Result<Vec<StreamEntry>>;
     pub fn series_rows(&self, first: u64, count: u64, projection: Option<&[&str]>) -> Result<Vec<RecordBatch>>;
+    pub fn stream_series(&self, stream: &StreamEntry, projection: Option<&[&str]>) -> Result<Vec<RecordBatch>>;
     pub fn point_rows(&self, first: u64, count: u64, projection: Option<&[&str]>) -> Result<Vec<RecordBatch>>;
-    pub fn reads(&self) -> ReadCounters;  // blocks, series reads, point reads, rows read
+    pub fn reads(&self) -> ReadCounters;
 }
 pub fn merge_metric_parts(inputs: &[&MetricPartReader], parts_dir: &Path, part_id: u64,
-    window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>;
+    window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>; // not written yet
 ```
 
-### Writer and merge
+What differs from the specification first written:
 
-The metric tables get their own writer properties (`metric_parquet_props`),
-because the properties of a span or log table are set by column name and would
-apply to `time_ns` and `start_ns` here: in a table ordered by series, the time
-jumps back at every series boundary, which a delta encoding handles badly. The
-metric writer also measures a row group's bytes with the list values counted
-(a point is 64 bytes plus 8 per list element plus its exemplar bytes), as the
-span measure ignores lists.
+- `stream_series` is added. `series_rows` and `point_rows` are plain reads of a
+  row range; `stream_series` reads the series rows of one stream as one range
+  and makes the per-stream read checks of the identity, the order of
+  `series_id` and the chain of `first_point` against the directory record.
+  The check of a point's time against its series needs the series boundaries,
+  so it is made by `verify`; a `point_rows` read checks that each `time_ns` it
+  returns is inside the part's time range.
+- `ReadCounters` has the fields shown. A range is one call of a read method
+  (it may cross row groups). `files_opened` is 3 and stays 3: no read opens a
+  file again. `verify` is not counted.
+- The writer takes the first row of a series from `series`, and the counts
+  `first_point` and `points` from the points that follow, so a series has no
+  count to get wrong; what the writer refuses is a series with no points
+  (when the next series starts, and at `finish`), points before any series,
+  and a part with no points.
+- `WriterOptions::row_group_rows` does not apply to metric tables: their row
+  groups close at 1,048,576 rows (the measured value) or at
+  `WriterOptions::row_group_bytes`, whichever comes first.
+
+### Writer properties
+
+`metric_parquet_props` (in `src/rows.rs`) is what the measurement chose:
+zstd 3 for every column (6 for `attrs`), row groups of 1,048,576 rows, pages
+of 65,536 rows, page statistics off (no column index), the offset index on,
+chunk statistics on except for the raw binary columns, a dictionary page
+limit of 4 MiB.
+
+| Column | Encoding |
+|---|---|
+| `time_ns` | BYTE_STREAM_SPLIT, no dictionary. Adjacent series share their times, so the split bytes and zstd are about half the size of a dictionary (0.32 against 0.59 bytes a point), and there is no dictionary size to outgrow |
+| `start_ns` | dictionary, with BYTE_STREAM_SPLIT as the fallback: a dictionary that outgrows its page continues as byte-stream-split, not PLAIN |
+| `flags`, `bounds`, `scale`, `zero_threshold`, `positive_offset`, `negative_offset` | dictionary |
+| `int_value`, `double_value`, `sum`, `min`, `max` | BYTE_STREAM_SPLIT |
+| `count`, `zero_count`, bucket and quantile lists, `exemplars` | PLAIN |
+| series table: `first_point` | DELTA_BINARY_PACKED (256 per block, 4 miniblocks) |
+| series table: `series_id`, `attrs`, `metadata` | PLAIN |
+| series table: identity and origin columns, `kind`, `temporality`, `points` | dictionary |
+
+`bounds` is a list of f64 with a dictionary, as `points_schema` has it; the
+measurement found one binary value per point 30% smaller on that column, which
+is 3 KB of 56 MB. About 3.9 bytes a point were measured for number points
+at a 60 second interval, 0.56 of the zstd-3 stream of the same requests.
+
+A row group is closed by bytes as well as rows. A point counts for 64 bytes,
+8 for each list element and the length of its exemplars; a series row for 32
+bytes and its strings and binaries. A point with a million buckets is 8 MB, so
+a group never holds more points than the byte bound allows (the row that
+crosses the bound stays in its group, and a row larger than the bound is a
+group alone).
+
+**Memory of a writer.** One batch of series rows (at most 8,192 rows or 4 MiB),
+the batch of points the caller passed, the row group being filled in each table
+(Parquet holds its encoded columns until the group closes; the group is at most
+`row_group_bytes`, 64 MiB by default, of the measure above, and 1,048,576
+rows), and the directory block being filled. Nothing grows with the number of
+series, points or streams, because series and streams arrive in order and the
+directory is written as it goes.
+
+**What `verify` checks beyond `open`.** `open` reads the footer, the block
+table and the tails of both Parquet files (their page indexes and footers); it
+reads no directory block and no data page. `verify` reads everything: the
+length and CRC-32C of both tables against the footer; every directory block
+(checksum, exact length, records that parse to the block's end, strict order
+across the file, ranges chained from 0 to the footer's totals, counts and time
+range equal to the footer's); then every series row against its stream's
+record (identity, `series_id` strictly increasing, `first_point` chained,
+`points` at least 1, series and points adding up to the record) and every point
+time against its series (inside the window, strictly increasing, the minimum and
+maximum of the record). It holds one chunk of series rows (8,192) and one of
+times (65,536) at a time.
+
+**An open reader** holds the three open files, the Parquet footers and offset
+indexes of both tables and the block table of `metrics.idx` (36 bytes per
+16 KiB of directory). Nothing per series or per point
+(`open_metric_part_holds_nothing_per_series_or_point`).
+
+**Read patterns** (pinned by `ReadCounters`): `find` reads the directory blocks
+that can hold the name, by its first 16 bytes, and no series row; a stream's
+series rows are one range and its points are one range; the points of chosen
+series that are neighbours in the stream are one range, and the caller joins
+neighbours. A loop over series costs a range each; the tests show it exceeds
+the bound.
+
+### Merge
 
 A merge is a nested k-way merge: streams by key, series by `series_id` within a
 stream, points by time within a series. Each input is already in output order,
