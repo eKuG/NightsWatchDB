@@ -6,8 +6,10 @@
 mod common;
 
 use common::*;
-use nwdb_core::{Error, Result};
-use nwdb_engine::{MetricAnswer, MetricFn, MetricQuery, SeriesView, Snapshot};
+use nwdb_core::{Error, METRIC_WINDOW_NS, Result};
+use nwdb_engine::{
+    ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesQuery, SeriesView, Snapshot,
+};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,7 @@ static ALLOC: Counting = Counting;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 const MIB: isize = 1 << 20;
+const W: i64 = METRIC_WINDOW_NS;
 
 /// Runs `func` over `name` with every series in group 0 and the given budget;
 /// returns the answer and how far the heap grew past where it was.
@@ -189,4 +192,119 @@ fn chains_of_one_series_are_refused_at_the_budget_and_found_in_constant_time() {
     );
     drop(s);
     e.shutdown().unwrap();
+}
+
+/// Rows of the stream in each part: more than a quarter of 8,192, so that 4
+/// parts already fill the chunk they share.
+const PER_PART: i64 = 2_100;
+
+/// The heap a series read grows by: one page of one series of stream `y`
+/// over `parts` parts, one per window, each with `PER_PART` series whose
+/// attributes carry 1 KiB. Before the parts shared the chunk, each held up
+/// to 8,192 series rows (all of its own here) while the read went on.
+fn series_read_growth(parts: i64) -> isize {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let pad = "p".repeat(1000);
+    for w in 0..parts {
+        let rows: Vec<TMetric> = (0..PER_PART)
+            .map(|k| TMetric::gauge("y", &format!("{k:05}{pad}"), w * W + 1, 1))
+            .collect();
+        ingest_metrics(&e, &rows, 2048).unwrap();
+        e.flush().unwrap();
+    }
+    assert_eq!(e.stats().metric_parts, parts as usize);
+    let s = e.snapshot();
+    let before = live();
+    reset_peak();
+    let page = s
+        .metric_series(&SeriesQuery {
+            stream: sel("y"),
+            from_ns: 0,
+            to_ns: parts * W,
+            after: None,
+            limit: 1,
+            max_bytes: 4 << 20,
+            filter: &|_| true,
+        })
+        .unwrap();
+    let grown = peak() - before;
+    assert_eq!(page.series.len(), 1);
+    drop(s);
+    e.shutdown().unwrap();
+    grown
+}
+
+/// The heap an exemplar read grows by: one page of 1,000 exemplars of stream
+/// `x` over `parts` parts, one per window. Series `a` has one point without
+/// exemplars in each window, series `b` `PER_PART` points with a 1 KiB
+/// exemplar each. Walking `a` reads points of every part (the rows after its
+/// point are `b`'s) and keeps them while the read goes on; before the parts
+/// shared the chunk, each kept up to 8,192 points.
+fn exemplar_read_growth(parts: i64) -> isize {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    // `a` must sort before `b` by series id.
+    let (mut a, mut b) = ("s0", "s1");
+    if TMetric::gauge("x", a, 1, 0).series_id() > TMetric::gauge("x", b, 1, 0).series_id() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut message = vec![0x80, 0x08];
+    message.resize(2 + 1024, 7);
+    for w in 0..parts {
+        let base = w * W + 1;
+        let mut rows = vec![TMetric::gauge("x", a, base, 0)];
+        rows.extend((1..=PER_PART).map(|k| TMetric {
+            exemplars: Some(message.clone()),
+            ..TMetric::gauge("x", b, base + k, k)
+        }));
+        ingest_metrics(&e, &rows, 2048).unwrap();
+        e.flush().unwrap();
+    }
+    assert_eq!(e.stats().metric_parts, parts as usize);
+    let s = e.snapshot();
+    let before = live();
+    reset_peak();
+    let page = s
+        .metric_exemplars(&ExemplarQuery {
+            stream: sel("x"),
+            from_ns: 0,
+            to_ns: parts * W,
+            limit: 1000,
+            max_bytes: 4 << 20,
+            filter: &|_| true,
+        })
+        .unwrap();
+    let grown = peak() - before;
+    assert_eq!(page.exemplars.len(), 1000);
+    drop(s);
+    e.shutdown().unwrap();
+    grown
+}
+
+/// The parts of a series or exemplar read share 8,192 series rows and 8,192
+/// points, held in buffers cut to their rows: a read holds the page and one
+/// chunk in all, not one per part. Its heap stays within a small constant of
+/// the 4 MiB page budget (here 8,192 rows of about 1 KiB each) and does not
+/// grow from 4 parts to 48.
+#[test]
+fn series_and_exemplar_reads_hold_one_chunk_whatever_the_number_of_parts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (what, read) in [
+        ("series", series_read_growth as fn(i64) -> isize),
+        ("exemplars", exemplar_read_growth),
+    ] {
+        let (few, many) = (read(4), read(48));
+        eprintln!("{what}: 4 parts grew {few} bytes, 48 parts {many} bytes");
+        for (parts, grown) in [(4, few), (48, many)] {
+            assert!(
+                grown < 4 * MIB + 8 * MIB,
+                "a {what} read over {parts} parts grew the heap by {grown} bytes"
+            );
+        }
+        assert!(
+            many < few + MIB,
+            "a {what} read grew {few} bytes over 4 parts and {many} over 48"
+        );
+    }
 }

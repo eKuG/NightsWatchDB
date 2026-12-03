@@ -329,12 +329,15 @@ does. The semantics of each function are in the server README, "Metrics API".
   made only when they fit the budget. The parts' windows and the buffered
   points' windows are joined in clusters where they overlap, and the query walks
   the clusters in time order. Within a cluster a k-way merge runs by
-  `series_id` over each part's series rows of the stream, read 8,192 rows at a
+  `series_id` over each part's series rows of the stream, read a chunk at a
   time, and the buffered keys; the points of one series merge by time, ties to
   the first input in snapshot order. A part's points are read from the row the
-  series needs, up to 8,192 rows, so the points of consecutive kept series come
-  in one range and a filtered-out series' points are never read unless they lie
-  in a chunk already wanted. Only the needed columns are read: `exemplars` never
+  series needs, a chunk at a time, so the points of consecutive kept series
+  come in one range and a filtered-out series' points are never read unless
+  they lie in a chunk already wanted. The parts of a merge share 8,192 series
+  rows and 8,192 points: with `n` parts each reads `8,192 / n` rows at a time
+  (at least one), and keeps them in buffers cut to those rows, so what a merge
+  holds does not grow with the number of parts. Only the needed columns are read: `exemplars` never
   in a query, value columns never in an exemplar read. The state of each kept
   series is carried in a map from one cluster to the next, with its group.
 - **`group_of`** is called at most once per series per query for a series it
@@ -402,8 +405,8 @@ are not in the module.
 | Flush | the frozen buffer, 48 bytes a point of sort keys, one batch of series rows (at most 8,192 rows or 4 MiB) and the row group being filled; points are written as slices of the frozen batches (`metric_flush_peak_is_the_buffer_plus_keys`) |
 | Merge | one range of series rows and one of points per input, 32 MiB in all as the merge estimates them, up to 8,192 points waiting for the writer, and the writer's row groups (at most 64 MiB each as it counts them); nothing grows with the number of series or points: a merge of four parts holding a million one-point series grows by about 126 MB in a debug build (`series_churn_of_a_million_one_point_series_flushes_and_merges_in_bounded_memory`) |
 | Open part | the Parquet footers and offset indexes of two tables, and 36 bytes per 16 KiB directory block; nothing per series or point |
-| Query | a state budget (`state_bytes`): 40 bytes per buffered point of the stream in the read range, the carried state per series with its map entry, the cells, and a slot per group number up to the highest, plus one chunk of series rows and one of points per input. Over budget is an error, never growth (`metric_query_over_budget_is_refused_not_grown`) |
-| Series, exemplars | the page, the buffered keys of the stream in range, and one chunk of series rows and one of points per part in range |
+| Query | a state budget (`state_bytes`): 40 bytes per buffered point of the stream in the read range, the carried state per series with its map entry, the cells, and a slot per group number up to the highest, plus 8,192 series rows and 8,192 points shared by the parts of a cluster (at least one of each per part). Over budget is an error, never growth (`metric_query_over_budget_is_refused_not_grown`) |
+| Series, exemplars | the page (`max_bytes` and one item more), the buffered keys of the stream in range, 8,192 series rows and 8,192 points shared by the parts in range (at least one of each per part), and the decoding of one read; the same from 4 parts to 48: 11.2 and 11.4 MB for a series read over parts of 2,100 series with 1 KiB of attributes, 10.8 and 11.3 MB for an exemplar read over 1 KiB exemplars, in a debug build (`series_and_exemplar_reads_hold_one_chunk_whatever_the_number_of_parts`) |
 
 ## Directory layout
 

@@ -30,6 +30,17 @@
 //! skipped are never read unless they lie inside a chunk already wanted. A
 //! query walks the windows in time order, one cluster of overlapping windows at
 //! a time, and carries the state of each series from one to the next.
+//!
+//! # Memory
+//!
+//! The parts of a merge share `SERIES_CHUNK` series rows and
+//! `POINT_CHUNK` points: each of `n` parts reads `1/n` of them at a time,
+//! at least one row, and keeps them in buffers cut to those rows. So a series
+//! or exemplar read holds its page (`max_bytes` and one item more), the
+//! buffered keys of the stream in range, 8,192 series rows and 8,192 points
+//! in all (one of each per part when there are more parts than that) and the
+//! decoding of one read, whatever the number of parts. A query holds the
+//! same chunks per cluster, besides its state budget.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
@@ -57,9 +68,9 @@ use crate::metric_math::{
 };
 use crate::query::Snapshot;
 
-/// Series rows of a part read at a time.
+/// Series rows read at a time, shared by the parts of a merge.
 const SERIES_CHUNK: u64 = 8_192;
-/// Points of a part read at a time, at most.
+/// Points read at a time, at most, shared by the parts of a merge.
 const POINT_CHUNK: u64 = 8_192;
 
 /// The columns of the series rows every read takes, in this order.
@@ -669,6 +680,22 @@ fn part_record(b: &RecordBatch, row: usize, proj: Proj) -> Result<MetricRecord<'
     Ok(p)
 }
 
+/// `b` with buffers that keep only its rows: a read of a few rows can come
+/// back in buffers sized for a whole batch of the file, and a part's chunk is
+/// kept while the read goes on.
+fn fit(b: RecordBatch) -> RecordBatch {
+    let (schema, mut columns, rows) = b.into_parts();
+    for c in &mut columns {
+        c.shrink_to_fit();
+    }
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .expect("the same columns")
+}
+
 /// The series rows of one stream in one part, read a chunk at a time and
 /// checked as they are read, and the points of the stream, read from the row
 /// a series needs on.
@@ -687,6 +714,9 @@ struct PartInput<'a> {
     /// The point rows `points` holds.
     points_from: u64,
     points_to: u64,
+    /// The number of parts of the merge: each reads this share of
+    /// [`SERIES_CHUNK`] and [`POINT_CHUNK`] at a time, at least one row.
+    share: u64,
 }
 
 impl<'a> PartInput<'a> {
@@ -704,6 +734,7 @@ impl<'a> PartInput<'a> {
             points: Vec::new(),
             points_from: 0,
             points_to: 0,
+            share: 1,
         }
     }
 
@@ -752,7 +783,9 @@ impl<'a> PartInput<'a> {
     /// strictly, each series has points and its first point follows the
     /// points of the series before it, inside the stream.
     fn load(&mut self) -> Result<()> {
-        let count = SERIES_CHUNK.min(self.entry.series - self.loaded);
+        let count = (SERIES_CHUNK / self.share)
+            .max(1)
+            .min(self.entry.series - self.loaded);
         let rows = self.part.reader.series_rows(
             self.entry.first_series + self.loaded,
             count,
@@ -780,7 +813,7 @@ impl<'a> PartInput<'a> {
         if n != count {
             return Err(self.corrupt("a read of series rows returned another number of rows"));
         }
-        self.rows = rows;
+        self.rows = rows.into_iter().map(fit).collect();
         self.batch = 0;
         self.row = 0;
         self.loaded += count;
@@ -822,7 +855,7 @@ impl<'a> PartInput<'a> {
     fn point(&mut self, row: u64, proj: Proj) -> Result<(&RecordBatch, usize)> {
         if !(self.points_from..self.points_to).contains(&row) {
             let end = self.entry.first_point + self.entry.points;
-            let count = POINT_CHUNK.min(end - row);
+            let count = (POINT_CHUNK / self.share).max(1).min(end - row);
             let points = self
                 .part
                 .reader
@@ -830,7 +863,7 @@ impl<'a> PartInput<'a> {
             if points.iter().map(|b| b.num_rows() as u64).sum::<u64>() != count {
                 return Err(self.corrupt("a read of points returned another number of rows"));
             }
-            self.points = points;
+            self.points = points.into_iter().map(fit).collect();
             self.points_from = row;
             self.points_to = row + count;
         }
@@ -863,11 +896,15 @@ struct Merge<'a> {
 
 impl<'a> Merge<'a> {
     fn new(
-        parts: Vec<PartInput<'a>>,
+        mut parts: Vec<PartInput<'a>>,
         buf: &'a [MetricColumns<'a>],
         keys: &'a [BufKey],
         proj: Proj,
     ) -> Self {
+        let share = parts.len() as u64;
+        for p in &mut parts {
+            p.share = share;
+        }
         Self {
             parts,
             buf,
