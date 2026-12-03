@@ -18,6 +18,14 @@ TRACES=${E2E_TRACES:-3000}
 # trace. The uncompressed half has none, so that the counts of the sample
 # words, which the generator reports for one run, hold for the whole database.
 SERVICE_LOGS=${E2E_SERVICE_LOGS:-4000}
+# It also sends metrics: this many hosts with 50 series each, every 60 s over
+# the one hour window, and the GenAI histograms of its traces.
+METRIC_HOSTS=${E2E_METRIC_HOSTS:-5}
+METRIC_FLAGS="--metrics --metrics-interval 60s --host-metrics $METRIC_HOSTS"
+# The generator's default --start, Unix nanoseconds; its hosts export in the
+# hour after it.
+T0=1767225600000000000
+WHOLE='from=0&to=9000000000000000000'
 OUT=$(mktemp -d)
 # Every span of the run starts inside this range (nanoseconds).
 RANGE='from=0&to=9000000000000000000'
@@ -421,13 +429,128 @@ check_log_search() {
   echo "ok: $label: $n log searches (words and phrase) return the generator's counts"
 }
 
+# --- metrics ---------------------------------------------------------------------
+
+# mnum FILE NAME: a number of the metrics object in a generator summary (the
+# numbers of its points object too: number, histogram, exponential_histogram).
+mnum() {
+  awk -v k="\"$2\":" '
+    /^  "metrics":/ {on = 1; next}
+    on && /^  }/ {on = 0}
+    on && $1 == k {gsub(/[^0-9]/, "", $2); print $2; exit}' "$1"
+}
+
+# mquery NAME FN FROM TO STEP: GET /api/v1/metrics/query for the stream of that
+# name (each metric name the generator sends is one stream) without a grouping.
+# Sets MQ to the sum of the values of the one group (a null counts as 0). A
+# status other than 200 or a value that is not a number fails.
+mquery() {
+  mq_code=$(curl -sS -G -o "$OUT/mq" -w '%{http_code}' "http://$API/api/v1/metrics/query" \
+    --data-urlencode "name=$1" --data-urlencode "fn=$2" --data-urlencode "from=$3" \
+    --data-urlencode "to=$4" --data-urlencode "step=$5") || fail "metrics: GET query failed: name=$1 fn=$2"
+  [ "$mq_code" = 200 ] || fail "metrics: query name=$1 fn=$2 got status $mq_code, expected 200: $(head -c 500 "$OUT/mq")"
+  mq_vals=$(compact < "$OUT/mq" | grep -o '"values":\[[^]]*\]' || true)
+  [ "$(printf '%s\n' "$mq_vals" | grep -c .)" = 1 ] ||
+    fail "metrics: query name=$1 fn=$2 should answer one group with values, answer: $(head -c 500 "$OUT/mq")"
+  MQ=$(printf '%s' "$mq_vals" | sed 's/^"values":\[//; s/\]$//' | awk -F, '
+    {for (i = 1; i <= NF; i++) {
+      if ($i == "null") continue
+      if ($i !~ /^-?[0-9][0-9.]*([eE][-+]?[0-9]+)?$/) {bad = $i; exit}
+      s += $i}}
+    END {if (bad != "") print "ERR " bad; else printf "%.17g\n", s}')
+  case $MQ in ERR*) fail "metrics: query name=$1 fn=$2 has a value that is not a number (${MQ#ERR }): $(head -c 500 "$OUT/mq")" ;; esac
+}
+
+# num_close A B: A equals B, up to a relative 1e-9.
+num_close() {
+  awk -v a="$1" -v b="$2" 'BEGIN {d = a - b; if (d < 0) d = -d; m = (a < 0 ? -a : a); exit !(d <= 1e-9 * m)}'
+}
+
+# same_as_before KEY VALUE LABEL: the first call keeps VALUE under KEY; later
+# calls must give the same number (the state of the database changed, the
+# answer must not).
+same_as_before() {
+  sb_file=$OUT/mbase.$1
+  if [ ! -f "$sb_file" ]; then echo "$2" > "$sb_file"; return 0; fi
+  sb_want=$(cat "$sb_file")
+  num_close "$2" "$sb_want" || fail "$3: $1 is $2, it was $sb_want after the load"
+}
+
+# Needs METRICS_KEPT, METRIC_NUMBER, METRIC_COPIES (how many copies of the
+# metrics have been sent). Checks the counts, the counters, the exemplars and
+# the list of names.
+check_metrics() {
+  label=$1
+  mp=$(need_stat metric_points); mb=$(need_stat metrics_buffered)
+  held=$((mp + mb))
+  if [ "$METRIC_COPIES" = 1 ]; then
+    [ "$held" = "$METRICS_KEPT" ] ||
+      fail "$label: metric_points $mp + metrics_buffered $mb is $held, the generator sent $METRICS_KEPT points and reports 0 rejected"
+  else
+    # A flush drops the copies of a point it already holds, so until all is
+    # flushed and merged the server holds anywhere from one copy to all of them.
+    [ "$held" -ge "$METRICS_KEPT" ] && [ "$held" -le $((METRICS_KEPT * METRIC_COPIES)) ] ||
+      fail "$label: metric_points $mp + metrics_buffered $mb is $held, expected between $METRICS_KEPT (one copy) and $((METRICS_KEPT * METRIC_COPIES)) ($METRIC_COPIES copies)"
+  fi
+  # Every number point is a point of one of these four metrics, and a query
+  # counts each (series, time) once however often it was sent.
+  total=0
+  for mname in system.cpu.time system.memory.usage system.network.io system.filesystem.usage; do
+    mquery "$mname" count 0 9000000000000000000 9000000000000000000
+    same_as_before "count.$mname" "$MQ" "$label"
+    total=$((total + ${MQ%%.*}))
+  done
+  [ "$total" = "$METRIC_NUMBER" ] ||
+    fail "$label: count over the whole range of the four host metrics adds up to $total, the generator sent $METRIC_NUMBER number points (one copy)"
+  # The generator reports no total for a counter, so: the increase over the
+  # whole range is positive, it equals the sum of the increases of four
+  # half hour buckets (each reads its predecessors from the one before), and
+  # it does not change when the same points are sent again.
+  for mname in system.cpu.time system.network.io; do
+    mquery "$mname" increase "$T0" $((T0 + 7200000000000)) 7200000000000
+    whole=$MQ
+    awk -v v="$whole" 'BEGIN {exit !(v > 0)}' || fail "$label: increase of $mname over the whole range is $whole, expected more than 0"
+    mquery "$mname" increase "$T0" $((T0 + 7200000000000)) 1800000000000
+    num_close "$MQ" "$whole" || fail "$label: increase of $mname is $whole over the whole range but $MQ as the sum of four 30 minute buckets"
+    same_as_before "increase.$mname" "$whole" "$label"
+  done
+  # Exemplars: each trace id must open as a trace.
+  curl -fsS "http://$API/api/v1/metrics/exemplars?$WHOLE&limit=1000&name=gen_ai.client.operation.duration" > "$OUT/ex" ||
+    fail "$label: GET exemplars failed"
+  ex_ids=$(compact < "$OUT/ex" | grep -o '"trace_id":"[0-9a-f]\{32\}"' | cut -d'"' -f4 | sort -u)
+  [ -n "$ex_ids" ] || fail "$label: the exemplars of gen_ai.client.operation.duration have no trace id: $(head -c 500 "$OUT/ex")"
+  ex_n=0
+  for ex_id in $ex_ids; do
+    ex_code=$(curl -sS -o /dev/null -w '%{http_code}' "http://$API/api/v1/traces/$ex_id") || fail "$label: GET trace $ex_id failed"
+    [ "$ex_code" = 200 ] || fail "$label: the exemplar trace $ex_id opens with status $ex_code, expected 200"
+    ex_n=$((ex_n + 1))
+  done
+  # Every metric name the generator sends is listed.
+  curl -fsS "http://$API/api/v1/metrics?$WHOLE&limit=1000" | compact > "$OUT/mlist" || fail "$label: GET metrics failed"
+  for mname in gen_ai.client.token.usage gen_ai.client.operation.duration system.cpu.time \
+    system.memory.usage system.network.io system.filesystem.usage; do
+    grep -q "\"name\":\"$mname\"" "$OUT/mlist" || fail "$label: /api/v1/metrics does not list $mname: $(head -c 1000 "$OUT/mlist")"
+  done
+  echo "ok: $label: $held metric points held, host metric counts and counter increases as expected, $ex_n exemplar traces open, 6 names listed"
+}
+
+# Waits until no metric point is buffered; the next flush comes within 30 seconds.
+wait_metrics_flushed() {
+  i=0
+  until [ "$(need_stat metrics_buffered)" = 0 ]; do
+    i=$((i + 1))
+    [ "$i" -le 150 ] || fail "$1: the metrics were not all flushed within 150 s: metrics_buffered $(need_stat metrics_buffered), expected 0"
+    sleep 1
+  done
+}
+
 echo "== building images"
 docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
 docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
 docker network create "$NAME" >/dev/null
 docker volume create "$NAME" >/dev/null
 
-echo "== start and load $TRACES traces (half uncompressed, half gzip with logs)"
+echo "== start and load $TRACES traces (half uncompressed, half gzip with logs and metrics)"
 start_server
 # The generator needs some text to slice. A small one is made inside its own
 # container. The two halves use different seeds, so no trace is sent twice.
@@ -438,7 +561,7 @@ docker run --rm --name "$NAME-gen" --network "$NAME" --entrypoint sh "$GEN_IMAGE
   for half in 'none 7' 'gzip 8'; do
     set -- \$half
     logs=
-    if [ \$1 = gzip ]; then logs='--logs-per-span 2 --service-logs $SERVICE_LOGS'; fi
+    if [ \$1 = gzip ]; then logs='--logs-per-span 2 --service-logs $SERVICE_LOGS $METRIC_FLAGS'; fi
     tracegen --corpus /tmp/corpus --traces $HALF --seed \$2 --window 1h \
       --otlp-endpoint $SERVER:4317 --compression \$1 \$logs || exit 1
   done
@@ -451,11 +574,22 @@ LOGS=$(lnum records); LOG_ERRORS=$(lnum error_records); LOGS_REJECTED=$(lnum rej
 [ "$LOGS_REJECTED" = 0 ] || fail "the generator reports $LOGS_REJECTED rejected log records, expected 0"
 [ "$LOGS" -gt 0 ] || fail "the generator sent no log records"
 echo "generator sent $SPANS spans and $LOGS log records ($LOG_ERRORS with severity ERROR)"
+METRIC_NUMBER=$(mnum "$OUT/gen.json" number)
+METRICS_REJECTED=$(mnum "$OUT/gen.json" rejected)
+[ -n "$METRIC_NUMBER" ] && [ -n "$METRICS_REJECTED" ] ||
+  fail "the generator summary has no metrics object with points and rejected: $(head -c 1500 "$OUT/gen.json")"
+[ "$METRICS_REJECTED" = 0 ] || fail "the generator reports $METRICS_REJECTED rejected metric points, expected 0"
+[ "$METRIC_NUMBER" -gt 0 ] || fail "the generator sent no metric points"
+METRICS_SENT=$((METRIC_NUMBER + $(mnum "$OUT/gen.json" histogram) + $(mnum "$OUT/gen.json" exponential_histogram)))
+METRICS_KEPT=$((METRICS_SENT - METRICS_REJECTED))
+METRIC_COPIES=1
+echo "generator sent $METRICS_SENT metric points ($METRIC_NUMBER of them numbers)"
 check "after load"
 pick_traces
 check_search "after load"
 check_logs "after load"
 check_log_search "after load"
+check_metrics "after load"
 post_annotations
 check_annotations "after load"
 
@@ -468,6 +602,7 @@ check_annotations "after SIGKILL"
 check_search "after SIGKILL"
 check_logs "after SIGKILL"
 check_log_search "after SIGKILL"
+check_metrics "after SIGKILL"
 
 echo "== SIGTERM and restart"
 docker stop "$SERVER" >/dev/null
@@ -482,6 +617,7 @@ check_annotations "after SIGTERM"
 check_search "after SIGTERM"
 check_logs "after SIGTERM"
 check_log_search "after SIGTERM"
+check_metrics "after SIGTERM"
 parts=$(curl -fsS "http://$API/api/v1/stats" | grep -o '"parts":[0-9]*' | cut -d: -f2)
 [ "${parts:-0}" -gt 0 ] || fail "no parts after a clean shutdown"
 echo "ok: $parts parts after the clean shutdown"
@@ -494,5 +630,25 @@ echo "ok: $aparts annotation parts, none buffered after the clean shutdown"
 lparts=$(need_stat log_parts)
 [ "$lparts" -ge 1 ] || fail "no log parts after a clean shutdown: $(curl -fsS "http://$API/api/v1/stats")"
 echo "ok: $lparts log parts after the clean shutdown"
+mparts=$(need_stat metric_parts)
+[ "$mparts" -ge 1 ] || fail "no metric parts after a clean shutdown: $(curl -fsS "http://$API/api/v1/stats")"
+echo "ok: $mparts metric parts after the clean shutdown"
+
+echo "== send the same metrics again"
+# The same seed, so the same traces and metrics: the spans arrive twice too, so
+# only the metrics are checked from here on. No logs, and no content (it does
+# not change a timestamp or an id).
+docker run --rm --name "$NAME-gen" --network "$NAME" --entrypoint sh "$GEN_IMAGE" -c "
+  mkdir /tmp/corpus
+  base64 /dev/urandom | head -c 400000 > /tmp/corpus/text.txt
+  tracegen --corpus /tmp/corpus --no-content --traces $HALF --seed 8 --window 1h \
+    --otlp-endpoint $SERVER:4317 --compression gzip $METRIC_FLAGS
+" > "$OUT/gen2.json"
+again=$(( $(mnum "$OUT/gen2.json" number) + $(mnum "$OUT/gen2.json" histogram) + $(mnum "$OUT/gen2.json" exponential_histogram) ))
+[ "$again" = "$METRICS_SENT" ] || fail "the second run sent $again metric points, the first sent $METRICS_SENT"
+METRIC_COPIES=2
+check_metrics "after the second copy"
+wait_metrics_flushed "after the second copy"
+check_metrics "after the second copy, flushed"
 
 echo "PASS: end-to-end ($SPANS spans and $LOGS logs survived kill -9 and a clean stop)"
