@@ -1438,29 +1438,37 @@ ranges through `series_rows`, and its points in ranges through `point_rows`,
 the first row of each range following the last of the one before
 (`merge_reads_each_input_front_to_back_in_chunks` counts the ranges and the rows
 read, which is each row once). A range is about `chunk_bytes` divided by the
-number of inputs in bytes: its rows are that many bytes at the average
-uncompressed row of the Parquet row group the range starts in (as the log
-merge sizes its runs), counting a series row as at least 256 bytes and a point
-as at least 64 because Parquet encodes near-equal columns in a few bits and
-memory does not, and at least one row. Each range is copied to exact size,
-because the Parquet reader's batches keep buffers of about 1 MiB for a handful
-of rows. The points waiting for the writer are closed at 8,192 rows, 64 runs or
-about `chunk_bytes`, whichever comes first, so that joining them never copies
-more than that. Memory is therefore one range of each table for each input,
-the points waiting for the writer and what the writer holds; it follows
-`chunk_bytes`, not the number of inputs, the size of the inputs or the size of
-a point (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points
-dealt over 1 to 16 inputs, with the chunk and the writer fixed, peak within 10%
-at a chunk of 256 KiB; at 4 MiB the five peaks differ by about 20%, which this
-does not claim; `merge_peak_follows_the_chunk_whatever_a_point_weighs`: points
-of 160 and 640 buckets peak within a few chunks and a few row groups of the
-peak of number points). The bound is an estimate from the row group
-averages: a row that is far larger than the average of its row group, or a
-group of rows that Parquet encodes much smaller than memory holds them, makes
-a range larger. A row larger than a whole range is read alone, one row per
-range, so then the bound is a few rows (one per input, the waiting batch and
-its copy) besides the writer, not `chunk_bytes`
-(`a_point_larger_than_the_chunk_still_merges_one_row_per_range`).
+number of inputs in bytes, and the bytes are measured: each range is copied to
+exact size (because the Parquet reader's batches keep buffers of about 1 MiB for
+a handful of rows) and what the copy holds in memory, divided by its rows, sizes
+the next range, counting a series row as at least 256 bytes and a point as at
+least 64, and at least one row. For points the measure is that of the stream the
+rows belong to, and a range never goes past the end of its stream (as far as
+the series rows in hand show it): the points table is sorted by stream, so the
+rows of one stream are alike and the next stream may not be. The first range of
+a table, and of each stream of points, is a probe of at most 16 rows (fewer if
+the average uncompressed row of its Parquet row group says fewer fit), which is
+the one place that average is used. The points waiting for the writer are closed
+at 8,192 rows, 64 runs or about `chunk_bytes` of what the rows were measured to
+hold, whichever comes first, so that joining them never copies more than that.
+Memory is therefore one range of each table for each input, the points waiting
+for the writer and what the writer holds; it follows `chunk_bytes`, not the
+number of inputs, the size of the inputs or the size of a point, nor whether
+large and small points share a row group
+(`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points dealt over 1
+to 16 inputs, with the chunk and the writer fixed, peak within about 10% at a chunk of
+256 KiB; at 4 MiB the five peaks differ by about 20%, which this does not claim;
+`merge_peak_follows_the_chunk_whatever_a_point_weighs`: points of 160 and 640
+buckets peak within a few chunks and a few row groups of the peak of number
+points; `merge_peak_follows_the_chunk_when_big_points_share_a_row_group_with_small`:
+histogram points of one stream in the same row group as many number points of
+others, 8 and 32 inputs, same bound). The one case left is a point much larger
+than the points before it in its stream: it is read with the rows of its range
+once, before the size adapts to it, so that range can be larger than planned by
+the ratio of the sizes, at most a range of the first kind. A row larger than a
+whole range is read alone, one row per range, so then the bound is a few rows
+(one per input, the waiting batch and its copy) besides the writer, not
+`chunk_bytes` (`a_point_larger_than_the_chunk_still_merges_one_row_per_range`).
 The stop flag is checked before each input is verified and before each range is
 read; a stopped merge leaves no directory and returns `Unavailable`. Damage in
 an input is `Corrupt` naming the input by its position and directory. With

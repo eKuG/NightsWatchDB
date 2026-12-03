@@ -4,9 +4,11 @@
 //!
 //! Each input is read once, front to back, in ranges of its two tables whose
 //! size follows `chunk_bytes` divided by the number of inputs, in bytes as the
-//! input's own row groups report them (never fewer than a fixed minimum per
-//! row): its series rows in order, and its points in order, which is the
-//! order of its series rows.
+//! rows already read from that input measured in memory (never fewer than a
+//! fixed minimum per row): its series rows in order, and its points in order,
+//! which is the order of its series rows. The first range of a table, and of
+//! each stream of points, is a small probe, sized by the row group's average
+//! row if that is smaller; no range of points crosses the end of its stream.
 //! No series is ever looked up on its own.
 
 use super::{MetricPartReader, MetricPartWriter, POINTS_FILE, SERIES_FILE, SeriesRow};
@@ -26,6 +28,9 @@ use std::sync::atomic::Ordering;
 /// few bits, but in memory every column of a row takes its width.
 const SERIES_ROW_BYTES: u64 = 256;
 const POINT_ROW_BYTES: u64 = 64;
+/// The most rows of the first range of a table, or of a stream of points: its
+/// rows are not known to be like the average of their row group until read.
+const PROBE_ROWS: u64 = 16;
 /// Points go to the writer in batches of about this many rows ...
 const OUTPUT_BATCH_ROWS: usize = 8_192;
 /// ... and in batches of at most this many runs of points: where inputs
@@ -69,15 +74,33 @@ fn required<T>(v: Option<T>) -> Result<T> {
     v.ok_or_else(bad_key)
 }
 
+/// The bytes the batches hold in memory.
+fn memory(batches: &[RecordBatch]) -> u64 {
+    batches
+        .iter()
+        .map(|b| b.get_array_memory_size() as u64)
+        .sum()
+}
+
 /// One input: where its front-to-back read of each table has got to.
 struct Input<'a> {
     reader: &'a MetricPartReader,
     index: usize,
     /// Bytes of one range of `series.parquet` and of `points.parquet`.
     run_bytes: u64,
-    /// Bytes of a point of the range of points in hand, as estimated when it
+    /// Bytes of a point of the range of points in hand, as measured when it
     /// was read.
     point_row_bytes: u64,
+    /// Bytes of a series row of the last range of series rows, as measured; 0
+    /// before the first.
+    series_row_bytes: u64,
+    /// The stream the points being read belong to (see `find_stream_end`),
+    /// where it ends in the rows of the points table as far as the series
+    /// rows read show it, and the bytes and rows read of it so far.
+    stream: Vec<u8>,
+    stream_end: u64,
+    stream_bytes: u64,
+    stream_rows: u64,
     /// The batches of the current range of series rows, and the series in
     /// hand (batch, row). The batch is past the end when a range is used up.
     series: Vec<RecordBatch>,
@@ -100,6 +123,11 @@ impl<'a> Input<'a> {
             index,
             run_bytes: run_bytes as u64,
             point_row_bytes: POINT_ROW_BYTES,
+            series_row_bytes: 0,
+            stream: Vec::new(),
+            stream_end: 0,
+            stream_bytes: 0,
+            stream_rows: 0,
             series: Vec::new(),
             series_at: (0, 0),
             next_series_row: 0,
@@ -155,16 +183,23 @@ impl<'a> Input<'a> {
             return Err(Error::unavailable("the merge was stopped"));
         }
         let at = self.next_series_row;
-        let row_bytes = self
-            .reader
-            .estimated_series_row_bytes(at)
-            .max(SERIES_ROW_BYTES);
-        let n = (self.run_bytes / row_bytes).clamp(1, total - at);
+        let n = if self.series_row_bytes == 0 {
+            let est = self
+                .reader
+                .estimated_series_row_bytes(at)
+                .max(SERIES_ROW_BYTES);
+            (self.run_bytes / est).min(PROBE_ROWS)
+        } else {
+            self.run_bytes / self.series_row_bytes.max(SERIES_ROW_BYTES)
+        }
+        .clamp(1, total - at);
+        self.series = Vec::new();
         self.series = self.read(
             SERIES_FILE,
             || self.reader.series_rows(self.next_series_row, n, None),
             n,
         )?;
+        self.series_row_bytes = memory(&self.series).div_ceil(n).max(1);
         self.series_at = (0, 0);
         self.next_series_row += n;
         Ok(true)
@@ -175,7 +210,11 @@ impl<'a> Input<'a> {
     }
 
     fn key(&self) -> Result<Key<'_>> {
-        let (b, r) = (&self.series[self.series_at.0], self.series_at.1);
+        self.key_at(self.series_at)
+    }
+
+    fn key_at(&self, at: (usize, usize)) -> Result<Key<'_>> {
+        let (b, r) = (&self.series[at.0], at.1);
         let key = || -> Result<Key<'_>> {
             Ok((
                 required(dict_str(b, col::NAME, r)?)?.as_bytes(),
@@ -275,20 +314,75 @@ impl<'a> Input<'a> {
                 return Err(Error::unavailable("the merge was stopped"));
             }
             let at = self.next_point_row;
-            self.point_row_bytes = self
-                .reader
-                .estimated_point_row_bytes(at)
-                .max(POINT_ROW_BYTES);
-            let n = (self.run_bytes / self.point_row_bytes).clamp(1, total - at);
+            if at >= self.stream_end {
+                self.find_stream_end()?;
+            }
+            let n = match self.stream_bytes.checked_div(self.stream_rows) {
+                Some(row_bytes) => self.run_bytes / row_bytes.max(POINT_ROW_BYTES),
+                None => {
+                    let est = self
+                        .reader
+                        .estimated_point_row_bytes(at)
+                        .max(POINT_ROW_BYTES);
+                    (self.run_bytes / est).min(PROBE_ROWS)
+                }
+            }
+            .clamp(1, self.stream_end.min(total).saturating_sub(at).max(1));
+            // The range used up is not held while the next is read.
+            self.points = Vec::new();
             self.points = self.read(
                 POINTS_FILE,
                 || self.reader.point_rows(self.next_point_row, n, None),
                 n,
             )?;
+            let bytes = memory(&self.points);
+            self.stream_bytes += bytes;
+            self.stream_rows += n;
+            self.point_row_bytes = bytes.div_ceil(n).max(1);
             self.points_at = (0, 0);
             self.next_point_row += n;
         }
         Ok(self.times().value(self.points_at.1))
+    }
+
+    /// Finds where the stream of the series in hand ends in the points table,
+    /// as far as the series rows in hand show it (a stream that goes on in
+    /// the next range of series rows is cut there, which costs one more range
+    /// and no more), and starts counting a new stream if it is not the one
+    /// the points read so far belong to.
+    fn find_stream_end(&mut self) -> Result<()> {
+        let identity = |k: &Key| {
+            let mut id = (k.0.len() as u32).to_le_bytes().to_vec();
+            id.extend_from_slice(k.0);
+            id.extend_from_slice(&[k.1, k.2, u8::from(k.3)]);
+            id.extend_from_slice(k.4);
+            id
+        };
+        let id = identity(&self.key()?);
+        let mut end = self.claimed;
+        let (mut b, mut r) = self.series_at;
+        r += 1;
+        'rows: while b < self.series.len() {
+            while r < self.series[b].num_rows() {
+                if identity(&self.key_at((b, r))?) != id {
+                    break 'rows;
+                }
+                end = end.saturating_add(
+                    column(&self.series[b], col::POINTS)
+                        .as_primitive::<UInt64Type>()
+                        .value(r),
+                );
+                r += 1;
+            }
+            (b, r) = (b + 1, 0);
+        }
+        if id != self.stream {
+            self.stream = id;
+            self.stream_bytes = 0;
+            self.stream_rows = 0;
+        }
+        self.stream_end = end;
+        Ok(())
     }
 
     /// How many points from the next one on, in the batch in hand, come before
@@ -352,13 +446,17 @@ fn flush(writer: &mut MetricPartWriter, pending: &mut Vec<RecordBatch>) -> Resul
 ///
 /// Memory: one range of series rows and one of points for each input, each of
 /// about `chunk_bytes` divided by the number of inputs (the rows of a range
-/// are that many bytes at the average row of the row group the range starts
-/// in, uncompressed, and at least 256 for a series row and 64 for a point), the points waiting to go to the writer
-/// (at most 8,192 rows, 64 runs or about `chunk_bytes`, besides the ranges
-/// they come from), and what the part writer holds. It does not grow with the
-/// size of the inputs or of a point. A row larger than a whole range is read
-/// alone, one row per range, so then a range, and the output batch, is that
-/// row.
+/// are that many bytes as the rows read before it from the same table, or the
+/// same stream of points, took in memory, and at least 256 for a series row
+/// and 64 for a point; the first range of a table or of a stream is at most
+/// 16 rows, and no range of points goes past the end of its stream), the
+/// points waiting to go to the writer (at most 8,192 rows, 64 runs or about
+/// `chunk_bytes` as measured, besides the ranges they come from), and what the
+/// part writer holds. It does not grow with the size of the inputs or of a
+/// point, except that a point much larger than the ones before it in its
+/// stream is read with its neighbours once, before the size adapts. A row
+/// larger than a whole range is read alone, one row per range, so then a
+/// range, and the output batch, is that row.
 ///
 /// The inputs are never modified. Any error removes the temporary directory
 /// and leaves nothing behind (after [`Error::Fatal`] the part may exist, as for

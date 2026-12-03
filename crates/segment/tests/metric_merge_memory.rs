@@ -322,6 +322,187 @@ mod point_size {
     }
 }
 
+// Number points and histogram points in one row group. The points table is
+// sorted by stream, so the histogram points of a stream sit together in a row
+// group that is mostly small number points, and the average row of the group
+// is nothing like a histogram point. Every input reaches that stream at the
+// same moment of the merge, so a range sized by the average is many times the
+// plan in every input at once.
+mod mixed_row_group {
+    use super::*;
+
+    /// Number streams, their series, and the points of a series in one input.
+    const NUMBER_STREAMS: usize = 4;
+    const SERIES_PER_STREAM: usize = 5;
+    const NUMBER_POINTS: i64 = 1_000;
+    /// The histogram stream: one series of 160-bucket points in each input,
+    /// about a twentieth of the rows and over half of the bytes of the group.
+    const HISTOGRAM_POINTS: i64 = 1_000;
+    /// The chunk of the merges, and the row group bytes of the output.
+    const MIX_CHUNK: usize = 512 * 1024;
+    const OUT_GROUP: usize = 512 * 1024;
+
+    fn out_options() -> WriterOptions {
+        WriterOptions {
+            row_group_bytes: OUT_GROUP,
+            ..WriterOptions::default()
+        }
+    }
+
+    fn point(time_ns: i64, k: i64, buckets: usize) -> Pt {
+        if buckets == 0 {
+            return Pt {
+                time_ns,
+                int_value: Some(k),
+                ..Pt::default()
+            };
+        }
+        Pt {
+            time_ns,
+            count: Some(buckets as u64),
+            scale: Some(0),
+            zero_count: Some(0),
+            zero_threshold: Some(0.0),
+            positive_offset: Some(0),
+            negative_offset: Some(0),
+            positive_counts: Some(vec![1; buckets]),
+            negative_counts: Some(vec![]),
+            ..Pt::default()
+        }
+    }
+
+    /// Input `id` of `n`: points at the times `k * n + id - 1`. Streams `a0`
+    /// to `a3` hold number points; the last stream, `z`, holds `buckets`-bucket
+    /// points (number points when `buckets` is 0). The default writer options
+    /// close a row group at 1,048,576 rows or 64 MiB of values, both far
+    /// away, so the input has one row group.
+    fn write_input(parts: &Path, id: u64, n: i64, ids: &[[u8; 16]], buckets: usize) -> PartMeta {
+        let j = id as i64 - 1;
+        let mut w =
+            MetricPartWriter::create(parts, id, WINDOW_START, WINDOW_NS, WriterOptions::default())
+                .unwrap();
+        for s in 0..=NUMBER_STREAMS {
+            let last = s == NUMBER_STREAMS;
+            let name = if last {
+                "z".to_string()
+            } else {
+                format!("a{s}")
+            };
+            let (per, series) = if last {
+                (HISTOGRAM_POINTS, 1)
+            } else {
+                (NUMBER_POINTS, SERIES_PER_STREAM)
+            };
+            let histogram = last && buckets > 0;
+            for sid in ids.iter().skip(s * SERIES_PER_STREAM).take(series) {
+                w.series(&SeriesRow {
+                    name: &name,
+                    kind: if histogram { 10 } else { 5 },
+                    temporality: if histogram { 1 } else { 0 },
+                    monotonic: false,
+                    unit: "1",
+                    series_id: *sid,
+                    description: None,
+                    metadata: None,
+                    origin: Origin::default(),
+                    attrs: &[0x0a, 1, 1, 7],
+                })
+                .unwrap();
+                let pts: Vec<Pt> = (0..per)
+                    .map(|k| {
+                        point(
+                            WINDOW_START + (k * n + j) * STEP_NS,
+                            k,
+                            if last { buckets } else { 0 },
+                        )
+                    })
+                    .collect();
+                for c in pts.chunks(64) {
+                    w.points(&batch(c)).unwrap();
+                }
+            }
+        }
+        w.finish(0).unwrap()
+    }
+
+    /// The peak of merging `n` inputs of that shape at `MIX_CHUNK`; with
+    /// `buckets` of 0 the last stream holds number points too.
+    fn merge_peak_of(n: u64, buckets: usize) -> usize {
+        let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let parts = tmp.path();
+        let mut rng = StdRng::seed_from_u64(11);
+        let ids = ids(
+            &mut rng,
+            (NUMBER_STREAMS + 1) * SERIES_PER_STREAM,
+            &[[1, 2, 3, 4]],
+        );
+        let readers: Vec<MetricPartReader> = (1..=n)
+            .map(|id| {
+                let meta = write_input(parts, id, n as i64, &ids, buckets);
+                MetricPartReader::open(part_dir(parts, id), &meta).unwrap()
+            })
+            .collect();
+        if buckets > 0 {
+            // The two kinds of point are in one row group of the table.
+            use parquet::file::reader::{FileReader, SerializedFileReader};
+            let f = std::fs::File::open(part_dir(parts, 1).join("points.parquet")).unwrap();
+            let meta = SerializedFileReader::new(f).unwrap().metadata().clone();
+            assert_eq!(meta.num_row_groups(), 1);
+            let g = meta.row_group(0);
+            eprintln!(
+                "row group: {} rows, {} B per row on average",
+                g.num_rows(),
+                g.total_byte_size() / g.num_rows()
+            );
+        }
+        let refs: Vec<&MetricPartReader> = readers.iter().collect();
+        let options = MergeOptions {
+            writer: out_options(),
+            chunk_bytes: MIX_CHUNK,
+            verify_inputs: false,
+            ..MergeOptions::default()
+        };
+        let before = live();
+        reset_peak();
+        let (meta, _) =
+            merge_metric_parts(&refs, parts, 100, WINDOW_START, WINDOW_NS, options).unwrap();
+        let used = (peak() - before) as usize;
+        let per_input = (NUMBER_STREAMS * SERIES_PER_STREAM) as u64 * NUMBER_POINTS as u64
+            + HISTOGRAM_POINTS as u64;
+        assert_eq!(meta.rows, n * per_input);
+        MetricPartReader::open(part_dir(parts, 100), &meta)
+            .unwrap()
+            .verify()
+            .unwrap();
+        used
+    }
+
+    #[test]
+    fn merge_peak_follows_the_chunk_when_big_points_share_a_row_group_with_small() {
+        // Same inputs, same chunk and writer; only the last stream's points
+        // change from numbers to 160-bucket histograms. The peak may exceed
+        // that of numbers by a few chunks (a range of each input, the output
+        // batch and its copy) and by what the writer holds for bigger rows
+        // (four times its row group).
+        let mut over = Vec::new();
+        for n in [8u64, 32] {
+            let numbers = merge_peak_of(n, 0);
+            let mixed = merge_peak_of(n, 160);
+            let bound = numbers + 4 * MIX_CHUNK + 4 * OUT_GROUP;
+            eprintln!(
+                "{n} inputs, chunk {MIX_CHUNK}: numbers only {numbers} B, with histograms \
+                 {mixed} B ({:.1}x), bound {bound} B",
+                mixed as f64 / numbers as f64
+            );
+            if mixed > bound {
+                over.push(format!("{n} inputs: {mixed} > {bound}"));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+}
+
 // Takes about two and a half minutes in a debug build, most of it writing the
 // inputs: run it with `--ignored`.
 #[test]
