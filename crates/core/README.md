@@ -14,12 +14,15 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   into every row. `SpanColumns::record` hands out plain slices as before.
 - the log table: `log_schema`, `LogRecord`, `LogBatchBuilder`, `LogColumns`
   (see "The log table" below), and `table_of`, which says whether a batch is a
-  span batch or a log batch and refuses anything else. The origin columns are
-  built by one piece shared by both builders.
+  span batch, a log batch or a metric batch and refuses anything else. The
+  origin columns are built by one piece shared by the builders.
+- the metric tables: `metric_schema`, `series_schema`, `points_schema`,
+  `MetricRecord`, `MetricBatchBuilder`, `MetricColumns` and
+  `METRIC_WINDOW_NS` (see "Metrics" below).
 - `TraceSummary`, `SummaryBuilder`, `summary_schema`
 - `PartMeta`, with `PayloadTotals`: what the part's piece store holds, and
   `PartKind` (`spans`, the default when the manifest has no `kind`,
-  `annotations` or `logs`; an unknown kind is an error). For an annotation part `rows` is
+  `annotations`, `logs` or `metrics`; an unknown kind is an error). For an annotation part `rows` is
   the number of records, `traces` the number of distinct trace ids,
   `min_start_ns` and `max_end_ns` the smallest and largest `time_ns` of its
   records, `window_start_ns` and `window_ns` the window it belongs to, `files`
@@ -27,7 +30,9 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   format version. For a log part `rows` is the number of log records,
   `traces` the number of distinct non-null trace ids, `min_start_ns` and
   `max_end_ns` the smallest and largest `time_ns`, and `payload` the totals of
-  its piece store.
+  its piece store. For a metric part `rows` is the number of points, `traces`
+  the number of series rows, `min_start_ns` and `max_end_ns` the smallest and
+  largest point time, `files` its three files and `payload` zero totals.
 - `RecordDecoder` (replaying the write-ahead log) and `PayloadSplitter` with
   `RawColumn`: the interface through which the part writer asks the OTLP crate
   which bytes of a raw column to store out of line, once per distinct content
@@ -81,11 +86,6 @@ No file or network I/O, no async, no protobuf. See the crate docs
 (`cargo doc -p nwdb-core --open`) for the encoding of the raw columns.
 
 ## Metrics
-
-> Status: the specification for checkpoint 9 (metrics), in progress. The
-> schemas, `MetricBatchBuilder`, `MetricColumns`, `Table::Metrics`,
-> `PartKind::Metrics` and `METRIC_WINDOW_NS` exist; the crates above core build
-> on them as the checkpoint goes on.
 
 Three schemas describe metric data. They share one point layout, so nothing is
 converted between the buffer and a part.
@@ -169,6 +169,7 @@ log reader does.
 
 `METRIC_WINDOW_NS` is the width of a metric part's time window, 2 hours. It is
 a constant and not an option: every part repeats the series row of each series
-in it (about 30 to 60 bytes), and at a 60-second export interval a 15-minute
-window would add 50 to 100 percent to the points, against about 10 percent at 2
-hours.
+in it. On generated data exported every 60 seconds (`experiments/expE`), a
+15-minute window stores 25.6% more bytes in all than 2 hours (15.4% with delta
+temporality), because its series tables take 19 MB of 75 MB against 2.6 MB of
+56 MB.

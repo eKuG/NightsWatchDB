@@ -143,10 +143,11 @@ Anything that is not a positive whole number followed by `s`, `m`, `h` or `d`
 (zero, `1.5h`, `7`, `7w`, an empty flag) is a usage error and exits with code
 2; unset keeps everything, and an empty `NWDB_RETENTION` counts as unset. A
 background thread, every 10 seconds and after every flush, removes the parts
-whose whole 15-minute time window is older than the retention, in one step, so
-a query sees a part or does not. **A trace is kept for at least the retention
-after the start of its window, and for at most the retention plus one window
-plus one maintenance interval** (a window is 15 minutes and the interval 10
+whose whole time window (15 minutes; 2 hours for metric points) is older than
+the retention, in one step, so a query sees a part or does not. **A trace, or a
+metric point, is kept for at least the retention after the start of its
+window, and for at most the retention plus one window plus one maintenance
+interval** (a window is 15 minutes, 2 hours for a metric point, and the interval 10
 seconds, plus at most one step of a pass, the longest being one merge; data
 that waits in the buffer is also written up to the flush interval after it
 arrived).
@@ -160,7 +161,8 @@ after each flush, so `wal/` does not keep records that are already stored.
 
 ### Compaction
 
-Every flush writes one small part per 15-minute time window, so a window that
+Every flush writes one small part per time window (15 minutes; 2 hours for
+metric points), so a window that
 keeps receiving data is many small parts and queries must open them all. A
 background thread merges them: parts of similar size are merged once there are
 four of them (so data that keeps arriving is rewritten a logarithmic number of
@@ -168,7 +170,8 @@ times, not once per flush), and a window that has received no new part for the
 quiet period (60 seconds by default, counted from when the part became live in
 this process, not from the event time of the data) is merged into one part.
 The merge drops a span that was delivered twice, so a retry that crossed a
-flush stops being counted twice, and it reuses the stored text of the inputs
+flush stops being counted twice (a metric point of the same series and time is
+kept once at every flush, merge and read), and it reuses the stored text of the inputs
 instead of rebuilding it, so the merged part is a good deal smaller than its
 inputs. Queries and ingest go on during a merge; a merge never crosses a window
 and takes at most 4 GiB of inputs. Retention runs first in each pass.
@@ -208,8 +211,8 @@ the same port and by the same code:
 
 The path chooses only the decoder and the record's format tag; framing,
 compression, size limits, budget, timeouts, call slots and the rule that the
-reply follows durability are shared, and so are the pools: a trace export and a
-log export draw on the same budget and the same call slots. Any other path
+reply follows durability are shared, and so are the pools: a trace, a log and
+a metrics export draw on the same budget and the same call slots. Any other path
 is `UNIMPLEMENTED`. Messages up to 64 MiB are
 accepted (or the log's record limit, if that is smaller), uncompressed or after
 decompression.
@@ -317,7 +320,8 @@ of one pool each:
 - **Expansion and decoding.** Before decompression and decoding a message
   takes a multiple of its decompressed size plus 64 KiB from the second half
   (the stated size for compressed messages, the assumed size for zstd frames
-  that state none): 16 times for traces, 28 times for logs; a zstd-compressed
+  that state none): 16 times for traces, 28 times for logs (for metrics see
+below); a zstd-compressed
   message takes a further 240 KiB (`ZSTD_DECODE_FIXED`). Decoded batches are
   the main memory use. The factor comes from the heap the decoder holds at its
   peak, which is more than the finished batches, and a compressed message also
@@ -371,8 +375,9 @@ counts it).
 Two pools, not one, so that a request never waits for more of a pool it holds
 a part of. A request that needs more than a whole pool is charged the whole
 pool: it runs alone instead of never. So the budget is a bound for requests
-that fit it; a single request can use more (up to about 64 MiB uncompressed,
-more while decoding).
+that fit it; a single trace or log request can use more (up to about 64 MiB
+uncompressed, more while decoding). A metrics request that needs more than the
+pool is refused (see Metrics above).
 
 The permits are held by the work, not by the call. If the sender resets its
 stream or closes the connection while a message is being expanded and decoded,
@@ -486,8 +491,8 @@ curl http://127.0.0.1:4320/healthz
 `retention_parts_removed`, `last_maintenance_error` and the compaction
 counters `merges_done`, `parts_merged_away`, `duplicate_spans_dropped`,
 `merge_input_bytes`, `merge_output_bytes`, `windows_with_many_parts` (windows
-that now have more than one part of a kind, span parts and annotation parts
-counted apart; `0` means everything is settled), `merging` (a merge is running),
+that now have more than one part of a kind, span, annotation, log and metric
+parts counted apart; `0` means everything is settled), `merging` (a merge is running),
 `last_compaction_error`, and for annotations `annotations_buffered` (in the
 memory buffers, not yet in parts), `annotation_parts` and `annotation_bytes`
 (the annotation parts on disk and their size), `annotations_written` (records
@@ -500,7 +505,7 @@ size and their rows), and for metrics `metrics_buffered` (points in the memory
 buffers), `metric_parts`, `metric_bytes` and `metric_points` (the live metric
 parts, their size and their points) and `metric_points_deduplicated` (points
 that flushes dropped because the same series and time came earlier in the same
-flush). The three `payload_*`
+flush, and that merges dropped because an earlier input held them). The three `payload_*`
 fields are for the flushed parts: the large text (prompts, completions, tool definitions and
 results, and other long values) their spans hold, counting every use; the same
 text with each distinct piece counted once per part; and what that takes on
@@ -878,8 +883,8 @@ freed by a flush while it waits.
 
 ## Metrics API
 
-The door and the four routes below are built. The semantics below are what the
-engine's functions compute (module `metric_math` of the engine, and its tests).
+The semantics below are what the engine's functions compute (module
+`metric_math` of the engine, and its tests).
 
 **The door.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
 on the OTLP gRPC port, beside traces and logs. The WAL tag is 3. Rejected points
@@ -892,8 +897,7 @@ higher than for logs (42 as measured). With the default pool the largest
 metrics request is then about 5.95 MiB decompressed, and a larger one gets
 `RESOURCE_EXHAUSTED`.
 
-**What is in the first version**, from the bottom, which is where a shortfall
-cuts: list streams; query with `last`, `min`, `max`, `avg`, `sum`, `count`,
+**What is built**: list streams; query with `last`, `min`, `max`, `avg`, `sum`, `count`,
 `rate`, `increase` and `by`; explicit histogram quantile; exemplars; series
 listing; exponential quantile. **What waits for SQL**: joins with spans and
 logs, expressions and arithmetic between metrics, top-k, gap filling and

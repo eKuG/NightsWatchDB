@@ -22,6 +22,9 @@ contiguous read.
   rows that match (see [Text search](#text-search)).
 - `LogPartWriter` and `LogPartReader` do the same for log records, in a part of
   six files with its own trace index (see [Logs: the part](#logs-the-part)).
+- `MetricPartWriter` and `MetricPartReader` do the same for metric points, in
+  a part of three files, and `merge_metric_parts` merges them (see
+  [Metrics: the part](#metrics-the-part)).
 
 ## Files of a part
 
@@ -1214,11 +1217,10 @@ open `LogPartReader`s and writes one log part with all their rows, with the
 
 ## Metrics: the part
 
-> Status: the writer and the reader are built (`src/metrics/`, mirroring
-> `src/logs/`) and the merge (`src/metrics/merge.rs`), pinned by tests. The column
-> encodings are the ones a measurement on generated metric data chose
-> (`experiments/expE`), with one change made since: `time_ns` has no
-> dictionary (see "Writer properties").
+The writer, the reader and the merge are in `src/metrics/`, laid out as
+`src/logs/`. The column encodings are the ones a measurement on generated
+metric data chose (`experiments/expE`, with its addendum on series order:
+`time_ns` has no dictionary, see "Writer properties").
 
 A metric part holds the points of one metric window (`METRIC_WINDOW_NS`, 2
 hours) in three files. `PartMeta.kind` is `Metrics`; `rows` is the number of
@@ -1331,9 +1333,9 @@ pub fn merge_metric_parts(inputs: &[&MetricPartReader], parts_dir: &Path, part_i
     window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>;
 ```
 
-What differs from the specification first written:
+Details of the API:
 
-- `stream_series` is added. `series_rows` and `point_rows` are plain reads of a
+- `series_rows` and `point_rows` are plain reads of a
   row range; `stream_series` reads the series rows of one stream as one range
   and makes the per-stream read checks of the identity, the order of
   `series_id` and the chain of `first_point` against the directory record.
@@ -1355,7 +1357,8 @@ What differs from the specification first written:
 ### Writer properties
 
 `metric_parquet_props` (in `src/rows.rs`) is what the measurement chose:
-zstd 3 for every column (6 for `attrs`), row groups of 1,048,576 rows, pages
+zstd 3 for every column (6 for `attrs`), row groups of at most 1,048,576 rows
+(and at most `row_group_bytes`, below), pages
 of 65,536 rows, page statistics off (no column index), the offset index on,
 chunk statistics on except for the raw binary columns, a dictionary page
 limit of 4 MiB.
@@ -1373,8 +1376,12 @@ limit of 4 MiB.
 
 `bounds` is a list of f64 with a dictionary, as `points_schema` has it; the
 measurement found one binary value per point 30% smaller on that column, which
-is 3 KB of 56 MB. About 3.9 bytes a point were measured for number points
-at a 60 second interval, 0.56 of the zstd-3 stream of the same requests.
+is 3 KB of 56 MB. On the generated data at a 60 second interval the points and
+series of a part took 3.89 bytes a point with series in hash order and a
+dictionary on `time_ns` (0.56 of the zstd-3 stream of the same requests), and
+2.88 with the series of one resource adjacent, as the series id now orders
+them, and `time_ns` byte-stream-split (0.42 of it; the addendum of
+`experiments/expE`).
 
 A row group is closed by bytes as well as rows. A point counts for 64 bytes,
 8 for each list element and the length of its exemplars; a series row for 32
@@ -1458,7 +1465,7 @@ large and small points share a row group
 (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points dealt over 1
 to 16 inputs, with the chunk and the writer fixed, at a chunk of 256 KiB no peak
 is more than 10% above the peak of one input, and the peak falls a little as the
-inputs grow; at 4 MiB the five peaks differ by about 20%, which this does not claim;
+inputs grow; the test does not hold a larger chunk to this;
 `merge_peak_follows_the_chunk_whatever_a_point_weighs`: points of 160 and 640
 buckets peak within a few chunks and a few row groups of the peak of number
 points; `merge_peak_follows_the_chunk_when_big_points_share_a_row_group_with_small`:

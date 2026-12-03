@@ -22,7 +22,7 @@ the range lies inside the 24 hours after `-from-ns`, one range per request,
 drawn in kind order. The data must be cumulative, with explicit-bound
 histograms (no `--metrics-exp-hist`).
 
-Every request selects its stream with all of `name`, `kind`, `unit`,
+Every request but `metrics_list` selects its stream with all of `name`, `kind`, `unit`,
 `temporality` and `monotonic` (no `temporality` for the gauge, which has none).
 The reply is checked as below; a request that fails a check, or that gets a
 status other than 200, counts in `errors`, and the message of the first one is

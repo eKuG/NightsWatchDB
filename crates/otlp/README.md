@@ -1,7 +1,8 @@
 # nwdb-otlp
 
-Converts a serialized OTLP `ExportTraceServiceRequest` (and, see Logs below, an
-`ExportLogsServiceRequest`) into batches of the
+Converts a serialized OTLP `ExportTraceServiceRequest` (and, see Logs and
+Metrics below, an `ExportLogsServiceRequest` or an
+`ExportMetricsServiceRequest`) into batches of the
 span table (`nwdb_core::span_schema()`), and span-table batches back into OTLP
 bytes. It reads the protobuf wire format itself and has no protobuf dependency.
 
@@ -551,7 +552,8 @@ exemplar message, without the braces.
 peak with the default batch limits, with a counting allocator, as the heap
 alive at the peak above what was alive before decoding, the batches included.
 It measures nineteen shapes at counts from 1 to at least 1,000,000, with counts
-just below and just past each power of two from 2^7 to 2^20 (the builders'
+just past each power of two from 2^6 to 2^19 and just below each from 2^10 to
+2^19 (the builders'
 buffers double there; the worst case is just past a power of two, as for logs).
 `METRICS_DECODE_FACTOR` (42) is the smallest round value that leaves the worst
 measurement, in a request of 16 KiB or more, at 0.85 of the bound or less (the

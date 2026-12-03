@@ -49,4 +49,4 @@ Rows: one per exemplar, ordered by series id, then point time, then stored order
 
 CHECKS THE BENCHMARK MAKES ON A REPLY
 
-Query kinds (3 to 5): the right number of buckets (60), at most 100 groups, at least one non-null cell. Kind 1 and 2: at least one row. Kind 6: at least one exemplar, each with series, point time, time and attributes. A system that answers with fewer rows than these has not run the query.
+Query kinds (3 to 5): the right number of buckets (60), at most 100 groups, at least one cell that holds a number (`null` and `"NaN"` do not count). Kind 1 and 2: at least one row. Kind 6: at least one exemplar, each with series, point time, time and attributes. A system that answers with fewer rows than these has not run the query.

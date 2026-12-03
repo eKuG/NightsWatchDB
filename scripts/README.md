@@ -109,8 +109,10 @@ After the clean stop `metric_parts` must be at least 1. Then the script sends
 the same seed again (the traces too, with no logs and no content, so the spans
 arrive twice and are not checked any more) and runs the same checks twice, right
 after the send and once all metrics are flushed: the held points must be between
-one and two copies (a flush drops the copies of a point it holds), while the
-counts and increases must still be those of one copy.
+one and two copies (a flush or a merge keeps one copy of a point, so the count
+falls to one copy once all is flushed and merged), while the counts and
+increases, which read each series and time once, must still be those of one
+copy.
 
 It prints `PASS` or `FAIL` and removes its containers, network and volume on
 exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
