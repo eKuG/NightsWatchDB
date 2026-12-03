@@ -59,6 +59,8 @@ const LIST_BATCH: usize = 100;
 
 mod annotate;
 mod body;
+#[path = "api_metrics.rs"]
+mod metrics;
 pub(crate) use body::BodyLimits;
 
 use annotate::write_annotations;
@@ -234,7 +236,11 @@ pub(crate) fn router(
         .route("/api/v1/traces/{trace_id}", get(get_trace))
         .route("/api/v1/tokens", get(tokens))
         .route("/api/v1/search", get(search))
-        .route("/api/v1/logs", get(list_logs));
+        .route("/api/v1/logs", get(list_logs))
+        .route("/api/v1/metrics", get(metrics::list))
+        .route("/api/v1/metrics/series", get(metrics::series))
+        .route("/api/v1/metrics/query", get(metrics::query))
+        .route("/api/v1/metrics/exemplars", get(metrics::exemplars));
     write_routes(routes)
         // Only for a path that exists: a path that does not is a 404 for any
         // method.
@@ -405,6 +411,27 @@ impl Params {
             .transpose()
     }
 
+    /// Removes every parameter named `prefix` plus a key, and returns the keys
+    /// (without the prefix) with their values. A key given twice is an error.
+    fn take_prefixed(&mut self, prefix: &str) -> Result<Vec<(String, String)>, ApiError> {
+        let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(|(k, _)| k.starts_with(prefix));
+        self.0 = rest;
+        let mut found: Vec<(String, String)> = Vec::with_capacity(taken.len());
+        for (k, v) in taken {
+            let key = k[prefix.len()..].to_owned();
+            if key.is_empty() || found.iter().any(|(f, _)| *f == key) {
+                return Err(ApiError::bad(format!(
+                    "`{}` must be given once, with a key",
+                    short(&k, 64)
+                )));
+            }
+            found.push((key, v));
+        }
+        Ok(found)
+    }
+
     /// `limit`: 1 to `max`, `default` when absent.
     fn limit(&mut self, default: usize, max: usize) -> Result<usize, ApiError> {
         match self.take("limit") {
@@ -565,6 +592,11 @@ async fn stats(State(api): State<Api>) -> Response {
             "log_parts": s.log_parts,
             "log_bytes": s.log_bytes,
             "log_rows": s.log_rows,
+            "metrics_buffered": s.metrics_buffered,
+            "metric_parts": s.metric_parts,
+            "metric_bytes": s.metric_bytes,
+            "metric_points": s.metric_points,
+            "metric_points_deduplicated": s.metric_points_deduplicated,
         }),
     )
 }
