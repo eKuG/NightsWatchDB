@@ -1,0 +1,5 @@
+otel_metrics_gauge	112741
+otel_metrics_sum	230733
+otel_metrics_histogram	164000
+otel_metrics_exponential_histogram	182441
+otel_metrics_summary	8193

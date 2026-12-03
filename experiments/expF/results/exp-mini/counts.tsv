@@ -1,0 +1,10 @@
+otel_metrics_* *	22320	22320	equal
+otel_traces *	5123	5123	equal
+all metric rows (five tables) against points accepted by the Collector	22320	22320	equal
+all metric rows against points the exporter reports sent	22320	22320	equal
+summary: number points = gauge + sum rows	18000	18000	equal
+summary: histogram points = histogram rows	2880	2880	equal
+summary: exponential histogram points = rows	1440	1440	equal
+summary: exemplars = stored exemplars	3024	3024	equal
+summary: series = series in ClickHouse	124	124	equal
+summary: rejected	0	0	equal

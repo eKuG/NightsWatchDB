@@ -1,22 +1,22 @@
 -- c plain
-Output: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(argMax(Value, TimeUnix))
+Output: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, sumIf(argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix))
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
-   │  Aggregates: sum(argMax(Value, TimeUnix))
+   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
+   │  Aggregates: sumIf(argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix))
    │  Skip merging: 0
    └──Aggregating
-      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
-      │  Aggregates: argMax(Value, TimeUnix)
+      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
+      │  Aggregates: argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix)
       │  Skip merging: 0
       └──ReadFromMergeTree (otel.otel_metrics_gauge)
             Read type: Default
             Parts: 1 | Granules: 1
-            Output: TimeUnix, Value, ResourceAttributes, ScopeName, Attributes
+            Output: TimeUnix, Value, Flags, ResourceAttributes, ScopeName, Attributes
             Prewhere filter
-            Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.memory.usage\'
+            Prewhere filter column:  TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND MetricUnit = \'By\' AND MetricName = \'system.memory.usage\'
             Indexes:
               Min-Max
                 Keys:
@@ -47,24 +47,24 @@ Sorting (Sorting for ORDER BY)
                 Granules: 1/1
               Ranges: 1
 -- c primary-key bounds
-Output: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(argMax(Value, TimeUnix))
+Output: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, sumIf(argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix))
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
-   │  Aggregates: sum(argMax(Value, TimeUnix))
+   │  Keys: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
+   │  Aggregates: sumIf(argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix))
    │  Skip merging: 0
    └──Aggregating
-      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
-      │  Aggregates: argMax(Value, TimeUnix)
+      │  Keys: (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))
+      │  Aggregates: argMax(Value, TimeUnix), argMax(bitAnd(Flags, 1) = 0, TimeUnix)
       │  Skip merging: 0
       └──ReadFromMergeTree (otel.otel_metrics_gauge)
             Read type: Default
             Parts: 1 | Granules: 1
-            Output: TimeUnix, Value, ResourceAttributes, ScopeName, Attributes
+            Output: TimeUnix, Value, Flags, ResourceAttributes, ScopeName, Attributes
             Prewhere filter
-            Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.memory.usage\'
+            Prewhere filter column:  toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND MetricUnit = \'By\' AND MetricName = \'system.memory.usage\'
             Indexes:
               Min-Max
                 Keys:
@@ -95,12 +95,12 @@ Sorting (Sorting for ORDER BY)
                 Granules: 1/1
               Ranges: 1
 -- d plain
-Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(Value) / 60
+Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, sum(Value) / 60
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
    │  Aggregates: sum(Value)
    │  Skip merging: 0
    └──ReadFromMergeTree (otel.otel_metrics_sum)
@@ -108,7 +108,7 @@ Sorting (Sorting for ORDER BY)
          Parts: 1 | Granules: 1
          Output: TimeUnix, Attributes, ResourceAttributes, Value
          Prewhere filter
-         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.network.io\'
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND AggregationTemporality = 1 AND IsMonotonic AND MetricUnit = \'By\' AND MetricName = \'system.network.io\'
          Indexes:
            Min-Max
              Keys:
@@ -139,12 +139,12 @@ Sorting (Sorting for ORDER BY)
              Granules: 1/1
            Ranges: 1
 -- d primary-key bounds
-Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, sum(Value) / 60
+Output: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, sum(Value) / 60
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
+   │  Keys: if(mapContainsKey(Attributes, \'host.name\'), Attributes[\'host.name\'], if(mapContainsKey(ResourceAttributes, \'host.name\'), ResourceAttributes[\'host.name\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
    │  Aggregates: sum(Value)
    │  Skip merging: 0
    └──ReadFromMergeTree (otel.otel_metrics_sum)
@@ -152,7 +152,7 @@ Sorting (Sorting for ORDER BY)
          Parts: 1 | Granules: 1
          Output: TimeUnix, Attributes, ResourceAttributes, Value
          Prewhere filter
-         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'system.network.io\'
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND AggregationTemporality = 1 AND IsMonotonic AND MetricUnit = \'By\' AND MetricName = \'system.network.io\'
          Indexes:
            Min-Max
              Keys:
@@ -183,20 +183,20 @@ Sorting (Sorting for ORDER BY)
              Granules: 1/1
            Ranges: 1
 -- e plain
-Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(BucketCounts)) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(BucketCounts)) / sumForEach(BucketCounts)[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) * (0.99 * arraySum(sumForEach(BucketCounts)) − arrayCumSum(sumForEach(BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) / sumForEach(BucketCounts)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))])
+Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) / sumForEach(arrayMap(tuple(), BucketCounts))[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts)))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1]) * (0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) − arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts)))[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1]) / sumForEach(arrayMap(tuple(), BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts)))])
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
-   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(BucketCounts)
+   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
+   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(arrayMap(tuple(), BucketCounts))
    │  Skip merging: 0
    └──ReadFromMergeTree (otel.otel_metrics_histogram)
          Read type: Default
          Parts: 1 | Granules: 1
          Output: TimeUnix, Attributes, ResourceAttributes, ExplicitBounds, BucketCounts
          Prewhere filter
-         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'gen_ai.client.operation.duration\'
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND AggregationTemporality = 1 AND MetricUnit = \'s\' AND MetricName = \'gen_ai.client.operation.duration\'
          Indexes:
            Min-Max
              Keys:
@@ -227,20 +227,20 @@ Sorting (Sorting for ORDER BY)
              Granules: 1/1
            Ranges: 1
 -- e primary-key bounds
-Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(BucketCounts)) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(BucketCounts)) / sumForEach(BucketCounts)[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) * (0.99 * arraySum(sumForEach(BucketCounts)) − arrayCumSum(sumForEach(BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts)) − 1]) / sumForEach(BucketCounts)[arrayFirstIndex(Capture[UInt8, Float64](UInt64, UInt64) -> UInt8(0, 0.99 * arraySum(sumForEach(BucketCounts))), arrayCumSum(sumForEach(BucketCounts)), sumForEach(BucketCounts))])
+Output: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60, multiIf(uniqExact(ExplicitBounds) > 1 OR arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) = 0 OR arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) = 0, NULL, arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) > length(any(ExplicitBounds)), any(ExplicitBounds)[length(any(ExplicitBounds))], arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) = 1, if(any(ExplicitBounds)[1] > 0, any(ExplicitBounds)[1] * 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) / sumForEach(arrayMap(tuple(), BucketCounts))[1], any(ExplicitBounds)[1]), any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1] + (any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts)))] − any(ExplicitBounds)[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1]) * (0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts))) − arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts)))[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts))) − 1]) / sumForEach(arrayMap(tuple(), BucketCounts))[arrayFirstIndex(Capture[UInt8, Float64](Int64, Int64) -> UInt8(0, 0.99 * arraySum(sumForEach(arrayMap(tuple(), BucketCounts)))), arrayCumSum(sumForEach(arrayMap(tuple(), BucketCounts))), sumForEach(arrayMap(tuple(), BucketCounts)))])
 
 Sorting (Sorting for ORDER BY)
-│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60 ASC
+│  Sort description: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)) ASC, (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60 ASC
 └──Aggregating
-   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229141) DIV 60
-   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(BucketCounts)
+   │  Keys: if(mapContainsKey(Attributes, \'gen_ai.request.model\'), Attributes[\'gen_ai.request.model\'], if(mapContainsKey(ResourceAttributes, \'gen_ai.request.model\'), ResourceAttributes[\'gen_ai.request.model\'], NULL)), (toUnixTimestamp(TimeUnix) − 1767229140 − 1) DIV 60
+   │  Aggregates: uniqExact(ExplicitBounds), any(ExplicitBounds), sumForEach(arrayMap(tuple(), BucketCounts))
    │  Skip merging: 0
    └──ReadFromMergeTree (otel.otel_metrics_histogram)
          Read type: Default
          Parts: 1 | Granules: 1
          Output: TimeUnix, Attributes, ResourceAttributes, ExplicitBounds, BucketCounts
          Prewhere filter
-         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix < \'2026-01-01 01:59:01\' AND TimeUnix >= \'2026-01-01 00:59:01\' AND MetricName = \'gen_ai.client.operation.duration\'
+         Prewhere filter column:  bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) <= \'2026-01-01 01:00:00\' AND toStartOfHour(TimeUnix) >= \'2026-01-01 00:00:00\' AND TimeUnix <= \'2026-01-01 01:59:00\' AND TimeUnix > \'2026-01-01 00:59:00\' AND AggregationTemporality = 1 AND MetricUnit = \'s\' AND MetricName = \'gen_ai.client.operation.duration\'
          Indexes:
            Min-Max
              Keys:

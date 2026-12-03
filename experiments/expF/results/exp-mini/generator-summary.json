@@ -1,0 +1,207 @@
+{
+  "elapsed_seconds": 0.107,
+  "encoded_bytes": 1864420,
+  "mb_per_second": 17.4,
+  "metrics": {
+    "exemplars": 3024,
+    "points": {
+      "exponential_histogram": 1440,
+      "histogram": 2880,
+      "number": 18000
+    },
+    "rejected": 0,
+    "requests": 12,
+    "series": 124,
+    "wire_bytes": 3112086
+  },
+  "overall": {
+    "bytes_by_class": {
+      "input_messages": 0,
+      "other": 1846934,
+      "output_messages": 0,
+      "system_instructions": 0,
+      "tool_arguments_results": 0,
+      "tool_definitions": 0
+    },
+    "bytes_per_trace": {
+      "max": 76378,
+      "p50": 1504,
+      "p90": 16896,
+      "p99": 48128
+    },
+    "chat_span_payload_bytes": {
+      "max": 116,
+      "p50": 86,
+      "p90": 94,
+      "p99": 106
+    },
+    "payload_bytes_per_span": {
+      "max": 133,
+      "p50": 66,
+      "p90": 94,
+      "p99": 132
+    },
+    "repeated_fraction": 0.9333,
+    "spans_per_trace": {
+      "max": 214,
+      "p50": 4,
+      "p90": 49,
+      "p99": 140
+    },
+    "traces": 300
+  },
+  "profiles": {
+    "chat": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 217642,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 4127,
+        "p50": 3008,
+        "p90": 3904,
+        "p99": 4127
+      },
+      "chat_span_payload_bytes": {
+        "max": 111,
+        "p50": 82,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 132,
+        "p50": 86,
+        "p90": 118,
+        "p99": 132
+      },
+      "repeated_fraction": 0.8074,
+      "spans_per_trace": {
+        "max": 10,
+        "p50": 7,
+        "p90": 9,
+        "p99": 10
+      },
+      "traces": 74
+    },
+    "coding": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 879949,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 76378,
+        "p50": 31232,
+        "p90": 48128,
+        "p99": 75776
+      },
+      "chat_span_payload_bytes": {
+        "max": 116,
+        "p50": 78,
+        "p90": 94,
+        "p99": 110
+      },
+      "payload_bytes_per_span": {
+        "max": 132,
+        "p50": 61,
+        "p90": 94,
+        "p99": 114
+      },
+      "repeated_fraction": 0.9671,
+      "spans_per_trace": {
+        "max": 214,
+        "p50": 90,
+        "p90": 140,
+        "p99": 212
+      },
+      "traces": 27
+    },
+    "simple": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 154438,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 1363,
+        "p50": 1184,
+        "p90": 1312,
+        "p99": 1312
+      },
+      "chat_span_payload_bytes": {
+        "max": 116,
+        "p50": 86,
+        "p90": 94,
+        "p99": 98
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 90,
+        "p90": 126,
+        "p99": 132
+      },
+      "repeated_fraction": 0.3435,
+      "spans_per_trace": {
+        "max": 3,
+        "p50": 3,
+        "p90": 3,
+        "p99": 3
+      },
+      "traces": 146
+    },
+    "task": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 594905,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 49714,
+        "p50": 8064,
+        "p90": 25088,
+        "p99": 49714
+      },
+      "chat_span_payload_bytes": {
+        "max": 112,
+        "p50": 86,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 57,
+        "p90": 90,
+        "p99": 126
+      },
+      "repeated_fraction": 0.9359,
+      "spans_per_trace": {
+        "max": 147,
+        "p50": 24,
+        "p90": 70,
+        "p99": 147
+      },
+      "traces": 53
+    }
+  },
+  "repeated_across_traces": {
+    "system_instructions": 0.9339,
+    "tool_definitions": 0.9066
+  },
+  "seed": 1,
+  "sessions": 92,
+  "spans": 5123,
+  "traces": 300
+}

@@ -50,7 +50,7 @@ def series_counter(delta):
                     pts.append((t(k), t(k) - STEP, inc))
                     continue
                 if (host, k) == HOST_RESET:
-                    cum, start = 0, t(k)
+                    cum = 0   # the counter restarts, its start stays
                 cum += inc
                 pts.append((t(k), start, cum))
             out.append((host, d, pts))
@@ -72,7 +72,7 @@ def series_hist(name, delta):
                     pts.append((t(k), t(k) - STEP, inc, ex))
                     continue
                 if (m, k) == MODEL_RESET:
-                    cum, start = [0] * len(cum), t(k)
+                    cum, start = [0] * len(cum), t(k) - 30   # a restart with a new start before its time: a new chain
                 cum = [a + b for a, b in zip(cum, inc)]
                 pts.append((t(k), start, list(cum), ex))
             out.append((m, ty, bounds, pts))
@@ -121,17 +121,25 @@ def counts():
 
 # ---- answers from the meaning in the design -------------------------------------------------------------------
 
-def increase(pts, read_from, cumulative_count_of):
-    """pts [(time, start, value)] in time order -> [(time, amount)] by the cumulative rule of section D."""
-    out, prev = [], None
+def fell(v, prev):
+    if isinstance(v, list):
+        return sum(v) < sum(prev) or any(x < y for x, y in zip(v, prev))
+    return v < prev
+
+
+def increase(pts, read_from, frm):
+    """pts [(time, start, value)] in time order, value a number or a list of bucket counts -> [(time, amount)].
+    Chains per start (a start of 0 or after the time is 0); a reset adds the whole point (read API, R20 to R22)."""
+    chains, out = {}, []
     for tt, ss, v in pts:
+        key = ss if ss <= tt else 0
+        prev = chains.get(key)
         if prev is None:
-            amt = v if (ss != 0 and ss >= read_from) else 0
+            amt = v if (tt > frm and 0 < key < tt and key >= read_from) else ([0] * len(v) if isinstance(v, list) else 0)
         else:
-            reset = (ss != 0 and ss != prev[1]) or cumulative_count_of(v) < cumulative_count_of(prev[2])
-            amt = v if reset else sub(v, prev[2])
+            amt = v if fell(v, prev) else sub(v, prev)
+        chains[key] = v
         out.append((tt, amt))
-        prev = (tt, ss, v)
     return out
 
 
@@ -157,7 +165,7 @@ def quantile(bounds, counts, q):
 
 
 def window(end, secs):
-    return end + 1 - secs, end + 1     # [from, to): the last `secs` seconds, to = last point + 1 s
+    return end - secs, end     # (from, to]: the last `secs` seconds, to = the last point
 
 
 def expect(temp):
@@ -170,8 +178,8 @@ def expect(temp):
     for h, host in enumerate(HOSTS):
         for state in ("used", "free"):
             for k in range(N):
-                if f <= t(k) < to:
-                    c[(t(k) - f) // STEP] = c.get((t(k) - f) // STEP, 0) + 1000000 * (h + 1) + 1000 * k + (5 if state == "free" else 0)
+                if f < t(k) <= to:
+                    c[(t(k) - f - 1) // STEP] = c.get((t(k) - f - 1) // STEP, 0) + 1000000 * (h + 1) + 1000 * k + (5 if state == "free" else 0)
     r["c"] = c
     # d: rate by host
     d = {}
@@ -179,21 +187,21 @@ def expect(temp):
         if delta:
             incs = [(tt, v) for tt, _, v in pts]
         else:
-            incs = increase([p for p in pts if f - STEP <= p[0] < to], f - STEP, lambda v: v)
+            incs = increase([p for p in pts if f - STEP < p[0] <= to], f - STEP, f)
         for tt, a in incs:
-            if f <= tt < to:
-                key = (host, (tt - f) // STEP)
+            if f < tt <= to:
+                key = (host, (tt - f - 1) // STEP)
                 d[key] = d.get(key, 0) + a / STEP
     r["d"] = d
     # e: 0.99 quantile of the duration histogram by model
     cells = {}
     for m, _, bounds, pts in series_hist(DUR, delta):
         if delta:
-            incs = [(tt, c_) for tt, _, c_, _ in pts if f <= tt < to]
+            incs = [(tt, c_) for tt, _, c_, _ in pts if f < tt <= to]
         else:
-            incs = [(tt, a) for tt, a in increase([(tt, ss, c_) for tt, ss, c_, _ in pts if f - STEP <= tt < to], f - STEP, sum) if f <= tt < to]
+            incs = [(tt, a) for tt, a in increase([(tt, ss, c_) for tt, ss, c_, _ in pts if f - STEP < tt <= to], f - STEP, f) if f < tt <= to]
         for tt, a in incs:
-            key = (m, (tt - f) // STEP)
+            key = (m, (tt - f - 1) // STEP)
             cells[key] = a if key not in cells else [x + y for x, y in zip(cells[key], a)]
     r["e"] = {k: quantile(DUR_BOUNDS, v, 0.99) for k, v in cells.items()}
     # f: exemplars of the last five minutes
@@ -201,7 +209,7 @@ def expect(temp):
     ex = set()
     for m, _, _, pts in series_hist(DUR, delta):
         for tt, _, _, e in pts:
-            if f5 <= tt < to5:
+            if f5 < tt <= to5:
                 ex.add((e[1], e[2]))
     r["f"] = ex
     return r

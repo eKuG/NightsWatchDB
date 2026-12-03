@@ -1,0 +1,3 @@
+CONTAINER ID   IMAGE                   COMMAND                   CREATED          STATUS          PORTS     NAMES
+dd78f4cf8cdd   rust:1.100.0-bookworm   "sh -euc 'rustup com…"    5 minutes ago    Up 5 minutes              nwdb-lane-b
+cbb63ce01a96   rust:1.100.0-bookworm   "sh -eu -c '\n    # T…"   20 minutes ago   Up 20 minutes             silly_kapitsa

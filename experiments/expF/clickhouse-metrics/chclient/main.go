@@ -44,7 +44,20 @@ func main() {
 	warm := flag.Int("warmup", 20, "unmeasured requests first")
 	var sqls list
 	flag.Var(&sqls, "sql", "query (repeatable)")
+	file := flag.String("file", "", "file of queries separated by a line holding only \";;\" (request i uses query i modulo the count)")
 	flag.Parse()
+	if *file != "" {
+		b, err := os.ReadFile(*file)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		for _, q := range strings.Split(string(b), "\n;;\n") {
+			if q = strings.TrimSpace(q); q != "" {
+				sqls = append(sqls, q)
+			}
+		}
+	}
 	if *kind == "" || len(sqls) == 0 {
 		fmt.Fprintln(os.Stderr, "usage: chclient -kind NAME -sql QUERY [-sql QUERY ...]")
 		os.Exit(2)

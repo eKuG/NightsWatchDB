@@ -1,7 +1,7 @@
-run smoke-cumulative 2026-12-03T16:43:10Z source=standin temporality=cumulative
+run smoke-cumulative 2026-12-03T17:32:04Z source=standin temporality=cumulative
 docker 29.9.3
 14 CPUs, 16787087360 bytes in the VM
 gen flags: 
 clickhouse: clickhouse/clickhouse-server:26.11.7.10@sha256:307d2af270723594bc712088f1dc752c57701966d3d161e3ef64816db9b7ea3e
 collector: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
-client image: sha256:5fc95e2b0459dce835752949fe3ba2527ffc30b97c5cf7b5fe70f4fcbef00ba0
+client image: sha256:3d895e09e46773380ea1eefcf0618ee758bdc41909b80c8d9e033e432f5adccb

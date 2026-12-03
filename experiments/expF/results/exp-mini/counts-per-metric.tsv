@@ -1,0 +1,7 @@
+metric	kind	table	wire_points	clickhouse_rows	wire_series	clickhouse_series	wire_exemplars	clickhouse_exemplars	verdict
+gen_ai.client.operation.duration	exponential_histogram	otel_metrics_exponential_histogram	1440	1440	8	8	1008	1008	equal
+gen_ai.client.token.usage	histogram	otel_metrics_histogram	2880	2880	16	16	2016	2016	equal
+system.cpu.time	sum	otel_metrics_sum	11520	11520	64	64	0	0	equal
+system.filesystem.usage	gauge	otel_metrics_gauge	2880	2880	16	16	0	0	equal
+system.memory.usage	gauge	otel_metrics_gauge	1440	1440	8	8	0	0	equal
+system.network.io	sum	otel_metrics_sum	2160	2160	12	12	0	0	equal

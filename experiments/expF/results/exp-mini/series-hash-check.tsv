@@ -1,0 +1,6 @@
+table	rows	series_unsorted_maps	series_sorted_maps	distinct_key_hash_attributes
+otel_metrics_gauge	4320	24	24	12
+otel_metrics_sum	13680	76	76	38
+otel_metrics_histogram	2880	16	16	16
+otel_metrics_exponential_histogram	1440	8	8	8
+otel_metrics_summary	0	0	0	0

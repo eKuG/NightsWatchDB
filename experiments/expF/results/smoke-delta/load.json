@@ -3,41 +3,49 @@
  "source": "standin",
  "temporality": "delta",
  "gen_flags": "",
- "metric_rows_total": 2703,
+ "metric_rows_total": 2862,
  "spans": 0,
- "generator_wall_s_from_docker_run_to_exit": 65.25899982452393,
- "wall_s_to_all_points_in_clickhouse": 66.8659999370575,
- "points_per_s_over_the_load": 40.42413188383328,
+ "generator_wall_s_from_docker_run_to_exit": 65.01199984550476,
+ "wall_s_to_all_points_in_clickhouse": 66.16899991035461,
+ "points_per_s_over_the_load": 43.25288282847589,
  "clickhouse_cpu_s_load": {
-  "user": 4.817363,
-  "sys": 1.011368
+  "user": 4.512134,
+  "sys": 0.887921
  },
- "clickhouse_cpu_s_load_total": 5.828731,
- "clickhouse_cpu_s_per_million_points": 2156.3932667406584,
- "clickhouse_peak_memory_bytes_load": 898662400,
+ "clickhouse_cpu_s_load_total": 5.400055,
+ "clickhouse_cpu_s_per_million_points": 1886.8116701607269,
+ "clickhouse_peak_memory_bytes_load": 704057344,
  "collector_cpu_s_load": {
-  "user": 0.157622,
-  "sys": 0.101288
+  "user": 0.125583,
+  "sys": 0.096546
  },
- "collector_peak_memory_bytes": 72835072,
- "settle_wait_s_incl_10s_idle": 11.792999982833862,
+ "collector_cpu_s_settle": {
+  "user": 0.037603,
+  "sys": 0.021633
+ },
+ "collector_cpu_s_through_settle": {
+  "user": 0.163186,
+  "sys": 0.118179
+ },
+ "collector_peak_memory_bytes": 70598656,
+ "settle_wait_s_incl_10s_idle": 11.95900011062622,
  "clickhouse_cpu_s_settle": {
-  "user": 1.162443,
-  "sys": 0.360636
+  "user": 1.218513,
+  "sys": 0.37728
  },
- "optimize_wall_s": 1.1200001239776611,
+ "optimize_wall_s": 1.2309999465942383,
  "clickhouse_cpu_s_optimize": {
-  "user": 0.511776,
-  "sys": 0.214567
+  "user": 0.724199,
+  "sys": 0.215346
  },
- "data_dir_bytes_whole": 7374019,
- "clickhouse_peak_memory_bytes_since_restart_after_queries": 641523712,
+ "data_dir_bytes_whole": 7691230,
+ "clickhouse_peak_memory_bytes_since_restart_after_queries": 683839488,
  "collector_counts": {
-  "accepted": 680,
+  "accepted": 718,
   "refused": 0,
   "send_failed": 0,
   "enqueue_failed": 0,
-  "sent": 2703,
+  "sent": 2741,
   "warn_or_error_log_lines": 3
  }
 }

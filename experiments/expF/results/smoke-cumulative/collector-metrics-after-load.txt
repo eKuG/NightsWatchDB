@@ -20,22 +20,22 @@ otelcol_fileconsumer_open_files 1
 otelcol_fileconsumer_reading_files 0
 # HELP otelcol_process_cpu_seconds Total CPU user and system time in seconds [Alpha]
 # TYPE otelcol_process_cpu_seconds counter
-otelcol_process_cpu_seconds 0.38
+otelcol_process_cpu_seconds 0.35
 # HELP otelcol_process_memory_rss Total physical memory (resident set size) [Alpha]
 # TYPE otelcol_process_memory_rss gauge
-otelcol_process_memory_rss 2.36900352e+08
+otelcol_process_memory_rss 2.34815488e+08
 # HELP otelcol_process_runtime_heap_alloc_bytes Bytes of allocated heap objects (see 'go doc runtime.MemStats.HeapAlloc') [Alpha]
 # TYPE otelcol_process_runtime_heap_alloc_bytes gauge
-otelcol_process_runtime_heap_alloc_bytes 4.6038272e+07
+otelcol_process_runtime_heap_alloc_bytes 4.490952e+07
 # HELP otelcol_process_runtime_total_alloc_bytes Cumulative bytes allocated for heap objects (see 'go doc runtime.MemStats.TotalAlloc') [Alpha]
 # TYPE otelcol_process_runtime_total_alloc_bytes counter
-otelcol_process_runtime_total_alloc_bytes 8.0056992e+07
+otelcol_process_runtime_total_alloc_bytes 7.9058512e+07
 # HELP otelcol_process_runtime_total_sys_memory_bytes Total bytes of memory obtained from the OS (see 'go doc runtime.MemStats.Sys') [Alpha]
 # TYPE otelcol_process_runtime_total_sys_memory_bytes gauge
-otelcol_process_runtime_total_sys_memory_bytes 6.8548872e+07
+otelcol_process_runtime_total_sys_memory_bytes 7.2485144e+07
 # HELP otelcol_process_uptime Uptime of the process [Alpha]
 # TYPE otelcol_process_uptime counter
-otelcol_process_uptime 68.728353795
+otelcol_process_uptime 69.471571338
 # HELP otelcol_receiver_accepted_metric_points Number of metric points successfully pushed into the pipeline. [Alpha]
 # TYPE otelcol_receiver_accepted_metric_points counter
 otelcol_receiver_accepted_metric_points{receiver="hostmetrics",transport=""} 210
@@ -69,4 +69,4 @@ promhttp_metric_handler_errors_total{cause="encoding"} 0
 promhttp_metric_handler_errors_total{cause="gathering"} 0
 # HELP target_info Target metadata
 # TYPE target_info gauge
-target_info{service_instance_id="777eaded-c65f-4641-9de4-b6477d0decfc",service_name="otelcol-contrib",service_version="0.166.0"} 1
+target_info{service_instance_id="529f095c-5996-4a0f-972c-2f839da64e5f",service_name="otelcol-contrib",service_version="0.166.0"} 1

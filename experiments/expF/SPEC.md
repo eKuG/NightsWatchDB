@@ -9,24 +9,30 @@ what a ClickHouse user gets without tuning. The method, the file layout and the
 honesty rules are experiment D's. Every choice is written down here, including
 the ones that could favour either side.
 
-Status: phase 1. The harness is built and was proved end to end on small
-stand-in data (`results/smoke-*`, never to be quoted as results). The real runs
-wait for the generator's metrics mode; the flags of `m1`, the generator
-summary's field names and the metric and attribute names marked "to confirm"
-below are filled in then.
+Status: the real data set has been run once (`results/run1`, counts and storage valid, rates, CPU and latencies taken
+on a busy machine and marked as such). The timed query run is still to do on a quiet machine. The harness was first
+proved on small stand-in data (`results/smoke-*`, never to be quoted as results) and the exponential-histogram
+quantile on a small `--metrics-exp-hist` load (`results/exp-mini`, also not a result).
 
-Run it: `SOURCE=generator GEN_FLAGS='...' GEN_EXPR_gauge='...' ... ./official-m1.sh run1`
-(needs Docker and `python3`), or the smoke run
-`SOURCE=standin CLIENT_ARGS='-n 30 -warmup 5' ./official-m1.sh smoke-cumulative`
-(about 2 minutes; `TEMPORALITY=delta` for the delta forms of the queries).
+Run it (needs Docker and `python3`; about 45 minutes with the `zstd -19` reference):
+
+    SOURCE=generator GEN_FLAGS='--no-content --traces 20000 --seed 1 --window 24h --metrics --metrics-interval 60s \
+      --metrics-temporality cumulative --host-metrics 200' ./official-m1.sh run1
+
+For the exponential-histogram variant add `--metrics-exp-hist` to the flags (the script then runs kind g in place of e).
+Smoke run: `SOURCE=standin ./official-m1.sh smoke-cumulative` (about 2 minutes;
+`TEMPORALITY=delta` for the delta forms of the queries).
 
 ## What is measured
 
-- Data: the `m1` data set from the generator image built from the branch that
-  has the metrics mode (flags to be filled in). Points are sent in OTLP gRPC,
-  gzip, to the Collector. If the generator also sends spans (the GenAI
-  histograms' exemplars point at them), the Collector has a traces pipeline
-  into ClickHouse as well and only metrics are reported.
+- Data: the `m1` data set from the generator image built from this checkout
+  (`docker build -t nwdb-expf-tracegen bench/tracegen`): `--no-content --traces 20000
+  --seed 1 --window 24h --metrics --metrics-interval 60s --metrics-temporality cumulative
+  --host-metrics 200`. Points are sent in OTLP gRPC, gzip, to the Collector, and the same
+  requests are written to a volume with `--metrics-out-file` for the references. The generator
+  also sends the 20,000 traces' spans (the exemplars point at them); the Collector has a traces
+  pipeline into ClickHouse so that it does not refuse them. Only the metric tables are reported
+  for storage, and the load time is shared with the spans.
 - Load: wall time, points a second, ClickHouse CPU seconds and peak memory,
   the Collector's CPU seconds and peak memory (reported beside, never added),
   rejected, refused or dropped points (the Collector's own counters).
@@ -82,8 +88,9 @@ Experiment D's, with these changes only:
   processor.
 - Load clock: from the start of the generator until, polled once a second,
   `count()` of each table (all rows of the table) equals the points sent of that
-  kind. The Collector is stopped then (a stop flushes its queue), so its CPU
-  covers the load only.
+  kind (all five tables together, and the spans). The Collector keeps running
+  through the settle, as in experiment D, and is stopped after it (a stop flushes
+  its queue); its CPU is reported for the load, for the settle and through both.
 - CPU, peak memory, settling (no merge for 10 polls), `OPTIMIZE TABLE ... FINAL`
   on each table (as experiment D and A), restart with a clean stop, the query
   phase through ClickHouse's HTTP interface with Go `net/http`, one connection,
@@ -145,76 +152,65 @@ values, no map indexes) may be added later as a labelled extra if it is cheap.
 
 ## The six queries
 
-The SQL is in `clickhouse-metrics/queries.sh`, one function per kind, with the
-way each differs from the design in a comment above it; the exact text of each
-run is in `results/RUN/queries.sql`. The window of c, d, e, f and the series
-list is the last hour (the exemplars: the last 5 minutes) of the data of the
-metric, to = last point + 1 s; the list covers all the data. Step 60 s, quantile
-0.99, limit 100. All use `otel.*` tables; the series key is
-`cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))`.
-Metric names to confirm against the generator: gauge `system.memory.usage`,
-counter `system.network.io`, `gen_ai.client.token.usage`,
-`gen_ai.client.operation.duration`; group keys `host.name`,
-`gen_ai.request.model`.
+The SQL is in `clickhouse-metrics/queries.sh` (and `queries-exp.sh`), one function per kind, with the way each differs from the read
+API (`cp9-read-api.md`, which replaced section D of the design) in a comment above it; the exact text of each run is in
+`results/RUN/queries.sql`. The range is (from, to] and the buckets are (from + i x step, from + (i+1) x step], as the API (R6);
+cumulative increases follow chains per (series, start) with the reset test of R20 to R22. The window of c, d, e, f and the series
+list is the last hour (the exemplars: the last 5 minutes) of the data of the metric, to = the last stored second, from = to - 1 h;
+the list covers all the data. Step 60 s, quantile 0.99, limit 100. All use `otel.*` tables; the series key is
+`cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes))`. Metric names: gauge `system.memory.usage`, counter
+`system.network.io`, `gen_ai.client.token.usage`, `gen_ai.client.operation.duration`; group keys `host.name` (a resource attribute)
+and `gen_ai.request.model`.
 
-Where the SQL cannot mean the same as the design:
+Where the SQL cannot mean the same as the API:
 
-- Whole seconds in, whole seconds out.
-- No null buckets: a bucket with no point is a missing row, not a null.
-- `incompatible` is not counted: a cell whose points have different bounds is
-  NULL and nothing more.
-- Series ids are 64-bit hashes, so "ordered by series id" is a different order
-  and no `after` cursor exists. `limit` counts rows (the design's list counts
-  names). There is no `truncated` flag.
-- Exact distinct series (`uniqExact`) over the range, where the design reports
-  the most series in one part.
-- No 64 MiB state budget; ClickHouse's own memory limit (4 GB) applies.
-- A point with the no-recorded-value flag is skipped (as the design), but
-  that skipped point does not break the chain of its series for the cumulative
-  rules (the design does break it).
-- Sums over many series run in doubles, as the design's values do.
+- Whole seconds in, whole seconds out. A point is placed by the second its time falls in, so a point whose true time is just
+  after a bucket edge on a whole second is stored on the edge and goes to the earlier bucket (an (a, b] bucket holds the edge
+  second). `results/RUN/whole-second-effect.txt` counts the cells that differ from the same query on the true nanosecond times.
+- No null buckets: a bucket with no point is a missing row, not a null. N = 0 gives NULL where the API gives "NaN".
+- `incompatible` is not listed: a cell whose points have different bounds is NULL and nothing more.
+- Series ids are 64-bit hashes, so "ordered by series id" is a different order and no `after` cursor exists. `limit` counts rows (the
+  API's list counts names). There is no `truncated` flag.
+- Exact distinct series (`uniqExact`) over the range; the API reports the most series in one part and counts whole parts.
+- No 64 MiB state budget and no 100-group limit: ClickHouse's own memory limit (4 GB) applies. The API's limit of 100 listed groups
+  would refuse kind d on 200 hosts; the SQL returns all 200.
+- Values are doubles; the API takes integer differences in i128.
+- The exporter does not store the exponential histogram's zero threshold, so a change of it cannot be a reset or an incompatible cell
+  here; and negative buckets and points of one cell with different scales are not handled (see g).
+- Group key text of non-string attribute values is not the API's text.
 
 Per kind:
 
-a. **List** (`a_list`): the five tables unioned, grouped by name, kind,
-   temporality, monotonic, unit, with `count()` and `uniqExact(series)`. One form:
-   no leading key column is bound, so only the daily partitions prune.
-b. **Series of the token histogram** (`b_series_plain`, `b_series_pk`):
-   `GROUP BY` the series hash, `ORDER BY` it, 100 rows with resource, scope name,
-   attributes. The `pk` form adds bounds on `toStartOfHour(TimeUnix)`, which the
-   sort key can use (a bound on `TimeUnix` alone cannot reach the third key
-   column; the `minmax` index and the partition still apply to the plain form).
-c. **`last` of a gauge** (`c_last_*`): per series and bucket `argMax(Value,
-   TimeUnix)`, then summed per bucket (the design's group value is the sum of
-   the series' lasts, with no look-back). Plain and `pk`.
-d. **`rate` of a cumulative counter by host** (`d_rate_*`): the design's reset
-   rule is implemented, not skipped: window functions over the series ordered by
-   time give the predecessor; a point is a reset when `start != 0` and `start`
-   differs from the predecessor's, or the value fell, and then adds its whole
-   value; otherwise it adds the difference; the first point read adds its value
-   only if its start is not 0 and not before `from - step`, else it is the
-   baseline. Points from `from - step` serve as predecessors only. The increase is
-   summed per host and bucket and divided by the bucket width. For delta data the
-   form is the sum of the values per bucket (`TEMPORALITY=delta`). The host is the
-   point attribute `host.name`, else the resource attribute.
-e. **0.99 quantile of the duration histogram by model** (`e_quantile_*`): per
-   point the increase of every bucket count by the same rule as d (a reset when
-   the start changed, the total `Count` fell or the bounds changed; for delta the
-   counts as they are), added per (model, bucket) with `sumForEach`; rank =
-   q x total, the first bucket with a count above 0 whose running total reaches the
-   rank, linear interpolation inside it, bucket 0 from 0 when its bound is
-   positive, the overflow bucket returns the highest bound, total 0 gives NULL.
-   The text of the design says "the reset rules above" for histograms without
-   naming the value that must not fall; the total count is used. The exponential
-   histogram quantile is not one of the six kinds and is not written.
-f. **Exemplars of 5 minutes** (`f_exemplars_*`): `ARRAY JOIN` over the five
-   exemplar arrays, points whose time is in range, ordered by series then point
-   time (then exemplar time and trace id, which the design leaves open), 100
-   rows. Plain and `pk` as b.
+a. **List** (`a_list`): the five tables unioned, grouped by name, kind, temporality, monotonic, unit, with `count()` and
+   `uniqExact(series)`. One form: no leading key column is bound, so only the daily partitions prune.
+b. **Series of the token histogram** (`b_series_*`): `GROUP BY` the series hash, `ORDER BY` it, 100 rows with resource, scope name,
+   attributes. The `pk` form adds bounds on `toStartOfHour(TimeUnix)`, which the sort key can use in principle.
+c. **`last` of a gauge** (`c_last_*`): per series and bucket `argMax(Value, TimeUnix)`, then summed per bucket (R10; a series whose
+   latest point is flagged adds nothing).
+d. **`rate` of a cumulative counter by host** (`d_rate_*`): the API's rules, not skipped: window functions over the chain (series and
+   start) ordered by time give the predecessor; a point whose value fell adds its whole value, otherwise the difference; the first point
+   of a chain adds itself only if its time is after `from`, 0 < start < time and start >= `from` - step, else it is the baseline. Points
+   in (`from` - step, `from`] serve as predecessors only; flagged and non-finite points are not points. Increases are summed per host and
+   bucket and divided by the bucket width. Delta data: the sum of the values per bucket (`TEMPORALITY=delta`).
+e. **0.99 quantile of the duration histogram by model** (`e_quantile_*`): per point the increase of every bucket count by the same rule
+   (a point is a reset when its count fell, any bucket count fell or its bounds changed), added per (model, bucket) with `sumForEach`;
+   rank = q x N, the first bucket with a count above 0 whose running total reaches the rank, linear interpolation inside it, bucket 0
+   from 0 when its bound is positive, the overflow bucket returns the last bound.
+g. **0.99 quantile when the duration metric is an exponential histogram** (`g_*`, with `--metrics-exp-hist`; not part of the six kinds
+   until that variant is run): the same chains; the increases of positive buckets are aligned by absolute index (offset + position) and
+   added per index with `ARRAY JOIN` and `GROUP BY`; the zero bucket ranks first; bucket j of scale s gives 2^((j + frac) x 2^-s). A scale
+   change inside a chain is treated as a reset (the API resets on a rise and brings a lower scale down); points of one cell with
+   different scales give NULL (the API brings them to the lowest scale).
+f. **Exemplars of 5 minutes** (`f_exemplars_*`): `ARRAY JOIN` over the five exemplar arrays, points whose time is in range, ordered by
+   series, point time, then stored order, 100 rows.
 
-Headline rule (as experiment D): the faster of the two forms of a kind, if the
-two answers are identical (the script compares the whole answer of both,
-`forms-compared.tsv`); the plain form is always reported beside.
+Headline rule (as experiment D): the faster of the two forms of a kind, if the two answers are identical (the script compares the whole
+answer of both, `forms-compared.tsv`); the plain form is always reported beside. On `run1` the primary-key form selected the same granules
+as the plain form (the table's primary key already prunes on `MetricName`; see `explain.txt`), so the two are the same query to ClickHouse.
+
+Correctness of the SQL on the real data: the script decodes the request stream itself (`tools/metricwire`, standard library only) and
+computes the answers of a, c, d, e (or g) and f from it with the same rules, on the same whole seconds; `smoke/compare.py` compares the
+two (`reference-check.txt`). The same rules on true nanosecond times give `whole-second-effect.txt`.
 
 ## Choices that could favour one side
 
