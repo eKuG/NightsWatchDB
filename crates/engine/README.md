@@ -169,13 +169,10 @@ parts):
 
 ### Metrics
 
-> Status: the specification for checkpoint 9 (metrics), in progress. The engine
-> accepts metric batches into its buffer and rebuilds that buffer from the log,
-> but stores no metric part yet (it refuses a manifest that lists one). While
-> any metric point is buffered a flush does nothing, so no record is lost and
-> none is released from the log; `EngineStats::metrics_buffered` counts the
-> points and `Snapshot::buffered_metric_batches` returns them. The rest is the
-> specification of what is still to come.
+> Status: ingest, replay, the flush into metric parts, start-up and the four
+> reads are built. Merging metric parts and retention of metric parts are not
+> built yet: compaction leaves metric parts as they were flushed and retention
+> does not remove them.
 
 A metrics request is a request like the others, with batches of the metric
 buffer table (`nwdb_core::metric_schema`), one row per data point. The WAL tag
@@ -191,28 +188,49 @@ everything below works on batches and on the opaque `attrs`, `exemplars` and
   nothing more. Their memory counts toward `buffered_bytes` and back-pressure
   like the others, and `value_bytes` of the builder counts list values.
 - **Duplicates.** `(series_id, time_ns)` is a point's identity. Equal keys are
-  duplicates and one copy is kept: at flush, at merge and on every read over
-  parts and buffer. The first in input order wins (parts by id, then the frozen
-  buffer, then the active buffer). It differs from keeping the last only for
-  unequal copies, which only a misconfigured sender makes. A retried request
-  would otherwise double every sum, count and increase.
-- **Flush.** One metric part per window, by the point's own time and
-  `METRIC_WINDOW_NS`, written after the log parts in the same single manifest
-  commit. The rows are sorted by 48-byte keys (window, stream ordinal, series id,
-  time, batch, row); duplicates are adjacent and the first is kept. Late points
-  for an already flushed window form a new part, which merges later.
-- **Start-up** opens metric parts by kind and checks their format version.
-  **Compaction** merges per `(window, kind)`; `rows` and `pieces` are 0 in the
-  planner's view, which means no row cap. **Retention** sweeps metric parts with
-  the others, by each part's own window, which makes retention coarse at 2
-  hours.
-- **Stats**, new in `EngineStats`: `metric_parts`, `metric_bytes`,
-  `metric_points`, `metrics_buffered` and `metric_points_deduplicated`. A metric
-  window that can still merge counts in `windows_with_many_parts`.
+  duplicates and one copy is kept: at flush and on every read over parts and
+  buffer. The first in snapshot order wins (see Reads). It differs from keeping
+  the last only for unequal copies, which only a misconfigured sender makes. A
+  retried request would otherwise double every sum, count and increase.
+- **Flush.** The freeze moves the active metric buffer to the frozen one with
+  the other buffers. The frozen points are sorted by 48-byte keys (window,
+  stream, series id, time, batch, row), streams in stream order (name, kind,
+  temporality, monotonic, unit); copies are adjacent, the first in arrival order
+  is kept and the rest are counted in `metric_points_deduplicated`. One metric
+  part per window, by the point's own time and `METRIC_WINDOW_NS`, is written
+  after the log parts and listed in the same single manifest commit. A series
+  row takes its description and origin from the series' first point. Points are
+  written as slices of the frozen batches, not copied. The new parts and the
+  empty frozen buffer are published in one step, so a snapshot sees each point
+  once. Late points for a window already flushed form a new part of that
+  window. The log is trimmed by the same rule as for spans and logs.
+- **Start-up** checks the format version of each metric part the manifest lists
+  before it opens it (`check_metric_format_version`). A part of another version
+  stops the open with an error that names the version, and the directory is
+  left as it is. A metric part directory the manifest does not list is removed
+  like any other leftover.
+- **Compaction and retention.** `next_merge` never offers a metric window, and
+  the merge paths refuse a metric part with an error ("metric parts are not
+  merged by this build") rather than a panic. Metric windows do not count in
+  `windows_with_many_parts`. Retention does not remove metric parts yet.
+- **Stats** in `EngineStats`: `metric_parts`, `metric_bytes` and
+  `metric_points` (live metric parts, their bytes and points),
+  `metrics_buffered` (points in the active and the frozen buffer) and
+  `metric_points_deduplicated` (copies a flush dropped since start-up).
 
-**Reads (frozen).** The engine cannot parse attributes, and core must not, so a
-read takes a function from the server that maps a series to a group number or to
-"filtered out". It is called once per series per part, never once per point.
+**Reads.** The engine cannot parse attributes, and core must not, so a query
+takes a function from the server that maps a series to a group number or to
+"filtered out", and the series and exemplar reads take a filter. Each read works
+on one snapshot: the live metric parts whose window can hold a time of its
+range, then the frozen buffer, then the active buffer.
+
+**Snapshot order.** Parts by part id, then the frozen buffer, then the active
+buffer, each buffer batch by batch and row by row (arrival order). Of points
+with equal `(series_id, time_ns)` the first in snapshot order is kept; a listed
+series takes its fields from the first input that holds it. A flush gives its
+parts higher ids than every live part and keeps the first copy in arrival order,
+so the copy a read keeps does not change when points move from the buffer into
+parts.
 
 ```rust
 pub struct StreamSel<'a> {
@@ -223,25 +241,42 @@ pub struct StreamSel<'a> {
     pub monotonic: Option<bool>,   // stored false for every kind but sum
 }
 pub struct SeriesView<'a> { pub series_id: [u8; 16], pub origin: Origin<'a>, pub attrs: &'a [u8] }
-pub enum MetricFn { Last, Min, Max, Avg, Sum, Count, Rate, Increase, Quantile(f64) }   // q checked in [0, 1] by the server
+pub enum MetricFn { Last, Min, Max, Avg, Sum, Count, Rate, Increase, Quantile(f64) }
 pub struct MetricQuery<'a> {
     pub stream: StreamSel<'a>,
-    pub from_ns: i64, pub to_ns: i64, pub step_ns: i64,  // checked by the server; step already defaulted
+    pub from_ns: i64, pub to_ns: i64, pub step_ns: i64,  // checked again here
     pub func: MetricFn,
     pub group_of: &'a mut dyn FnMut(&SeriesView<'_>) -> Result<Option<u32>>,
     pub max_groups: u32,      // a limit on listed groups, not on ids handed out
-    pub state_bytes: usize,   // 64 MiB
+    pub state_bytes: usize,   // the server sets 64 MiB
 }
 pub struct MetricAnswer {
-    pub stream: StreamEntry,             // the selected stream
-    pub groups: u32,                     // listed groups
-    pub group_ids: Vec<u32>,             // listed group k is the one group_of numbered group_ids[k]
-    pub cells: Vec<Option<f64>>,         // group-major, groups x buckets; None = null; NaN and +-Inf render as strings
+    pub stream: StreamEntry,             // the selected stream's identity; counts and times 0
+    pub groups: u32,                     // listed groups: those with a valued point in (from, to]
+    pub group_ids: Vec<u32>,             // listed group k is the one group_of numbered group_ids[k], ascending
+    pub cells: Vec<Option<f64>>,         // group-major, groups x buckets; None = null
     pub series: Vec<u64>,                // per listed group, series with a valued point in (from, to]
     pub incompatible: Vec<Vec<u32>>,     // per listed group, bucket indexes made null
-    pub points_read: u64,                // point rows read from parts and buffer, before de-duplication
-    pub reads: MetricReadStats,
+    pub points_read: u64,                // rows of kept series in the read range, before de-duplication
+    pub reads: MetricReadStats,          // parts, blocks_read, series_ranges, point_ranges, series_rows_read, point_rows_read
 }
+pub struct StreamInfo { pub name: String, pub kind: u8, pub temporality: u8, pub monotonic: bool,
+                        pub unit: String, pub points: u64, pub series_max: u64 }
+pub struct SeriesQuery<'a> {
+    pub stream: StreamSel<'a>, pub from_ns: i64, pub to_ns: i64,
+    pub after: Option<[u8; 16]>, pub limit: usize, pub max_bytes: usize,
+    pub filter: &'a dyn Fn(&SeriesView<'_>) -> bool,
+}
+pub struct SeriesItem { pub series_id: [u8; 16], pub resource: Option<Vec<u8>>, pub scope: Option<Vec<u8>>,
+                        pub scope_name: Option<String>, pub scope_version: Option<String>, pub attrs: Vec<u8> }
+pub struct SeriesPage { pub series: Vec<SeriesItem>, pub next: Option<[u8; 16]> }
+pub struct ExemplarQuery<'a> {
+    pub stream: StreamSel<'a>, pub from_ns: i64, pub to_ns: i64,
+    pub limit: usize, pub max_bytes: usize,
+    pub filter: &'a dyn Fn(&SeriesView<'_>) -> bool,
+}
+pub struct ExemplarItem { pub series_id: [u8; 16], pub point_time_ns: i64, pub bytes: Vec<u8> }
+pub struct ExemplarPage { pub exemplars: Vec<ExemplarItem>, pub truncated: bool }
 impl Snapshot {
     pub fn list_metrics(&self, from_ns: i64, to_ns: i64, after: Option<&str>, limit: usize) -> Result<Vec<StreamInfo>>;
     pub fn metric_series(&self, q: &SeriesQuery<'_>) -> Result<SeriesPage>;
@@ -250,22 +285,56 @@ impl Snapshot {
 }
 ```
 
-`Engine` gets the same four methods, each taking a snapshot, as `list_logs`
+`Engine` has the same four methods, each taking a snapshot, as `list_logs`
 does. The semantics of each function are in the server README, "Metrics API".
 
-**How a query reads.** Every part whose window holds a time in the read range
-is a candidate: `(from, to]`, or `(max(0, from - step), to]` for a cumulative
-`increase`, `rate` or `quantile`, where the points at or before `from` serve only
-as predecessors. Parts are grouped in clusters of overlapping windows (one window
-each, until a later build changes `METRIC_WINDOW_NS`). Within a cluster a k-way
-merge runs by `series_id` over the stream's series rows in each part plus the
-buffer's matching rows (sorted once per query with 40-byte keys). The group
-function is called once per series per part. Points of kept series are read in
-runs, and the ranges of filtered-out series are skipped when they are longer
-than one chunk. The state a series carries to the next cluster is
-held in a map: one chain per start time for a cumulative stream, and the pending
-`last` value. Only the needed columns are read: `exemplars` never in a query,
-value columns never in an exemplar read.
+- **Stream selection.** A read resolves its stream from the directory records
+  of the parts and from the buffer. A name with more than one stream in range is
+  `InvalidArgument` that lists the parameters of each (`kind=sum&unit=1&
+  temporality=cumulative&monotonic=false | ...`, ten at most, then `| and N
+  more`); none is `NotFound` ("no metric stream named `x` in range"). A stream
+  with a part record that meets the range but no point in it answers with no
+  group.
+- **How a query reads.** The read range is `(from, to]`, or `(max(0, from -
+  step), to]` for a cumulative `increase`, `rate` or `quantile`, where the
+  points at or before `from` serve only as predecessors. The buffered points of
+  the stream in the read range are counted first, and their 40-byte keys are
+  made only when they fit the budget. The parts' windows and the buffered
+  points' windows are joined in clusters where they overlap, and the query walks
+  the clusters in time order. Within a cluster a k-way merge runs by
+  `series_id` over each part's series rows of the stream, read 8,192 rows at a
+  time, and the buffered keys; the points of one series merge by time, ties to
+  the first input in snapshot order. A part's points are read from the row the
+  series needs, up to 8,192 rows, so the points of consecutive kept series come
+  in one range and a filtered-out series' points are never read unless they lie
+  in a chunk already wanted. Only the needed columns are read: `exemplars` never
+  in a query, value columns never in an exemplar read. The state of each kept
+  series is carried in a map from one cluster to the next, with its group.
+- **`group_of`** is called at most once per series per query for a series it
+  groups (the group is carried with the state), and once per series per cluster
+  for a series it leaves out. It must give the same answer every time.
+- **Limits.** Over budget is `InvalidArgument` ("the query needs more than 64
+  MiB of state; ..."), checked as the state grows, never growth past it. More
+  listed groups than `max_groups` is `InvalidArgument` ("more than 100 groups;
+  ..."). A range, step or function the server should have refused is
+  `InvalidArgument` with the server's message. The limit of three `by` keys is
+  the server's: the engine sees only group numbers.
+- **Series and exemplars** merge every part whose record meets `(from, to]` with
+  the buffer in one pass, by series id. `metric_series` stops at `limit` or
+  after the series that takes the page's bytes past `max_bytes`, and `next` is
+  the last id when another series follows. `metric_exemplars` splits each
+  point's length-prefixed messages (a broken prefix gives the rest as one item)
+  and stops at `limit` or after the message that takes the bytes past
+  `max_bytes`, with `truncated` set. The byte caps count raw bytes, not rendered
+  JSON; the server bounds the rendered size.
+- **`list_metrics`** returns the streams with a part record or a buffered point
+  in `(from, to]` and a name after `after`, in stream order, every stream of a
+  name together, for at most `limit` names; a caller asks for one more to learn
+  whether more follow. `points` counts whole part records plus buffered points
+  in range, before de-duplication: an estimate. `series_max` is the most series
+  in one part or in the buffer.
+- **`reads`** are deltas of the parts' shared read counters, so a read that
+  runs at the same time on the same parts is counted too.
 
 **Bucket math (`metric_math`).** The arithmetic of a read is a module of pure
 functions with no I/O and no engine state, so the read path only feeds it.
@@ -288,15 +357,15 @@ exponent arithmetic) and the null, NaN and incompatible states of a cell follow
 rules R1 to R28 of the read specification; HTTP, JSON and the reading of parts
 are not in the module.
 
-**Memory bounds that must hold.**
+**Memory bounds.**
 
 | Path | Bound |
 |---|---|
 | Buffer | counted by `buffered_bytes` like spans and logs; back-pressure unchanged |
-| Flush | the frozen buffer, 48 bytes a row of keys, one output batch of 8,192 points and one row group (bytes measured with lists) |
+| Flush | the frozen buffer, 48 bytes a point of sort keys, one batch of series rows (at most 8,192 rows or 4 MiB) and the row group being filled; points are written as slices of the frozen batches (`metric_flush_peak_is_the_buffer_plus_keys`) |
 | Open part | the Parquet footers and offset indexes of two tables, and 36 bytes per 16 KiB directory block; nothing per series or point |
-| Merge | one read chunk per input and one output row group |
-| Query | a state budget (`state_bytes`; the server sets 64 MiB): 40 bytes per matching buffered point, the carried state per series, and the cells, plus one chunk per input. Over budget is an error, never growth |
+| Query | a state budget (`state_bytes`): 40 bytes per buffered point of the stream in the read range, the carried state per series with its map entry, the cells, and a slot per group number up to the highest, plus one chunk of series rows and one of points per input. Over budget is an error, never growth (`metric_query_over_budget_is_refused_not_grown`) |
+| Series, exemplars | the page, the buffered keys of the stream in range, and one chunk of series rows and one of points per part in range |
 
 ## Directory layout
 
