@@ -1456,8 +1456,9 @@ for the writer and what the writer holds; it follows `chunk_bytes`, not the
 number of inputs, the size of the inputs or the size of a point, nor whether
 large and small points share a row group
 (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points dealt over 1
-to 16 inputs, with the chunk and the writer fixed, peak within about 10% at a chunk of
-256 KiB; at 4 MiB the five peaks differ by about 20%, which this does not claim;
+to 16 inputs, with the chunk and the writer fixed, at a chunk of 256 KiB no peak
+is more than 10% above the peak of one input, and the peak falls a little as the
+inputs grow; at 4 MiB the five peaks differ by about 20%, which this does not claim;
 `merge_peak_follows_the_chunk_whatever_a_point_weighs`: points of 160 and 640
 buckets peak within a few chunks and a few row groups of the peak of number
 points; `merge_peak_follows_the_chunk_when_big_points_share_a_row_group_with_small`:

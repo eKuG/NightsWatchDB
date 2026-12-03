@@ -165,13 +165,13 @@ fn peaks_as_inputs_grow(chunk: usize) {
             .unwrap();
         peaks.push(used);
     }
-    let (low, high) = (
-        *peaks.iter().min().unwrap() as f64,
-        *peaks.iter().max().unwrap() as f64,
-    );
+    // What must not happen is growth with the number of inputs. A peak that
+    // falls as the inputs grow (each input's range is a smaller share of the
+    // chunk) is fine.
+    let (one, high) = (peaks[0] as f64, *peaks.iter().max().unwrap() as f64);
     assert!(
-        high <= low * 1.10,
-        "peaks from 1 to 16 inputs differ by more than 10% at a chunk of {chunk}: {peaks:?}"
+        high <= one * 1.10,
+        "a peak is more than 10% above the peak of one input at a chunk of {chunk}: {peaks:?}"
     );
 }
 
