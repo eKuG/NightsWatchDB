@@ -113,7 +113,11 @@ func (c *client) get(path string, q url.Values) ([]byte, error) {
 		return b, err
 	}
 	if resp.StatusCode != 200 {
-		return b, fmt.Errorf("%s: status %d", path, resp.StatusCode)
+		msg := string(b)
+		if len(msg) > 200 {
+			msg = msg[:200] + "..."
+		}
+		return b, fmt.Errorf("%s: status %d: %s", path, resp.StatusCode, msg)
 	}
 	return b, nil
 }
@@ -323,6 +327,9 @@ type kindResult struct {
 	// Results is the number of records the log kinds got back, summed over
 	// the measured requests; the other kinds leave it out.
 	Results int64 `json:"results,omitempty"`
+	// FirstError is the message of the first failed measured request, with
+	// the start of the server's answer for a status other than 200.
+	FirstError string `json:"first_error,omitempty"`
 }
 
 // run issues warm+n requests built by req(i) with the given concurrency and
@@ -345,7 +352,7 @@ func runWith(kind string, warm, n, conc int, results func([]byte) int, do func(i
 		ms      float64
 		bytes   int
 		results int
-		err     bool
+		err     error
 	}
 	total := warm + n
 	out := make([]res, total)
@@ -357,7 +364,7 @@ func runWith(kind string, warm, n, conc int, results func([]byte) int, do func(i
 			defer wg.Done()
 			for i := range next {
 				d, b, err := do(i)
-				out[i] = res{ms: float64(d) / 1e6, bytes: len(b), err: err != nil}
+				out[i] = res{ms: float64(d) / 1e6, bytes: len(b), err: err}
 				if err == nil && results != nil {
 					out[i].results = results(b)
 				}
@@ -374,7 +381,10 @@ func runWith(kind string, warm, n, conc int, results func([]byte) int, do func(i
 	for _, x := range out[warm:] {
 		r.Bytes += int64(x.bytes)
 		r.Results += int64(x.results)
-		if x.err {
+		if x.err != nil {
+			if r.Errors == 0 {
+				r.FirstError = x.err.Error()
+			}
 			r.Errors++
 		} else {
 			lat = append(lat, x.ms)
@@ -636,6 +646,8 @@ func realMain() error {
 	logTraces := flag.String("log-trace-ids", "", "with -logs: comma-separated trace ids for logs_trace (default: the summary's, else discovered traces)")
 	logWord := flag.String("log-word", "", "with -logs: word for logs_word (default: from the summary)")
 	logPhrase := flag.String("log-phrase", "", "with -logs: phrase for logs_phrase (default: from the summary)")
+	metrics := flag.Bool("metrics", false, "also time the metric queries of /api/v1/metrics (data: tracegen --metrics --metrics-temporality cumulative --host-metrics 200 over 24h from -from-ns)")
+	metricsOnly := flag.Bool("metrics-only", false, "with -metrics: skip the trace kinds")
 	logsOnly := flag.Bool("logs-only", false, "with -logs: skip the trace kinds, so that a run for the log kinds repeats nothing of the first run")
 	annotateOnly := flag.Bool("annotate-only", false, "run only the annotation phase, with the queries that use the annotations (the second half of a run whose first half was -annotate=false)")
 	wait := flag.String("wait", "", "URL: poll until it answers 200, print the Unix ns of the answer, and exit")
@@ -652,6 +664,9 @@ func realMain() error {
 	}
 	if *logsOnly && !*logs {
 		return fmt.Errorf("-logs-only needs -logs")
+	}
+	if *metricsOnly && !*metrics {
+		return fmt.Errorf("-metrics-only needs -metrics")
 	}
 	if *n < 1 || *conc < 1 || *warm < 0 {
 		return fmt.Errorf("n and concurrency must be at least 1, warmup at least 0")
@@ -709,7 +724,7 @@ func realMain() error {
 	add := func(k string, req func(int) (string, url.Values)) {
 		kinds = append(kinds, run(c, k, *warm, *n, *conc, req))
 	}
-	if !*annotateOnly && !*logsOnly {
+	if !*annotateOnly && !*logsOnly && !*metricsOnly {
 		add("open_trace", func(i int) (string, url.Values) { return "/api/v1/traces/" + pick[i], nil })
 		add("list_newest_50", list(nil))
 		add("list_service_50", list(url.Values{"service": {service}}))
@@ -755,6 +770,13 @@ func realMain() error {
 		}
 		lp = &in
 		kinds = append(kinds, runLogs(c, in, *from, *to, *warm, *n, *conc)...)
+	}
+
+	var mp *metricParams
+	if *metrics {
+		p := newMetricParams(*seed, *from, *to)
+		mp = &p
+		kinds = append(kinds, runMetrics(c, p, *warm, *n, *conc)...)
 	}
 
 	var ann *annReport
@@ -808,6 +830,10 @@ func realMain() error {
 	if lp != nil {
 		lj, _ := json.Marshal(lp)
 		fmt.Printf("\"logs_params\":%s,\n", lj)
+	}
+	if mp != nil {
+		mj, _ := json.Marshal(mp)
+		fmt.Printf("\"metrics_params\":%s,\n", mj)
 	}
 	fmt.Printf("\"discovered_traces\":%d,\"discovery_ms\":%.1f,\"server_span_count\":%d,\"token_rows_truncated\":%v,\n\"kinds\":[\n", len(ids), discoverMs, spans, truncated)
 	for i, k := range kinds {
