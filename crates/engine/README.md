@@ -417,7 +417,7 @@ are not in the module.
 ```
 <data_dir>/            exclusively locked (flock on the directory itself) for the life of the engine
 <data_dir>/manifest/   numbered manifest files
-<data_dir>/parts/      one directory per part, of spans, annotations or logs (and <id>.tmp while being written)
+<data_dir>/parts/      one directory per part, of spans, annotations, logs or metric points (and <id>.tmp while being written)
 <data_dir>/wal/        log files
 ```
 
