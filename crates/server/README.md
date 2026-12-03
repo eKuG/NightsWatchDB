@@ -3,8 +3,8 @@
 The first runnable form of NightsWatchDB. One process opens a data directory
 with the storage engine and offers two doors:
 
-- an **OTLP gRPC door** that accepts trace and log exports, and
-- a small **HTTP API** that reads traces and logs back.
+- an **OTLP gRPC door** that accepts trace, log and metric exports, and
+- a small **HTTP API** that reads traces, logs and metrics back.
 
 The crate is a library (`nwdb_server`, so tests can start a server on
 ephemeral ports) plus the binary `nightswatchdb`.
@@ -478,7 +478,11 @@ whose trace was gone when they were to be written) and `annotations_superseded`
 (records that merges of annotation parts left out because a newer record of the
 same annotation existed), and for logs `logs_buffered` (rows in the memory
 buffers), `log_parts`, `log_bytes` and `log_rows` (the live log parts, their
-size and their rows). The three `payload_*`
+size and their rows), and for metrics `metrics_buffered` (points in the memory
+buffers), `metric_parts`, `metric_bytes` and `metric_points` (the live metric
+parts, their size and their points) and `metric_points_deduplicated` (points
+that flushes dropped because the same series and time came earlier in the same
+flush). The three `payload_*`
 fields are for the flushed parts: the large text (prompts, completions, tool definitions and
 results, and other long values) their spans hold, counting every use; the same
 text with each distinct piece counted once per part; and what that takes on
@@ -856,10 +860,8 @@ freed by a flush while it waits.
 
 ## Metrics API
 
-> Status: the specification for checkpoint 9 (metrics), in progress. Neither the
-> metrics door nor these routes exist yet. This section is what they will do;
-> the semantics below are what the engine's functions compute (module
-> `metric_math` of the engine, and its tests).
+The door and the four routes below are built. The semantics below are what the
+engine's functions compute (module `metric_math` of the engine, and its tests).
 
 **The door.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
 on the OTLP gRPC port, beside traces and logs. The WAL tag is 3. Rejected points
@@ -955,7 +957,8 @@ the monotonic stream.
 
 ### Errors
 
-Every error body is `{"error":"<short message>"}`.
+Every error body is `{"error":"<short message>"}`. A message the engine made
+repeats the request's name or unit, so it is cut at 2048 bytes.
 
 | Status | When | Message |
 |---|---|---|
@@ -1043,6 +1046,12 @@ made null by mismatched bounds or zero thresholds; `[]` when none). Groups are
 sorted by key. `points_read` is the number of point rows read from parts and
 buffer, including baselines, duplicates and flagged points.
 
+A query holds its cells (groups times buckets, about 50 bytes each at most while
+it runs: 10 MiB at the limits of 100 groups and 2000 buckets) and the chunks of
+its reply, never the reply as JSON. Like the logs listing, it reads everything
+from one snapshot before the first byte is sent and drops the snapshot, so a
+client that reads slowly holds no part files or buffer rows.
+
 How each state of bucket i of a group shows:
 
 | State | `values[i]` | `incompatible` |
@@ -1073,7 +1082,8 @@ The group without `model` sorts first: null comes before any text.
 Selects one stream. Returns the exemplars of the kept, unflagged points whose time
 is in (`from`, `to`], from series that pass the filters, by series id, then point
 time, then stored order. It stops at `limit` exemplars (1 to 1,000, default 100)
-or at 4 MiB; `truncated` is true when more exist. There is no paging and no
+or at 4 MiB of rendered values, plus the exemplar that passed it. `truncated` is
+always present and is true when more exist. There is no paging and no
 newest-first order: to see more, narrow the range to the bucket of interest. An
 item has `series`, `point_time`, `time` (the exemplar's own time), `value` (an
 integer or a number as sent; non-finite as `"NaN"`, `"+Inf"`, `"-Inf"`; left out
@@ -1206,7 +1216,7 @@ acknowledged, and their senders retry.
 
 ## What is missing
 
-- OTLP over HTTP, and metrics (only trace and log export over gRPC; metrics are specified under "Metrics API" and in progress).
+- OTLP over HTTP (traces, logs and metrics go over gRPC only).
 - Authentication and TLS.
 - Writing spans or traces through the API (it takes annotations only), and
   annotating a trace before its spans have arrived.
