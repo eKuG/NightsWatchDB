@@ -1215,7 +1215,7 @@ open `LogPartReader`s and writes one log part with all their rows, with the
 ## Metrics: the part
 
 > Status: the writer and the reader are built (`src/metrics/`, mirroring
-> `src/logs/`) and pinned by tests; the merge is not written yet. The column
+> `src/logs/`) and the merge (`src/metrics/merge.rs`), pinned by tests. The column
 > encodings are the ones a measurement on generated metric data chose
 > (`experiments/expE`), with one change made since: `time_ns` has no
 > dictionary (see "Writer properties").
@@ -1326,7 +1326,7 @@ impl MetricPartReader {
     pub fn reads(&self) -> ReadCounters;
 }
 pub fn merge_metric_parts(inputs: &[&MetricPartReader], parts_dir: &Path, part_id: u64,
-    window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>; // not written yet
+    window_start_ns: i64, window_ns: i64, options: MergeOptions) -> Result<(PartMeta, MergeStats)>;
 ```
 
 What differs from the specification first written:
@@ -1416,12 +1416,40 @@ the bound.
 
 ### Merge
 
-A merge is a nested k-way merge: streams by key, series by `series_id` within a
-stream, points by time within a series. Each input is already in output order,
-so each is read front to back in chunks of `chunk_bytes` divided by the number of
-inputs, never one series at a time. A series row is taken from the first input
-that has the series. The stop flag is checked before each input is verified and
-before each chunk. Damage in an input is `Corrupt` naming it.
+`merge_metric_parts` takes the metric parts of one window, earliest first, and
+writes the part a flush of all their points at once would write. It takes the
+`MergeOptions` of the other merges (`writer`, `chunk_bytes`, `level`,
+`verify_inputs`, `stop`) and returns the `PartMeta` and the same `MergeStats`:
+`duplicates_dropped` counts the points dropped as copies, `traces` is the number
+of series of the output, and `rows_in` is `rows_out` plus the copies.
+
+It is a nested k-way merge: series by `(name, kind, temporality, monotonic, unit,
+series_id)`, and for a series that several inputs hold, their points by
+`time_ns`. A series row (`description`, `metadata`, origin, `attrs`) is taken
+from the first input that has the series. Two points with the same series and
+the same `time_ns` are one point: the earliest input's is kept, and the rest are
+counted. So the order of the inputs decides which copy survives when copies
+differ; a retried request holds equal copies, and then it does not matter.
+
+Each input is read front to back, never one series at a time: its series rows in
+ranges through `series_rows`, and its points in ranges through `point_rows`,
+the first row of each range following the last of the one before
+(`merge_reads_each_input_front_to_back_in_chunks` counts the ranges and the rows
+read, which is each row once). A range is about `chunk_bytes` divided by the
+number of inputs, counting a series row as 256 bytes and a point as 64; each
+range is copied to exact size, because the Parquet reader's batches keep
+buffers of about 1 MiB for a handful of rows. Memory is therefore one range of
+each table for each input, the points waiting for the writer (at most 8,192 rows
+or 64 runs) and what the writer holds; it does not depend on the size of the
+inputs (`metric_merge_peak_memory_is_flat_as_inputs_grow`: 800,000 points dealt
+over 1 to 16 inputs, with the chunk and the writer fixed, peak within 10%).
+The stop flag is checked before each input is verified and before each range is
+read; a stopped merge leaves no directory and returns `Unavailable`. Damage in
+an input is `Corrupt` naming the input by its position and directory. With
+`verify_inputs` on, every input is verified first; with it off, a series row
+whose `first_point` or `points` do not follow from the rows before it, points
+fewer or more than the rows list, and times that do not increase are still
+`Corrupt`.
 
 ### Format version
 

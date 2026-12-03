@@ -12,7 +12,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch};
 use nwdb_core::{Error, PartKind, PartMeta, Result, col, points_schema, series_schema};
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn bad(msg: impl std::fmt::Display) -> Error {
@@ -71,6 +71,7 @@ pub struct ReadCounters {
 /// Reads are positioned reads, so one reader serves many threads and keeps
 /// working after the part directory has been removed.
 pub struct MetricPartReader {
+    dir: PathBuf,
     meta: PartMeta,
     footer: Footer,
     blocks: Blocks,
@@ -435,6 +436,7 @@ impl MetricPartReader {
             }
         }
         Ok(Self {
+            dir: dir.to_path_buf(),
             meta: meta.clone(),
             footer,
             blocks,
@@ -445,6 +447,11 @@ impl MetricPartReader {
             series_rows: AtomicU64::new(0),
             point_rows: AtomicU64::new(0),
         })
+    }
+
+    /// The directory the part was opened from, to name it in an error.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// The metadata the part was opened with.

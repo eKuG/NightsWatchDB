@@ -59,7 +59,7 @@ pub use merge::{DEFAULT_MERGE_CHUNK_BYTES, MergeOptions, MergeStats, merge_parts
 pub use metrics::{
     MAX_METRIC_NAME_BYTES, MAX_METRIC_UNIT_BYTES, METRIC_FORMAT_VERSION, METRIC_INDEX_FILE,
     METRIC_INDEX_FOOTER_BYTES, MetricPartReader, MetricPartWriter, POINTS_FILE, ReadCounters,
-    SERIES_FILE, SeriesRow, StreamEntry, check_metric_format_version,
+    SERIES_FILE, SeriesRow, StreamEntry, check_metric_format_version, merge_metric_parts,
 };
 pub use nwdb_payload::{PieceObserver, PieceReader};
 /// The text-index crate: [`textindex::Query`] and [`textindex::parse`] build the

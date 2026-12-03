@@ -6,9 +6,11 @@
 //! metrics: their order, `metrics.idx` and the checks that bind the files
 //! together. The format is described in the crate's `README.md`.
 
+mod merge;
 mod reader;
 mod writer;
 
+pub use merge::merge_metric_parts;
 pub use reader::{MetricPartReader, ReadCounters};
 pub use writer::{MetricPartWriter, SeriesRow};
 
