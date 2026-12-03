@@ -18,7 +18,8 @@ use nwdb_core::{
 };
 use nwdb_engine::{
     AggQuery, Annotated, Annotation, AnnotationFilter, CompactionOptions, Engine, EngineOptions,
-    ListQuery, LogKey, LogQuery, Snapshot, TokenAgg,
+    ExemplarQuery, ListQuery, LogKey, LogQuery, MetricAnswer, MetricFn, MetricQuery, SeriesQuery,
+    SeriesView, Snapshot, StreamSel, TokenAgg,
 };
 use nwdb_wal::{SyncMode, WalOptions};
 
@@ -340,6 +341,7 @@ pub fn decoders() -> Vec<(u8, Arc<dyn RecordDecoder>)> {
         (MIXED_TAG, Arc::new(MixedDecoder)),
         (METRIC_TAG, Arc::new(MetricDecoder)),
         (METRIC_MIXED_TAG, Arc::new(MetricMixedDecoder)),
+        (METRIC_FULL_TAG, Arc::new(FullMetricDecoder)),
     ]
 }
 
@@ -669,6 +671,488 @@ pub fn ingest_points(e: &Engine, rows: &[TPoint], per_batch: usize) -> Result<()
     )?;
     rx.recv_timeout(Duration::from_secs(60))
         .expect("callback was not called")
+}
+
+/// The log tag of the full test metric encoding.
+pub const METRIC_FULL_TAG: u8 = 6;
+
+/// Kinds and temporalities, as stored.
+pub const GAUGE: u8 = 5;
+pub const SUM: u8 = 7;
+pub const HISTOGRAM: u8 = 9;
+pub const EXPONENTIAL: u8 = 10;
+pub const DELTA: u8 = 1;
+pub const CUMULATIVE: u8 = 2;
+
+/// One metric point with every field a read looks at. The series id is a
+/// hash of the stream, the attributes and the resource, so points with the
+/// same of those are one series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TMetric {
+    pub name: String,
+    pub kind: u8,
+    pub temporality: u8,
+    pub monotonic: bool,
+    pub unit: String,
+    pub description: Option<String>,
+    pub attrs: Vec<u8>,
+    pub resource: Option<Vec<u8>>,
+    pub time: i64,
+    pub start: i64,
+    pub flags: u32,
+    pub int: Option<i64>,
+    pub double: Option<f64>,
+    pub count: Option<u64>,
+    pub bounds: Option<Vec<f64>>,
+    pub bucket_counts: Option<Vec<u64>>,
+    pub scale: Option<i32>,
+    pub zero_count: Option<u64>,
+    pub zero_threshold: Option<f64>,
+    pub positive_offset: Option<i32>,
+    pub positive_counts: Option<Vec<u64>>,
+    pub exemplars: Option<Vec<u8>>,
+}
+
+impl TMetric {
+    /// An integer gauge point of series `attrs`.
+    pub fn gauge(name: &str, attrs: &str, time: i64, value: i64) -> Self {
+        Self {
+            name: name.into(),
+            kind: GAUGE,
+            temporality: 0,
+            monotonic: false,
+            unit: "1".into(),
+            description: None,
+            attrs: attrs.as_bytes().to_vec(),
+            resource: None,
+            time,
+            start: 0,
+            flags: 0,
+            int: Some(value),
+            double: None,
+            count: None,
+            bounds: None,
+            bucket_counts: None,
+            scale: None,
+            zero_count: None,
+            zero_threshold: None,
+            positive_offset: None,
+            positive_counts: None,
+            exemplars: None,
+        }
+    }
+
+    /// An integer point of a monotonic cumulative sum that started at `start`.
+    pub fn counter(name: &str, attrs: &str, start: i64, time: i64, value: i64) -> Self {
+        Self {
+            kind: SUM,
+            temporality: CUMULATIVE,
+            monotonic: true,
+            start,
+            ..Self::gauge(name, attrs, time, value)
+        }
+    }
+
+    /// An integer point of a monotonic delta sum.
+    pub fn delta(name: &str, attrs: &str, start: i64, time: i64, value: i64) -> Self {
+        Self {
+            temporality: DELTA,
+            ..Self::counter(name, attrs, start, time, value)
+        }
+    }
+
+    /// A cumulative explicit histogram point.
+    pub fn histogram(
+        name: &str,
+        attrs: &str,
+        start: i64,
+        time: i64,
+        bounds: &[f64],
+        counts: &[u64],
+    ) -> Self {
+        Self {
+            kind: HISTOGRAM,
+            temporality: CUMULATIVE,
+            unit: "s".into(),
+            start,
+            int: None,
+            count: Some(counts.iter().sum()),
+            bounds: Some(bounds.to_vec()),
+            bucket_counts: Some(counts.to_vec()),
+            ..Self::gauge(name, attrs, time, 0)
+        }
+    }
+
+    /// A delta exponential histogram point with positive buckets only.
+    pub fn exponential(
+        name: &str,
+        attrs: &str,
+        time: i64,
+        scale: i32,
+        offset: i32,
+        counts: &[u64],
+    ) -> Self {
+        Self {
+            kind: EXPONENTIAL,
+            temporality: DELTA,
+            unit: "s".into(),
+            int: None,
+            count: Some(counts.iter().sum()),
+            scale: Some(scale),
+            zero_count: Some(0),
+            zero_threshold: Some(0.0),
+            positive_offset: Some(offset),
+            positive_counts: Some(counts.to_vec()),
+            ..Self::gauge(name, attrs, time, 0)
+        }
+    }
+
+    /// The point with the no-recorded-value flag and no value.
+    pub fn flagged(self) -> Self {
+        Self {
+            flags: 1,
+            int: None,
+            double: None,
+            ..self
+        }
+    }
+
+    pub fn series_id(&self) -> [u8; 16] {
+        use std::hash::{Hash, Hasher};
+        let mut out = [0u8; 16];
+        for (salt, half) in out.chunks_mut(8).enumerate() {
+            let mut h = std::hash::DefaultHasher::new();
+            (
+                salt,
+                &self.name,
+                self.kind,
+                self.temporality,
+                self.monotonic,
+                &self.unit,
+                &self.attrs,
+                &self.resource,
+            )
+                .hash(&mut h);
+            half.copy_from_slice(&h.finish().to_be_bytes());
+        }
+        out
+    }
+}
+
+fn put_str(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend((s.len() as u32).to_le_bytes());
+    out.extend(s);
+}
+
+fn put_opt_bytes(out: &mut Vec<u8>, v: Option<&[u8]>) {
+    match v {
+        None => out.push(0),
+        Some(b) => {
+            out.push(1);
+            put_str(out, b);
+        }
+    }
+}
+
+fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        None => out.push(0),
+        Some(x) => {
+            out.push(1);
+            out.extend(x.to_le_bytes());
+        }
+    }
+}
+
+fn put_opt_list(out: &mut Vec<u8>, v: Option<Vec<u64>>) {
+    match v {
+        None => out.push(0),
+        Some(xs) => {
+            out.push(1);
+            out.extend((xs.len() as u32).to_le_bytes());
+            for x in xs {
+                out.extend(x.to_le_bytes());
+            }
+        }
+    }
+}
+
+impl Reader<'_> {
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(match self.u8()? {
+            0 => None,
+            _ => Some(self.bytes()?),
+        })
+    }
+    fn opt_u64(&mut self) -> Result<Option<u64>> {
+        Ok(match self.u8()? {
+            0 => None,
+            _ => Some(u64::from_le_bytes(self.arr()?)),
+        })
+    }
+    fn opt_list(&mut self) -> Result<Option<Vec<u64>>> {
+        Ok(match self.u8()? {
+            0 => None,
+            _ => {
+                let n = self.u32()? as usize;
+                let mut xs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    xs.push(u64::from_le_bytes(self.arr()?));
+                }
+                Some(xs)
+            }
+        })
+    }
+}
+
+/// Encodes metric points as one record: the count, the points per batch,
+/// then the points.
+pub fn encode_metrics(rows: &[TMetric], per_batch: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend((rows.len() as u32).to_le_bytes());
+    out.extend((per_batch as u32).to_le_bytes());
+    let floats = |v: &Option<Vec<f64>>| v.as_ref().map(|v| v.iter().map(|x| x.to_bits()).collect());
+    for r in rows {
+        put_str(&mut out, r.name.as_bytes());
+        out.extend([r.kind, r.temporality, u8::from(r.monotonic)]);
+        put_str(&mut out, r.unit.as_bytes());
+        put_opt_bytes(&mut out, r.description.as_deref().map(str::as_bytes));
+        put_str(&mut out, &r.attrs);
+        put_opt_bytes(&mut out, r.resource.as_deref());
+        out.extend(r.time.to_le_bytes());
+        out.extend(r.start.to_le_bytes());
+        out.extend(r.flags.to_le_bytes());
+        put_opt_u64(&mut out, r.int.map(|x| x as u64));
+        put_opt_u64(&mut out, r.double.map(f64::to_bits));
+        put_opt_u64(&mut out, r.count);
+        put_opt_list(&mut out, floats(&r.bounds));
+        put_opt_list(&mut out, r.bucket_counts.clone());
+        put_opt_u64(&mut out, r.scale.map(|x| x as u64));
+        put_opt_u64(&mut out, r.zero_count);
+        put_opt_u64(&mut out, r.zero_threshold.map(f64::to_bits));
+        put_opt_u64(&mut out, r.positive_offset.map(|x| x as u64));
+        put_opt_list(&mut out, r.positive_counts.clone());
+        put_opt_bytes(&mut out, r.exemplars.as_deref());
+    }
+    out
+}
+
+fn decode_metric_rows(bytes: &[u8]) -> Result<(Vec<TMetric>, usize)> {
+    let mut r = Reader(bytes);
+    let n = r.u32()? as usize;
+    let per_batch = r.u32()? as usize;
+    let floats = |v: Option<Vec<u64>>| v.map(|v| v.into_iter().map(f64::from_bits).collect());
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let name = r.string()?;
+        let [kind, temporality, monotonic] = r.arr()?;
+        out.push(TMetric {
+            name,
+            kind,
+            temporality,
+            monotonic: monotonic == 1,
+            unit: r.string()?,
+            description: r.opt_bytes()?.map(|b| String::from_utf8(b).expect("utf8")),
+            attrs: r.bytes()?,
+            resource: r.opt_bytes()?,
+            time: r.i64()?,
+            start: r.i64()?,
+            flags: r.u32()?,
+            int: r.opt_u64()?.map(|x| x as i64),
+            double: r.opt_u64()?.map(f64::from_bits),
+            count: r.opt_u64()?,
+            bounds: floats(r.opt_list()?),
+            bucket_counts: r.opt_list()?,
+            scale: r.opt_u64()?.map(|x| x as i32),
+            zero_count: r.opt_u64()?,
+            zero_threshold: r.opt_u64()?.map(f64::from_bits),
+            positive_offset: r.opt_u64()?.map(|x| x as i32),
+            positive_counts: r.opt_list()?,
+            exemplars: r.opt_bytes()?,
+        });
+    }
+    if !r.0.is_empty() {
+        return Err(Error::corrupt("trailing bytes in test record"));
+    }
+    Ok((out, per_batch))
+}
+
+/// Builds the metric batches of points, `per_batch` points to a batch (0
+/// means one batch). The service is `svc`.
+pub fn to_full_metric_batches(rows: &[TMetric], per_batch: usize) -> Vec<RecordBatch> {
+    let per_batch = if per_batch == 0 {
+        rows.len().max(1)
+    } else {
+        per_batch
+    };
+    rows.chunks(per_batch)
+        .map(|chunk| {
+            let mut b = MetricBatchBuilder::new(BatchLimits::DEFAULT);
+            for r in chunk {
+                b.append(
+                    &MetricRecord {
+                        name: &r.name,
+                        unit: &r.unit,
+                        description: r.description.as_deref(),
+                        kind: r.kind,
+                        temporality: r.temporality,
+                        monotonic: r.monotonic,
+                        attrs: &r.attrs,
+                        series_id: r.series_id(),
+                        time_ns: r.time,
+                        start_ns: r.start,
+                        flags: r.flags,
+                        int_value: r.int,
+                        double_value: r.double,
+                        count: r.count,
+                        bounds: r.bounds.as_deref(),
+                        bucket_counts: r.bucket_counts.as_deref(),
+                        scale: r.scale,
+                        zero_count: r.zero_count,
+                        zero_threshold: r.zero_threshold,
+                        positive_offset: r.positive_offset,
+                        positive_counts: r.positive_counts.as_deref(),
+                        exemplars: r.exemplars.as_deref(),
+                        ..MetricRecord::default()
+                    },
+                    &Origin {
+                        service_name: Some("svc"),
+                        resource: r.resource.as_deref(),
+                        ..Origin::default()
+                    },
+                );
+            }
+            b.finish()
+        })
+        .collect()
+}
+
+/// The decoder of the full test metric encoding.
+pub struct FullMetricDecoder;
+
+impl RecordDecoder for FullMetricDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        let (rows, per_batch) = decode_metric_rows(record)?;
+        Ok(to_full_metric_batches(&rows, per_batch))
+    }
+}
+
+/// Ingests metric points as one record and waits for the acknowledgement.
+pub fn ingest_metrics(e: &Engine, rows: &[TMetric], per_batch: usize) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    e.ingest(
+        METRIC_FULL_TAG,
+        encode_metrics(rows, per_batch),
+        to_full_metric_batches(rows, per_batch),
+        move |r| {
+            let _ = tx.send(r);
+        },
+    )?;
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("callback was not called")
+}
+
+/// When the crash-test child files the metric points of record `id`: in one
+/// of three metric windows.
+pub fn metric_time(id: u64) -> i64 {
+    (id % 3) as i64 * nwdb_core::METRIC_WINDOW_NS + (id / 3) as i64 + 1
+}
+
+/// The stream named `name`, whatever its other fields.
+pub fn sel(name: &str) -> StreamSel<'_> {
+    StreamSel {
+        name,
+        ..StreamSel::default()
+    }
+}
+
+/// The query state limit of the server: 64 MiB.
+pub const STATE_BYTES: usize = 64 << 20;
+
+/// `func` over the stream named `name`, every series in group 0, with the
+/// server's limits.
+pub fn query_all(
+    s: &Snapshot,
+    name: &str,
+    (from, to, step): (i64, i64, i64),
+    func: MetricFn,
+) -> Result<MetricAnswer> {
+    let mut one = |_: &SeriesView<'_>| Ok(Some(0));
+    s.metric_query(&mut MetricQuery {
+        stream: sel(name),
+        from_ns: from,
+        to_ns: to,
+        step_ns: step,
+        func,
+        group_of: &mut one,
+        max_groups: 100,
+        state_bytes: STATE_BYTES,
+    })
+}
+
+/// What a query answers, without what it read from parts: the same for the
+/// same points however they are split between parts and buffer.
+pub fn answer_text(a: &MetricAnswer) -> String {
+    format!(
+        "groups {} {:?} cells {:?} series {:?} incompatible {:?} points_read {}",
+        a.groups, a.group_ids, a.cells, a.series, a.incompatible, a.points_read
+    )
+}
+
+/// Every series of the stream named `name` in `(from, to]`, by paging, as
+/// the text of its attributes.
+pub fn series_of(s: &Snapshot, name: &str, from: i64, to: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        let page = s
+            .metric_series(&SeriesQuery {
+                stream: sel(name),
+                from_ns: from,
+                to_ns: to,
+                after,
+                limit: 7,
+                max_bytes: usize::MAX,
+                filter: &|_| true,
+            })
+            .expect("metric_series");
+        out.extend(
+            page.series
+                .iter()
+                .map(|s| String::from_utf8(s.attrs.clone()).expect("utf8")),
+        );
+        match page.next {
+            Some(n) => {
+                assert_eq!(page.series.last().map(|s| s.series_id), Some(n));
+                after = Some(n);
+            }
+            None => return out,
+        }
+    }
+}
+
+/// Every exemplar of the stream named `name` in `(from, to]`: series
+/// attributes, point time and bytes.
+pub fn exemplars_of(s: &Snapshot, name: &str, from: i64, to: i64) -> Vec<(i64, Vec<u8>)> {
+    let page = s
+        .metric_exemplars(&ExemplarQuery {
+            stream: sel(name),
+            from_ns: from,
+            to_ns: to,
+            limit: 100_000,
+            max_bytes: usize::MAX,
+            filter: &|_| true,
+        })
+        .expect("metric_exemplars");
+    assert!(!page.truncated);
+    page.exemplars
+        .into_iter()
+        .map(|x| (x.point_time_ns, x.bytes))
+        .collect()
 }
 
 /// Ingests log rows as one record and waits for the acknowledgement.

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nwdb_core::TraceId;
-use nwdb_engine::{AggQuery, Engine};
+use nwdb_engine::{AggQuery, Engine, MetricFn};
 use nwdb_manifest::{Manifest, ManifestOptions, ManifestState, OpenMode};
 
 use crate::common::*;
@@ -312,4 +312,47 @@ pub fn check_logs(e: &Engine, logged: &BTreeSet<u64>, what: &str) {
             );
         }
     }
+}
+
+/// Checks that both points of every metric record the child saw acknowledged
+/// are read (as the series `<id>a` and `<id>b` of the gauge `m`), that each
+/// series has one point, and that no point is stored twice: the copies the
+/// stream list counts equal the points a `count` over the whole range keeps.
+pub fn check_metrics(e: &Engine, metrics: &BTreeSet<u64>, what: &str) {
+    let s = e.snapshot();
+    let to = 3 * nwdb_core::METRIC_WINDOW_NS;
+    let series: Vec<String> = match s.list_metrics(0, to, None, 10).unwrap().as_slice() {
+        [] => Vec::new(),
+        [m] => {
+            assert_eq!(m.name, "m", "{what}");
+            series_of(&s, "m", 0, to)
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    let set: BTreeSet<&String> = series.iter().collect();
+    assert_eq!(set.len(), series.len(), "{what}: a series is listed twice");
+    for id in metrics {
+        for suffix in ["a", "b"] {
+            assert!(
+                set.contains(&format!("{id}{suffix}")),
+                "{what}: acknowledged metric record {id} lost point {suffix}"
+            );
+        }
+    }
+    if series.is_empty() {
+        return;
+    }
+    let count = query_all(&s, "m", (0, to, to), MetricFn::Count).unwrap();
+    assert_eq!(
+        count.cells,
+        [Some(series.len() as f64)],
+        "{what}: a series has other than one point"
+    );
+    let stored = s.list_metrics(0, to, None, 10).unwrap()[0].points;
+    assert_eq!(
+        stored,
+        series.len() as u64,
+        "{what}: a point is stored twice"
+    );
+    assert_eq!(count.points_read, stored, "{what}");
 }

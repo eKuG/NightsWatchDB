@@ -1,0 +1,146 @@
+//! The heap of a metric flush and of a metric query.
+//!
+//! A flush holds the frozen buffer, a sort key per point, the batch of series
+//! rows being made and the row group being filled; it does not copy the
+//! points. A query whose state would pass its budget is refused before the
+//! state grows past it.
+
+mod common;
+
+use common::*;
+use nwdb_core::{Error, METRIC_WINDOW_NS};
+use nwdb_engine::{MetricFn, MetricQuery, SeriesView, Snapshot};
+use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// The counters are global: one test at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const MIB: isize = 1 << 20;
+
+/// `series` gauge series with `per_series` points each, spread over three
+/// metric windows, with attributes of about 60 bytes.
+fn points(series: usize, per_series: usize) -> Vec<TMetric> {
+    let mut out = Vec::with_capacity(series * per_series);
+    for s in 0..series {
+        let attrs = format!("host=host-{s:06}.example.internal,region=north,zone=a-{s:04}");
+        for k in 0..per_series {
+            let t = (k % 3) as i64 * METRIC_WINDOW_NS + k as i64 + 1;
+            out.push(TMetric::gauge("m", &attrs, t, k as i64));
+        }
+    }
+    out
+}
+
+#[test]
+fn metric_flush_peak_is_the_buffer_plus_keys() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let rows = points(1_000, N / 1_000);
+    let empty = live();
+    for chunk in rows.chunks(10_000) {
+        ingest_metrics(&e, chunk, 2_048).unwrap();
+    }
+    let buffer = live() - empty;
+    drop(rows);
+    assert_eq!(e.stats().metrics_buffered, N);
+
+    let before = live();
+    reset_peak();
+    e.flush().unwrap();
+    let grown = peak() - before;
+    assert_eq!(e.stats().metric_points, N as u64);
+    assert_eq!(e.stats().metric_parts, 3);
+
+    // The keys are 48 bytes a point. Each part's row group of points is
+    // counted by the writer as 64 bytes a point at most, here a third of the
+    // points; the series rows are one batch of at most 4 MiB.
+    let bound = 48 * N as isize + 64 * (N / 3) as isize + 4 * MIB + 4 * MIB;
+    eprintln!("buffer {buffer} bytes, flush grew {grown} bytes, bound {bound}");
+    assert!(grown <= bound, "a flush of {N} points grew {grown} bytes");
+    assert!(
+        grown < buffer,
+        "a flush grew {grown} bytes, more than the {buffer} bytes of the buffer it writes"
+    );
+    e.shutdown().unwrap();
+}
+
+fn count(
+    s: &Snapshot,
+    state_bytes: usize,
+) -> (nwdb_core::Result<nwdb_engine::MetricAnswer>, isize) {
+    let mut one = |_: &SeriesView<'_>| Ok(Some(0));
+    let mut q = MetricQuery {
+        stream: sel("m"),
+        from_ns: 0,
+        to_ns: 3 * METRIC_WINDOW_NS,
+        step_ns: METRIC_WINDOW_NS,
+        func: MetricFn::Count,
+        group_of: &mut one,
+        max_groups: 100,
+        state_bytes,
+    };
+    let before = live();
+    reset_peak();
+    let r = s.metric_query(&mut q);
+    (r, peak() - before)
+}
+
+fn refused(r: nwdb_core::Result<nwdb_engine::MetricAnswer>) -> String {
+    match r {
+        Err(Error::InvalidArgument(m)) => m,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn metric_query_over_budget_is_refused_not_grown() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let rows = points(50_000, 2);
+    for chunk in rows.chunks(10_000) {
+        ingest_metrics(&e, chunk, 2_048).unwrap();
+    }
+    drop(rows);
+
+    // Buffered: the 40-byte keys of the points are counted before any is
+    // made, so a budget one byte short of them grows nothing like them.
+    let s = e.snapshot();
+    let keys = 40 * N;
+    let (r, grown) = count(&s, keys - 1);
+    assert!(refused(r).starts_with("the query needs more than"));
+    eprintln!("buffered: refused after {grown} bytes; the keys are {keys}");
+    assert!(
+        grown < (keys / 4) as isize,
+        "refused after growing {grown} bytes"
+    );
+    drop(s);
+
+    // In parts: the carried state of 50,000 series passes 1 MiB, and the read
+    // stops there instead of holding it all.
+    e.flush().unwrap();
+    let s = e.snapshot();
+    let (r, refused_grown) = count(&s, 1 << 20);
+    assert!(refused(r).starts_with("the query needs more than 1 MiB"));
+    let (r, full_grown) = count(&s, STATE_BYTES);
+    assert_eq!(r.unwrap().series, [50_000]);
+    eprintln!("in parts: refused after {refused_grown} bytes; the whole query grew {full_grown}");
+    // One chunk of series rows and one of points per part, on top of the
+    // budget.
+    assert!(
+        refused_grown < MIB + 3 * 4 * MIB,
+        "refused after growing {refused_grown} bytes"
+    );
+    assert!(
+        refused_grown < full_grown,
+        "the refused query grew {refused_grown} bytes, the whole one {full_grown}"
+    );
+    drop(s);
+    e.shutdown().unwrap();
+}

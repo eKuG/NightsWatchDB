@@ -1,17 +1,17 @@
-//! Real process death at random moments, with metric records flowing. No
-//! metric part exists yet, so every acknowledged point must come back from the
-//! log, once.
+//! Real process death at random moments, with metric records flowing and
+//! flushes writing metric parts: every acknowledged point must be read once
+//! after the restart, from a part or from the log.
 
 mod common;
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{present_ids, run_child};
+use support::{check_metrics, present_ids, run_child};
 
 #[test]
 fn acknowledged_metric_points_survive_a_kill() {
@@ -41,22 +41,7 @@ fn acknowledged_metric_points_survive_a_kill() {
             o.buffer_bytes = 2048;
         }
         let e = open(o);
-        let mut count: BTreeMap<String, usize> = BTreeMap::new();
-        for p in from_metric_batches(&e.snapshot().buffered_metric_batches()) {
-            *count.entry(p.name).or_default() += 1;
-        }
-        assert!(
-            count.values().all(|&n| n == 1),
-            "iteration {iteration}: a point is shown twice"
-        );
-        for id in &metrics {
-            for suffix in ["a", "b"] {
-                assert!(
-                    count.contains_key(&format!("m{id}{suffix}")),
-                    "iteration {iteration}: acknowledged metric record {id} lost point {suffix}"
-                );
-            }
-        }
+        check_metrics(&e, &metrics, &format!("iteration {iteration}"));
         assert!(present_ids(&e).is_superset(&acked));
         if iteration % 2 == 0 {
             e.shutdown().unwrap();

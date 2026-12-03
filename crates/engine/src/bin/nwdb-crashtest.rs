@@ -43,8 +43,10 @@
 //!   and now and then far in the future) and prints `L <id>` once it is
 //!   acknowledged.
 //! - `NWDB_METRICS=with` also ingests a metric record for each record id (two
-//!   points named `m<id>a` and `m<id>b`, valued `<id>`) and prints `M <id>` once it
-//!   is acknowledged.
+//!   points of the gauge `m`, one in each of the series `<id>a` and `<id>b`,
+//!   valued `<id>`, in one of three metric windows by the id, so that a flush
+//!   writes several metric parts and later flushes add late points to
+//!   windows already flushed) and prints `M <id>` once it is acknowledged.
 //! - `NWDB_ANNOTATE=with` also annotates the trace of each acknowledged record
 //!   (name `q`, source `c`, value the record's id) and prints `N <id> <value>`
 //!   once the annotation is acknowledged. `NWDB_ANNOTATE=existing:<lo>:<hi>`
@@ -61,8 +63,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::{
-    LOG_TAG, METRIC_TAG, TAG, TLog, TPoint, TSpan, decoders, encode, encode_logs, encode_points,
-    opts, to_batches, to_log_batches, to_metric_batches,
+    LOG_TAG, METRIC_FULL_TAG, TAG, TLog, TMetric, TSpan, decoders, encode, encode_logs,
+    encode_metrics, metric_time, opts, to_batches, to_full_metric_batches, to_log_batches,
 };
 use nwdb_core::{Error, TraceId};
 use nwdb_engine::{Annotation, Engine, Stage};
@@ -268,14 +270,21 @@ fn main() {
                     );
                 }
                 if with_metrics {
-                    let rows: Vec<TPoint> = ["a", "b"]
+                    let rows: Vec<TMetric> = ["a", "b"]
                         .iter()
-                        .map(|suffix| TPoint::new(&format!("m{id}{suffix}"), id as i64, id as i64))
+                        .map(|suffix| {
+                            TMetric::gauge(
+                                "m",
+                                &format!("{id}{suffix}"),
+                                metric_time(id),
+                                id as i64,
+                            )
+                        })
                         .collect();
                     let _ = engine.ingest(
-                        METRIC_TAG,
-                        encode_points(&rows, 1),
-                        to_metric_batches(&rows, 1),
+                        METRIC_FULL_TAG,
+                        encode_metrics(&rows, 1),
+                        to_full_metric_batches(&rows, 1),
                         move |r| {
                             if r.is_ok() {
                                 say(&format!("M {id}"));

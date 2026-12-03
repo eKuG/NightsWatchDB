@@ -1,5 +1,5 @@
-//! Metric points in the engine's buffer: ingest, replay, admission, and what
-//! a flush does with them while there is no metric part.
+//! Metric points in the engine's buffer: ingest, replay, admission, and the
+//! flush that moves them into metric parts.
 
 mod common;
 
@@ -107,7 +107,8 @@ fn replay_rebuilds_the_same_metric_buffer() {
     let batches_before = e.snapshot().buffered_metric_batches().len();
     let stats = e.stats();
     assert_eq!(points_before.len(), 7);
-    e.shutdown().unwrap();
+    // Dropped without a flush: the points come back from the log.
+    drop(e);
 
     let e = open(opts(dir.path()));
     assert_eq!(buffered(&e), points_before);
@@ -196,8 +197,8 @@ fn the_metric_buffer_counts_toward_buffer_bytes_and_backpressure() {
         ),
         Err(Error::Unavailable(_))
     ));
-    e.shutdown().unwrap();
-    // After a replay the same points are counted.
+    // Dropped without a flush. After a replay the same points are counted.
+    drop(e);
     let again = open(opts(dir.path()));
     assert_eq!(again.stats().metrics_buffered, accepted as usize + 4);
     assert_eq!(again.stats().buffered_bytes, small_bytes + 2 * big_bytes);
@@ -205,41 +206,42 @@ fn the_metric_buffer_counts_toward_buffer_bytes_and_backpressure() {
 }
 
 #[test]
-fn a_flush_keeps_buffered_metric_points_until_parts_exist() {
+fn a_flush_moves_buffered_metric_points_into_parts() {
     let dir = tempfile::tempdir().unwrap();
     let e = open(opts(dir.path()));
-    // Spans flushed before any metric arrive are in parts, and stay there.
     ingest(&e, &one(1)).unwrap();
     e.flush().unwrap();
-    let flushed = e.stats();
-    assert_eq!(flushed.flushes, 1);
-    assert_eq!(flushed.flushed_lsn, 1);
-
     ingest_points(&e, &points(1, 3), 0).unwrap();
     ingest(&e, &one(2)).unwrap();
     ingest_logs(&e, &[TLog::new(7)], 0).unwrap();
-    // A flush with metric points buffered changes nothing: the metric points,
-    // and with them the spans and logs that came after, stay buffered, and
-    // the log position of the parts does not move.
+    // The flush writes every kind, and the log position of the parts moves
+    // past all of it.
     e.flush().unwrap();
     let s = e.stats();
-    assert_eq!(s.flushes, 1);
-    assert_eq!(s.flushed_lsn, 1);
+    assert_eq!(s.flushes, 2);
+    assert_eq!(s.flushed_lsn, 4);
     assert_eq!(s.acked_lsn, 4);
-    assert_eq!(s.metrics_buffered, 3);
-    assert_eq!(s.logs_buffered, 1);
-    assert_eq!(s.parts, 1);
-    assert_eq!(buffered(&e), points(1, 3));
+    assert_eq!(s.metrics_buffered, 0);
+    assert_eq!(s.logs_buffered, 0);
+    assert_eq!(s.metric_parts, 1);
+    assert_eq!(s.metric_points, 3);
+    assert!(buffered(&e).is_empty());
     e.shutdown().unwrap();
 
-    // Everything acknowledged is recovered once: the span that is in a part is
-    // not replayed, the rest is.
+    // Nothing is replayed: the points are read from the part, once.
     let e = open(opts(dir.path()));
-    assert_eq!(buffered(&e), points(1, 3));
     let s = e.stats();
-    assert_eq!(s.metrics_buffered, 3);
-    assert_eq!(s.logs_buffered, 1);
-    assert_eq!(s.flushed_lsn, 1);
+    assert_eq!((s.metrics_buffered, s.metric_parts), (0, 1));
+    for p in points(1, 3) {
+        let last = query_all(
+            &e.snapshot(),
+            &p.name,
+            (0, 10, 10),
+            nwdb_engine::MetricFn::Last,
+        )
+        .unwrap();
+        assert_eq!(last.cells, [Some(p.value as f64)], "{}", p.name);
+    }
     let spans = e.list_traces(&list_all()).unwrap();
     assert_eq!(spans.len(), 2);
     assert!(spans.iter().all(|t| t.span_count == 1));
