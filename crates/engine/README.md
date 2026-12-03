@@ -212,15 +212,33 @@ read takes a function from the server that maps a series to a group number or to
 "filtered out". It is called once per series per part, never once per point.
 
 ```rust
-pub struct StreamSel<'a> { pub name: &'a str, pub kind: Option<u8>, pub unit: Option<&'a str>,
-    pub temporality: Option<u8> }
+pub struct StreamSel<'a> {
+    pub name: &'a str,
+    pub kind: Option<u8>,          // 5 gauge, 7 sum, 9 histogram, 10 exponential histogram, 11 summary
+    pub unit: Option<&'a str>,
+    pub temporality: Option<u8>,   // 1 delta, 2 cumulative; gauges and summaries store 0
+    pub monotonic: Option<bool>,   // stored false for every kind but sum
+}
 pub struct SeriesView<'a> { pub series_id: [u8; 16], pub origin: Origin<'a>, pub attrs: &'a [u8] }
-pub enum MetricFn { Last, Min, Max, Avg, Sum, Count, Rate, Increase, Quantile(f64) }
-pub struct MetricQuery<'a> { pub stream: StreamSel<'a>, pub from_ns: i64, pub to_ns: i64, pub step_ns: i64,
-    pub func: MetricFn, pub group_of: &'a mut dyn FnMut(&SeriesView<'_>) -> Result<Option<u32>>,
-    pub max_groups: u32, pub state_bytes: usize }
-pub struct MetricAnswer { pub stream: StreamEntry, pub groups: u32, pub cells: Vec<Option<f64>>, // group-major
-    pub series: Vec<u64>, pub incompatible: Vec<u64>, pub points_read: u64, pub reads: MetricReadStats }
+pub enum MetricFn { Last, Min, Max, Avg, Sum, Count, Rate, Increase, Quantile(f64) }   // q checked in [0, 1] by the server
+pub struct MetricQuery<'a> {
+    pub stream: StreamSel<'a>,
+    pub from_ns: i64, pub to_ns: i64, pub step_ns: i64,  // checked by the server; step already defaulted
+    pub func: MetricFn,
+    pub group_of: &'a mut dyn FnMut(&SeriesView<'_>) -> Result<Option<u32>>,
+    pub max_groups: u32,      // a limit on listed groups, not on ids handed out
+    pub state_bytes: usize,   // 64 MiB
+}
+pub struct MetricAnswer {
+    pub stream: StreamEntry,             // the selected stream
+    pub groups: u32,                     // listed groups
+    pub group_ids: Vec<u32>,             // listed group k is the one group_of numbered group_ids[k]
+    pub cells: Vec<Option<f64>>,         // group-major, groups x buckets; None = null; NaN and +-Inf render as strings
+    pub series: Vec<u64>,                // per listed group, series with a valued point in (from, to]
+    pub incompatible: Vec<Vec<u32>>,     // per listed group, bucket indexes made null
+    pub points_read: u64,                // point rows read from parts and buffer, before de-duplication
+    pub reads: MetricReadStats,
+}
 impl Snapshot {
     pub fn list_metrics(&self, from_ns: i64, to_ns: i64, after: Option<&str>, limit: usize) -> Result<Vec<StreamInfo>>;
     pub fn metric_series(&self, q: &SeriesQuery<'_>) -> Result<SeriesPage>;
@@ -232,16 +250,40 @@ impl Snapshot {
 `Engine` gets the same four methods, each taking a snapshot, as `list_logs`
 does. The semantics of each function are in the server README, "Metrics API".
 
-**How a query reads.** Every part whose window overlaps `[from - step, to)` is a
-candidate. Parts are grouped in clusters of overlapping windows (one window
+**How a query reads.** Every part whose window holds a time in the read range
+is a candidate: `(from, to]`, or `(max(0, from - step), to]` for a cumulative
+`increase`, `rate` or `quantile`, where the points at or before `from` serve only
+as predecessors. Parts are grouped in clusters of overlapping windows (one window
 each, until a later build changes `METRIC_WINDOW_NS`). Within a cluster a k-way
 merge runs by `series_id` over the stream's series rows in each part plus the
 buffer's matching rows (sorted once per query with 40-byte keys). The group
 function is called once per series per part. Points of kept series are read in
 runs, and the ranges of filtered-out series are skipped when they are longer
-than one chunk. The state a cumulative series carries to the next cluster is
-held in a map. Only the needed columns are read: `exemplars` never in a query,
+than one chunk. The state a series carries to the next cluster is
+held in a map: one chain per start time for a cumulative stream, and the pending
+`last` value. Only the needed columns are read: `exemplars` never in a query,
 value columns never in an exemplar read.
+
+**Bucket math (`metric_math`).** The arithmetic of a read is a module of pure
+functions with no I/O and no engine state, so the read path only feeds it.
+`Grid::new` checks the range and step and makes the buckets
+`(from + i*step, min(from + (i+1)*step, to)]` (at most 2,000, all in i128).
+`Plan::new` checks the function against the stream (`check_function`) and fixes
+the read start. The read path keeps one `SeriesState` per series, an
+`Option<GroupCells>` per group number and one `Scratch` per query, and calls
+`SeriesState::push` for each de-duplicated point of a series in time order
+(across parts, with the same state), then `SeriesState::finish` when the series
+is done, then `GroupCells::finish` for each group. `push` makes a group's cells
+on its first valued point in `(from, to]` and returns true on a series' first
+such point, which is the count for `series`. The carry state is one chain per
+(series, start): under 100 bytes for numbers, plus a copy of the previous point
+for histograms (8 bytes per bucket, 16 per non-empty exponential bucket), plus
+the pending `last` value; a cell is 16 bytes, or a count vector for a quantile.
+`heap_bytes` on both states feeds the budget. Resets, chains, baselines,
+quantiles on explicit and exponential histograms (at the lowest scale, by
+exponent arithmetic) and the null, NaN and incompatible states of a cell follow
+rules R1 to R28 of the read specification; HTTP, JSON and the reading of parts
+are not in the module.
 
 **Memory bounds that must hold.**
 
