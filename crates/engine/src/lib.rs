@@ -24,6 +24,7 @@ mod engine;
 mod flush;
 mod logs;
 mod maintenance;
+pub mod metric_math;
 mod query;
 mod rows;
 mod search;
