@@ -11,8 +11,9 @@ LLM and agent traces. It is an analytical, append-only store with two access
 patterns that ordinary analytical stores serve badly: fetching one whole trace,
 and searching text.
 
-Out of scope for now: PromQL, multi-node clustering, multi-statement
-transactions.
+Metrics are stored as sent, delta and cumulative alike, and read through four
+HTTP routes of their own. Out of scope for now: PromQL, the Prometheus API and
+remote write, multi-node clustering, multi-statement transactions.
 
 ## The data it is built for
 
@@ -57,6 +58,14 @@ in the same manifest edit as the spans, and the compactor merges them. Search
 reads parts only, so a log can be listed as soon as it is acknowledged and
 searched after the next flush.
 
+**Metrics** take the same path as well. A metrics request is decoded once into
+one row per data point, each with its series id, logged, and goes to a buffer
+of its own that is queryable at once. A flush writes one metric part per
+2-hour window, by the point's own time, in the same manifest edit as the other
+parts; the compactor merges the metric parts of a window newest first, and
+retention removes them with the rest. Every read keeps one copy of each
+(series, time), wherever the copies are.
+
 **Two query paths.** The product's own queries (open a trace, list traces,
 aggregate, search) run on a small purpose-built executor. Ad-hoc SQL will run
 on an embedded SQL engine that sees the storage only as tables returning Arrow
@@ -79,11 +88,16 @@ unaffected.
     logs.parquet             log rows, ordered by time
     logs.idx                 trace id -> rows, for the newest logs of a trace
     pieces.*, text.*         as in a span part
+  parts/<part id>/           a metric part holds these instead
+    series.parquet           one row per series, by stream, then series id
+    points.parquet           one row per point, in series order, then by time
+    metrics.idx              stream directory: each stream's series and point ranges
 ```
 
 A span part covers one time window (15 minutes by trace start); a log part
-covers one window by the record's own time. Annotation parts are not shown.
-Retention removes whole windows.
+covers one window by the record's own time; a metric part covers 2 hours by
+the point's own time. Annotation parts are not shown. Retention removes whole
+windows.
 
 ## Decisions
 
@@ -106,6 +120,13 @@ Retention removes whole windows.
 | 15 | A log part is a third kind of part: its rows in Parquet, a trace index of its own, and the piece store and text index in the formats of span parts | The body and long attributes have the shape of span text, so the same code stores and searches them. A trace's logs need only a lookup of the newest rows of one trace id, not a summary. |
 | 16 | A trace's logs are a listing with a trace id, not part of the trace view | The trace view is one contiguous read of spans in one window. Logs of a trace lie in windows of their own time. |
 | 17 | Retried log records are not de-duplicated | A log record has no identity, so a copy cannot be told from a second record that says the same. A span has one (trace and span id). |
+| 18 | A metric series is identified by a 16-byte id computed once, at decode. Bytes 4 to 15 are the high 96 bits of XXH3-128 over a canonical identity: the resource attributes, the scope's name, version and attributes, the metric name, unit, kind, temporality and monotonic flag, and the point attributes, each list of attributes sorted by bytes. Bytes 0 to 3 are the high 32 bits of XXH3-64 of the resource attributes alone. Description, metadata, schema URLs and dropped counts are not identity | Attributes arrive in any order, so a hash of the bytes as sent would split one series in two; sorted, the order does not matter (a test pins eleven ids). The 4-byte prefix only clusters: ids compare bytewise, so inside a metric the series of one resource sit next to each other and share their export times. In experiment E that order, with `time_ns` then byte-stream-split (decision 20), cut the bytes a point by 26.1% (3.893 to 2.878), by 35.6% on delta sums and by 27.2% on 15-second exports, nearly all of it in `time_ns`. Identity rests on the 96 bits alone: about 6e-12 chance of any collision among 10^9 series, and two resources that share a prefix are still told apart. A 64-bit resource half and a 64-bit rest was rejected: two resources colliding in their half (about n²/2^65, near 3% at 10^9 resources) would merge every metric they have in common. Cost: the id is frozen once stored; changing how it is built splits every stored series. |
+| 19 | One points table for every kind of point, with a typed nullable column for each field, and a series table beside it: `series.parquet` has one row per series, sorted by stream (metric name, kind, temporality, monotonic flag, unit) and then series id; `points.parquet` has one row per point, in the order of the series rows and then by time. A point carries no series id: a series row holds `first_point` and `points`. Exemplars stay on their point as received. `metrics.idx` lists the streams of the part | One request mixes kinds, and a write-ahead log record holds batches of one table. A column a point's kind does not use is a run of nulls: the seven exponential-histogram columns cost 8 to 10 KB each over 14.4 million points that have none (experiment E). A 16-byte random id on every point would not compress; once per series row it is 0.14 bytes a point. Sorting by stream keeps one metric contiguous, so a query reads one range of each file and a listing reads only the directory. Measured against a wide table, one row per point with identity as dictionaries (within 1% of the size at 2 hours), and against one row per series with the points in lists. The lists first came out 14 to 21% smaller, but only because "65,536 rows a page" then meant 65,536 series, about 120 times the values of the other layout's pages; with pages counted in points they are 0.6 to 1.3% larger. Two tables were kept because a series listing or an attribute filter reads only the small series table. |
+| 20 | Parquet settings chosen per column for the metric tables: `time_ns` byte-stream-split with no dictionary; `start_ns` a dictionary that falls back to byte-stream-split, not PLAIN; int, double, sum, min and max byte-stream-split; bucket counts as PLAIN lists; bounds as a list with a dictionary; zstd 3 pages (6 for attributes); row groups of at most 1,048,576 rows, also closed by bytes (64 MiB, a point counted as 64 bytes and 8 per list element); pages of 65,536 rows; a 4 MiB dictionary page limit | Each column took the smallest measured encoding, the simpler one within 5% (experiment E: generated host and LLM metrics, 24 hours, 14.4 million points). In series order the time jumps back at every series, so delta encoding of `time_ns` was 4.1 times the size of a dictionary; with one resource's series adjacent, byte-stream-split takes 0.317 bytes a point against 0.591 for a dictionary and 0.517 for PLAIN. A dictionary that overflows costs 6% with the byte-stream-split fallback and 32% with PLAIN. Doubles in PLAIN were 13% larger, ints in delta 24.8% larger, ALP 2.9 times larger; row groups of 16,384 rows 137% larger, pages of 4,096 rows 34%. Result: 2.88 bytes a point (cumulative), 2.68 (delta) and 2.72 (15-second exports), against 6.91 for zstd-3 of the same request stream and 5.02 for zstd-19 (0.42 and 0.57 of them), and 7.73 for ClickHouse with the Collector exporter's own tables, which keep whole seconds only: 1,153,440 distinct times became 80,641 (experiment F). Caveats: the generator stamps all series of a host's family with one time per export, so neighbouring series repeat their times exactly; one scraper does the same per scrape, several SDKs on one host would not. With doubles rounded to two decimals PLAIN beats byte-stream-split by 8%, and delta sums prefer a dictionary on doubles (byte-stream-split is 38.6% larger on that column). These are the experiment's files; parts written by the server are measured by the benchmark. |
+| 21 | A metric part covers a fixed 2-hour window, by the point's own time (`METRIC_WINDOW_NS`, a constant, not an option) | Every part repeats the series row of each series in it. With exports every 60 s a 15-minute window stored 25.6% more bytes in all (15.4% on delta sums): its series tables took 19 MB of 75 MB, against 2.6 MB of 56 MB at 2 hours (experiment E). With exports every 15 s, 15 minutes was 5.7% smaller; one width serves both, so such data pays that. Costs: a query reads the whole window of each part it touches, up to 24 times the points of a 5-minute range, and retention removes 2 hours at a time. |
+| 22 | A metric point's identity is `(series_id, time_ns)`. Of equal keys the first copy in snapshot order is kept, at flush, at merge and at every read. Snapshot order is parts by part id, then the frozen buffer, then the active buffer, each in arrival order. So the metric parts of a window are merged newest first, and the output gets an id above every live part, which keeps the read order | A retried request would otherwise double every sum, count and increase. Keeping the first differs from keeping the last only for unequal copies, which only a misconfigured sender makes. A flush gives its parts ids above every live part and keeps the first copy in arrival order; a merge keeps its earliest input's copy and takes the place of the newest parts. So the copy a read keeps does not change when points move into parts or parts are merged; a model walk over flushes, merges, restarts, crashes and retention checks every answer against a model that keeps every copy. Cost: a merge can only take the newest parts of a window. A quiet window of more than 32 parts is rewritten about parts / 32 times. Late data that arrives less often than the quiet period rewrites the whole window each time, the window's size over the late part's size per byte: with incompressible points, a late part every 30 s (within the quiet period) rewrote 1.5 bytes per byte flushed, a late part every 90 s rewrote 316 bytes per byte (266 MB for 844 KB). Nothing starves: a window fed steadily held at most 9 parts, and the policy's simulation of 4,096 flushes into one window stays under 7 bytes rewritten per byte and 25 parts. |
+| 23 | Read semantics of the metric routes. Ranges are (from, to], with buckets (from + i·step, min(from + (i+1)·step, to)] aligned to `from`. The whole amount of a point goes to the bucket of its time. A cumulative stream is read as chains, one per (series, start); a value below its predecessor is a reset and counts in full (for histograms: a count or bucket below, other bounds, a higher scale or another zero threshold). A point with the no-recorded-value flag is never counted and never a predecessor; its chain goes on. Cumulative `increase`, `rate` and `quantile` read back max(step, 10 minutes) for predecessors. A stream is found by the 2-hour windows the read range touches, in parts and buffer alike. Quantiles come from bucket counts, exponential ones at the lowest scale. Refused: queries of summary points, and any function not allowed for the stream's kind and temporality (`rate` of a gauge, `sum` of a cumulative sum, `last` of a delta sum) | These follow the OpenTelemetry data model where it has a rule: a point covers (start, time], a new start is a reset, the flag means no value. (from, to] puts a point exported at a bucket's end into that bucket, not the next. Chains per (series, start) keep two writers on one series from looking like resets. Nothing is split in proportion over a point's interval, so the buckets of a range add up to the total of the range. The look-back keeps totals independent of the step: a counter exported every 60 s, read over (1030, 1270], summed to 240 at step 60 and 180 at step 15 with one step of look-back, because the point at 1060 lost its predecessor; with 10 minutes it is 240 at every step (`the_total_increase_over_a_range_does_not_depend_on_the_step`). Resolving a stream by window makes the same request find the same streams before and after a flush or a merge. Costs: no extrapolation, so `rate` is not Prometheus `rate()`; a sender slower than every 10 minutes, read with a shorter step, still loses its first amount; a step that is not a multiple of the export interval makes values alternate between buckets. |
+| 24 | Memory of metrics is bounded by rules: the door charges a metrics request 43 times its decompressed size plus 96 KiB and refuses one whose charge passes the decoding pool; a query holds at most 64 MiB of state, checked after every point; series and exemplar reads share one chunk (8,192 series rows and 8,192 points) among all the parts in range; a merge sizes its reads by the bytes it measured per row of each stream | A point is a few bytes on the wire and hundreds in memory. 42 is the smallest round factor that keeps the worst decode measured at 0.85 of its bound or less: 4,097 points of 11 bytes that hold only a time, 34.4 bytes a request byte beyond the fixed part. One more is for the decompressed request that a compressed message also holds; the worst door measurement is 0.84 of the charge. 96 KiB because a request of one point already peaks near 90 KB in the 37-column builder. Traces and logs over the pool run alone; a metrics request is refused instead, and at the default 256 MiB pool the largest accepted is 6,240,398 bytes, about 5.95 MiB. A query checked after every point passes its budget by at most what one point adds; over it is a 400, never growth. The shared chunk keeps a series read at 11.2 MB over 4 parts and 11.4 MB over 48. A merge's reads follow measured bytes, not rows or a row group's average, because points of 160 or 640 buckets can share a row group with number points; at a 256 KiB chunk no merge peak is more than 10% above that of one input, from 1 to 16 inputs. The buffer counts 216 bytes per column of every batch on top of Arrow's estimate; a metric batch needs 202 to 209. Cost: a sender with more points than about 5.95 MiB of request sends several requests. |
 
 ## Crate layers
 
@@ -120,7 +141,10 @@ A crate may depend only on crates in lower layers.
 | 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex` |
 | 0 | `nwdb-core`, later: `nwdb-semconv` |
 
-Crates are added when their feature is built.
+Crates are added when their feature is built. Metrics added none: the metric
+tables are in `nwdb-core`, the decoder and the series id in `nwdb-otlp`, the
+part and its merge in `nwdb-segment`, the buffer, flush, merges and reads in
+`nwdb-engine`, and the door and the routes in the binary.
 
 ## Open items
 
@@ -131,3 +155,26 @@ Crates are added when their feature is built.
   receiver.
 - The object-store backend is designed and not yet built.
 - Profiles are planned as a later signal.
+- Metrics have no label index: an attribute filter or a `by` reads the series
+  rows of the stream in each part of the range.
+- No PromQL, no Prometheus API and no remote write; metrics are read through
+  their own four routes.
+- No rollups: a long range reads raw points, and a query reads the whole
+  2-hour window of each part it touches.
+- No cap on series: a sender with unbounded attribute values makes a series
+  per value, and each costs a series row (16 bytes of id alone) in every part
+  of its window.
+- Open files grow with live parts: about 3 per metric part, 8 per log part and
+  9 per span part; one sender for 30 days with everything kept needs about
+  1,100 for metrics and 49,000 for logs and spans. The server raises its soft
+  limit to the hard limit at start-up. Keeping part files closed until they
+  are read is not built.
+- Late metric data that arrives less often than the compaction quiet period
+  rewrites its whole 2-hour window each time (decision 22).
+- A metric query's carry map is not pruned: every series it groups stays in it
+  to the end of the query, about 176 bytes plus its state, so about 380,000
+  series seen in one query reach the 64 MiB budget.
+- A buffered metric row costs about 200 bytes of heap in the 37-column builder,
+  about 400 at its peak just after the builder's buffers double (1.65 MB for
+  4,097 points of 11 bytes). That is what sets the door factor of 43.
+- Summary points are stored as sent and cannot be queried.
