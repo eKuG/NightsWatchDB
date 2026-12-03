@@ -12,18 +12,20 @@ use std::sync::{Arc, MutexGuard};
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    Error, LogBatchBuilder, LogColumns, PartMeta, Result, SpanBatchBuilder, SpanColumns, TraceId,
-    part_dir_name, window_start,
+    Error, LogBatchBuilder, LogColumns, METRIC_WINDOW_NS, MetricBatchBuilder, MetricColumns,
+    PartMeta, Result, SpanBatchBuilder, SpanColumns, TraceId, metric_schema, part_dir_name,
+    points_schema, window_start,
 };
 use nwdb_manifest::Edit;
 use nwdb_segment::{
     Annotation, AnnotationReader, AnnotationWriter, LogPartReader, LogPartWriter,
-    MAX_LOG_PART_ROWS, PartReader, PartWriter, WriterOptions,
+    MAX_LOG_PART_ROWS, MetricPartReader, MetricPartWriter, PartReader, PartWriter, SeriesRow,
+    WriterOptions,
 };
 
 use crate::engine::{
-    AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LivePart, LogBuf, Stage, WindowKey,
-    annotation_windows, rebuilt, run_hook, window_order,
+    AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LogBuf, MetricBuf,
+    Stage, WindowKey, annotation_windows, rebuilt, run_hook, window_order,
 };
 use crate::lock;
 use crate::rows::group_traces;
@@ -38,9 +40,13 @@ struct Written<'a> {
     ann_readers: Vec<AnnotationReader>,
     log_metas: Vec<PartMeta>,
     log_readers: Vec<LogPartReader>,
+    metric_metas: Vec<PartMeta>,
+    metric_readers: Vec<MetricPartReader>,
     /// Annotation records written into parts, and annotations dropped.
     ann_written: u64,
     ann_dropped: u64,
+    /// Metric points left out because the same series and time came earlier.
+    metric_duplicates: u64,
     gate: MutexGuard<'a, ()>,
 }
 
@@ -88,21 +94,16 @@ impl Inner {
     /// [`do_flush`](Self::do_flush) for a caller that already holds the flush
     /// gate (shutdown, for its final flush).
     pub(crate) fn flush_locked(&self, trim: bool) -> Result<()> {
-        let (frozen, ann_frozen, log_frozen, lsn) = {
+        let (frozen, ann_frozen, log_frozen, metric_frozen, lsn) = {
             let mut c = lock(&self.core);
             if let Some(f) = &c.fatal {
                 return Err(Error::fatal(f.clone()));
             }
-            // Metric points have no part format yet, and the log records that
-            // hold them must stay in the log. Committing a position past them
-            // would release those records, and committing one before them
-            // would replay records already in parts. So while any are
-            // buffered a flush does nothing: everything stays buffered and in
-            // the log. Replace with the metric part writer.
-            if !c.vis.metric_active.is_empty() {
-                return Ok(());
-            }
-            if c.vis.frozen.is_some() || c.vis.ann_frozen.is_some() || c.vis.log_frozen.is_some() {
+            if c.vis.frozen.is_some()
+                || c.vis.ann_frozen.is_some()
+                || c.vis.log_frozen.is_some()
+                || c.vis.metric_frozen.is_some()
+            {
                 // Freezing again would overwrite the buffer whose data may
                 // not be in a part, and the next commit would then cover
                 // records that are in neither a part nor the log.
@@ -123,17 +124,19 @@ impl Inner {
             c.vis.ann_frozen = Some(ann_frozen.clone());
             let log_frozen = std::mem::take(&mut c.vis.log_active);
             c.vis.log_frozen = Some(log_frozen.clone());
+            let metric_frozen = std::mem::take(&mut c.vis.metric_active);
+            c.vis.metric_frozen = Some(metric_frozen.clone());
             c.frozen_bytes = std::mem::take(&mut c.active_bytes);
             c.active_oldest = None;
             c.flushing = true;
-            (frozen, ann_frozen, log_frozen, c.applied_lsn)
+            (frozen, ann_frozen, log_frozen, metric_frozen, c.applied_lsn)
         };
 
         // A panic after the freeze must not unwind past this point with the
         // frozen buffer in place: it is a fatal error, and a restart recovers
         // from the log.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.write_and_commit(&frozen, &ann_frozen, &log_frozen, lsn)
+            self.write_and_commit(&frozen, &ann_frozen, &log_frozen, &metric_frozen, lsn)
         }))
         .unwrap_or_else(|panic| {
             Err(Error::fatal(format!(
@@ -154,17 +157,21 @@ impl Inner {
                     ann_readers,
                     log_metas,
                     log_readers,
+                    metric_metas,
+                    metric_readers,
                     ann_written,
                     ann_dropped,
+                    metric_duplicates,
                     gate,
                 } = written;
-                let (old_parts, old_split, old_ann, old_logs) = {
+                let (old_parts, old_split, old_ann, old_logs, old_metrics) = {
                     let c = lock(&self.core);
                     (
                         c.vis.parts.clone(),
                         c.vis.split.clone(),
                         c.vis.ann_parts.clone(),
                         c.vis.log_parts.clone(),
+                        c.vis.metric_parts.clone(),
                     )
                 };
                 let none = HashSet::new();
@@ -183,6 +190,14 @@ impl Inner {
                         .into_iter()
                         .zip(log_readers)
                         .map(|(meta, reader)| Arc::new(LiveLogPart::new(meta, reader))),
+                );
+                let metric_parts = rebuilt(
+                    &old_metrics,
+                    &none,
+                    metric_metas
+                        .into_iter()
+                        .zip(metric_readers)
+                        .map(|(meta, reader)| Arc::new(LiveMetricPart::new(meta, reader))),
                 );
                 let ann_windows = Arc::new(annotation_windows(&ann_parts));
                 let added = metas
@@ -203,8 +218,11 @@ impl Inner {
                     c.vis.ann_frozen = None;
                     c.vis.log_parts = Arc::new(log_parts);
                     c.vis.log_frozen = None;
+                    c.vis.metric_parts = Arc::new(metric_parts);
+                    c.vis.metric_frozen = None;
                     c.annotations_written += ann_written;
                     c.annotations_dropped += ann_dropped;
+                    c.metric_points_deduplicated += metric_duplicates;
                     c.vis.frozen = None;
                     c.frozen_bytes = 0;
                     c.flushed_lsn = lsn;
@@ -249,6 +267,10 @@ impl Inner {
                     logs.extend(c.vis.log_active.iter().cloned());
                     c.vis.log_active = Arc::new(logs);
                     c.vis.log_frozen = None;
+                    let mut points: Vec<_> = metric_frozen.as_ref().clone();
+                    points.extend(c.vis.metric_active.iter().cloned());
+                    c.vis.metric_active = Arc::new(points);
+                    c.vis.metric_frozen = None;
                     c.active_bytes += std::mem::take(&mut c.frozen_bytes);
                 }
                 Err(e)
@@ -405,6 +427,7 @@ impl Inner {
         frozen: &[Arc<RecordBatch>],
         ann_frozen: &AnnBuf,
         log_frozen: &LogBuf,
+        metric_frozen: &MetricBuf,
         lsn: u64,
     ) -> Result<Written<'_>> {
         run_hook(&self.opts.stage_hook, Stage::FlushFrozen)?;
@@ -446,18 +469,27 @@ impl Inner {
         let log_refs = sorted_log_rows(&log_cols);
         let log_cuts = log_cuts(&log_refs, window_ns, log_part_rows());
 
+        let metric_cols = metric_frozen
+            .iter()
+            .map(|b| MetricColumns::try_new(b))
+            .collect::<Result<Vec<_>>>()?;
+        let (metric_refs, metric_duplicates) = sorted_metric_points(&metric_cols);
+        let metric_cuts = metric_cuts(&metric_refs);
+
         // Ids come from the manifest and are never reused, even by a retry
-        // after an error. Span parts take the first ids, annotation parts the
-        // next, log parts the last.
-        let mut ids = self
-            .manifest
-            .reserve_part_ids((windows.len() + ann_by_window.len() + log_cuts.len()) as u64)?;
+        // after an error. Span parts take the first ids, then annotation
+        // parts, log parts and metric parts.
+        let mut ids = self.manifest.reserve_part_ids(
+            (windows.len() + ann_by_window.len() + log_cuts.len() + metric_cuts.len()) as u64,
+        )?;
         let mut metas: Vec<PartMeta> = Vec::new();
         let mut readers: Vec<PartReader> = Vec::new();
         let mut ann_metas: Vec<PartMeta> = Vec::new();
         let mut ann_readers: Vec<AnnotationReader> = Vec::new();
         let mut log_metas: Vec<PartMeta> = Vec::new();
         let mut log_readers: Vec<LogPartReader> = Vec::new();
+        let mut metric_metas: Vec<PartMeta> = Vec::new();
+        let mut metric_readers: Vec<MetricPartReader> = Vec::new();
         let mut ann_written = 0u64;
         let mut gate = None;
         let result: Result<()> = (|| {
@@ -533,6 +565,28 @@ impl Inner {
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
+            for (w, range) in &metric_cuts {
+                let id = ids.next().expect("an id was reserved for each metric part");
+                let mut writer = MetricPartWriter::create(
+                    &self.parts_dir,
+                    id,
+                    *w,
+                    METRIC_WINDOW_NS,
+                    self.writer_options(),
+                )?;
+                write_metric_points(
+                    &mut writer,
+                    &metric_cols,
+                    &metric_refs[range.clone()],
+                    self.opts.batch_limits,
+                )?;
+                metric_metas.push(writer.finish(0)?);
+                metric_readers.push(MetricPartReader::open(
+                    self.parts_dir.join(part_dir_name(id)),
+                    metric_metas.last().expect("just pushed"),
+                )?);
+                run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
+            }
             run_hook(&self.opts.stage_hook, Stage::AllPartsWritten)?;
             // From here to the publish no replacement may commit: its edit and
             // ours must each see the list the other left. Taken only now, so
@@ -556,6 +610,7 @@ impl Inner {
                     .iter()
                     .chain(&ann_metas)
                     .chain(&log_metas)
+                    .chain(&metric_metas)
                     .cloned()
                     .collect(),
                 wal_flushed_lsn: Some(lsn),
@@ -572,8 +627,11 @@ impl Inner {
                 ann_readers,
                 log_metas,
                 log_readers,
+                metric_metas,
+                metric_readers,
                 ann_written,
                 ann_dropped,
+                metric_duplicates,
                 gate: gate.expect("the publish gate is taken before the commit"),
             }),
             Err(e) => {
@@ -582,7 +640,12 @@ impl Inner {
                 if !matches!(e, Error::Fatal(_)) {
                     // Nothing was published, so the directories are garbage.
                     // If this fails they are removed at the next start-up.
-                    for m in metas.iter().chain(&ann_metas).chain(&log_metas) {
+                    for m in metas
+                        .iter()
+                        .chain(&ann_metas)
+                        .chain(&log_metas)
+                        .chain(&metric_metas)
+                    {
                         let _ =
                             std::fs::remove_dir_all(self.parts_dir.join(part_dir_name(m.part_id)));
                     }
@@ -661,6 +724,134 @@ fn log_cuts(refs: &[LogRef], window_ns: i64, cap: usize) -> Vec<(i64, Range<usiz
         from = to;
     }
     out
+}
+
+/// Where a buffered metric point is and what it sorts by: 48 bytes a point,
+/// which is all a flush holds besides the buffer itself. `stream` is the rank
+/// of the point's stream in stream order (name, kind, temporality, monotonic,
+/// unit) among the streams of the flush.
+#[derive(Clone, Copy)]
+struct MetricRef {
+    window: i64,
+    stream: u32,
+    series: [u8; 16],
+    time_ns: i64,
+    batch: u32,
+    row: u32,
+}
+
+/// Every point of the metric batches in the order of metric parts: window,
+/// stream, series id, time. Of the points with the same window, stream,
+/// series and time (a window follows from the time) the first in arrival
+/// order is kept. Returns the points and how many were left out.
+fn sorted_metric_points(cols: &[MetricColumns<'_>]) -> (Vec<MetricRef>, u64) {
+    type Identity<'a> = (&'a str, u8, u8, bool, &'a str);
+    let mut streams: HashMap<Identity<'_>, u32> = HashMap::new();
+    let mut refs = Vec::with_capacity(cols.iter().map(|c| c.len()).sum());
+    for (batch, c) in cols.iter().enumerate() {
+        for row in 0..c.len() {
+            let r = c.record(row);
+            let next = streams.len() as u32;
+            let identity = (r.name, r.kind, r.temporality, r.monotonic, r.unit);
+            refs.push(MetricRef {
+                window: window_start(r.time_ns, METRIC_WINDOW_NS),
+                stream: *streams.entry(identity).or_insert(next),
+                series: r.series_id,
+                time_ns: r.time_ns,
+                batch: batch as u32,
+                row: row as u32,
+            });
+        }
+    }
+    // The streams were numbered as they came; renumber them in stream order.
+    let mut order: Vec<(Identity<'_>, u32)> = streams.into_iter().collect();
+    order.sort_unstable();
+    let mut rank = vec![0u32; order.len()];
+    for (i, (_, first_seen)) in order.iter().enumerate() {
+        rank[*first_seen as usize] = i as u32;
+    }
+    for r in &mut refs {
+        r.stream = rank[r.stream as usize];
+    }
+    refs.sort_unstable_by_key(|r| (r.window, r.stream, r.series, r.time_ns, r.batch, r.row));
+    let before = refs.len();
+    refs.dedup_by_key(|r| (r.window, r.stream, r.series, r.time_ns));
+    let dropped = (before - refs.len()) as u64;
+    (refs, dropped)
+}
+
+/// Cuts sorted metric points into the parts they are written as: one part
+/// per window.
+fn metric_cuts(refs: &[MetricRef]) -> Vec<(i64, Range<usize>)> {
+    let mut out: Vec<(i64, Range<usize>)> = Vec::new();
+    for (i, r) in refs.iter().enumerate() {
+        match out.last_mut() {
+            Some((w, range)) if *w == r.window => range.end = i + 1,
+            _ => out.push((r.window, i..i + 1)),
+        }
+    }
+    out
+}
+
+/// Writes the sorted points of one window: a series row at the first point
+/// of each series, which gives its description, metadata, origin and
+/// attributes, and its points in batches of at most `limits`.
+fn write_metric_points(
+    writer: &mut MetricPartWriter,
+    cols: &[MetricColumns<'_>],
+    refs: &[MetricRef],
+    limits: nwdb_core::BatchLimits,
+) -> Result<()> {
+    // Where each run of one series starts in the batch being built, and the
+    // point that starts the series if the run is its first.
+    let mut runs: Vec<(usize, Option<MetricRef>)> = Vec::new();
+    let mut builder = MetricBatchBuilder::new(limits);
+    let mut emit = |builder: &mut MetricBatchBuilder,
+                    runs: &mut Vec<(usize, Option<MetricRef>)>|
+     -> Result<()> {
+        let batch = builder.finish();
+        let first_point_column = metric_schema().fields().len() - points_schema().fields().len();
+        let points =
+            batch.project(&(first_point_column..batch.num_columns()).collect::<Vec<_>>())?;
+        for (i, &(at, first)) in runs.iter().enumerate() {
+            if let Some(r) = first {
+                let c = &cols[r.batch as usize];
+                let p = c.record(r.row as usize);
+                writer.series(&SeriesRow {
+                    name: p.name,
+                    kind: p.kind,
+                    temporality: p.temporality,
+                    monotonic: p.monotonic,
+                    unit: p.unit,
+                    series_id: p.series_id,
+                    description: p.description,
+                    metadata: p.metadata,
+                    origin: c.origin(r.row as usize),
+                    attrs: p.attrs,
+                })?;
+            }
+            let end = runs.get(i + 1).map_or(points.num_rows(), |r| r.0);
+            writer.points(&points.slice(at, end - at))?;
+        }
+        runs.clear();
+        Ok(())
+    };
+    for (i, r) in refs.iter().enumerate() {
+        let new_series = i == 0 || (refs[i - 1].stream, refs[i - 1].series) != (r.stream, r.series);
+        if new_series {
+            runs.push((builder.rows(), Some(*r)));
+        } else if builder.is_empty() {
+            runs.push((0, None));
+        }
+        builder.append_from(&cols[r.batch as usize], r.batch as usize, r.row as usize);
+        if builder.is_full() {
+            emit(&mut builder, &mut runs)?;
+        }
+    }
+    if !builder.is_empty() {
+        emit(&mut builder, &mut runs)?;
+    }
+    Ok(())
 }
 
 /// The text of a panic payload, for the error message.

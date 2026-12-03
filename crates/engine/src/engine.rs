@@ -20,7 +20,7 @@ use nwdb_manifest::{
     unreferenced_part_dirs,
 };
 use nwdb_segment::{
-    Annotation, AnnotationReader, LogPartReader, MAX_BATCH_ITEMS, PartReader,
+    Annotation, AnnotationReader, LogPartReader, MAX_BATCH_ITEMS, MetricPartReader, PartReader,
     check_annotation_format_version, check_log_format_version, decode_batch, encode_batch,
 };
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
@@ -348,8 +348,17 @@ pub struct EngineStats {
     pub annotations_dropped: u64,
     /// Log rows in the active buffer and the buffer being flushed.
     pub logs_buffered: usize,
-    /// Metric points in the buffer. They stay there until metric parts exist.
+    /// Metric points in the active buffer and the buffer being flushed.
     pub metrics_buffered: usize,
+    /// Live metric parts.
+    pub metric_parts: usize,
+    /// Bytes on disk of the live metric parts.
+    pub metric_bytes: u64,
+    /// Points in the live metric parts.
+    pub metric_points: u64,
+    /// Points that flushes dropped because the same `(series id, time)` came
+    /// earlier in the same flush, since the engine was opened.
+    pub metric_points_deduplicated: u64,
     /// Live log parts.
     pub log_parts: usize,
     /// Bytes on disk of the live log parts.
@@ -453,6 +462,7 @@ impl<R> Live<R> {
 pub(crate) type LivePart = Live<PartReader>;
 pub(crate) type LiveAnnotationPart = Live<AnnotationReader>;
 pub(crate) type LiveLogPart = Live<LogPartReader>;
+pub(crate) type LiveMetricPart = Live<MetricPartReader>;
 
 /// The list of live parts `old` without the parts of `remove`, with `add`,
 /// in part id order: what every kind of list becomes when a flush or a
@@ -520,10 +530,12 @@ pub(crate) struct Visible {
     pub log_active: LogBuf,
     /// The live log parts in part id order.
     pub log_parts: Arc<Vec<Arc<LiveLogPart>>>,
-    /// The metric points of the active buffer: metric batches in arrival
-    /// order. Nothing writes them to parts yet, so a flush leaves them here
-    /// (see `flush_locked`) and there is no frozen counterpart.
+    /// The metric points of the buffer being written out, until its parts
+    /// are live, and of the active buffer: metric batches in arrival order.
+    pub metric_frozen: Option<MetricBuf>,
     pub metric_active: MetricBuf,
+    /// The live metric parts in part id order.
+    pub metric_parts: Arc<Vec<Arc<LiveMetricPart>>>,
 }
 
 /// Buffered metric points: batches of the metric buffer table, oldest first.
@@ -561,6 +573,7 @@ pub(crate) struct Core {
     pub flushes: u64,
     pub annotations_written: u64,
     pub annotations_dropped: u64,
+    pub metric_points_deduplicated: u64,
     pub last_error: Option<String>,
     pub stop_maintenance: bool,
     /// A flush finished (or the engine started) since the last pass began.
@@ -686,10 +699,16 @@ impl Drop for Handle {
 }
 
 impl Snapshot {
-    /// The metric batches in the buffer at the instant of the snapshot,
-    /// oldest first. Replaced by the metric read once metric parts exist.
+    /// The metric batches in the buffer at the instant of the snapshot: those
+    /// being flushed, then the active ones, oldest first. For tests; the
+    /// metric reads are the way to see points.
+    #[doc(hidden)]
     pub fn buffered_metric_batches(&self) -> Vec<Arc<RecordBatch>> {
-        self.vis.metric_active.as_ref().clone()
+        let frozen = self.vis.metric_frozen.iter().flat_map(|b| b.iter());
+        frozen
+            .chain(self.vis.metric_active.iter())
+            .cloned()
+            .collect()
     }
 }
 
@@ -1038,8 +1057,10 @@ impl Engine {
                     ann_parts: Arc::new(ann_parts),
                     log_frozen: None,
                     log_active: Arc::default(),
-                    metric_active: Arc::default(),
                     log_parts: Arc::new(log_parts),
+                    metric_frozen: None,
+                    metric_active: Arc::default(),
+                    metric_parts: Arc::default(),
                 },
                 active_bytes: 0,
                 active_oldest: None,
@@ -1055,6 +1076,7 @@ impl Engine {
                 flushes: 0,
                 annotations_written: 0,
                 annotations_dropped: 0,
+                metric_points_deduplicated: 0,
                 last_error: None,
                 stop_maintenance: false,
                 // A pass right after start-up removes what expired while the
@@ -1441,7 +1463,17 @@ impl Engine {
                 .chain(c.vis.log_frozen.iter().flat_map(|f| f.iter()))
                 .map(|b| b.num_rows())
                 .sum(),
-            metrics_buffered: c.vis.metric_active.iter().map(|b| b.num_rows()).sum(),
+            metrics_buffered: c
+                .vis
+                .metric_active
+                .iter()
+                .chain(c.vis.metric_frozen.iter().flat_map(|f| f.iter()))
+                .map(|b| b.num_rows())
+                .sum(),
+            metric_parts: c.vis.metric_parts.len(),
+            metric_bytes: c.vis.metric_parts.iter().map(|p| p.meta.size_bytes()).sum(),
+            metric_points: c.vis.metric_parts.iter().map(|p| p.meta.rows).sum(),
+            metric_points_deduplicated: c.metric_points_deduplicated,
             annotations_buffered: c
                 .vis
                 .ann_active
@@ -1759,13 +1791,7 @@ impl Inner {
                     }
                     let now = Instant::now();
                     let mut wake: Option<Instant> = None;
-                    // Metric points cannot be flushed yet, so they never make
-                    // the buffer due: a flush would do nothing and this loop
-                    // would spin.
-                    if c.fatal.is_none()
-                        && !self.buffer_is_empty(&c)
-                        && c.vis.metric_active.is_empty()
-                    {
+                    if c.fatal.is_none() && !self.buffer_is_empty(&c) {
                         // `None`: too far away to represent, so the buffer is
                         // never due by age (size, flush and shutdown still
                         // flush it).
