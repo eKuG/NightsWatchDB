@@ -13,6 +13,7 @@ nwdb-core = { path = "../core" }
 nwdb-payload = { path = "../payload" }
 arrow-array.workspace = true
 serde_json.workspace = true
+twox-hash = { workspace = true, features = ["xxhash3_64"] }
 
 [dev-dependencies]
 nwdb-segment = { path = "../segment" }

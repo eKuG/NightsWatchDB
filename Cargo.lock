@@ -842,6 +842,7 @@ dependencies = [
  "rand",
  "serde_json",
  "tempfile",
+ "twox-hash",
 ]
 
 [[package]]

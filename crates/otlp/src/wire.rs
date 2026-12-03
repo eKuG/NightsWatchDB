@@ -151,6 +151,77 @@ impl<'a> Cur<'a> {
         Ok(u32::from_le_bytes(b))
     }
 
+    /// Bytes not read yet.
+    pub(crate) fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
+    /// Reads one occurrence of a repeated `fixed64` field into `out`: a
+    /// single element, or a packed run of them. Parsers must accept both.
+    pub(crate) fn repeated_fixed64(&mut self, wire: Wire, out: &mut Vec<u64>) -> R<()> {
+        match wire {
+            Wire::Fixed64 => out.push(self.fixed64()?),
+            Wire::Len => {
+                let run = self.len_delimited()?;
+                if run.len() % 8 != 0 {
+                    return Err(Fault::new(
+                        "packed fixed64 run is not a multiple of 8 bytes",
+                    ));
+                }
+                out.reserve(run.len() / 8);
+                out.extend(
+                    run.as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|b| u64::from_le_bytes(*b)),
+                );
+            }
+            _ => return Err(Fault::new("wrong wire type")),
+        }
+        Ok(())
+    }
+
+    /// Like [`repeated_fixed64`](Self::repeated_fixed64) for `double`.
+    pub(crate) fn repeated_double(&mut self, wire: Wire, out: &mut Vec<f64>) -> R<()> {
+        match wire {
+            Wire::Fixed64 => out.push(f64::from_bits(self.fixed64()?)),
+            Wire::Len => {
+                let run = self.len_delimited()?;
+                if run.len() % 8 != 0 {
+                    return Err(Fault::new("packed double run is not a multiple of 8 bytes"));
+                }
+                out.reserve(run.len() / 8);
+                out.extend(
+                    run.as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|b| f64::from_bits(u64::from_le_bytes(*b))),
+                );
+            }
+            _ => return Err(Fault::new("wrong wire type")),
+        }
+        Ok(())
+    }
+
+    /// Like [`repeated_fixed64`](Self::repeated_fixed64) for a varint field.
+    pub(crate) fn repeated_varint(&mut self, wire: Wire, out: &mut Vec<u64>) -> R<()> {
+        match wire {
+            Wire::Varint => out.push(self.varint()?),
+            Wire::Len => {
+                let run = self.len_delimited()?;
+                // Each element ends in a byte without the top bit, so this is
+                // the exact count and the buffer grows once.
+                out.reserve(run.iter().filter(|b| **b < 0x80).count());
+                let mut inner = Cur::new(run);
+                while inner.remaining() > 0 {
+                    out.push(inner.varint()?);
+                }
+            }
+            _ => return Err(Fault::new("wrong wire type")),
+        }
+        Ok(())
+    }
+
     /// Skips the value of a field whose tag was just read.
     pub(crate) fn skip(&mut self, wire: Wire) -> R<()> {
         match wire {
