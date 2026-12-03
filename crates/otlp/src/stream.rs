@@ -139,6 +139,14 @@ pub fn write_links(out: &mut dyn Write, column: &[u8]) -> io::Result<()> {
     run(out, |s| array_of(s, column, link))
 }
 
+/// The `exemplars` column of a metric point as a JSON array of
+/// `{time, value, trace_id, span_id, attributes}`: `time` in nanoseconds;
+/// `value` the integer or double (`null` when the exemplar has neither);
+/// `trace_id` and `span_id` as lower-case hex, left out when empty.
+pub fn write_exemplars(out: &mut dyn Write, column: &[u8]) -> io::Result<()> {
+    run(out, |s| array_of(s, column, exemplar))
+}
+
 /// The `dropped_attributes_count` of a `Resource` message: 0 when it is absent
 /// or the message cannot be read.
 pub fn resource_dropped_attributes(resource: &[u8]) -> u32 {
@@ -359,6 +367,44 @@ fn event(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
     if dropped != 0 {
         write!(s, ",\"dropped_attributes_count\":{dropped}")?;
     }
+    s.put(b"}")
+}
+
+fn exemplar(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
+    let (mut time, mut value) = (0u64, None);
+    let (mut trace_id, mut span_id) = (&[][..], &[][..]);
+    let mut r = Rd::new(msg);
+    loop {
+        match r.field() {
+            Next::End => break,
+            Next::Item((2, Val::Fixed64(x))) => time = x,
+            Next::Item((3, Val::Fixed64(x))) => value = Some((false, x)),
+            Next::Item((6, Val::Fixed64(x))) => value = Some((true, x)),
+            Next::Item((4, Val::Len(b))) => span_id = b,
+            Next::Item((5, Val::Len(b))) => trace_id = b,
+            Next::Item((7, Val::Len(_))) => {}
+            Next::Bad | Next::Item((2..=7, _)) => return unparsed(s, msg),
+            Next::Item(_) => {}
+        }
+    }
+    write!(s, "{{\"time\":{time},\"value\":")?;
+    match value {
+        Some((true, x)) => write!(s, "{}", x as i64)?,
+        Some((false, x)) => double(s, f64::from_bits(x))?,
+        None => s.put(b"null")?,
+    }
+    if !trace_id.is_empty() {
+        s.put(b",\"trace_id\":\"")?;
+        hex(s, trace_id)?;
+        s.put(b"\"")?;
+    }
+    if !span_id.is_empty() {
+        s.put(b",\"span_id\":\"")?;
+        hex(s, span_id)?;
+        s.put(b"\"")?;
+    }
+    s.put(b",\"attributes\":")?;
+    object_of(s, msg, 7, 0)?;
     s.put(b"}")
 }
 
