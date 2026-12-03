@@ -6,12 +6,14 @@ store.
 
 > **Status: early development.** The design has been tested with throwaway
 > experiments and the engine is being built in checkpoints. Today it runs as a
-> single process that accepts traces and logs over OTLP gRPC and answers over
-> HTTP: open a trace, list traces, token totals and full-text search of message
-> text, attach scores and annotations to traces afterwards, and list and search
-> logs. Repeated text is stored once, parts are merged in the background and
-> retention removes old data. It is not ready for production: there is no
-> authentication or TLS, metrics are not accepted yet, and there is no SQL. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
+> single process that accepts traces, logs and metrics over OTLP gRPC and
+> answers over HTTP: open a trace, list traces, token totals and full-text
+> search of message text, attach scores and annotations to traces afterwards,
+> list and search logs, and query metrics (last, min, max, avg, sum, count,
+> increase, rate and quantile over time buckets, grouped by up to three
+> attributes) with their exemplars. Repeated text is stored once, parts are
+> merged in the background and retention removes old data. It is not ready for
+> production: there is no authentication or TLS, no SQL and no PromQL. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
 ## Why another database
 
@@ -69,7 +71,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 |---|---|
 | `crates/` | The database: storage crates, the engine, OTLP decoding, the server |
 | `scripts/` | Test, end-to-end and benchmark scripts |
-| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs beside them |
+| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
@@ -165,7 +167,7 @@ docker run -d --name nwdb \
   nightswatchdb
 ```
 
-Send traces and logs to `127.0.0.1:4317` with any OTLP gRPC exporter (logs go to the same port), then:
+Send traces, logs and metrics to `127.0.0.1:4317` with any OTLP gRPC exporter (all three go to the same port), then:
 
 ```sh
 curl 'http://127.0.0.1:4320/api/v1/traces?limit=10'
@@ -178,9 +180,14 @@ curl 'http://127.0.0.1:4320/api/v1/traces?annotation=quality&annotation_max=0.5'
 curl 'http://127.0.0.1:4320/api/v1/logs?limit=10'
 curl 'http://127.0.0.1:4320/api/v1/logs?severity_min=ERROR&trace_id=<trace id>'
 curl 'http://127.0.0.1:4320/api/v1/logs?q=timeout'
+curl  http://127.0.0.1:4320/api/v1/metrics
+curl 'http://127.0.0.1:4320/api/v1/metrics/series?name=system.cpu.time'
+curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=system.cpu.time&fn=rate&by=state'
+curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=gen_ai.client.operation.duration&fn=quantile&q=0.99'
+curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operation.duration'
 ```
 
-A log listing shows the last hour unless `from` is given, and a search with `q` covers flushed logs only.
+A log listing and every metric route show the last hour unless `from` is given, and a search with `q` covers flushed logs only. A metric query names one stream: if a name has several (two kinds or units), the reply says which parameters tell them apart.
 
 The ports are published on the loopback address on purpose: there is no
 authentication yet. The API answers requests addressed to an IP address or to
