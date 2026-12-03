@@ -323,11 +323,14 @@ impl Model {
         out
     }
 
-    /// Whether any copy of the stream has a time in `(from, to]`.
-    fn present(&self, name: &str, from: i64, to: i64) -> bool {
-        self.copies
-            .iter()
-            .any(|(p, _)| p.name == name && p.time > from && p.time <= to)
+    /// Section 2: whether the stream resolves over the read range
+    /// `(read_from, to]`: whether any copy of it, in a part or buffered, is
+    /// in a window that holds a time of that range.
+    fn present(&self, name: &str, read_from: i64, to: i64) -> bool {
+        self.copies.iter().any(|(p, _)| {
+            let window = p.time / W * W;
+            p.name == name && window <= to && window + W - 1 > read_from
+        })
     }
 }
 
@@ -841,7 +844,7 @@ fn check_query(
     what: &str,
 ) {
     let (from, to, step) = range;
-    let present = model.present(d.name, from, to);
+    let present = model.present(d.name, model_read_from(d, f, from, step), to);
     let (r, names) = query(s, d, f, range, grouping);
     let what = format!(
         "{what}: {} {f:?} over {range:?}, grouping {grouping}",
@@ -852,8 +855,8 @@ fn check_query(
         .any(|a| std::mem::discriminant(a) == std::mem::discriminant(&f));
     let ans = match r {
         Err(Error::NotFound(_)) if !present => return,
-        Err(Error::InvalidArgument(_)) if !allowed => return,
-        Ok(a) if allowed => a,
+        Err(Error::InvalidArgument(_)) if present && !allowed => return,
+        Ok(a) if present && allowed => a,
         other => panic!("{what}: present {present}, allowed {allowed}: {other:?}"),
     };
     let n = ((to - from + step - 1) / step) as usize;
@@ -961,7 +964,8 @@ fn check(e: &Engine, model: &Model, rng: &mut StdRng, what: &str) {
     }
 
     // The stream list and the series over whole windows: what the parts'
-    // records cover is then exactly what the points cover.
+    // records cover is then exactly what the points cover. Which streams
+    // resolve follows the windows the range touches, for every read.
     let a = rng.random_range(0..WINDOWS);
     let b = rng.random_range(a + 1..=WINDOWS + 1);
     let (from, to) = ((a * W - 1).max(0), b * W - 1);

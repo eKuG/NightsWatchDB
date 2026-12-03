@@ -306,12 +306,18 @@ impl Snapshot {
 does. The semantics of each function are in the server README, "Metrics API".
 
 - **Stream selection.** A read resolves its stream from the directory records
-  of the parts and from the buffer. A name with more than one stream in range is
+  of the parts and from the buffer, by the 2-hour windows its read range
+  `(read_from, to]` touches (`read_from` is `from` but for a cumulative
+  `increase`, `rate` or `quantile`): a stream is in range when a part whose
+  window meets that range has an entry of it, or the buffer has a point of it
+  in such a window, whatever the times of the entry or the point. Parts and
+  buffer follow one rule, so whether a stream is found does not change with
+  flushes and merges. A name with more than one stream in range is
   `InvalidArgument` that lists the parameters of each (`kind=sum&unit=1&
   temporality=cumulative&monotonic=false | ...`, ten at most, then `| and N
   more`); none is `NotFound` ("no metric stream named `x` in range"). A stream
-  with a part record that meets the range but no point in it answers with no
-  group.
+  in range with no point in the range itself answers with no group, and a
+  series or exemplar read of it with an empty page.
 - **How a query reads.** The read range is `(from, to]`, or `(max(0, from -
   max(step, LOOK_BACK_NS)), to]` for a cumulative `increase`, `rate` or
   `quantile` (`metric_math::read_from`; `LOOK_BACK_NS` is 10 minutes), where
@@ -349,12 +355,15 @@ does. The semantics of each function are in the server README, "Metrics API".
   and stops at `limit` or after the message that takes the bytes past
   `max_bytes`, with `truncated` set. The byte caps count raw bytes, not rendered
   JSON; the server bounds the rendered size.
-- **`list_metrics`** returns the streams with a part record or a buffered point
-  in `(from, to]` and a name after `after`, in stream order, every stream of a
-  name together, for at most `limit` names; a caller asks for one more to learn
-  whether more follow. `points` counts whole part records plus buffered points
-  in range, before de-duplication: an estimate. `series_max` is the most series
-  in one part or in the buffer.
+- **`list_metrics`** returns the streams in range by the rule of stream
+  selection (an entry in a part whose window meets `(from, to]`, or a buffered
+  point in such a window) and a name after `after`, in stream order, every
+  stream of a name together, for at most `limit` names; a caller asks for one
+  more to learn whether more follow. `points` counts the whole records of those
+  parts plus the buffered points in those windows, before de-duplication: an
+  estimate of whole windows. `series_max` is the most series in one part or in
+  the buffer. It holds the streams of at most `2 * limit` names at a time,
+  whatever the number of parts.
 - **`reads`** are deltas of the parts' shared read counters, so a read that
   runs at the same time on the same parts is counted too.
 

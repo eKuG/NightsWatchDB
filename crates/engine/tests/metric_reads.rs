@@ -205,15 +205,103 @@ fn stream_selection_narrows_by_kind_unit_temporality_and_monotonic() {
             filter: &|_| true,
         });
         assert!(exemplars.unwrap().exemplars.is_empty(), "{place}");
-        // `z` has points at 500 and 5000: none in the buffer is in range, but
-        // a part's record [500, 5000] meets it, so the stream is in range
-        // there and lists no group.
-        match place {
-            "buffer" => assert!(matches!(run(sel("z")), Err(Error::NotFound(_)))),
-            _ => assert_eq!(run(sel("z")).unwrap().groups, 0),
-        }
+        // `z` has points at 500 and 5000, none in range but both in the
+        // window the range touches: the stream resolves, in the buffer as in
+        // a part, and lists no group.
+        assert_eq!(run(sel("z")).unwrap().groups, 0, "{place}");
         e.flush().unwrap();
     }
+    e.shutdown().unwrap();
+}
+
+/// Section 2: a stream resolves when a part whose window meets the read
+/// range has an entry of it, or the buffer has a point of it in such a
+/// window, whatever the times of the entry or the point. So every read
+/// answers the same in the buffer, after a flush and after a merge: a stream
+/// with no point in the range answers with nothing in it, and one with no
+/// point in a window the range touches is not found. A cumulative `increase`
+/// reads back 10 minutes, so it also resolves a stream whose only window is
+/// the one before.
+#[test]
+fn a_stream_resolves_by_the_windows_its_read_range_touches() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(compact_opts(dir.path()));
+    let points = [
+        TMetric {
+            exemplars: Some(vec![1, 7]),
+            ..TMetric::gauge("z", "a", 500, 1)
+        },
+        TMetric::gauge("z", "a", 5000, 2),
+        TMetric::counter("c", "a", 1, W - 50, 3),
+    ];
+    ingest_metrics(&e, &points, 0).unwrap();
+    let answers = |s: &Snapshot| -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, range, func) in [
+            ("z", (1000, 1100, 100), MetricFn::Count),
+            ("z", (W + 1000, W + 1100, 100), MetricFn::Count),
+            ("c", (W, W + 100, 100), MetricFn::Increase),
+            ("c", (W, W + 100, 100), MetricFn::Count),
+        ] {
+            out.push(match query_all(s, name, range, func) {
+                Ok(a) => format!("{name} {func:?}: {} groups", a.groups),
+                Err(e) => format!("{name} {func:?}: {e}"),
+            });
+        }
+        for (from, to) in [(1000, 1100), (W + 1000, W + 1100)] {
+            let series = s.metric_series(&SeriesQuery {
+                stream: sel("z"),
+                from_ns: from,
+                to_ns: to,
+                after: None,
+                limit: 10,
+                max_bytes: usize::MAX,
+                filter: &|_| true,
+            });
+            let exemplars = s.metric_exemplars(&ExemplarQuery {
+                stream: sel("z"),
+                from_ns: from,
+                to_ns: to,
+                limit: 10,
+                max_bytes: usize::MAX,
+                filter: &|_| true,
+            });
+            let names: Vec<String> = s
+                .list_metrics(from, to, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.name)
+                .collect();
+            // Whether the series listing resolves; what it lists comes from
+            // whole parts, so it is not compared.
+            out.push(format!(
+                "({from}, {to}]: series {:?}, exemplars {:?}, list {names:?}",
+                series.map(|_| ()),
+                exemplars.map(|p| p.exemplars.len())
+            ));
+        }
+        out
+    };
+    let want = [
+        "z Count: 0 groups",
+        "z Count: not found: no metric stream named `z` in range",
+        "c Increase: 0 groups",
+        "c Count: not found: no metric stream named `c` in range",
+        "(1000, 1100]: series Ok(()), exemplars Ok(0), list [\"c\", \"z\"]",
+        "(7200000001000, 7200000001100]: series Err(NotFound(\"no metric stream named `z` in \
+         range\")), exemplars Err(NotFound(\"no metric stream named `z` in range\")), list []",
+    ];
+    assert_eq!(answers(&e.snapshot()), want, "buffer");
+    e.flush().unwrap();
+    assert_eq!(answers(&e.snapshot()), want, "one part");
+    // The same points again: a second part of the window, then one merged.
+    ingest_metrics(&e, &points, 0).unwrap();
+    e.flush().unwrap();
+    assert_eq!(e.stats().metric_parts, 2);
+    assert_eq!(answers(&e.snapshot()), want, "two parts");
+    compact_fully(&e);
+    assert_eq!(e.stats().metric_parts, 1);
+    assert_eq!(answers(&e.snapshot()), want, "merged");
     e.shutdown().unwrap();
 }
 
@@ -634,8 +722,9 @@ fn a_range_step_or_function_the_server_refuses_is_invalid() {
 }
 
 /// Stream list: stream order, `limit` counting names with every stream of a
-/// name on the page, `after`, and the counts from the parts' records (whole
-/// records) and the buffer.
+/// name on the page, `after`, and the counts of whole windows: the records of
+/// the parts whose window the range touches and the buffered points in such
+/// windows.
 #[test]
 fn list_metrics_pages_by_name_with_counts_from_parts_and_buffer() {
     let dir = tempfile::tempdir().unwrap();
@@ -670,23 +759,27 @@ fn list_metrics_pages_by_name_with_counts_from_parts_and_buffer() {
             .collect()
     };
     let all = e.list_metrics(1000, 2000, None, 10).unwrap();
-    // `a`: the part's record holds 3 points (the one at 3000 too) and 2
-    // series; the buffer has 3 points and 3 series in range. `d` is out of
-    // range.
+    // Every point is in window 0, which the range touches. `a`: the part's
+    // record holds 3 points (the one at 3000 too) and 2 series; the buffer
+    // has 4 points (the one at 5000 too) and 3 series. `d` has no point in
+    // the range but one in its window.
     assert_eq!(
         names(&all),
         [
-            ("a".into(), GAUGE, 6, 3),
+            ("a".into(), GAUGE, 7, 3),
             ("b".into(), GAUGE, 1, 1),
             ("b".into(), SUM, 1, 1),
-            ("c".into(), GAUGE, 1, 1)
+            ("c".into(), GAUGE, 1, 1),
+            ("d".into(), GAUGE, 1, 1)
         ]
     );
     let page = e.list_metrics(1000, 2000, None, 2).unwrap();
     assert_eq!(names(&page), names(&all[..3]));
     let rest = e.list_metrics(1000, 2000, Some("b"), 2).unwrap();
     assert_eq!(names(&rest), names(&all[3..]));
-    assert!(e.list_metrics(1000, 2000, Some("c"), 2).unwrap().is_empty());
+    assert!(e.list_metrics(1000, 2000, Some("d"), 2).unwrap().is_empty());
+    // A range in a window with no point lists nothing.
+    assert!(e.list_metrics(W, 2 * W, None, 10).unwrap().is_empty());
     e.shutdown().unwrap();
 }
 

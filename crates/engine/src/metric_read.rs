@@ -16,7 +16,12 @@
 //! # How a read walks
 //!
 //! The stream is resolved from the directory records of the parts and from
-//! the buffer (section 2 of the read specification). The inputs are merged by
+//! the buffer by the windows its read range touches: a stream resolves when
+//! a part whose window meets the read range has an entry of it, or the buffer
+//! has a point of it in such a window, whatever the times of the entry or the
+//! point, so a read finds the same stream before and after a flush or a
+//! merge; one that has no point in the range itself answers with nothing in
+//! it. The stream list uses the same rule. The inputs are merged by
 //! `series_id`: each part's series rows of the stream, read a chunk at a time,
 //! and the buffer's points of the stream, sorted with 40-byte keys. The points
 //! of one series merge by time across the inputs that hold it. A part's points
@@ -38,8 +43,8 @@ use arrow_array::{
     StringArray,
 };
 use nwdb_core::{
-    Error, METRIC_WINDOW_NS, MetricColumns, MetricRecord, Origin, PartMeta, Result, col,
-    part_dir_name, window_start,
+    Error, METRIC_WINDOW_NS, MetricColumns, MetricRecord, Origin, Result, col, part_dir_name,
+    window_start,
 };
 use nwdb_segment::{ReadCounters, StreamEntry};
 
@@ -217,9 +222,10 @@ pub struct StreamInfo {
     pub monotonic: bool,
     /// Unit.
     pub unit: String,
-    /// The point counts of the parts' records that meet the range (whole
-    /// records), plus the stream's buffered points in the range, before
-    /// de-duplication: an estimate of size.
+    /// The point counts of the stream's records in the parts whose window
+    /// meets the range (whole records), plus the stream's buffered points in
+    /// windows that meet the range, before de-duplication: an estimate of
+    /// size, of whole windows.
     pub points: u64,
     /// The most series of the stream in one part or in the buffer.
     pub series_max: u64,
@@ -350,10 +356,34 @@ fn is_stream(r: &MetricRecord<'_>, id: &Identity) -> bool {
         && r.unit == id.4
 }
 
-/// Whether the window of a part holds a time in `(lo, hi]`.
-fn window_meets(m: &PartMeta, lo: i64, hi: i64) -> bool {
-    let start = i128::from(m.window_start_ns);
-    start <= i128::from(hi) && start + i128::from(m.window_ns) - 1 > i128::from(lo)
+/// Whether the window `[start, start + ns)` holds a time in `(lo, hi]`.
+fn window_meets(start: i64, ns: i64, lo: i64, hi: i64) -> bool {
+    let start = i128::from(start);
+    start <= i128::from(hi) && start + i128::from(ns) - 1 > i128::from(lo)
+}
+
+/// Whether the metric window of time `t` holds a time in `(lo, hi]`.
+fn in_window_meeting(t: i64, lo: i64, hi: i64) -> bool {
+    window_meets(window_start(t, METRIC_WINDOW_NS), METRIC_WINDOW_NS, lo, hi)
+}
+
+/// Drops the streams of every name after the first `limit` names.
+fn keep_names<V>(found: &mut BTreeMap<Identity, V>, limit: usize) {
+    let mut names = 0;
+    let mut last: Option<&str> = None;
+    let cut = found
+        .keys()
+        .find(|k| {
+            if last != Some(k.0.as_str()) {
+                last = Some(&k.0);
+                names += 1;
+            }
+            names > limit
+        })
+        .cloned();
+    if let Some(k) = cut {
+        found.split_off(&k);
+    }
 }
 
 /// Whether `[min, max]` meets `(lo, hi]`.
@@ -1014,33 +1044,38 @@ impl Snapshot {
             .collect()
     }
 
-    /// Section 2: the one stream `sel` means among those with a point in
-    /// `(from, to]`, and its records in the parts whose windows meet
-    /// `(look_from, to]` that meet that range.
+    /// Section 2: the one stream `sel` means, and its records that meet its
+    /// read range `(read_from(temporality), to]`. A stream resolves when a
+    /// part whose window meets its read range has an entry of it, or the
+    /// buffer has a point of it in a window that meets that range, whatever
+    /// the times of the entry or the point: one rule for parts and buffer, so
+    /// whether a stream resolves does not change with flushes and merges.
     fn resolve(
         &self,
         sel: &StreamSel<'_>,
-        from: i64,
         to: i64,
-        look_from: i64,
+        read_from: &dyn Fn(u8) -> i64,
         buf: &[MetricColumns<'_>],
         touched: &mut Touched,
     ) -> Result<Resolved> {
+        let earliest = read_from(TEMPORALITY_CUMULATIVE).min(read_from(0));
         let mut found: BTreeSet<Identity> = BTreeSet::new();
         let mut records = Vec::new();
         for (i, p) in self.vis.metric_parts.iter().enumerate() {
-            if !window_meets(&p.meta, look_from, to) {
+            let (start, ns) = (p.meta.window_start_ns, p.meta.window_ns);
+            if !window_meets(start, ns, earliest, to) {
                 continue;
             }
             touched.0.push((i, p.reader.reads()));
             for e in p.reader.find(sel.name)? {
-                if !sel.matches(&e.name, e.kind, e.temporality, e.monotonic, &e.unit) {
+                let lo = read_from(e.temporality);
+                if !sel.matches(&e.name, e.kind, e.temporality, e.monotonic, &e.unit)
+                    || !window_meets(start, ns, lo, to)
+                {
                     continue;
                 }
-                if meets(e.min_time_ns, e.max_time_ns, from, to) {
-                    found.insert(identity_of(&e));
-                }
-                if meets(e.min_time_ns, e.max_time_ns, look_from, to) {
+                found.insert(identity_of(&e));
+                if meets(e.min_time_ns, e.max_time_ns, lo, to) {
                     records.push((i, e));
                 }
             }
@@ -1048,9 +1083,8 @@ impl Snapshot {
         for c in buf {
             for row in 0..c.len() {
                 let r = c.record(row);
-                if r.time_ns > from
-                    && r.time_ns <= to
-                    && sel.matches(r.name, r.kind, r.temporality, r.monotonic, r.unit)
+                if sel.matches(r.name, r.kind, r.temporality, r.monotonic, r.unit)
+                    && in_window_meeting(r.time_ns, read_from(r.temporality), to)
                     && !found.iter().any(|id| is_stream(&r, id))
                 {
                     found.insert((
@@ -1076,10 +1110,13 @@ impl Snapshot {
         Ok(Resolved { identity, records })
     }
 
-    /// The streams with a point in `(from_ns, to_ns]` and a name after
-    /// `after`, in stream order, with all the streams of each name, for at
-    /// most `limit` names. A caller that asks for one name more learns
-    /// whether more follow.
+    /// The streams that resolve over `(from_ns, to_ns]` as in
+    /// [`resolve`](Self::resolve) (an entry in a part whose window meets the
+    /// range, or a buffered point in a window that meets it) and have a name
+    /// after `after`, in stream order, with all the streams of each name, for
+    /// at most `limit` names. A caller that asks for one name more learns
+    /// whether more follow. Besides the answer it holds the streams of at
+    /// most `2 * limit` names at a time, whatever the number of parts.
     pub fn list_metrics(
         &self,
         from_ns: i64,
@@ -1089,17 +1126,14 @@ impl Snapshot {
     ) -> Result<Vec<StreamInfo>> {
         let mut found: BTreeMap<Identity, (u64, u64)> = BTreeMap::new();
         for p in self.vis.metric_parts.iter() {
-            if !window_meets(&p.meta, from_ns, to_ns) {
+            if !window_meets(p.meta.window_start_ns, p.meta.window_ns, from_ns, to_ns) {
                 continue;
             }
-            // A part's streams after the first `limit` names in range cannot
-            // be on the page.
+            // A part's streams after its first `limit` names cannot be on the
+            // page.
             let mut names = 0;
             let mut last_name: Option<String> = None;
             p.reader.streams(after, &mut |e| {
-                if !meets(e.min_time_ns, e.max_time_ns, from_ns, to_ns) {
-                    return Ok(true);
-                }
                 if last_name.as_deref() != Some(e.name.as_str()) {
                     if names == limit {
                         return Ok(false);
@@ -1112,6 +1146,9 @@ impl Snapshot {
                 v.1 = v.1.max(e.series);
                 Ok(true)
             })?;
+            // Nor can those of the others, so what is held does not grow
+            // with the number of parts.
+            keep_names(&mut found, limit);
         }
         let buf = self.metric_buffer()?;
         type Borrowed<'b> = (&'b str, u8, u8, bool, &'b str);
@@ -1119,7 +1156,8 @@ impl Snapshot {
         for c in &buf {
             for row in 0..c.len() {
                 let r = c.record(row);
-                if r.time_ns > from_ns && r.time_ns <= to_ns && after.is_none_or(|a| r.name > a) {
+                if in_window_meeting(r.time_ns, from_ns, to_ns) && after.is_none_or(|a| r.name > a)
+                {
                     let v = buffered
                         .entry((r.name, r.kind, r.temporality, r.monotonic, r.unit))
                         .or_default();
@@ -1141,26 +1179,21 @@ impl Snapshot {
             v.0 += points;
             v.1 = v.1.max(series.len() as u64);
         }
-        let mut out: Vec<StreamInfo> = Vec::new();
-        let mut names = 0;
-        for ((name, kind, temporality, monotonic, unit), (points, series_max)) in found {
-            if out.last().is_none_or(|s| s.name != name) {
-                if names == limit {
-                    break;
-                }
-                names += 1;
-            }
-            out.push(StreamInfo {
-                name,
-                kind,
-                temporality,
-                monotonic,
-                unit,
-                points,
-                series_max,
-            });
-        }
-        Ok(out)
+        keep_names(&mut found, limit);
+        Ok(found
+            .into_iter()
+            .map(
+                |((name, kind, temporality, monotonic, unit), (points, series_max))| StreamInfo {
+                    name,
+                    kind,
+                    temporality,
+                    monotonic,
+                    unit,
+                    points,
+                    series_max,
+                },
+            )
+            .collect())
     }
 
     /// The part inputs of a read of the whole range, with every record.
@@ -1180,9 +1213,8 @@ impl Snapshot {
         let buf = self.metric_buffer()?;
         let r = self.resolve(
             &q.stream,
-            q.from_ns,
             q.to_ns,
-            q.from_ns,
+            &|_| q.from_ns,
             &buf,
             &mut Touched::default(),
         )?;
@@ -1223,9 +1255,8 @@ impl Snapshot {
         let buf = self.metric_buffer()?;
         let r = self.resolve(
             &q.stream,
-            q.from_ns,
             q.to_ns,
-            q.from_ns,
+            &|_| q.from_ns,
             &buf,
             &mut Touched::default(),
         )?;
@@ -1282,9 +1313,14 @@ impl Snapshot {
         let grid = Grid::new(q.from_ns, q.to_ns, q.step_ns).map_err(grid_error)?;
         let buf = self.metric_buffer()?;
         let mut touched = Touched::default();
-        // The earliest a read can start; the plan says where this one does.
-        let look_from = read_from(TEMPORALITY_CUMULATIVE, q.func, q.from_ns, q.step_ns);
-        let r = self.resolve(&q.stream, q.from_ns, q.to_ns, look_from, &buf, &mut touched)?;
+        let (func, from, step) = (q.func, q.from_ns, q.step_ns);
+        let r = self.resolve(
+            &q.stream,
+            q.to_ns,
+            &|temporality| read_from(temporality, func, from, step),
+            &buf,
+            &mut touched,
+        )?;
         let (kind, temporality, monotonic) = (r.identity.1, r.identity.2, r.identity.3);
         let stream = Stream {
             kind,

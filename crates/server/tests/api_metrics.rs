@@ -192,11 +192,11 @@ async fn range_step_function_and_missing_stream_errors() {
             range(t)
         ),
         format!("/api/v1/metrics/series?name=g&monotonic=true&{}", range(t)),
-        // The point is not in range.
+        // No point in a window the range touches (windows are 2 hours).
         format!(
             "/api/v1/metrics/series?name=g&from={}&to={}",
-            t + 20 * S,
-            t + 80 * S
+            t - 5 * 3600 * S,
+            t - 4 * 3600 * S
         ),
     ] {
         let r = get(&server, &target).await;
@@ -1019,10 +1019,14 @@ async fn every_route_answers_from_the_buffer_and_from_a_part() {
         .await;
         assert_eq!(j["metrics"][0]["name"], json!("requests"));
         assert!(j.get("next").is_none());
-        // Nothing in range is an empty list.
+        // No point in a window the range touches is an empty list.
         let j = ok(
             &server,
-            &format!("/api/v1/metrics?from={}&to={}", t + 100 * S, t + 200 * S),
+            &format!(
+                "/api/v1/metrics?from={}&to={}",
+                t - 5 * 3600 * S,
+                t - 4 * 3600 * S
+            ),
         )
         .await;
         assert_eq!(j, json!({"metrics": []}));

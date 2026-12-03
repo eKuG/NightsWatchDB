@@ -949,8 +949,13 @@ A query names a **stream**, not just a metric: `name=` is a parameter
 monotonic, unit).
 
 - `name` picks the streams of exactly that name that are in range. A stream is in
-  range when a part's directory record of it has [min_time, max_time] meeting
-  (`from`, `to`], or the buffer holds a point of it in (`from`, `to`].
+  range when it has a point in a 2-hour window that the read range touches (the
+  read range is (`from`, `to`], reaching further back for a cumulative
+  `increase`, `rate` or `quantile`): a part of such a window has a directory
+  entry of it, whatever its [min_time, max_time], or the buffer holds a point of
+  it in such a window. Parts and buffer follow one rule, so the same request
+  finds the same streams before and after a flush or a merge. A stream in range
+  with no point in (`from`, `to`] answers with no group or an empty list.
 - `kind`, `unit`, `temporality` and `monotonic` narrow the set. Each must equal
   the stored value. Gauges and summaries store temporality 0, so any
   `temporality` parameter leaves them out. Every kind but sum stores monotonic
@@ -999,18 +1004,19 @@ an empty list.
 
 ### `GET /api/v1/metrics?from&to&limit&after`
 
-Lists the streams that have a point in (`from`, `to`], from the parts' stream
-directories and the buffer. A part counts when its directory record of the
-stream has [min_time, max_time] meeting (`from`, `to`]; the buffer counts when it
-holds a point of the stream in (`from`, `to`].
+Lists the streams in range by the rule of stream selection, from the parts'
+stream directories and the buffer: a part counts when its 2-hour window meets
+(`from`, `to`]; the buffer counts when it holds a point of the stream in such a
+window.
 
 - Order: stream order.
 - `limit` counts names. A page never splits a name: all streams of a name are on
   one page. `next` is the last name of a page that stopped at `limit`, and is
   left out otherwise. `after=<name>` resumes with the first name greater than it.
-- `points` adds the record counts of the parts that count (whole parts, not only
-  the range) and the stream's buffered points in range, before de-duplication.
-  It estimates size; it is not a count of the range.
+- `points` adds the record counts of the parts that count and the stream's
+  buffered points in the windows that count, before de-duplication: whole
+  windows, not only the range. It estimates size; it is not a count of the
+  range.
 - `series_max` is the most series of the stream in one part or in the buffer.
   Series cannot be added across windows.
 - `temporality` is left out for gauges and summaries. `monotonic` is present for
@@ -1208,8 +1214,9 @@ chain.
 - Buckets are aligned to `from`, not to the epoch. With the default `from`, the
   edges move on every request.
 - Metric ranges are (from, to]; span and log ranges stay [from, to).
-- The stream list's `points` and `series_max`, and the series listing, come from
-  whole parts. They may include points or series just outside the range.
+- Which streams are in range, and the stream list's `points` and `series_max`,
+  come from whole 2-hour windows; the series listing comes from whole parts.
+  They may include streams, points or series outside the range.
 - A query reads the whole 2-hour window of each part it touches. For a 5-minute
   range that is up to 24 times the needed points. Attribute filters cost one pass
   over the series of the stream in each part; there is no label index.
