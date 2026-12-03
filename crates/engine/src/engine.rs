@@ -706,6 +706,7 @@ fn decode_record(
     Ok(match table {
         Table::Spans => (Payload::Spans(batches), bytes),
         Table::Logs => (Payload::Logs(batches), bytes),
+        Table::Metrics => unreachable!("table_of_record refuses metrics"),
     })
 }
 
@@ -724,6 +725,11 @@ fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
         match t {
             Table::Spans => SpanColumns::try_new(b).map(drop)?,
             Table::Logs => LogColumns::try_new(b).map(drop)?,
+            Table::Metrics => {
+                return Err(Error::invalid_argument(
+                    "this engine does not store metrics yet",
+                ));
+            }
         }
     }
     Ok(table.unwrap_or(Table::Spans))
@@ -910,6 +916,12 @@ impl Engine {
                     log_parts.push(Arc::new(LiveLogPart::new(
                         meta.clone(),
                         LogPartReader::open(dir, meta)?,
+                    )));
+                }
+                PartKind::Metrics => {
+                    return Err(Error::corrupt(format!(
+                        "part {} holds metrics, which this engine does not store yet",
+                        meta.part_id
                     )));
                 }
             }
@@ -1164,6 +1176,7 @@ impl Engine {
                 payload: match table {
                     Table::Spans => Payload::Spans(batches),
                     Table::Logs => Payload::Logs(batches),
+                    Table::Metrics => unreachable!("table_of_record refuses metrics"),
                 },
                 bytes,
                 done,

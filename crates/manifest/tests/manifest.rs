@@ -69,7 +69,7 @@ fn empty_commit_reopen() {
     let m = open(&dir);
     let s0 = m.current();
     assert_eq!(*s0, ManifestState::empty());
-    assert_eq!((s0.version, s0.next_part_id, s0.format_version), (0, 1, 3));
+    assert_eq!((s0.version, s0.next_part_id, s0.format_version), (0, 1, 4));
     assert!(file_names(&dir).is_empty());
 
     let s1 = m.commit(add(&[1, 2])).unwrap();
@@ -496,38 +496,45 @@ fn json_with_format(format_version: u32) -> String {
 }
 
 #[test]
-fn a_version_1_file_loads_and_the_next_commit_writes_version_3() {
+fn manifest_version_4_is_written_and_1_to_3_still_read() {
+    for found in [1u32, 2, 3] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_file(tmp.path(), 1, &json_with_format(found));
+        let m = open(tmp.path());
+        let loaded = m.current();
+        assert_eq!(loaded.format_version, found);
+        assert_eq!(ids(&loaded), [2]);
+        assert_eq!(loaded.parts[0].kind, PartKind::Spans);
+
+        // The next commit writes the current version.
+        let next = m.commit(add(&[5])).unwrap();
+        assert_eq!(next.format_version, 4);
+        let text = fs::read_to_string(tmp.path().join(vname(2))).unwrap();
+        assert!(
+            text.starts_with(r#"{"format_version":4,"version":2,"#),
+            "{text}"
+        );
+        let reloaded = m.reload().unwrap();
+        assert_eq!(*reloaded, *next);
+        assert_eq!(ids(&reloaded), [2, 5]);
+        assert_eq!(*open(tmp.path()).current(), *next);
+    }
+
+    // A metrics part is part of version 4 and survives commit and reload.
     let tmp = tempfile::tempdir().unwrap();
-    write_file(tmp.path(), 1, &json_with_format(1));
     let m = open(tmp.path());
-    let loaded = m.current();
-    assert_eq!(loaded.format_version, 1);
-    assert_eq!(ids(&loaded), [2]);
-    assert_eq!(loaded.parts[0].kind, PartKind::Spans);
-
-    let next = m.commit(add(&[5])).unwrap();
-    assert_eq!(next.format_version, 3);
-    let text = fs::read_to_string(tmp.path().join(vname(2))).unwrap();
-    assert!(
-        text.starts_with(r#"{"format_version":3,"version":2,"#),
-        "{text}"
-    );
-
-    let reloaded = m.reload().unwrap();
-    assert_eq!(*reloaded, *next);
-    assert_eq!(ids(&reloaded), [2, 5]);
-    assert_eq!(*open(tmp.path()).current(), *next);
-}
-
-#[test]
-fn a_version_2_file_loads_and_the_next_commit_writes_version_3() {
-    let tmp = tempfile::tempdir().unwrap();
-    write_file(tmp.path(), 1, &json_with_format(2));
-    let m = open(tmp.path());
-    assert_eq!(m.current().format_version, 2);
-    let next = m.commit(add(&[5])).unwrap();
-    assert_eq!(next.format_version, 3);
-    assert_eq!(ids(&m.reload().unwrap()), [2, 5]);
+    let mut p = part(3);
+    p.kind = PartKind::Metrics;
+    p.files = BTreeMap::from([("metrics.idx".to_string(), 33)]);
+    m.commit(Edit {
+        add: vec![p.clone()],
+        ..Edit::default()
+    })
+    .unwrap();
+    assert_eq!(m.reload().unwrap().part(3), Some(&p));
+    assert_eq!(open(tmp.path()).current().part(3), Some(&p));
+    let text = fs::read_to_string(tmp.path().join(vname(1))).unwrap();
+    assert!(text.contains(r#""kind":"metrics""#), "{text}");
 }
 
 #[test]
@@ -560,8 +567,8 @@ fn a_logs_part_survives_commit_and_reload_and_an_unknown_kind_is_refused() {
 }
 
 #[test]
-fn format_versions_other_than_1_to_3_are_refused_and_nothing_changes() {
-    for found in [0u32, 4] {
+fn manifest_version_5_is_refused_with_a_message() {
+    for found in [0u32, 5] {
         let tmp = tempfile::tempdir().unwrap();
         write_file(tmp.path(), 1, &json_with_format(found));
         let before = fs::read(tmp.path().join(vname(1))).unwrap();
@@ -570,7 +577,8 @@ fn format_versions_other_than_1_to_3_are_refused_and_nothing_changes() {
             .expect("refused");
         let msg = err.to_string();
         assert!(
-            msg.contains(&format!("format_version {found}")) && msg.contains("versions 1, 2 and 3"),
+            msg.contains(&format!("format_version {found}"))
+                && msg.contains("versions 1, 2, 3 and 4"),
             "{msg}"
         );
         assert_eq!(file_names(tmp.path()), [vname(1)]);

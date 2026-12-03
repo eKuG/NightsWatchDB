@@ -24,7 +24,7 @@ fn json(format_version: u32, kind: &str) -> String {
 
 #[test]
 fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_version() {
-    for (version, kind) in [(4, "metrics"), (4, "logs"), (9, "profiles")] {
+    for (version, kind) in [(5, "metrics"), (5, "logs"), (9, "profiles")] {
         let err = ManifestState::decode("m", &file(&json(version, kind))).expect_err("refused");
         let msg = err.to_string();
         assert!(
@@ -36,7 +36,7 @@ fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_versi
 
 #[test]
 fn a_version_refuses_the_kinds_it_could_not_have_written() {
-    for (version, kind) in [(1, "annotations"), (1, "logs"), (2, "logs")] {
+    for (version, kind) in [(1, "annotations"), (1, "logs"), (2, "logs"), (3, "metrics")] {
         let err = ManifestState::decode("m", &file(&json(version, kind))).expect_err("refused");
         let msg = err.to_string();
         assert!(
@@ -45,7 +45,12 @@ fn a_version_refuses_the_kinds_it_could_not_have_written() {
             "format {version} listing {kind}: {msg}"
         );
     }
-    for (version, kind) in [(1, "spans"), (2, "annotations"), (3, "logs")] {
+    for (version, kind) in [
+        (1, "spans"),
+        (2, "annotations"),
+        (3, "logs"),
+        (4, "metrics"),
+    ] {
         ManifestState::decode("m", &file(&json(version, kind))).expect("accepted");
     }
 }

@@ -4,17 +4,19 @@ use nwdb_core::{Error, PartMeta, Result};
 use serde::{Deserialize, Serialize};
 
 /// The on-disk format version this crate writes. Version 1 files, which can
-/// only list span parts, and version 2 files are still read; see [`READABLE_VERSIONS`].
+/// only list span parts, and version 2 and 3 files are still read; see
+/// [`READABLE_VERSIONS`].
 ///
 /// Version 2 adds `kind` to the parts, so a manifest can list annotation parts.
-/// Version 3 adds the kind `logs`. A build that only knows version 2 does not
-/// refuse a version-3 file by its version when the file lists a log part: it
-/// meets the unknown kind first and reports that. Builds from this one on read
-/// the version before anything else.
-pub(crate) const FORMAT_VERSION: u32 = 3;
+/// Version 3 adds the kind `logs` and version 4 the kind `metrics`. A build
+/// that only knows version 2 does not refuse a version-3 file by its version
+/// when the file lists a log part: it meets the unknown kind first and reports
+/// that. Builds from version 3 on read the version before anything else, so
+/// they refuse a version-4 file by its version.
+pub(crate) const FORMAT_VERSION: u32 = 4;
 
 /// Format versions this crate reads.
-pub(crate) const READABLE_VERSIONS: [u32; 3] = [1, 2, FORMAT_VERSION];
+pub(crate) const READABLE_VERSIONS: [u32; 4] = [1, 2, 3, FORMAT_VERSION];
 
 /// Largest `next_part_id` accepted on load or in an edit. A real database
 /// never gets near 2^62 parts; a larger value is a damaged or hostile file,

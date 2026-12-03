@@ -577,7 +577,7 @@ fn a_directory_of_the_previous_release_opens_and_takes_logs() {
     e.shutdown().unwrap();
     drop(e);
     let state = disk_state(dir.path()).0;
-    assert_eq!(state.format_version, 3);
+    assert_eq!(state.format_version, 4);
     let e = open(opts(dir.path()));
     assert_eq!(shown_keys(&e), want);
     assert!(e.get_trace(tid(2)).unwrap().is_some());

@@ -720,6 +720,7 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
+            PartKind::Metrics => unreachable!("no metric part is ever live"),
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
@@ -799,6 +800,7 @@ impl Inner {
                 )?;
                 (meta, 0, 0)
             }
+            PartKind::Metrics => unreachable!("no metric part is ever live"),
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -846,6 +848,7 @@ impl Inner {
                 let reader = LogPartReader::open(&dir, &meta).map_err(abandon)?;
                 add.logs.push(LiveLogPart::new(meta, reader));
             }
+            PartKind::Metrics => unreachable!("no metric part is ever live"),
         }
         if let Some(since) = quiet_since {
             if let Some(p) = add.spans.first_mut() {
