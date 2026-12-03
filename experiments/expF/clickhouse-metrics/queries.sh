@@ -90,14 +90,14 @@ SQL
 # d. `rate` of a counter by host over 1 h at 60 s (R13, R14, R20 to R22): the increase of the bucket / bucket width.
 # Cumulative: chains of one series and one start (a start of 0 or after the time is 0); inside a chain, p adds p.value
 # if p.value < r.value (a reset) else p.value - r.value; the first point of a chain adds itself only if its time is after
-# from, 0 < start < time and start >= read_from = from - step, else it is the baseline. Points in (from - step, from]
+# from, 0 < start < time and start >= read_from = from - max(step, 600 s), else it is the baseline. Points in (read_from, from]
 # serve only as predecessors. Flagged points and non-finite values are not points of the chain. Done with window
 # functions over the chain (lagInFrame, ordered by time). Delta: the sum of the values of the bucket. Differs: absent
 # buckets instead of null; whole seconds (a bucket edge falls on a whole second, a point sitting just after an edge in
 # true time sits on the edge in stored time and goes to the earlier bucket); values are doubles (the API takes int
 # differences in i128, exact above 2^53); group key text of non-string values is not the API's.
 q_d_rate() { # $1: plain|pk
-  RF=$((D_F - STEP)); G=$(grp "$HOSTK")
+  LB=$((STEP > 600 ? STEP : 600)); RF=$((D_F - LB)); G=$(grp "$HOSTK")
   W="(PARTITION BY sid, $CST ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
   if [ "$TEMP" = delta ]; then
     cat <<SQL
@@ -134,7 +134,7 @@ SQL
 # is positive, else returns the bound; the overflow bucket returns the last bound. N = 0 gives NULL here, where the API
 # gives "NaN" (null only for a cell with no point). Differs as d does.
 q_e_quantile() { # $1: plain|pk
-  RF=$((E_F - STEP)); G=$(grp "$MODELK")
+  LB=$((STEP > 600 ? STEP : 600)); RF=$((E_F - LB)); G=$(grp "$MODELK")
   W="(PARTITION BY sid, $CST ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
   if [ "$TEMP" = delta ]; then
     INNER="SELECT $G AS model, $(bkt "$TS" $E_F) AS bucket, ExplicitBounds, arrayMap(x -> toInt64(x), BucketCounts) AS inc

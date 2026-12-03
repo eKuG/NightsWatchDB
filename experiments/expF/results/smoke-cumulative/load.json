@@ -3,49 +3,49 @@
  "source": "standin",
  "temporality": "cumulative",
  "gen_flags": "",
- "metric_rows_total": 2862,
+ "metric_rows_total": 2899,
  "spans": 0,
- "generator_wall_s_from_docker_run_to_exit": 65.42499995231628,
- "wall_s_to_all_points_in_clickhouse": 66.5569999217987,
- "points_per_s_over_the_load": 43.000736261591015,
+ "generator_wall_s_from_docker_run_to_exit": 64.53399991989136,
+ "wall_s_to_all_points_in_clickhouse": 65.45799994468689,
+ "points_per_s_over_the_load": 44.28794039612735,
  "clickhouse_cpu_s_load": {
-  "user": 4.482499,
-  "sys": 0.923654
+  "user": 4.567454,
+  "sys": 0.823363
  },
- "clickhouse_cpu_s_load_total": 5.406153,
- "clickhouse_cpu_s_per_million_points": 1888.9423480083856,
- "clickhouse_peak_memory_bytes_load": 696291328,
+ "clickhouse_cpu_s_load_total": 5.390816999999999,
+ "clickhouse_cpu_s_per_million_points": 1859.5436357364606,
+ "clickhouse_peak_memory_bytes_load": 1390280704,
  "collector_cpu_s_load": {
-  "user": 0.119219,
-  "sys": 0.110438
+  "user": 0.123145,
+  "sys": 0.089355
  },
  "collector_cpu_s_settle": {
-  "user": 0.035687,
-  "sys": 0.02071
+  "user": 0.028313,
+  "sys": 0.033976
  },
  "collector_cpu_s_through_settle": {
-  "user": 0.154906,
-  "sys": 0.131148
+  "user": 0.151458,
+  "sys": 0.123331
  },
- "collector_peak_memory_bytes": 154923008,
- "settle_wait_s_incl_10s_idle": 11.631999969482422,
+ "collector_peak_memory_bytes": 422998016,
+ "settle_wait_s_incl_10s_idle": 11.715999841690063,
  "clickhouse_cpu_s_settle": {
-  "user": 1.172925,
-  "sys": 0.335858
+  "user": 1.262802,
+  "sys": 0.368911
  },
- "optimize_wall_s": 1.2020001411437988,
+ "optimize_wall_s": 1.4579999446868896,
  "clickhouse_cpu_s_optimize": {
-  "user": 0.708013,
-  "sys": 0.228503
+  "user": 0.930018,
+  "sys": 0.228315
  },
- "data_dir_bytes_whole": 7708874,
- "clickhouse_peak_memory_bytes_since_restart_after_queries": 687591424,
+ "data_dir_bytes_whole": 7752778,
+ "clickhouse_peak_memory_bytes_since_restart_after_queries": 771809280,
  "collector_counts": {
-  "accepted": 718,
+  "accepted": 717,
   "refused": 0,
   "send_failed": 0,
   "enqueue_failed": 0,
-  "sent": 2741,
+  "sent": 2740,
   "warn_or_error_log_lines": 3
  }
 }

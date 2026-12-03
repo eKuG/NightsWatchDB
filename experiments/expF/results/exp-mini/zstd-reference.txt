@@ -1,0 +1,4 @@
+raw_bytes_with_framing 3112134
+*** Zstandard CLI (64-bit) v1.5.4, by Yann Collet ***
+zstd_3 230170 bytes, 0 s
+zstd_19 187727 bytes, 0 s

@@ -105,7 +105,7 @@ func answers(P params, metas map[string]*meta, pts []point, out string) {
 	allPts := pts
 	bySeries := map[string][]point{}
 	for _, p := range pts {
-		if p.name == P.Duration && !(p.t > P.E[0]-step && p.t <= P.E[1]) {
+		if p.name == P.Duration && !(p.t > P.E[0]-lookBack(P) && p.t <= P.E[1]) {
 			continue // read for the exemplars only
 		}
 		st := p.st
@@ -143,7 +143,7 @@ func answers(P params, metas map[string]*meta, pts []point, out string) {
 	writeJSONL(out+"/c.jsonl", rows)
 
 	// d: rate of the counter by host
-	rf := P.D[0] - step
+	rf := P.D[0] - lookBack(P)
 	dsum := map[string]map[int64]float64{}
 	for k, s := range bySeries {
 		if !strings.HasPrefix(k, P.Counter+"\x02") {
@@ -336,7 +336,7 @@ func answers(P params, metas map[string]*meta, pts []point, out string) {
 	writeJSONL(out+"/f.jsonl", rows)
 }
 
-func rf2(P params) int64 { return P.E[0] - P.Step }
+func rf2(P params) int64 { return P.E[0] - lookBack(P) }
 
 func sameBounds(a, b []float64) bool {
 	if len(a) != len(b) {

@@ -96,6 +96,14 @@ func attrKey(m map[string]string) string {
 	return sb.String()
 }
 
+// lookBack is how far before from a cumulative read goes for predecessors: the larger of one step and 10 minutes.
+func lookBack(P params) int64 {
+	if m := 600 * (1e9 / div); m > P.Step {
+		return m
+	}
+	return P.Step
+}
+
 var div int64 = 1e9 // time unit of the answers: whole seconds (what ClickHouse stores) or 1 for nanoseconds
 
 type point struct {
@@ -181,9 +189,9 @@ func main() {
 		case P.Gauge:
 			return t > P.C[0] && t <= P.C[1]
 		case P.Counter:
-			return t > P.D[0]-P.Step && t <= P.D[1]
+			return t > P.D[0]-lookBack(P) && t <= P.D[1]
 		case P.Duration:
-			return (t > P.E[0]-P.Step && t <= P.E[1]) || (t > P.F[0] && t <= P.F[1])
+			return (t > P.E[0]-lookBack(P) && t <= P.E[1]) || (t > P.F[0] && t <= P.F[1])
 		}
 		return false
 	}

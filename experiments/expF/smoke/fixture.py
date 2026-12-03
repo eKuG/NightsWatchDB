@@ -121,6 +121,9 @@ def counts():
 
 # ---- answers from the meaning in the design -------------------------------------------------------------------
 
+LB = max(STEP, 600)   # look back of a cumulative increase, rate or quantile
+
+
 def fell(v, prev):
     if isinstance(v, list):
         return sum(v) < sum(prev) or any(x < y for x, y in zip(v, prev))
@@ -187,7 +190,7 @@ def expect(temp):
         if delta:
             incs = [(tt, v) for tt, _, v in pts]
         else:
-            incs = increase([p for p in pts if f - STEP < p[0] <= to], f - STEP, f)
+            incs = increase([p for p in pts if f - LB < p[0] <= to], f - LB, f)
         for tt, a in incs:
             if f < tt <= to:
                 key = (host, (tt - f - 1) // STEP)
@@ -199,7 +202,7 @@ def expect(temp):
         if delta:
             incs = [(tt, c_) for tt, _, c_, _ in pts if f < tt <= to]
         else:
-            incs = [(tt, a) for tt, a in increase([(tt, ss, c_) for tt, ss, c_, _ in pts if f - STEP < tt <= to], f - STEP, f) if f < tt <= to]
+            incs = [(tt, a) for tt, a in increase([(tt, ss, c_) for tt, ss, c_, _ in pts if f - LB < tt <= to], f - LB, f) if f < tt <= to]
         for tt, a in incs:
             key = (m, (tt - f - 1) // STEP)
             cells[key] = a if key not in cells else [x + y for x, y in zip(cells[key], a)]

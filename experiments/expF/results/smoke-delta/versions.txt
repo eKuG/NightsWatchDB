@@ -1,7 +1,7 @@
-run smoke-delta 2026-12-03T17:33:57Z source=standin temporality=delta
+run smoke-delta 2026-12-03T21:15:04Z source=standin temporality=delta
 docker 29.9.3
 14 CPUs, 16787087360 bytes in the VM
 gen flags: 
 clickhouse: clickhouse/clickhouse-server:26.11.7.10@sha256:307d2af270723594bc712088f1dc752c57701966d3d161e3ef64816db9b7ea3e
 collector: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
-client image: sha256:f9211a1079925e434586ffe71a447fba8d790a524990ef005cb6dabb240146d2
+client image: sha256:08ed0ded68214bd15c18d14e4625c1fda24704ef917547135e03dac1ad579c5b

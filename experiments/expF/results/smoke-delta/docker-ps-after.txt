@@ -1,4 +1,4 @@
-CONTAINER ID   IMAGE                                     COMMAND                   CREATED              STATUS          PORTS                          NAMES
-322e7d44d77a   clickhouse/clickhouse-server:26.11.7.10   "/entrypoint.sh"          About a minute ago   Up 13 seconds   8123/tcp, 9000/tcp, 9009/tcp   nwdb-expf-clickhouse
-dd78f4cf8cdd   rust:1.100.0-bookworm                     "sh -euc 'rustup com…"    4 minutes ago        Up 4 minutes                                   nwdb-lane-b
-cbb63ce01a96   rust:1.100.0-bookworm                     "sh -eu -c '\n    # T…"   19 minutes ago       Up 18 minutes                                  silly_kapitsa
+CONTAINER ID   IMAGE                                     COMMAND                  CREATED              STATUS          PORTS                          NAMES
+94bf531d19f7   rust:1.100.0-bookworm                     "sh -euc 'cargo test…"   56 seconds ago       Up 56 seconds                                  nwdb-lane-c
+857da99a919a   clickhouse/clickhouse-server:26.11.7.10   "/entrypoint.sh"         About a minute ago   Up 11 seconds   8123/tcp, 9000/tcp, 9009/tcp   nwdb-expf-clickhouse
+4078e6a34333   rust:1.100.0-bookworm                     "sh /run.sh"             2 minutes ago        Up 2 minutes                                   nwdb-lane-rs

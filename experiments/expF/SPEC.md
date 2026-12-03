@@ -189,8 +189,8 @@ c. **`last` of a gauge** (`c_last_*`): per series and bucket `argMax(Value, Time
    latest point is flagged adds nothing).
 d. **`rate` of a cumulative counter by host** (`d_rate_*`): the API's rules, not skipped: window functions over the chain (series and
    start) ordered by time give the predecessor; a point whose value fell adds its whole value, otherwise the difference; the first point
-   of a chain adds itself only if its time is after `from`, 0 < start < time and start >= `from` - step, else it is the baseline. Points
-   in (`from` - step, `from`] serve as predecessors only; flagged and non-finite points are not points. Increases are summed per host and
+   of a chain adds itself only if its time is after `from`, 0 < start < time and start >= `from` - max(step, 600 s), else it is the baseline. Points
+   in (`from` - max(step, 600 s), `from`] serve as predecessors only; flagged and non-finite points are not points. Increases are summed per host and
    bucket and divided by the bucket width. Delta data: the sum of the values per bucket (`TEMPORALITY=delta`).
 e. **0.99 quantile of the duration histogram by model** (`e_quantile_*`): per point the increase of every bucket count by the same rule
    (a point is a reset when its count fell, any bucket count fell or its bounds changed), added per (model, bucket) with `sumForEach`;

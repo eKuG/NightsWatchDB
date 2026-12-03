@@ -2,5 +2,6 @@ a list against the request stream: equal 6 metrics
 b token series listed: equal 16 series of [16]
 c answers: equal 60 cells, 0 null
 d answers: equal 120 cells, 0 null
-g answers: equal 480 cells, 293 null
-f exemplars: equal 15 of 15 exemplars
+e answers: equal 0 cells, 0 null
+g answers: equal 480 cells, 315 null
+f exemplars: equal 26 of 26 exemplars

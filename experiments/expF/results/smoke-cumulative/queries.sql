@@ -1,15 +1,15 @@
 -- a_list
 SELECT MetricName AS name, kind, temporality, monotonic, MetricUnit AS unit, count() AS points, uniqExact(sid) AS series
 FROM (
-SELECT MetricName, MetricUnit, 'gauge' AS kind, '' AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_gauge WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796319209)
+SELECT MetricName, MetricUnit, 'gauge' AS kind, '' AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_gauge WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796332468)
 UNION ALL
-SELECT MetricName, MetricUnit, 'sum' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, if(IsMonotonic, 'true', 'false') AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_sum WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796319209)
+SELECT MetricName, MetricUnit, 'sum' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, if(IsMonotonic, 'true', 'false') AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_sum WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796332468)
 UNION ALL
-SELECT MetricName, MetricUnit, 'histogram' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_histogram WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796319209)
+SELECT MetricName, MetricUnit, 'histogram' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_histogram WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796332468)
 UNION ALL
-SELECT MetricName, MetricUnit, 'exponential_histogram' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_exponential_histogram WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796319209)
+SELECT MetricName, MetricUnit, 'exponential_histogram' AS kind, if(AggregationTemporality = 1, 'delta', 'cumulative') AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_exponential_histogram WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796332468)
 UNION ALL
-SELECT MetricName, MetricUnit, 'summary' AS kind, '' AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_summary WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796319209)
+SELECT MetricName, MetricUnit, 'summary' AS kind, '' AS temporality, '' AS monotonic, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid FROM otel.otel_metrics_summary WHERE TimeUnix > toDateTime(1767225599) AND TimeUnix <= toDateTime(1796332468)
 )
 GROUP BY name, kind, temporality, monotonic, unit
 ORDER BY name, kind, temporality, monotonic, unit
@@ -39,12 +39,12 @@ SELECT bucket, sumIf(v, ok) AS v FROM (
 -- d_rate_plain (the first of 35 queries, k = 30)
 SELECT host, bucket, sum(inc) / 60 AS v FROM (
   SELECT host, intDiv(t - 1767227400 - 1, 60) AS bucket, t,
-    multiIf(rn = 1, if(t > 1767227400 AND st > 0 AND st < t AND st >= 1767227340, Value, 0), Value < pv, Value, Value - pv) AS inc
+    multiIf(rn = 1, if(t > 1767227400 AND st > 0 AND st < t AND st >= 1767226800, Value, 0), Value < pv, Value, Value - pv) AS inc
   FROM (
     SELECT if(mapContains(Attributes, 'host.name'), Attributes['host.name'], if(mapContains(ResourceAttributes, 'host.name'), ResourceAttributes['host.name'], NULL)) AS host, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid, toUnixTimestamp(TimeUnix) AS t, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) AS st, Value,
       row_number() OVER w AS rn, lagInFrame(Value) OVER w AS pv
     FROM otel.otel_metrics_sum
-    WHERE MetricName = 'system.network.io' AND MetricUnit = 'By' AND IsMonotonic AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767227340) AND TimeUnix <= toDateTime(1767231000) AND bitAnd(Flags, 1) = 0 AND isFinite(Value)
+    WHERE MetricName = 'system.network.io' AND MetricUnit = 'By' AND IsMonotonic AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767226800) AND TimeUnix <= toDateTime(1767231000) AND bitAnd(Flags, 1) = 0 AND isFinite(Value)
     WINDOW w AS (PARTITION BY sid, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
   )
 ) WHERE t > 1767227400 GROUP BY host, bucket ORDER BY host, bucket
@@ -63,14 +63,14 @@ FROM (
       arrayCumSum(cnts) AS cum, arraySum(cnts) AS total
     FROM (
   SELECT model, intDiv(t - 1767226560 - 1, 60) AS bucket, ExplicitBounds,
-    multiIf(rn = 1, if(t > 1767226560 AND st > 0 AND st < t AND st >= 1767226500, arrayMap(x -> toInt64(x), BucketCounts), arrayMap(x -> toInt64(0), BucketCounts)),
+    multiIf(rn = 1, if(t > 1767226560 AND st > 0 AND st < t AND st >= 1767225960, arrayMap(x -> toInt64(x), BucketCounts), arrayMap(x -> toInt64(0), BucketCounts)),
             cnt < pcnt OR ExplicitBounds != pb OR arrayExists(i -> BucketCounts[i] < pc[i], arrayEnumerate(BucketCounts)), arrayMap(x -> toInt64(x), BucketCounts),
             arrayMap(i -> toInt64(BucketCounts[i]) - toInt64(pc[i]), arrayEnumerate(BucketCounts))) AS inc
   FROM (
     SELECT if(mapContains(Attributes, 'gen_ai.request.model'), Attributes['gen_ai.request.model'], if(mapContains(ResourceAttributes, 'gen_ai.request.model'), ResourceAttributes['gen_ai.request.model'], NULL)) AS model, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid, toUnixTimestamp(TimeUnix) AS t, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) AS st, ExplicitBounds, BucketCounts, Count AS cnt,
       row_number() OVER w AS rn, lagInFrame(BucketCounts) OVER w AS pc, lagInFrame(Count) OVER w AS pcnt, lagInFrame(ExplicitBounds) OVER w AS pb
     FROM otel.otel_metrics_histogram
-    WHERE MetricName = 'gen_ai.client.operation.duration' AND MetricUnit = 's' AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767226500) AND TimeUnix <= toDateTime(1767230160) AND bitAnd(Flags, 1) = 0
+    WHERE MetricName = 'gen_ai.client.operation.duration' AND MetricUnit = 's' AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767225960) AND TimeUnix <= toDateTime(1767230160) AND bitAnd(Flags, 1) = 0
     WINDOW w AS (PARTITION BY sid, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
   ) WHERE t > 1767226560
     ) GROUP BY model, bucket
@@ -98,12 +98,12 @@ SELECT bucket, sumIf(v, ok) AS v FROM (
 -- d_rate_pk (the first of 35 queries, k = 30)
 SELECT host, bucket, sum(inc) / 60 AS v FROM (
   SELECT host, intDiv(t - 1767227400 - 1, 60) AS bucket, t,
-    multiIf(rn = 1, if(t > 1767227400 AND st > 0 AND st < t AND st >= 1767227340, Value, 0), Value < pv, Value, Value - pv) AS inc
+    multiIf(rn = 1, if(t > 1767227400 AND st > 0 AND st < t AND st >= 1767226800, Value, 0), Value < pv, Value, Value - pv) AS inc
   FROM (
     SELECT if(mapContains(Attributes, 'host.name'), Attributes['host.name'], if(mapContains(ResourceAttributes, 'host.name'), ResourceAttributes['host.name'], NULL)) AS host, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid, toUnixTimestamp(TimeUnix) AS t, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) AS st, Value,
       row_number() OVER w AS rn, lagInFrame(Value) OVER w AS pv
     FROM otel.otel_metrics_sum
-    WHERE MetricName = 'system.network.io' AND MetricUnit = 'By' AND IsMonotonic AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767227340) AND TimeUnix <= toDateTime(1767231000) AND bitAnd(Flags, 1) = 0 AND isFinite(Value) AND toStartOfHour(TimeUnix) >= toStartOfHour(toDateTime(1767227340)) AND toStartOfHour(TimeUnix) <= toStartOfHour(toDateTime(1767231000))
+    WHERE MetricName = 'system.network.io' AND MetricUnit = 'By' AND IsMonotonic AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767226800) AND TimeUnix <= toDateTime(1767231000) AND bitAnd(Flags, 1) = 0 AND isFinite(Value) AND toStartOfHour(TimeUnix) >= toStartOfHour(toDateTime(1767226800)) AND toStartOfHour(TimeUnix) <= toStartOfHour(toDateTime(1767231000))
     WINDOW w AS (PARTITION BY sid, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
   )
 ) WHERE t > 1767227400 GROUP BY host, bucket ORDER BY host, bucket
@@ -122,14 +122,14 @@ FROM (
       arrayCumSum(cnts) AS cum, arraySum(cnts) AS total
     FROM (
   SELECT model, intDiv(t - 1767226560 - 1, 60) AS bucket, ExplicitBounds,
-    multiIf(rn = 1, if(t > 1767226560 AND st > 0 AND st < t AND st >= 1767226500, arrayMap(x -> toInt64(x), BucketCounts), arrayMap(x -> toInt64(0), BucketCounts)),
+    multiIf(rn = 1, if(t > 1767226560 AND st > 0 AND st < t AND st >= 1767225960, arrayMap(x -> toInt64(x), BucketCounts), arrayMap(x -> toInt64(0), BucketCounts)),
             cnt < pcnt OR ExplicitBounds != pb OR arrayExists(i -> BucketCounts[i] < pc[i], arrayEnumerate(BucketCounts)), arrayMap(x -> toInt64(x), BucketCounts),
             arrayMap(i -> toInt64(BucketCounts[i]) - toInt64(pc[i]), arrayEnumerate(BucketCounts))) AS inc
   FROM (
     SELECT if(mapContains(Attributes, 'gen_ai.request.model'), Attributes['gen_ai.request.model'], if(mapContains(ResourceAttributes, 'gen_ai.request.model'), ResourceAttributes['gen_ai.request.model'], NULL)) AS model, cityHash64(mapSort(ResourceAttributes), ScopeName, mapSort(Attributes)) AS sid, toUnixTimestamp(TimeUnix) AS t, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) AS st, ExplicitBounds, BucketCounts, Count AS cnt,
       row_number() OVER w AS rn, lagInFrame(BucketCounts) OVER w AS pc, lagInFrame(Count) OVER w AS pcnt, lagInFrame(ExplicitBounds) OVER w AS pb
     FROM otel.otel_metrics_histogram
-    WHERE MetricName = 'gen_ai.client.operation.duration' AND MetricUnit = 's' AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767226500) AND TimeUnix <= toDateTime(1767230160) AND bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) >= toStartOfHour(toDateTime(1767226500)) AND toStartOfHour(TimeUnix) <= toStartOfHour(toDateTime(1767230160))
+    WHERE MetricName = 'gen_ai.client.operation.duration' AND MetricUnit = 's' AND AggregationTemporality = 2 AND TimeUnix > toDateTime(1767225960) AND TimeUnix <= toDateTime(1767230160) AND bitAnd(Flags, 1) = 0 AND toStartOfHour(TimeUnix) >= toStartOfHour(toDateTime(1767225960)) AND toStartOfHour(TimeUnix) <= toStartOfHour(toDateTime(1767230160))
     WINDOW w AS (PARTITION BY sid, if(toUnixTimestamp(StartTimeUnix) > toUnixTimestamp(TimeUnix), 0, toUnixTimestamp(StartTimeUnix)) ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
   ) WHERE t > 1767226560
     ) GROUP BY model, bucket

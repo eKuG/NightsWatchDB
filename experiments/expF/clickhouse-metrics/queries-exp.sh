@@ -4,7 +4,7 @@
 # g. the 0.99 quantile of the duration metric when it is an exponential histogram, by model over 1 h at 60 s.
 # Same chain rules as e (chains per series and start; a point is a reset when its Count fell, its ZeroCount fell, any
 # positive bucket fell, or its Scale changed; the first point of a chain is a baseline unless its time is after from,
-# 0 < start < time and start >= from - step). The API resets on a scale rise only and brings a lower predecessor scale
+# 0 < start < time and start >= from - max(step, 600 s)). The API resets on a scale rise only and brings a lower predecessor scale
 # down; here any scale change is a reset, so a scale fall is not handled as the API does. ZeroThreshold is not stored by
 # the exporter, so a change of it cannot be seen. The range is (from, to] and the buckets (from + i*step, ...]. The positive buckets of a point start at its own
 # PositiveOffset, so the predecessor's counts are looked up by absolute bucket index (index = offset + position).
@@ -15,7 +15,7 @@
 # Not expressed: negative buckets (the data has none; a cell with negative counts is not detected), and points of
 # one cell with different scales (the cell is NULL; the design brings them to the smallest scale first).
 q_g_exp_quantile() { # $1: plain|pk
-  RF=$((E_F - STEP)); G=$(grp "$MODELK")
+  LB=$((STEP > 600 ? STEP : 600)); RF=$((E_F - LB)); G=$(grp "$MODELK")
   W="(PARTITION BY sid, $CST ORDER BY TimeUnix ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
   if [ "$TEMP" = delta ]; then
     INNER="SELECT $G AS model, $(bkt "$TS" $E_F) AS bucket, Scale AS sc,

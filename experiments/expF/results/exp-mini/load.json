@@ -5,41 +5,41 @@
  "gen_flags": "--no-content --traces 300 --seed 1 --window 3h --metrics --metrics-interval 60s --metrics-temporality cumulative --metrics-exp-hist --host-metrics 2",
  "metric_rows_total": 22320,
  "spans": 5123,
- "generator_wall_s_from_docker_run_to_exit": 3.0419998168945312,
- "wall_s_to_all_points_in_clickhouse": 5.456999778747559,
- "points_per_s_over_the_load": 4090.159594091588,
+ "generator_wall_s_from_docker_run_to_exit": 3.0199999809265137,
+ "wall_s_to_all_points_in_clickhouse": 5.521000146865845,
+ "points_per_s_over_the_load": 4042.7457718273367,
  "clickhouse_cpu_s_load": {
-  "user": 0.400296,
-  "sys": 0.254731
+  "user": 0.414404,
+  "sys": 0.203761
  },
- "clickhouse_cpu_s_load_total": 0.655027,
- "clickhouse_cpu_s_per_million_points": 29.34708781362007,
- "clickhouse_peak_memory_bytes_load": 527507456,
+ "clickhouse_cpu_s_load_total": 0.618165,
+ "clickhouse_cpu_s_per_million_points": 27.695564516129032,
+ "clickhouse_peak_memory_bytes_load": 722243584,
  "collector_cpu_s_load": {
-  "user": 0.146787,
-  "sys": 0.034355
+  "user": 0.157483,
+  "sys": 0.012439
  },
  "collector_cpu_s_settle": {
-  "user": 0.009116,
-  "sys": 0.005896
+  "user": 0.011453,
+  "sys": 0.004774
  },
  "collector_cpu_s_through_settle": {
-  "user": 0.155903,
-  "sys": 0.040251
+  "user": 0.168936,
+  "sys": 0.017213
  },
- "collector_peak_memory_bytes": 153124864,
- "settle_wait_s_incl_10s_idle": 11.764999866485596,
+ "collector_peak_memory_bytes": 154546176,
+ "settle_wait_s_incl_10s_idle": 11.658999919891357,
  "clickhouse_cpu_s_settle": {
-  "user": 1.595266,
-  "sys": 0.361554
+  "user": 1.55988,
+  "sys": 0.358083
  },
- "optimize_wall_s": 1.5699999332427979,
+ "optimize_wall_s": 1.1669998168945312,
  "clickhouse_cpu_s_optimize": {
-  "user": 0.359017,
-  "sys": 0.265485
+  "user": 0.370195,
+  "sys": 0.201892
  },
- "data_dir_bytes_whole": 3590182,
- "clickhouse_peak_memory_bytes_since_restart_after_queries": 732934144,
+ "data_dir_bytes_whole": 3582351,
+ "clickhouse_peak_memory_bytes_since_restart_after_queries": 853561344,
  "collector_counts": {
   "accepted": 22320,
   "refused": 0,

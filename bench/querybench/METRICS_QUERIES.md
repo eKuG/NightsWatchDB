@@ -31,7 +31,7 @@ Metric: system.network.io, sum, cumulative, monotonic, unit By.
 Range: a random hour. Step 60 s, 60 buckets.
 Filter: resource attribute cloud.region = us-east-1 (38 hosts of the 200 for data seed 1; more than 100 hosts would be over the group limit of the API).
 Grouping: by resource attribute host.name. Each host has six series (devices eth0, eth1, lo times directions receive, transmit).
-Function: rate. For each series, take the points of the bucket; each point adds its increase over its predecessor (the previous point of the same series by time, which may lie in the previous bucket, and is read from one step before the range start for bucket 0). A counter that goes down is a reset: the point then adds its own value. The first point of a series ever read adds nothing. The cell is the sum of the increases of all series of the group divided by the step in seconds (60), in bytes a second.
+Function: rate. For each series, take the points of the bucket; each point adds its increase over its predecessor (the previous point of the same series by time, which may lie in the previous bucket, and is read from the larger of one step and 10 minutes before the range start for bucket 0). A counter that goes down is a reset: the point then adds its own value. The first point of a series ever read adds nothing. The cell is the sum of the increases of all series of the group divided by the step in seconds (60), in bytes a second.
 Rows: one group per host (38), each with 60 values; groups ordered by host.name.
 
 5. quantile
