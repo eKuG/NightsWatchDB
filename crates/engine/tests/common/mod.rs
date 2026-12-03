@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    BatchLimits, Error, LogBatchBuilder, LogColumns, LogRecord, Origin, PayloadSplitter, RawColumn,
-    RecordDecoder, Result, SpanBatchBuilder, SpanColumns, SpanId, SpanRecord, TraceId,
-    TraceSummary,
+    BatchLimits, Error, LogBatchBuilder, LogColumns, LogRecord, MetricBatchBuilder, MetricColumns,
+    MetricRecord, Origin, PayloadSplitter, RawColumn, RecordDecoder, Result, SpanBatchBuilder,
+    SpanColumns, SpanId, SpanRecord, TraceId, TraceSummary,
 };
 use nwdb_engine::{
     AggQuery, Annotated, Annotation, AnnotationFilter, CompactionOptions, Engine, EngineOptions,
@@ -338,6 +338,8 @@ pub fn decoders() -> Vec<(u8, Arc<dyn RecordDecoder>)> {
         (TAG, Arc::new(TestDecoder)),
         (LOG_TAG, Arc::new(LogDecoder)),
         (MIXED_TAG, Arc::new(MixedDecoder)),
+        (METRIC_TAG, Arc::new(MetricDecoder)),
+        (METRIC_MIXED_TAG, Arc::new(MetricMixedDecoder)),
     ]
 }
 
@@ -508,6 +510,165 @@ impl RecordDecoder for MixedDecoder {
         out.extend(to_batches(&[TSpan::new(1, 1, 1)]));
         Ok(out)
     }
+}
+
+/// The log tag of the test metric encoding.
+pub const METRIC_TAG: u8 = 4;
+
+/// The log tag of a decoder that returns a metric batch and a log batch.
+pub const METRIC_MIXED_TAG: u8 = 5;
+
+/// One number point in the test encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TPoint {
+    pub name: String,
+    pub time: i64,
+    pub value: i64,
+    pub attrs: Vec<u8>,
+}
+
+impl TPoint {
+    pub fn new(name: &str, time: i64, value: i64) -> Self {
+        Self {
+            name: name.into(),
+            time,
+            value,
+            attrs: Vec::new(),
+        }
+    }
+}
+
+/// Encodes points as one record: the count, the points per batch, then the
+/// points.
+pub fn encode_points(rows: &[TPoint], per_batch: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend((rows.len() as u32).to_le_bytes());
+    out.extend((per_batch as u32).to_le_bytes());
+    for r in rows {
+        out.extend((r.name.len() as u32).to_le_bytes());
+        out.extend(r.name.as_bytes());
+        out.extend(r.time.to_le_bytes());
+        out.extend(r.value.to_le_bytes());
+        out.extend((r.attrs.len() as u32).to_le_bytes());
+        out.extend(&r.attrs);
+    }
+    out
+}
+
+fn decode_point_rows(bytes: &[u8]) -> Result<(Vec<TPoint>, usize)> {
+    let mut r = Reader(bytes);
+    let n = r.u32()? as usize;
+    let per_batch = r.u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let name = r.string()?;
+        let time = r.i64()?;
+        let value = r.i64()?;
+        let alen = r.u32()? as usize;
+        let attrs = r.take(alen)?.to_vec();
+        out.push(TPoint {
+            name,
+            time,
+            value,
+            attrs,
+        });
+    }
+    if !r.0.is_empty() {
+        return Err(Error::corrupt("trailing bytes in test record"));
+    }
+    Ok((out, per_batch))
+}
+
+/// Builds the metric batches of points, `per_batch` points to a batch (0 means
+/// one batch). Gauge points (kind 5) with an integer value.
+pub fn to_metric_batches(rows: &[TPoint], per_batch: usize) -> Vec<RecordBatch> {
+    let per_batch = if per_batch == 0 {
+        rows.len().max(1)
+    } else {
+        per_batch
+    };
+    rows.chunks(per_batch)
+        .map(|chunk| {
+            let mut b = MetricBatchBuilder::new(BatchLimits::DEFAULT);
+            for r in chunk {
+                let mut series_id = [0u8; 16];
+                let n = r.name.len().min(16);
+                series_id[..n].copy_from_slice(&r.name.as_bytes()[..n]);
+                b.append(
+                    &MetricRecord {
+                        name: &r.name,
+                        kind: 5,
+                        attrs: &r.attrs,
+                        series_id,
+                        time_ns: r.time,
+                        int_value: Some(r.value),
+                        ..MetricRecord::default()
+                    },
+                    &Origin {
+                        service_name: Some("svc"),
+                        ..Origin::default()
+                    },
+                );
+            }
+            b.finish()
+        })
+        .collect()
+}
+
+/// Reads points back out of metric batches, in order.
+pub fn from_metric_batches(batches: &[Arc<RecordBatch>]) -> Vec<TPoint> {
+    let mut out = Vec::new();
+    for b in batches {
+        let c = MetricColumns::try_new(b).expect("metric schema");
+        for i in 0..c.len() {
+            let r = c.record(i);
+            out.push(TPoint {
+                name: r.name.to_owned(),
+                time: r.time_ns,
+                value: r.int_value.expect("an integer value"),
+                attrs: r.attrs.to_vec(),
+            });
+        }
+    }
+    out
+}
+
+/// The decoder of the test metric encoding.
+pub struct MetricDecoder;
+
+impl RecordDecoder for MetricDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        let (rows, per_batch) = decode_point_rows(record)?;
+        Ok(to_metric_batches(&rows, per_batch))
+    }
+}
+
+/// A decoder that breaks the rule of one table per record: the points, then a
+/// log row.
+pub struct MetricMixedDecoder;
+
+impl RecordDecoder for MetricMixedDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        let (rows, per_batch) = decode_point_rows(record)?;
+        let mut out = to_metric_batches(&rows, per_batch);
+        out.extend(to_log_batches(&[TLog::new(1)], 0));
+        Ok(out)
+    }
+}
+
+/// Ingests points as one record and waits for the acknowledgement.
+pub fn ingest_points(e: &Engine, rows: &[TPoint], per_batch: usize) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    e.ingest(
+        METRIC_TAG,
+        encode_points(rows, per_batch),
+        to_metric_batches(rows, per_batch),
+        move |r| {
+            let _ = tx.send(r);
+        },
+    )?;
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("callback was not called")
 }
 
 /// Ingests log rows as one record and waits for the acknowledgement.

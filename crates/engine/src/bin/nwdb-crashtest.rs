@@ -16,6 +16,8 @@
 //!   way of dying;
 //! - `L <id>` for each log record of `NWDB_LOGS`, after the engine acknowledged
 //!   it;
+//! - `M <id>` for each metric record of `NWDB_METRICS`, after the engine
+//!   acknowledged it;
 //! - `F 1` / `F 0` when a flush starts (the buffer is frozen) and when it ends
 //!   (the log is trimmed), from the engine's stage hook, so the interval
 //!   covers the whole flush.
@@ -40,6 +42,9 @@
 //!   with the bodies `<id>a` and `<id>b`, in a window that depends on the id,
 //!   and now and then far in the future) and prints `L <id>` once it is
 //!   acknowledged.
+//! - `NWDB_METRICS=with` also ingests a metric record for each record id (two
+//!   points named `m<id>a` and `m<id>b`, valued `<id>`) and prints `M <id>` once it
+//!   is acknowledged.
 //! - `NWDB_ANNOTATE=with` also annotates the trace of each acknowledged record
 //!   (name `q`, source `c`, value the record's id) and prints `N <id> <value>`
 //!   once the annotation is acknowledged. `NWDB_ANNOTATE=existing:<lo>:<hi>`
@@ -56,7 +61,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::{
-    LOG_TAG, TAG, TLog, TSpan, decoders, encode, encode_logs, opts, to_batches, to_log_batches,
+    LOG_TAG, METRIC_TAG, TAG, TLog, TPoint, TSpan, decoders, encode, encode_logs, encode_points,
+    opts, to_batches, to_log_batches, to_metric_batches,
 };
 use nwdb_core::{Error, TraceId};
 use nwdb_engine::{Annotation, Engine, Stage};
@@ -150,6 +156,7 @@ fn main() {
     say("READY");
     let mode = std::env::var("NWDB_ANNOTATE").unwrap_or_default();
     let with_logs = std::env::var("NWDB_LOGS").is_ok_and(|v| v == "with");
+    let with_metrics = std::env::var("NWDB_METRICS").is_ok_and(|v| v == "with");
     let annotated_in_flight = Arc::new(AtomicU64::new(0));
     let annotate = |engine: &Engine, id: u64, value: u64| -> bool {
         let counter = annotated_in_flight.clone();
@@ -256,6 +263,22 @@ fn main() {
                         move |r| {
                             if r.is_ok() {
                                 say(&format!("L {id}"));
+                            }
+                        },
+                    );
+                }
+                if with_metrics {
+                    let rows: Vec<TPoint> = ["a", "b"]
+                        .iter()
+                        .map(|suffix| TPoint::new(&format!("m{id}{suffix}"), id as i64, id as i64))
+                        .collect();
+                    let _ = engine.ingest(
+                        METRIC_TAG,
+                        encode_points(&rows, 1),
+                        to_metric_batches(&rows, 1),
+                        move |r| {
+                            if r.is_ok() {
+                                say(&format!("M {id}"));
                             }
                         },
                     );

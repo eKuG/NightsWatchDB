@@ -22,6 +22,8 @@ pub struct ChildRun {
     pub acked: Vec<u64>,
     /// The ids whose log record the child saw acknowledged (`NWDB_LOGS`).
     pub logged: Vec<u64>,
+    /// The ids whose metric record the child saw acknowledged (`NWDB_METRICS`).
+    pub metrics: Vec<u64>,
     /// `(record id, value)` of each annotation the child saw acknowledged.
     pub annotated: Vec<(u64, u64)>,
     /// A flush was in progress (frozen, not yet trimmed) at the last marker.
@@ -78,6 +80,7 @@ pub fn run_child(
     let reader = std::thread::spawn(move || {
         let mut acked = Vec::new();
         let mut logged = Vec::new();
+        let mut metrics = Vec::new();
         let mut annotated = Vec::new();
         let mut flushing = false;
         let mut aborted_at = None;
@@ -92,6 +95,7 @@ pub fn run_child(
                 }
                 Some(("A", id)) => acked.push(id.parse::<u64>().unwrap()),
                 Some(("L", id)) => logged.push(id.parse::<u64>().unwrap()),
+                Some(("M", id)) => metrics.push(id.parse::<u64>().unwrap()),
                 Some(("N", rest)) => {
                     let (id, v) = rest.split_once(' ').unwrap();
                     annotated.push((id.parse::<u64>().unwrap(), v.parse::<u64>().unwrap()));
@@ -101,7 +105,7 @@ pub fn run_child(
                 _ => {}
             }
         }
-        (acked, logged, annotated, flushing, aborted_at)
+        (acked, logged, metrics, annotated, flushing, aborted_at)
     });
     let started = Instant::now();
     let mut killed_at = None;
@@ -127,10 +131,11 @@ pub fn run_child(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let (acked, logged, annotated, flushing_at_end, aborted_at) = reader.join().unwrap();
+    let (acked, logged, metrics, annotated, flushing_at_end, aborted_at) = reader.join().unwrap();
     ChildRun {
         acked,
         logged,
+        metrics,
         annotated,
         flushing_at_end,
         success: status.success(),
