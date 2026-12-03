@@ -16,6 +16,8 @@ pub enum PartKind {
     Annotations,
     /// Log records, in the files of a log part.
     Logs,
+    /// Metric points, in the files of a metric part.
+    Metrics,
 }
 
 /// Metadata describing one immutable part, as recorded in the manifest and
@@ -27,6 +29,11 @@ pub enum PartKind {
 /// records, `window_start_ns` and `window_ns` the window the part belongs to,
 /// `files` its one file, `payload` zero totals, and `format_version` the
 /// annotation format version.
+///
+/// For a part of kind [`PartKind::Metrics`] `rows` is the number of points,
+/// `traces` the number of series rows, `min_start_ns` and `max_end_ns` the
+/// smallest and largest point time, `files` its three files, `payload` zero
+/// totals, and `format_version` the metric part format version.
 ///
 /// Field names are part of the on-disk format and must not change. Unknown
 /// fields are ignored when reading, so a reader built before a field was added
@@ -161,6 +168,18 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains(r#""kind":"logs""#));
         assert_eq!(serde_json::from_str::<PartMeta>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn part_kind_metrics_round_trips_and_unknown_kind_is_refused() {
+        let mut m = sample();
+        m.kind = PartKind::Metrics;
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains(r#""kind":"metrics""#));
+        assert_eq!(serde_json::from_str::<PartMeta>(&json).unwrap(), m);
+        let mut v = serde_json::to_value(sample()).unwrap();
+        v["kind"] = serde_json::json!("profiles");
+        assert!(serde_json::from_value::<PartMeta>(v).is_err());
     }
 
     #[test]

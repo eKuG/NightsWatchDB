@@ -1,6 +1,12 @@
 /// Default width of a part's time window: 15 minutes, in nanoseconds.
 pub const DEFAULT_WINDOW_NS: i64 = 15 * 60 * 1_000_000_000;
 
+/// Width of a metric part's time window: 2 hours, in nanoseconds. Every part
+/// repeats the series row of each series in it, so a wider window spreads that
+/// row over more points. It is a constant, not an option: tests choose point
+/// times instead.
+pub const METRIC_WINDOW_NS: i64 = 2 * 60 * 60 * 1_000_000_000;
+
 /// Returns the start of the window of width `window_ns` that contains
 /// `ts_ns`. Windows are aligned to the Unix epoch and the division rounds
 /// toward negative infinity, so timestamps before 1970 land in the window
@@ -28,6 +34,16 @@ mod tests {
     #[test]
     fn default_is_fifteen_minutes() {
         assert_eq!(W, 900_000_000_000);
+    }
+
+    #[test]
+    fn metric_window_is_two_hours_and_a_whole_number_of_default_windows() {
+        assert_eq!(METRIC_WINDOW_NS, 7_200_000_000_000);
+        assert_eq!(METRIC_WINDOW_NS % DEFAULT_WINDOW_NS, 0);
+        assert_eq!(
+            window_start(METRIC_WINDOW_NS + 5, METRIC_WINDOW_NS),
+            METRIC_WINDOW_NS
+        );
     }
 
     #[test]

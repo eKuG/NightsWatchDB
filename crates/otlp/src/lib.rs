@@ -82,7 +82,7 @@ mod wire;
 
 pub use decode::{
     DEFAULT_MAX_ORIGIN_BYTES, DecodeStats, LogDecoder, RECORD_TAG_OTLP_LOGS,
-    RECORD_TAG_OTLP_TRACES, TraceDecoder,
+    RECORD_TAG_OTLP_METRICS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
 };
 pub use encode::encode_spans;
 pub use splitter::{

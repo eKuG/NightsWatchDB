@@ -13,6 +13,10 @@ pub const RECORD_TAG_OTLP_TRACES: u8 = 1;
 /// log. The engine uses it to pick [`LogDecoder`] on replay.
 pub const RECORD_TAG_OTLP_LOGS: u8 = 2;
 
+/// The tag byte stored in front of an OTLP metrics request in the write-ahead
+/// log: the request exactly as received, after the tag.
+pub const RECORD_TAG_OTLP_METRICS: u8 = 3;
+
 /// The default for [`TraceDecoder::with_max_origin_bytes`] and
 /// [`LogDecoder::with_max_origin_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_ORIGIN_BYTES: usize = 64 * 1024;

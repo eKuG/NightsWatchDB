@@ -2,8 +2,8 @@ use arrow_array::RecordBatch;
 
 use crate::Result;
 
-/// Turns one write-ahead log record back into batches of the span table or of
-/// the log table, according to the door that logged it.
+/// Turns one write-ahead log record back into batches of the span table, of
+/// the log table or of the metric table, according to the door that logged it.
 ///
 /// An ingest door logs each request in its own wire format, so that logging
 /// costs no re-encoding. After a crash the engine replays the log and needs to
@@ -12,9 +12,9 @@ use crate::Result;
 /// front of every record and uses it to pick the decoder on replay.
 ///
 /// A decoder must be deterministic: the same bytes always produce the same
-/// rows in the same order. It must return batches with [`crate::span_schema`]
-/// or with [`crate::log_schema`], all of one table, and must not panic on any
-/// input; damaged input is [`crate::Error::Corrupt`].
+/// rows in the same order. It must return batches with [`crate::span_schema`],
+/// [`crate::log_schema`] or [`crate::metric_schema`], all of one table, and
+/// must not panic on any input; damaged input is [`crate::Error::Corrupt`].
 pub trait RecordDecoder: Send + Sync {
     /// Decodes one logged record into batches.
     fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>>;

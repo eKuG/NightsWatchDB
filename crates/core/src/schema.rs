@@ -74,7 +74,7 @@
 //! Core does not parse these bytes; the ingest crates write them and the
 //! query layer reads them.
 
-use crate::{Error, Result};
+use crate::{Error, Result, metric_schema};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use std::sync::{Arc, OnceLock};
@@ -136,6 +136,32 @@ pub mod col {
         BODY = "body",
         EVENT_NAME = "event_name",
         SEQ = "seq",
+        UNIT = "unit",
+        DESCRIPTION = "description",
+        METADATA = "metadata",
+        TEMPORALITY = "temporality",
+        MONOTONIC = "monotonic",
+        SERIES_ID = "series_id",
+        INT_VALUE = "int_value",
+        DOUBLE_VALUE = "double_value",
+        COUNT = "count",
+        SUM = "sum",
+        MIN = "min",
+        MAX = "max",
+        BOUNDS = "bounds",
+        BUCKET_COUNTS = "bucket_counts",
+        SCALE = "scale",
+        ZERO_COUNT = "zero_count",
+        ZERO_THRESHOLD = "zero_threshold",
+        POSITIVE_OFFSET = "positive_offset",
+        NEGATIVE_OFFSET = "negative_offset",
+        POSITIVE_COUNTS = "positive_counts",
+        NEGATIVE_COUNTS = "negative_counts",
+        QUANTILES = "quantiles",
+        QUANTILE_VALUES = "quantile_values",
+        EXEMPLARS = "exemplars",
+        FIRST_POINT = "first_point",
+        POINTS = "points",
     }
 }
 
@@ -146,22 +172,27 @@ pub enum Table {
     Spans,
     /// The log table, [`log_schema`].
     Logs,
+    /// The metric buffer table, [`metric_schema`](crate::metric_schema).
+    Metrics,
 }
 
 /// Says which table `batch` is: the same checks as
-/// [`SpanColumns::try_new`](crate::SpanColumns::try_new) and
-/// [`LogColumns::try_new`](crate::LogColumns::try_new) make of the columns'
-/// names, types and nulls, but not of the values (dictionary keys).
+/// [`SpanColumns::try_new`](crate::SpanColumns::try_new),
+/// [`LogColumns::try_new`](crate::LogColumns::try_new) and
+/// [`MetricColumns::try_new`](crate::MetricColumns::try_new) make of the
+/// columns' names, types and nulls, but not of the values (dictionary keys).
 ///
-/// Returns [`Error::InvalidArgument`] for a batch that is neither.
+/// Returns [`Error::InvalidArgument`] for a batch that is none of them.
 pub fn table_of(batch: &RecordBatch) -> Result<Table> {
     if check_batch("span", &span_schema(), batch).is_ok() {
         Ok(Table::Spans)
     } else if check_batch("log", &log_schema(), batch).is_ok() {
         Ok(Table::Logs)
+    } else if check_batch("metric", &metric_schema(), batch).is_ok() {
+        Ok(Table::Metrics)
     } else {
         Err(Error::invalid_argument(
-            "batch is neither a span batch nor a log batch",
+            "batch is not a span, log or metric batch",
         ))
     }
 }
@@ -305,7 +336,10 @@ fn build_log() -> SchemaRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BatchLimits, LogBatchBuilder, SpanBatchBuilder, SpanRecord};
+    use crate::{
+        BatchLimits, LogBatchBuilder, MetricBatchBuilder, MetricRecord, SpanBatchBuilder,
+        SpanRecord,
+    };
 
     /// Pins name, type and nullability of every column, in order. If this
     /// fails the on-disk format changed.
@@ -411,6 +445,29 @@ mod tests {
             "seq:UInt32:required",
         ];
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn table_of_tells_metrics_from_spans_and_logs() {
+        let metrics = MetricBatchBuilder::new(BatchLimits::DEFAULT).finish();
+        assert_eq!(table_of(&metrics).unwrap(), Table::Metrics);
+        let mut b = MetricBatchBuilder::new(BatchLimits::DEFAULT);
+        b.append(&MetricRecord::default(), &crate::Origin::default());
+        let one = b.finish();
+        assert_eq!(table_of(&one).unwrap(), Table::Metrics);
+        let spans = SpanBatchBuilder::new(BatchLimits::DEFAULT).finish();
+        let logs = LogBatchBuilder::new(BatchLimits::DEFAULT).finish();
+        assert_eq!(table_of(&spans).unwrap(), Table::Spans);
+        assert_eq!(table_of(&logs).unwrap(), Table::Logs);
+        // The two other schemas of the metric part are not the buffer.
+        for schema in [crate::series_schema(), crate::points_schema()] {
+            let foreign = RecordBatch::new_empty(schema);
+            assert!(matches!(table_of(&foreign), Err(Error::InvalidArgument(_))));
+        }
+        assert!(matches!(
+            table_of(&one.project(&[0, 1]).unwrap()),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]

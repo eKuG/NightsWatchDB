@@ -29,6 +29,7 @@ opentelemetry-proto = { version = "=0.33.1", default-features = false }
 prost = "=0.14.6"
 rand = "=0.9.5"
 tempfile = "=3.27.0"
+twox-hash = { version = "=2.1.5", default-features = false, features = ["xxhash3_128"] }
 
 # The server speaks HTTP itself on hyper; axum only routes the query API.
 # tonic is kept for tests, as a real gRPC client. These crates are pinned to

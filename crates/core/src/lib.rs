@@ -16,7 +16,12 @@
 //! - The definition of the log table ([`log_schema`], [`LogRecord`]), its
 //!   builder ([`LogBatchBuilder`]), which shares the origin dictionaries with
 //!   the span builder, its reader ([`LogColumns`]) and the way to tell the
-//!   two tables apart ([`table_of`]).
+//!   tables apart ([`table_of`]).
+//! - The definition of the metric tables ([`metric_schema`], the buffer, and
+//!   [`series_schema`] and [`points_schema`], the two tables of a metric
+//!   part), the buffer's builder ([`MetricBatchBuilder`]) and reader
+//!   ([`MetricColumns`]), and the width of a metric window
+//!   ([`METRIC_WINDOW_NS`]).
 //! - The per-trace summary ([`TraceSummary`], [`SummaryBuilder`],
 //!   [`summary_schema`]) and its batch form ([`SummaryBatchBuilder`],
 //!   [`SummaryColumns`]).
@@ -47,6 +52,7 @@ mod hex;
 mod id;
 mod limits;
 mod log;
+mod metric;
 mod origin;
 mod part;
 mod payload;
@@ -64,6 +70,10 @@ pub use error::{Error, Result};
 pub use id::{SpanId, TraceId};
 pub use limits::BatchLimits;
 pub use log::{LogBatchBuilder, LogColumns, LogRecord, LogReserve};
+pub use metric::{
+    MetricBatchBuilder, MetricColumns, MetricRecord, MetricReserve, metric_schema, points_schema,
+    series_schema,
+};
 pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
@@ -72,4 +82,4 @@ pub use schema::{Table, col, log_schema, span_schema, table_of};
 pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};
-pub use window::{DEFAULT_WINDOW_NS, window_start};
+pub use window::{DEFAULT_WINDOW_NS, METRIC_WINDOW_NS, window_start};

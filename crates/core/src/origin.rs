@@ -166,14 +166,16 @@ impl Interner {
     }
 }
 
-/// One origin column: the key of every row so far, and its dictionary.
+/// One dictionary column: the key of every row so far, and its dictionary.
+/// The origin columns are these, and so are the identity columns of the
+/// metric table.
 pub(crate) struct OriginColumn {
     keys: Int32Builder,
     pub(crate) dict: Interner,
 }
 
 impl OriginColumn {
-    fn new(rows: usize) -> Self {
+    pub(crate) fn new(rows: usize) -> Self {
         Self {
             keys: Int32Builder::with_capacity(rows),
             dict: Interner::default(),
@@ -188,7 +190,13 @@ impl OriginColumn {
         )
     }
 
-    fn finish_strings(&mut self) -> ArrayRef {
+    /// Adds a row: `value` stored once in the dictionary, or a null.
+    pub(crate) fn push_value(&mut self, hasher: &RandomState, value: Option<&[u8]>) {
+        let key = value.map(|v| self.dict.intern(hasher, v) as i32);
+        self.keys.append_option(key);
+    }
+
+    pub(crate) fn finish_strings(&mut self) -> ArrayRef {
         let (data, ends) = self.dict.take();
         let mut values = StringBuilder::with_capacity(ends.len(), data.len());
         let mut start = 0;
@@ -200,7 +208,7 @@ impl OriginColumn {
         self.finish_with(Arc::new(values.finish()))
     }
 
-    fn finish_bytes(&mut self) -> ArrayRef {
+    pub(crate) fn finish_bytes(&mut self) -> ArrayRef {
         let (data, ends) = self.dict.take();
         let mut values = LargeBinaryBuilder::with_capacity(ends.len(), data.len());
         let mut start = 0;
