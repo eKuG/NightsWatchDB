@@ -1,4 +1,5 @@
-//! The OTLP gRPC door: `TraceService/Export` and `LogsService/Export`, handled by hand so that every
+//! The OTLP gRPC door: `TraceService/Export`, `LogsService/Export` and
+//! `MetricsService/Export`, handled by hand so that every
 //! byte is counted against a budget before the door holds it. A gRPC library
 //! would buffer and decompress a whole message before any of our code ran.
 
@@ -11,7 +12,8 @@ use hyper::body::Incoming;
 use nwdb_core::Error;
 use nwdb_engine::Engine;
 use nwdb_otlp::{
-    DecodeStats, LogDecoder, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
+    DecodeStats, LogDecoder, METRICS_DECODE_FACTOR, METRICS_DECODE_FIXED, MetricDecoder,
+    RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_METRICS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
 };
 use std::convert::Infallible;
 use std::io::Read;
@@ -22,6 +24,7 @@ use tokio::time::Instant;
 
 const TRACES_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 const LOGS_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const METRICS_PATH: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
 const ACCEPT_ENCODING: &str = "identity,gzip,zstd";
 
 /// What decoding a request takes from the decoding pool: `DECODE_FACTOR`
@@ -45,6 +48,12 @@ pub const DECODE_FACTOR: usize = 16;
 /// charge (0.88 with a very large row limit); 28 leaves it at 0.76 or below.
 /// The charge is measured for the default batch limits.
 pub const LOGS_DECODE_FACTOR: usize = 28;
+/// The factor for a metrics request: the decoder's own bound plus one more
+/// times the request, because a compressed message has its decompressed
+/// request in the pool while it is decoded. Without that one, the shape that
+/// is worst for the decoder (4,097 points of 13 bytes) needed 1.006 of the
+/// charge when the request was compressed.
+pub const METRICS_DOOR_FACTOR: usize = METRICS_DECODE_FACTOR + 1;
 /// The fixed part of the decoding charge, see [`DECODE_FACTOR`].
 pub const DECODE_FIXED: usize = 64 * 1024;
 /// Added to the charge of a zstd-compressed call. The zstd decoder allocates
@@ -86,6 +95,7 @@ const UNAVAILABLE: u8 = 14;
 enum Signal {
     Traces(TraceDecoder),
     Logs(LogDecoder),
+    Metrics(MetricDecoder),
 }
 
 impl Signal {
@@ -93,6 +103,15 @@ impl Signal {
         match self {
             Signal::Traces(_) => DECODE_FACTOR,
             Signal::Logs(_) => LOGS_DECODE_FACTOR,
+            Signal::Metrics(_) => METRICS_DOOR_FACTOR,
+        }
+    }
+
+    /// The part of the decoding charge that does not grow with the request.
+    fn fixed(self) -> usize {
+        match self {
+            Signal::Metrics(_) => METRICS_DECODE_FIXED,
+            _ => DECODE_FIXED,
         }
     }
 
@@ -100,6 +119,7 @@ impl Signal {
         match self {
             Signal::Traces(_) => RECORD_TAG_OTLP_TRACES,
             Signal::Logs(_) => RECORD_TAG_OTLP_LOGS,
+            Signal::Metrics(_) => RECORD_TAG_OTLP_METRICS,
         }
     }
 
@@ -110,6 +130,7 @@ impl Signal {
         match self {
             Signal::Traces(d) => d.decode_with_stats(request),
             Signal::Logs(d) => d.decode_with_stats(request),
+            Signal::Metrics(d) => d.decode_with_stats(request),
         }
     }
 }
@@ -119,6 +140,7 @@ pub(crate) struct Shared {
     pub engine: Engine,
     pub traces: TraceDecoder,
     pub logs: LogDecoder,
+    pub metrics: MetricDecoder,
     /// Bytes read from the network and not yet answered. A message takes its
     /// length from here before its payload is read.
     pub wire: Arc<Semaphore>,
@@ -201,6 +223,37 @@ const WIRE_LIMIT: &str = "the bytes-read half of max_inflight_bytes";
 const WORK_LIMIT: &str = "the decoding half of max_inflight_bytes";
 const CALLS_LIMIT: &str = "the call slots (max_calls)";
 
+/// Takes the decoding charge of a request from the work pool. A metrics
+/// request whose charge is more than the whole pool is refused: a point can
+/// cost far more heap than its bytes on the wire, so running such a request
+/// alone, as traces and logs do, could take memory the process does not have.
+async fn take_work(
+    shared: &Shared,
+    signal: Signal,
+    enc: Encoding,
+    claim: usize,
+) -> Result<OwnedSemaphorePermit, Fail> {
+    let want = decode_charge(signal, enc, claim);
+    if matches!(signal, Signal::Metrics(_)) && want > shared.work_cap {
+        return Err(Fail::new(
+            RESOURCE_EXHAUSTED,
+            format!(
+                "decoding a metrics request of {claim} bytes needs {want} bytes, more than the \
+                 decoding half of max_inflight_bytes ({}); send smaller requests",
+                shared.work_cap
+            ),
+        ));
+    }
+    charge(
+        &shared.work,
+        shared.work_cap,
+        want,
+        shared.budget_wait,
+        WORK_LIMIT,
+    )
+    .await
+}
+
 /// The decoding charge for a request of `size` decompressed bytes that comes
 /// in `enc`.
 fn decode_charge(signal: Signal, enc: Encoding, size: usize) -> usize {
@@ -210,7 +263,7 @@ fn decode_charge(signal: Signal, enc: Encoding, size: usize) -> usize {
         0
     };
     size.saturating_mul(signal.factor())
-        .saturating_add(DECODE_FIXED)
+        .saturating_add(signal.fixed())
         .saturating_add(zstd)
 }
 
@@ -488,9 +541,10 @@ fn expand_and_decode(
 
 // ---- the reply ----
 
-/// The `ExportTraceServiceResponse` or `ExportLogsServiceResponse` message
-/// (the field numbers are the same): empty when nothing was rejected,
-/// otherwise `partial_success { rejected_spans | rejected_log_records,
+/// The `ExportTraceServiceResponse`, `ExportLogsServiceResponse` or
+/// `ExportMetricsServiceResponse` message (the field numbers are the same):
+/// empty when nothing was rejected, otherwise `partial_success {
+/// rejected_spans | rejected_log_records | rejected_data_points,
 /// error_message }`.
 fn export_response(rejected: u64, reason: &str) -> Vec<u8> {
     if rejected == 0 {
@@ -580,12 +634,13 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     let signal = match req.uri().path() {
         TRACES_PATH => Some(Signal::Traces(shared.traces)),
         LOGS_PATH => Some(Signal::Logs(shared.logs)),
+        METRICS_PATH => Some(Signal::Metrics(shared.metrics)),
         _ => None,
     };
     let Some(signal) = signal.filter(|_| grpc && req.method() == Method::POST) else {
         return Err(Fail::new(
             UNIMPLEMENTED,
-            "only TraceService/Export and LogsService/Export over gRPC are served",
+            "only TraceService/Export, LogsService/Export and MetricsService/Export over gRPC are served",
         ));
     };
     let enc = encoding_of(&req)?;
@@ -606,14 +661,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     } else {
         (data.len(), true)
     };
-    let mut work = charge(
-        &shared.work,
-        shared.work_cap,
-        decode_charge(signal, enc, claim),
-        shared.budget_wait,
-        WORK_LIMIT,
-    )
-    .await?;
+    let mut work = take_work(shared, signal, enc, claim).await?;
 
     // The permits go into the blocking task and come back with its result:
     // if the call's future is dropped (the stream was reset), they are
@@ -649,14 +697,7 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
                 drop(work);
                 claim = MAX_MESSAGE;
                 exact = false;
-                work = charge(
-                    &shared.work,
-                    shared.work_cap,
-                    decode_charge(signal, enc, claim),
-                    shared.budget_wait,
-                    WORK_LIMIT,
-                )
-                .await?;
+                work = take_work(shared, signal, enc, claim).await?;
             }
         }
     };
@@ -785,6 +826,12 @@ mod tests {
             28 * 1000 + 64 * 1024 + ZSTD_DECODE_FIXED
         );
         assert_eq!(decode_charge(logs, zst, usize::MAX), usize::MAX);
+        let metrics = Signal::Metrics(MetricDecoder::new(Default::default()));
+        assert_eq!(
+            decode_charge(metrics, id, 1000),
+            METRICS_DOOR_FACTOR * 1000 + METRICS_DECODE_FIXED
+        );
+        assert_eq!(decode_charge(metrics, id, 0), 96 * 1024);
     }
 
     #[test]

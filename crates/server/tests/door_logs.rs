@@ -335,7 +335,7 @@ async fn other_service_paths_are_unimplemented() {
     let addr = server.otlp_grpc_addr();
     let m = framed(false, &logs_request(vec![record(1, "a")]));
     for path in [
-        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Other",
         "/opentelemetry.proto.collector.logs.v1.LogsService/Other",
         "/opentelemetry.proto.collector.logs.v1.LogsService/Export/",
         "/",

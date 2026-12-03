@@ -186,17 +186,18 @@ shutdown and errors. Nothing is logged per request.
 
 The door is a small HTTP/2 server of its own (no TLS, prior knowledge only),
 not a gRPC library: it reads the call itself so that every byte is counted
-before it is held. Two services are served, each with the method `Export`, on
+before it is held. Three services are served, each with the method `Export`, on
 the same port and by the same code:
 
-- `opentelemetry.proto.collector.trace.v1.TraceService`, and
-- `opentelemetry.proto.collector.logs.v1.LogsService`.
+- `opentelemetry.proto.collector.trace.v1.TraceService`,
+- `opentelemetry.proto.collector.logs.v1.LogsService`, and
+- `opentelemetry.proto.collector.metrics.v1.MetricsService`.
 
 The path chooses only the decoder and the record's format tag; framing,
 compression, size limits, budget, timeouts, call slots and the rule that the
 reply follows durability are shared, and so are the pools: a trace export and a
 log export draw on the same budget and the same call slots. Any other path
-(the metrics service included) is `UNIMPLEMENTED`. Messages up to 64 MiB are
+is `UNIMPLEMENTED`. Messages up to 64 MiB are
 accepted (or the log's record limit, if that is smaller), uncompressed or after
 decompression.
 
@@ -282,7 +283,7 @@ headers and no body:
 
 | Situation | gRPC status | Sender should |
 |---|---|---|
-| Not `TraceService/Export` or `LogsService/Export`, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
+| Not one of the three `Export` methods, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
 | Request does not decode; bad framing; second message; bad or mismatched compressed data | `INVALID_ARGUMENT` | not retry |
 | Message, or its decompressed size, above the limit | `RESOURCE_EXHAUSTED` | not retry: it can never succeed |
 | Sender silent for too long (`stall_timeout`), or the whole message not delivered in time (`receive_timeout`) | `DEADLINE_EXCEEDED` | retry |
@@ -319,6 +320,24 @@ of one pool each:
   (8,192 rows). The binary never sets other limits, but a program that embeds
   the server and sets a small row limit (each batch then costs a few kilobytes
   however small it is) needs a larger charge.
+
+**Metrics.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
+takes `METRICS_DOOR_FACTOR` (31: the decoder's 30 and one more for the
+decompressed request, which a compressed message holds) times the decompressed
+size plus
+`METRICS_DECODE_FIXED` (96 KiB, not the 64 KiB of the other two: one point
+already peaks near 90 KB), and a zstd frame its further 240 KiB. Unlike the
+other two services, a metrics request whose charge is more than the whole
+decoding pool is not run alone: it is `RESOURCE_EXHAUSTED` and nothing is
+stored, because a point is a few bytes on the wire and hundreds in memory.
+With the default pool (256 MiB) the largest decompressed request accepted is
+(256 MiB - 96 KiB) / 31 = 8,656,037 bytes, about 8.25 MiB (8,648,109 bytes in a
+zstd frame); a sender with more points sends several requests. Rejected points
+come back in `partial_success` (`rejected_data_points`, `error_message`), and
+the reply follows durability as for the others. The test
+`decoding_never_needs_more_than_the_door_charges` in
+`tests/regressions_decode_peak_metrics.rs` checks the charge against the worst
+shapes.
 
 The zstd part is for the decoder's own memory, which zstd allocates in the C
 heap, where the factor was not measured: a context of about 96 KB (96,208
