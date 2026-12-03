@@ -1341,6 +1341,7 @@ impl Snapshot {
         let mut listed = 0u32;
         let mut scratch = Scratch::default();
         let mut points_read = 0u64;
+        let budget = q.state_bytes;
         let mut key_at = 0;
         for &(start, _) in &clusters {
             let key_end = key_at + keys[key_at..].partition_point(|k| k.window == start);
@@ -1379,18 +1380,21 @@ impl Snapshot {
                     }
                 });
                 let was_listed = cells[g].is_some();
-                let heap = |c: &Carry, cell: &Option<GroupCells>| {
-                    c.state.heap_bytes() + cell.as_ref().map_or(0, GroupCells::heap_bytes)
-                };
-                let before = heap(c, &cells[g]);
+                // The budget is checked after every point, so one series
+                // cannot grow the state far past it before it is looked at.
                 let (read, _) = merge.walk(lo, hi, &mut |p| {
-                    if c.state.push(&plan, &mut cells[g], &mut scratch, p) {
+                    let (first, grown) =
+                        c.state.push_measured(&plan, &mut cells[g], &mut scratch, p);
+                    if first {
                         series[g] += 1;
+                    }
+                    used = used.saturating_add_signed(grown);
+                    if used > budget {
+                        return Err(over_budget(budget));
                     }
                     Ok(true)
                 })?;
                 points_read += read;
-                used = (used + heap(c, &cells[g])).saturating_sub(before);
                 if !was_listed && cells[g].is_some() {
                     listed += 1;
                     if listed > q.max_groups {

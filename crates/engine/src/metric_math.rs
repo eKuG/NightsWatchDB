@@ -21,20 +21,28 @@
 //! # State between calls
 //!
 //! - Per series: one [`SeriesState`]. It holds one chain per distinct start
-//!   time of the series (R21) and the pending `last` value (R10). A number
-//!   chain is under 100 bytes. A histogram chain also holds a copy of its
-//!   previous point: 8 bytes per bucket (explicit: bounds and counts; exponential:
-//!   16 bytes for each non-empty bucket). [`SeriesState::heap_bytes`] reports it.
-//!   The state can be dropped after `finish`; a series that is split over
-//!   several parts must keep it until its last part.
+//!   time of the series (R21), in a map by start, so finding the chain of a
+//!   point costs the same however many chains there are, and the pending
+//!   `last` value (R10). A chain counts [`CHAIN_BYTES`] for its entry. A
+//!   histogram chain also holds a copy of its previous point: 8 bytes per
+//!   bucket (explicit: bounds and counts; exponential: 16 bytes for each
+//!   non-empty bucket). [`SeriesState::heap_bytes`] reports it. The state can
+//!   be dropped after `finish`; a series that is split over several parts
+//!   must keep it until its last part.
 //! - Per group: the [`GroupCells`], one per listed group. Number functions use
 //!   16 bytes a bucket. A quantile keeps a count vector per cell: 8 bytes per
 //!   explicit bucket, 16 per non-empty exponential bucket. See
 //!   [`GroupCells::heap_bytes`].
 //! - Per query: one [`Scratch`], whose vectors are reused for every point, so
 //!   a point allocates nothing once they have grown.
+//!
+//! A caller that bounds the state while it grows feeds each point with
+//! [`SeriesState::push_measured`], which also returns by how much the point
+//! changed the two `heap_bytes` figures: a running total, without counting
+//! everything again.
 
 use nwdb_core::MetricRecord;
+use std::collections::BTreeMap;
 use std::mem;
 
 /// `kind` of a gauge.
@@ -334,6 +342,10 @@ impl Num {
 
 /// A sorted list of (absolute bucket index, count), counts above 0.
 type Sparse = Vec<(i64, u64)>;
+
+fn sparse_bytes(s: &Sparse) -> usize {
+    s.capacity() * mem::size_of::<(i64, u64)>()
+}
 
 /// Reusable buffers. One per query; they only ever grow.
 #[derive(Debug, Default)]
@@ -646,20 +658,23 @@ impl GroupCells {
 
     /// Bytes held, for the state budget (R29).
     pub fn heap_bytes(&self) -> usize {
-        let v = |s: &Sparse| s.capacity() * mem::size_of::<(i64, u64)>();
         self.numbers.capacity() * mem::size_of::<Cell>()
             + self.explicit.capacity() * mem::size_of::<ExplicitCell>()
-            + self
-                .explicit
-                .iter()
-                .map(|c| (c.bounds.capacity() + c.counts.capacity()) * 8)
-                .sum::<usize>()
             + self.exponential.capacity() * mem::size_of::<ExpCell>()
+            + (0..self.explicit.len().max(self.exponential.len()))
+                .map(|b| self.cell_heap(b))
+                .sum::<usize>()
+    }
+
+    /// The bytes the vectors of the quantile cell of bucket `b` hold.
+    fn cell_heap(&self, b: usize) -> usize {
+        self.explicit
+            .get(b)
+            .map_or(0, |c| (c.bounds.capacity() + c.counts.capacity()) * 8)
             + self
                 .exponential
-                .iter()
-                .map(|c| v(&c.pos) + v(&c.neg))
-                .sum::<usize>()
+                .get(b)
+                .map_or(0, |c| sparse_bytes(&c.pos) + sparse_bytes(&c.neg))
     }
 
     /// Appends one entry per bucket to `values` (None is null; NaN and the
@@ -736,6 +751,32 @@ struct Chain {
     prev: Prev,
 }
 
+/// What a chain costs besides the heap its previous point holds: its entry
+/// in the series' map, counted twice for its share of the map's nodes, which
+/// are a little over half full when the starts come in order.
+pub const CHAIN_BYTES: usize = 2 * mem::size_of::<(i64, Chain)>();
+
+impl Chain {
+    /// The bytes the copy of its previous point holds.
+    fn heap_bytes(&self) -> usize {
+        match &self.prev {
+            Prev::Hist(h) => (h.bounds.capacity() + h.counts.capacity()) * 8,
+            Prev::Exp(e) => sparse_bytes(&e.pos) + sparse_bytes(&e.neg),
+            _ => 0,
+        }
+    }
+}
+
+/// The start a point's chain is known by (R21): 0 for an absent start or one
+/// after the point's time.
+fn chain_start(p: &MetricRecord<'_>) -> i64 {
+    if p.start_ns <= 0 || p.start_ns > p.time_ns {
+        0
+    } else {
+        p.start_ns
+    }
+}
+
 /// What a chain adds for a point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Amount {
@@ -750,7 +791,7 @@ type Sink<'a> = Option<(&'a mut GroupCells, usize)>;
 /// The carry state of one series (R21, R10, R25).
 #[derive(Debug, Default)]
 pub struct SeriesState {
-    chains: Vec<Chain>,
+    chains: BTreeMap<i64, Chain>,
     last: Option<(usize, Option<f64>)>,
     listed: bool,
 }
@@ -758,30 +799,47 @@ pub struct SeriesState {
 impl SeriesState {
     /// Bytes held outside the struct itself, for the state budget (R29).
     pub fn heap_bytes(&self) -> usize {
-        let sp = |s: &Sparse| s.capacity() * mem::size_of::<(i64, u64)>();
-        self.chains.capacity() * mem::size_of::<Chain>()
-            + self
-                .chains
-                .iter()
-                .map(|c| match &c.prev {
-                    Prev::Hist(h) => (h.bounds.capacity() + h.counts.capacity()) * 8,
-                    Prev::Exp(e) => sp(&e.pos) + sp(&e.neg),
-                    _ => 0,
-                })
-                .sum::<usize>()
+        self.chains
+            .values()
+            .map(|c| CHAIN_BYTES + c.heap_bytes())
+            .sum()
     }
 
     fn chain(&mut self, start: i64) -> &mut Chain {
-        match self.chains.iter().position(|c| c.start == start) {
-            Some(k) => &mut self.chains[k],
-            None => {
-                self.chains.push(Chain {
-                    start,
-                    prev: Prev::Empty,
-                });
-                self.chains.last_mut().expect("a chain was just pushed")
-            }
-        }
+        self.chains.entry(start).or_insert(Chain {
+            start,
+            prev: Prev::Empty,
+        })
+    }
+
+    /// As [`push`](Self::push), and by how many bytes the point changed
+    /// [`heap_bytes`](Self::heap_bytes) of this state plus
+    /// [`GroupCells::heap_bytes`] of `cells` (negative when they shrank).
+    /// Only the chain and the cell the point reaches are looked at, so the
+    /// cost does not grow with the chains or the buckets.
+    pub fn push_measured(
+        &mut self,
+        plan: &Plan,
+        cells: &mut Option<GroupCells>,
+        sc: &mut Scratch,
+        p: &MetricRecord<'_>,
+    ) -> (bool, isize) {
+        let start = chain_start(p);
+        let bucket = plan.grid.bucket_of(p.time_ns);
+        let had_cells = cells.is_some();
+        let held = |st: &SeriesState, cells: &Option<GroupCells>| {
+            st.chains
+                .get(&start)
+                .map_or(0, |c| CHAIN_BYTES + c.heap_bytes())
+                + match (cells, bucket) {
+                    (Some(g), _) if !had_cells => g.heap_bytes(),
+                    (Some(g), Some(b)) => g.cell_heap(b),
+                    _ => 0,
+                }
+        };
+        let before = held(self, cells);
+        let first = self.push(plan, cells, sc, p);
+        (first, held(self, cells) as isize - before as isize)
     }
 
     fn commit_last(cells: &mut Option<GroupCells>, b: usize, v: Option<f64>) {
@@ -851,11 +909,7 @@ impl SeriesState {
             cells.get_or_insert_with(|| GroupCells::new(plan));
         }
         let mut sink: Sink<'_> = cells.as_mut().zip(bucket);
-        let start = if p.start_ns <= 0 || p.start_ns > t {
-            0
-        } else {
-            p.start_ns
-        };
+        let start = chain_start(p);
         match plan.class {
             Class::Last => {
                 if let (Some(v), Some(b)) = (num, bucket) {

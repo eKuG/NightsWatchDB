@@ -1,0 +1,157 @@
+//! Bounds and stated properties of the metric read path: the state budget is
+//! checked while one series is walked, a chain is found in constant time,
+//! the total `increase` over a range does not move with the step, and what
+//! `points_read` counts.
+
+mod common;
+
+use common::*;
+use nwdb_core::{Error, Result};
+use nwdb_engine::{MetricAnswer, MetricFn, MetricQuery, SeriesView, Snapshot};
+use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
+use std::time::{Duration, Instant};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// The counters are global: one test at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const MIB: isize = 1 << 20;
+
+/// Runs `func` over `name` with every series in group 0 and the given budget;
+/// returns the answer and how far the heap grew past where it was.
+fn measured(
+    s: &Snapshot,
+    name: &str,
+    (from, to, step): (i64, i64, i64),
+    func: MetricFn,
+    state_bytes: usize,
+) -> (Result<MetricAnswer>, isize) {
+    let mut one = |_: &SeriesView<'_>| Ok(Some(0));
+    let mut q = MetricQuery {
+        stream: sel(name),
+        from_ns: from,
+        to_ns: to,
+        step_ns: step,
+        func,
+        group_of: &mut one,
+        max_groups: 100,
+        state_bytes,
+    };
+    let before = live();
+    reset_peak();
+    let r = s.metric_query(&mut q);
+    (r, peak() - before)
+}
+
+/// R29: "Past the budget, the query stops with 400. It never grows past it."
+/// One delta explicit histogram series with 500 bounds and one point in each
+/// of 2000 buckets, all buffered (80 KB of sort keys). Each cell copies the
+/// bounds and counts of its point, 8 KB, about 16 MB for the series; the
+/// budget is looked at after every point, so a 1 MiB budget refuses the read
+/// near 1 MiB.
+#[test]
+fn quantile_cells_of_one_series_are_refused_before_they_pass_the_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const B: usize = 500;
+    const N: i64 = 2000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let bounds: Vec<f64> = (1..=B).map(|b| b as f64).collect();
+    let counts = vec![1u64; B + 1];
+    let rows: Vec<TMetric> = (1..=N)
+        .map(|t| TMetric {
+            temporality: DELTA,
+            ..TMetric::histogram("h", "a", 0, t, &bounds, &counts)
+        })
+        .collect();
+    for chunk in rows.chunks(100) {
+        ingest_metrics(&e, chunk, 0).unwrap();
+    }
+    drop(rows);
+    let s = e.snapshot();
+    let budget = 1 << 20;
+    let (r, grown) = measured(&s, "h", (0, N, 1), MetricFn::Quantile(0.5), budget);
+    eprintln!("quantile: budget {budget}, heap grew {grown} bytes, refused: {r:?}");
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "not refused");
+    assert!(
+        grown < 2 * MIB,
+        "a query with a {budget}-byte budget grew the heap by {grown} bytes"
+    );
+    let (r, _) = measured(&s, "h", (0, N, 1), MetricFn::Quantile(0.5), STATE_BYTES);
+    assert_eq!(r.unwrap().cells.len(), N as usize);
+    drop(s);
+    e.shutdown().unwrap();
+}
+
+/// R21, R29: a chain per distinct start. One cumulative series whose every
+/// point has start = time (an unknown start, R22) holds one chain per point.
+/// The chains are counted as they are made, so a 1 MiB budget refuses the
+/// read before it grows much past it; and the chain of a point is found in a
+/// map, so four times the points take about four times as long, where a
+/// search through every chain takes sixteen times as long (3.1 s for 60,000
+/// points against 58 ms for `count`).
+#[test]
+fn chains_of_one_series_are_refused_at_the_budget_and_found_in_constant_time() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const N: i64 = 120_000;
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let rows: Vec<TMetric> = (0..N)
+        .map(|i| {
+            let t = 1000 + i;
+            TMetric::counter("c", "a", t, t, i)
+        })
+        .collect();
+    for chunk in rows.chunks(10_000) {
+        ingest_metrics(&e, chunk, 2048).unwrap();
+    }
+    drop(rows);
+    e.flush().unwrap();
+    let s = e.snapshot();
+    let whole = (1000, 1000 + N, 100);
+    let quarter = (1000, 1000 + N / 4, 100);
+
+    let (count, count_grown) = measured(&s, "c", whole, MetricFn::Count, STATE_BYTES);
+    assert_eq!(count.unwrap().series, [1]);
+    let budget = 1 << 20;
+    let (r, grown) = measured(&s, "c", whole, MetricFn::Increase, budget);
+    eprintln!(
+        "chains: count grew {count_grown} bytes; increase with a {budget}-byte budget grew \
+         {grown}, refused: {r:?}"
+    );
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "not refused");
+    // What the same read grows without chains (the chunks of the part), plus
+    // the budget.
+    assert!(
+        grown < count_grown + budget as isize,
+        "a query with a {budget}-byte budget grew the heap by {grown} bytes; the count read \
+         of the same points grew {count_grown}"
+    );
+
+    // The fastest of three runs, so a pause of the machine does not count.
+    let fastest = |range| -> Duration {
+        (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let (r, _) = measured(&s, "c", range, MetricFn::Increase, STATE_BYTES);
+                assert!(r.is_ok());
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (quarter_time, whole_time) = (fastest(quarter), fastest(whole));
+    eprintln!(
+        "increase over {} points took {quarter_time:?}, over {N} {whole_time:?}",
+        N / 4
+    );
+    assert!(
+        whole_time < quarter_time * 8,
+        "{N} points took {whole_time:?}, {} took {quarter_time:?}",
+        N / 4
+    );
+    drop(s);
+    e.shutdown().unwrap();
+}
