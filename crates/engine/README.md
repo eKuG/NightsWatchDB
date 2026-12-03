@@ -17,8 +17,9 @@ engine.shutdown()?;
 
 1. A door calls `ingest(tag, record, batches, on_durable)`: the bytes in its
    own wire format, a one-byte tag naming the format, and the already-decoded
-   batches, of the span table or of the log table. The engine checks the tag
-   has a decoder, the batches have the schema of one of the two tables, and
+   batches, of the span table, the log table or the metric table. The engine
+   checks the tag has a decoder, the batches have the schema of one of the
+   three tables, and
    that the buffer and the log have room (`Unavailable`
    otherwise, nothing changed), then appends `[tag] + record` to the log.
 2. The log's thread syncs a group of records and runs each record's callback in
@@ -168,9 +169,6 @@ parts):
   then.
 
 ### Metrics
-
-> Status: ingest, replay, the flush into metric parts, start-up, the four
-> reads, merges of metric parts and their retention are built.
 
 A metrics request is a request like the others, with batches of the metric
 buffer table (`nwdb_core::metric_schema`), one row per data point. The WAL tag
@@ -398,7 +396,7 @@ that to a running total and checks it against the budget after every point, so
 the state passes the budget by at most what one point adds. Resets, chains, baselines,
 quantiles on explicit and exponential histograms (at the lowest scale, by
 exponent arithmetic) and the null, NaN and incompatible states of a cell follow
-rules R1 to R28 of the read specification; HTTP, JSON and the reading of parts
+rules R1 to R28 (the server README, "Metrics API", "Semantics"); HTTP, JSON and the reading of parts
 are not in the module.
 
 **Memory bounds.**
@@ -407,7 +405,7 @@ are not in the module.
 |---|---|
 | Buffer | counted by `buffered_bytes` like spans and logs; back-pressure unchanged |
 | Flush | the frozen buffer, 48 bytes a point of sort keys, one batch of series rows (at most 8,192 rows or 4 MiB), the row group being filled (64 bytes a point and 8 a list element as the writer counts it) and the batch the points are copied into (8,192 points or 32 MiB of values, up to twice that while its builders grow): 11.6 MB for 100,000 gauge points (`metric_flush_peak_is_the_buffer_plus_keys`) and 37.2 MB for 24,000 explicit histograms with 100 bounds, of which the batch is the largest share, in a debug build (`metric_flush_of_histograms_is_bounded_with_the_batch_it_copies_into`) |
-| Merge | one range of series rows and one of points per input, 32 MiB in all as the merge estimates them, up to 8,192 points waiting for the writer, and the writer's row groups (at most 64 MiB each as it counts them); nothing grows with the number of series or points: a merge of four parts holding a million one-point series grows by about 126 MB in a debug build (`series_churn_of_a_million_one_point_series_flushes_and_merges_in_bounded_memory`) |
+| Merge | one range of series rows and one of points per input, about 32 MiB in all as the merge measures what it read, up to 8,192 points (or about 32 MiB of them) waiting for the writer, and the writer's row groups (at most 64 MiB each as it counts them); nothing grows with the number of series or points: a merge of four parts holding a million one-point series grows by about 126 MB in a debug build (`series_churn_of_a_million_one_point_series_flushes_and_merges_in_bounded_memory`) |
 | Open part | the Parquet footers and offset indexes of two tables, and 36 bytes per 16 KiB directory block; nothing per series or point |
 | Query | a state budget (`state_bytes`): 40 bytes per buffered point of the stream in the read range, the carried state per series with its map entry, the cells, and a slot per group number up to the highest, plus 8,192 series rows and 8,192 points shared by the parts of a cluster (at least one of each per part). Over budget is an error, never growth (`metric_query_over_budget_is_refused_not_grown`) |
 | Series, exemplars | the page (`max_bytes` and one item more), the buffered keys of the stream in range, 8,192 series rows and 8,192 points shared by the parts in range (at least one of each per part), and the decoding of one read; the same from 4 parts to 48: 11.2 and 11.4 MB for a series read over parts of 2,100 series with 1 KiB of attributes, 10.8 and 11.3 MB for an exemplar read over 1 KiB exemplars, in a debug build (`series_and_exemplar_reads_hold_one_chunk_whatever_the_number_of_parts`) |
@@ -446,7 +444,8 @@ finishes before the next.
    `check_annotation_format_version`, a log part through `LogPartReader` with
    the part's metadata after `check_log_format_version` (so a log part of
    another format version is refused with the version message, before any file
-   of it is looked at). Any failure (another format version, a
+   of it is looked at), a metric part through `MetricPartReader` after
+   `check_metric_format_version`, in the same way. Any failure (another format version, a
    truncated or missing file) stops start-up with the directory unchanged.
 3. Open the log with `min_next_lsn = wal_flushed_lsn + 1` (position 0 for a
    database with no manifest yet). The log first removes files wholly below
@@ -464,8 +463,8 @@ finishes before the next.
 4. Check the records to be replayed. Read every record from
    `wal_flushed_lsn + 1` once and check exactly what the replay would refuse:
    not empty, a known tag (a registered decoder's, or the annotation tag),
-   decodes, decodes to the span table or to the log table, one table for the
-   whole record (for an annotation record: it decodes),
+   decodes, decodes to the span table, the log table or the metric table, one
+   table for the whole record (for an annotation record: it decodes),
    numbers contiguous, the count as
    expected. Each record's batches are dropped at
    once, so one record's worth of memory is held. Any failure is `Corrupt` and
@@ -514,10 +513,10 @@ failure, not a refusal, and the next start continues from where it stopped.
 
 One mutex (`Core`) holds the visible state and counters, and is held only to
 move pointers, never across I/O. A snapshot is a dozen `Arc` clones taken under
-it (the part list, the split map, the buffers of spans, of annotations and of
-log rows, each an active and a frozen one, the annotation part list with its
-window index, and the log part list; the frozen ones only while a flush
-runs). The only blocking calls in the log's callback path are the queue's short
+it (the part list, the split map, the buffers of spans, of annotations, of
+log rows and of metric points, each an active and a frozen one, the
+annotation part list with its window index, the log part list and the metric
+part list; the frozen ones only while a flush runs). The only blocking calls in the log's callback path are the queue's short
 lock; the log is never called from a callback.
 
 Three more mutexes order the long operations: the flush gate (one flush at a
@@ -569,15 +568,16 @@ for queries or for a flush's writing of parts.
 `do_flush` (one at a time):
 
 1. **Freeze.** Under the core lock, refuse (fatal) if a frozen buffer (of
-   spans, annotations or log rows) is already present, then move the whole
-   active buffer, spans, annotations and log rows together, to the frozen slots (they stay
+   spans, annotations, log rows or metric points) is already present, then
+   move the whole active buffer, spans, annotations, log rows and metric points
+   together, to the frozen slots (they stay
    visible to queries) and record `applied_lsn`. Because requests enter the
    buffers in log order under the same lock, every log position up to
    `applied_lsn` is in a frozen buffer or in a part, and the position is
    always a contiguous prefix. There is nothing to flush only when all
-   three active buffers are empty and `applied_lsn` equals `flushed_lsn`; a
-   buffer that holds only annotations, or only log rows, is flushed like any
-   other, by size, by age or on demand.
+   four active buffers are empty and `applied_lsn` equals `flushed_lsn`; a
+   buffer that holds only annotations, only log rows or only metric points is
+   flushed like any other, by size, by age or on demand.
 2. **Group.** Sort the frozen rows by trace and span id, drop duplicate
    `(trace, span)` pairs (the row with the smallest `arrival` stays, then the
    first in batch order), order each trace's spans by
@@ -618,8 +618,8 @@ for queries or for a flush's writing of parts.
    counts nothing twice. The list the decision is based on is read together
    with the engine's retention epoch (see step 4).
 3. **Write parts.** Reserve fresh part ids from the manifest, one per window
-   of spans, one per window of annotations and one per log part (see below),
-   in one reservation. For each window
+   of spans, one per window of annotations, one per log part and one per
+   window of metric points (see below), in one reservation. For each window
    write one part through `PartWriter` in `parts/<id>.tmp`, which syncs and
    renames it to `parts/<id>`. Open a `PartReader` for it. The part writer is
    given `EngineOptions::splitter` and `EngineOptions::dedup_window_bytes`:
@@ -643,8 +643,12 @@ for queries or for a flush's writing of parts.
    `LogPartReader`. The sort holds 32 bytes per row (the key and the place of
    the row in the buffer), not a copy of the text; the rows of a part are
    gathered from the buffer into batches of the batch limits, one batch at a
-   time. `Stage::PartWritten` is called once per part of any kind: span parts
-   first, then annotation parts, then log parts.
+   time. After them the metric parts: the frozen points are sorted by 48-byte
+   keys, the copies of a point are dropped and one part is written per 2-hour
+   window through `MetricPartWriter` and opened with `MetricPartReader` (see
+   Metrics, "Flush"). `Stage::PartWritten` is called once per part of any
+   kind: span parts first, then annotation parts, then log parts, then metric
+   parts.
 4. **Commit.** Take the publish gate. A flush that carries annotations then
    compares the retention epoch with the one it read in step 2. The epoch is a
    counter that a replacement by retention increments, in the step that
@@ -670,19 +674,19 @@ for queries or for a flush's writing of parts.
    flushed into an expired window, and retention that has nothing left to
    remove does not move the epoch. Under the gate, then, the windows are the
    ones decided from the list the commit extends. Then one manifest commit adds all the
-   parts, span, annotation and log parts, and sets `wal_flushed_lsn` to the
-   frozen position. A log part needs no epoch check: its window depends only on
-   its own rows. The gate is taken only now, after the long work of step 3.
+   parts, span, annotation, log and metric parts, and sets `wal_flushed_lsn`
+   to the frozen position. A log or metric part needs no epoch check: its
+   window depends only on its own rows. The gate is taken only now, after the long work of step 3.
    A flush that carries only annotations commits too, even when every
    annotation was dropped (the commit then only moves `wal_flushed_lsn`), and
    rotates and trims the log as after any flush.
 5. **Publish.** Build the new part list and split map (outside the core lock,
    in memory, from the list the last replacement left; see Replacing parts),
    then under the core lock replace the part list and the
-   split map, the annotation part list and its window index and the log part
-   list, and clear all three frozen buffers in one step, so a snapshot sees
-   the data, annotations and log rows included, exactly once and its map
-   matches its parts. Then release the
+   split map, the annotation part list and its window index, the log part
+   list and the metric part list, and clear all four frozen buffers in one
+   step, so a snapshot sees the data, annotations, log rows and metric points
+   included, exactly once and its map matches its parts. Then release the
    publish gate.
 6. **Rotate and trim.** `Wal::rotate` starts a new log file at the current
    write position (nothing happens if the newest file holds no records), then
@@ -731,8 +735,9 @@ parts, and replaying from `wal_flushed_lsn + 1` never replays something already
 in a part.
 
 A non-`Fatal` error in steps 2 to 4 puts the frozen buffers, spans,
-annotations and log rows, back in front of the active ones (nothing is lost,
-and the annotations and log rows keep their order), removes the parts this
+annotations, log rows and metric points, back in front of the active ones
+(nothing is lost, and the annotations, log rows and metric points keep their
+order), removes the parts this
 attempt wrote, of every kind, and the retry uses fresh ids. `Fatal` from the log, the manifest or a part writer
 puts the engine in the fatal state: ingest and flush return `Fatal`, pending
 callbacks get `Fatal`, reads keep working on what is visible, nothing is
@@ -1195,8 +1200,8 @@ doubling with each failure in a row up to 64 times that; zero retries
 at the next pass) and for the rest of the pass, so a failure that persists
 neither spins in a pass nor holds back the other windows or the other kind of
 the same window. Damage found in an
-input is `Corrupt` (`merge_parts` and `merge_annotation_parts` check every
-input in full before they start; the engine names the damaged annotation input
+input is `Corrupt` (the merges of every kind check every input in full before
+they start; the engine names the damaged annotation input
 and its directory in the error); the message also says which parts, the
 window is not tried again until the next start, the inputs stay live and
 readable as far as they are, and the engine is not put in the fatal state. A
@@ -1211,11 +1216,14 @@ abandoned because of it ends the loop, so the loop cannot spin while the thread
 exits), and a merge that returns an error while it is
 set is not counted as a failure: no backoff, no `last_compaction_error`, and
 the engine is not put in the fatal state (unless the error is `Fatal`). The
-flag is also handed to the merge of either kind, which ends a merge that is
+flag is also handed to the merge of every kind, which ends a merge that is
 running with `Unavailable` at the next place it reads the flag. A span merge
 (`merge_parts`, `MergeOptions::stop`) reads it before an input is verified and
 before each chunk; an annotation merge (`merge_annotation_parts`) reads it
-before an input is verified and after every 64 output blocks. A merge whose
+before an input is verified and after every 64 output blocks; a log merge
+(`merge_log_parts`) before an input is verified and before each run of an
+input is read; a metric merge (`merge_metric_parts`) before an input is
+verified and before each range of an input is read. A merge whose
 output is written is not stopped: only its open and its commit are left. After
 an error that says an input is damaged, the annotation inputs are verified
 again to name the damaged one; that is not done once the flag is set (the error
@@ -1223,7 +1231,7 @@ is not recorded then), so shutdown does not wait for a second read of every
 input.
 
 **Shutdown during a merge.** A merge in progress is abandoned at the next
-place it reads the stop flag (see The stop flag; for both kinds): its temporary output is removed, no part is added or replaced, and the
+place it reads the stop flag (see The stop flag; for every kind): its temporary output is removed, no part is added or replaced, and the
 inputs stay live; the next start merges them again. A merge that has written
 its output when shutdown begins is finished, since only an open and a commit
 are left. A merge that is abandoned for another reason (the stage hook returns
@@ -1293,7 +1301,8 @@ unique.
 - Start-up: `OpenChecked` (every refusing check passed, including the read of
   the records to replay; nothing changed yet),
   `IdsRaised`, `ReplayFinished`, `LeftoversDeleted`.
-- A flush: `FlushFrozen`, `PartWritten` (once per part of either kind, span parts first), `AllPartsWritten`
+- A flush: `FlushFrozen`, `PartWritten` (once per part of any kind: span,
+  annotation, log, then metric parts), `AllPartsWritten`
   (before the commit), `Committed` (before publishing), `Published`
   (before the log is rotated), `LogRotated` (before the trim), `Trimmed`.
 - A merge: `MergeStarting` (before the merge takes its id and calls the merge
@@ -1692,8 +1701,9 @@ lists of the parts a flush writes have the budgets
   reach the state budget over a long range with many short-lived series: about
   380,000 series ever seen at the 64 MiB default.
 - `group_of` is called once per query for a series it groups, and the group is
-  carried with the series' state; the read specification says once per part.
-  A series it leaves out is asked again in each cluster of windows.
+  carried with the series' state, but a series it leaves out is asked again in
+  each cluster of windows, so a filter costs one call per left-out series per
+  cluster.
 - A search (`text`) over log parts is bounded by `SearchLimits`. With the
   default `max_leaf_rows` of 10,000,000 equal to the row cap, no word, prefix
   or negation on one part is refused as too broad, since a part has no more
@@ -1797,9 +1807,11 @@ lists of the parts a flush writes have the budgets
   not touched by it. There is no object store.
 - A merge is stopped only at the places that read the stop flag: a span merge
   between inputs being verified and between chunks, an annotation merge between
-  inputs being verified and every 64 output blocks. Shutdown therefore waits
-  for the one input being verified, the chunk (32 MiB of rows by default) or
-  the 64 blocks that are running, or the writer's `finish`, whichever is
+  inputs being verified and every 64 output blocks, log and metric merges
+  between inputs being verified and between the runs or ranges they read.
+  Shutdown therefore waits
+  for the one input being verified, the chunk (32 MiB of rows by default), the
+  64 blocks or the range that are running, or the writer's `finish`, whichever is
   longest; a merge whose output is written is finished, not stopped. A window that gets a
   small late part more rarely than `quiet` is rewritten whole each time.
 - There is no check of free space before a merge. Its output, up to
@@ -1809,8 +1821,10 @@ lists of the parts a flush writes have the budgets
   is `Fatal` for the log.
 - The inputs of a merge are ordered by part id, which is the order of flushes,
   not of the data they hold (a merged part has a newer id than a flush
-  published before it was merged). Only which of two identical copies is kept
-  depends on it.
+  published before it was merged). For the other kinds only which of two
+  identical copies is kept depends on it. For metric parts it
+  decides which copy of a point is kept, which is why their merges take the
+  newest parts of a window (see Compaction, "Metric parts").
 - The age limit counts from the first batch that entered an empty buffer.
 - A callback that panics is caught and ignored; a panic anywhere else on the
   applier thread would leave `shutdown` waiting.
@@ -1859,6 +1873,19 @@ each stage of a flush that carries spans and annotations, of a flush that
 carries only annotations, and of a start-up that replays annotation records,
 and checks that every acknowledged annotation is the winner exactly once after
 the restart and that no part directory is left over.
+
+`tests/crash_metrics.rs` runs the child with `NWDB_METRICS=with` under SIGKILL
+and checks that every acknowledged metric point is read once after the
+restart. `tests/crash_metric_parts.rs` makes the child ingest a metric record
+of two points, in one of three metric windows, for each span record, aborts it
+at each stage of a flush that writes metric parts, of a start-up that replays
+metric records, of a merge of metric parts and of a retention replacement that
+removes them, and checks that every acknowledged point is read once (a `count`
+over the whole range), that no part of a flush or merge that did not commit is
+live afterwards and that no directory is left over. `tests/metric_model.rs`
+walks metric ingests (retried requests, late points, resets, flagged points,
+cumulative and delta streams), flushes, restarts, crashes, merges and
+retention against a model that keeps every copy and reads the first.
 
 `tests/startup_safety.rs` and `tests/regressions_second_pass.rs` check that
 every refusal, including each kind of refused replay with a buffer so small
