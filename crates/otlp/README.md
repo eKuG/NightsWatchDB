@@ -391,13 +391,203 @@ are written as `{"$unparsed": "<base64>"}` as in the other writers, so the
 output always parses; the limits and the replacement of invalid UTF-8 are
 those of the JSON view above.
 
+## Metrics
+
+`MetricDecoder` converts a serialized `ExportMetricsServiceRequest` into
+batches of the metric buffer table (`nwdb_core::metric_schema()`): one row per
+data point, in request order. It is used like `LogDecoder` (`decode`,
+`decode_with_stats`, `with_max_origin_bytes`, `RecordDecoder`), is registered
+under `RECORD_TAG_OTLP_METRICS` (3), and shares the walk over request, resource
+and scope with the other two decoders. A decoding failure names
+`resource_metrics.scope_metrics.metrics.data_points` and the field. In
+`DecodeStats` a row is a point, and `rejected` counts points.
+
+A `Metric` is read in two passes. The first reads `name`, `unit`,
+`description`, `metadata` and finds the data field: of `gauge` (5), `sum` (7),
+`histogram` (9), `exponential_histogram` (10) and `summary` (11), the last one
+on the wire wins, and a repeated one replaces the earlier (it is not merged).
+The second walks the points of that field. Every point is read whole before it
+is stored or rejected, so damage inside a rejected point still fails the
+request.
+
+| Column | Source |
+|---|---|
+| `name`, `unit` | `Metric.name`, `Metric.unit` |
+| `description` | `Metric.description` (empty is null; not part of the identity) |
+| `metadata` | each `Metric.metadata` `KeyValue`, bytes as received, each preceded by its length as a varint; null when there are none (not part of the identity) |
+| `kind` | the field number of the data field: 5, 7, 9, 10 or 11 |
+| `temporality` | `aggregation_temporality` (1 delta, 2 cumulative); 0 for gauge and summary |
+| `monotonic` | `Sum.is_monotonic`; false for the other kinds |
+| `attrs` | each point attribute, bytes as received, each preceded by its length as a varint |
+| `series_id` | see below |
+| `time_ns`, `start_ns`, `flags` | `time_unix_nano`, `start_time_unix_nano` (0 if absent), `flags`, as sent |
+| `int_value`, `double_value` | gauge and sum: `as_int` or `as_double`, the last of the two on the wire; the other is null |
+| `count` | histogram, exponential histogram, summary: always set |
+| `sum` | summary: always set (0 if absent); histogram and exponential histogram: null if absent |
+| `min`, `max` | histogram and exponential histogram: null if absent |
+| `bounds`, `bucket_counts` | histogram: always set, possibly empty |
+| `scale`, `zero_count`, `zero_threshold`, `positive_offset`, `negative_offset`, `positive_counts`, `negative_counts` | exponential histogram: always set; a missing `Buckets` message is offset 0 and no counts |
+| `quantiles`, `quantile_values` | summary: always set; one element of each for every `ValueAtQuantile`, in order, every bit pattern kept |
+| `exemplars` | gauge, sum, histogram, exponential histogram: each `Exemplar` message as received, each preceded by its length as a varint; null when there are none. Never looked into, so a damaged exemplar is kept |
+| resource and scope columns | as for spans |
+
+`bucket_counts` and `explicit_bounds` of a histogram, and `bucket_counts` of an
+exponential histogram, are read whether the sender packed them, sent one
+element at a time, or mixed both in one message.
+
+### Data points that are not stored
+
+A point is skipped and counted in `DecodeStats::rejected`, and the rest of the
+request is decoded, when:
+
+- its resource or scope (or a schema URL) is over the origin limit: the same
+  two sentences as for spans;
+- the metric name is empty or over 1,024 bytes, or the unit is over 1,024
+  bytes (the directory of a part holds a name and a unit in a record of a
+  bounded size);
+- a sum, histogram or exponential histogram has `aggregation_temporality`
+  0 (`aggregation_temporality is unspecified`) or another value than 1 and 2
+  (`aggregation_temporality is neither delta nor cumulative`);
+- `time_unix_nano` is zero, or above 9,223,372,036,854,775,807 ns, or
+  `start_time_unix_nano` is above that (the table stores signed times);
+- a gauge or sum point has no value and not the no-recorded-value flag (bit 1
+  of `flags`); a point with the flag and no value is stored with both value
+  columns null;
+- a histogram has a `bucket_counts` length other than `explicit_bounds` length
+  plus one (both empty is accepted), or a bound that is NaN, +Inf or -Inf, or
+  bounds that are not strictly increasing;
+- an exponential histogram has a scale outside -10 to 20, or a bucket offset
+  plus the number of its counts above 2^31 - 1.
+
+`DecodeStats::rejected_reason` holds the first reason, as
+`data point N of the request: <reason>`. Several reasons for one point report
+the first of the list above. `decode` skips exactly the same points, so replay
+gives the same rows, and `rows + rejected` is the number of points sent. A
+request of only rejected points is not an error.
+
+### The series id
+
+`series_id` is 16 bytes. It is frozen: changing how it is built splits every
+stored series in two, and the test `series_id_of_a_fixed_request_is_golden`
+pins eleven values. The rules, which are enough to build it again:
+
+- All hashes are XXH3 with the default secret and seed 0 (`XXH3_64bits` and
+  `XXH3_128bits`). Numbers are little-endian, except where written big-endian.
+- `item(b)` is the length of `b` as a `u32`, then `b`.
+- `attrs(list)` is the number of attributes as a `u32`, then `item(kv)` for each
+  `KeyValue` message exactly as received, sorted by bytes (ascending, as byte
+  strings), duplicates kept. The order they arrived in does not matter.
+- `RA` is `attrs` of the `Resource` attributes (field 1), and is the empty list
+  (count 0) when there is no resource or no attributes. Dropped counts and the
+  schema URL are not in it.
+- `resource_digest` is the XXH3-128 of `RA`, as 16 bytes big-endian.
+- `scope_digest` is the XXH3-128 of `item(scope name)`, `item(scope version)`
+  and `attrs(scope attributes, field 3)` joined in that order, as 16 bytes
+  big-endian. An absent name or version is empty.
+- The identity is, joined in this order: `item(resource_digest)`,
+  `item(scope_digest)`, `item(name)`, `item(unit)`, kind (1 byte),
+  temporality (1 byte), monotonic (1 byte, 0 or 1), `attrs(point attributes)`.
+- The id is bytes 0 to 3: the high 32 bits of the XXH3-64 of `RA`, big-endian;
+  bytes 4 to 15: the first 12 bytes of the XXH3-128 of the identity, as 16 bytes
+  big-endian (its high 96 bits).
+
+Not in the identity: description, metadata, schema URLs, dropped counts, the
+times, the values, exemplars and the order of attributes. A resource with no
+attributes is the same as no resource.
+
+The first four bytes only cluster: ids compare bytewise, so the series of one
+resource sort next to each other inside a metric, where they share their export
+times, which the part's encodings use. They are not relied on for identity, and
+a collision among them is harmless. Identity rests on the other 96 bits alone,
+which is a chance of about 6e-12 of any collision among 10^9 series, whether or
+not two series share a resource. The id is built in one function
+(`series_id` in `src/metrics.rs`); the resource digest is computed once per
+`ResourceMetrics`, and the scope digest once per `ScopeMetrics`, not once per
+point.
+
+Two encodings of the same value, such as a packed and an unpacked array inside
+an `AnyValue` attribute, hash differently; one sender uses one encoding.
+
+Golden values (the requests are in `tests/metrics_identity.rs`):
+
+| Request | `series_id` |
+|---|---|
+| a gauge `g`, no resource, no scope, no attributes | `48b2c9263ab24a7f39ca5d0d5cf2f4bd` |
+| cumulative monotonic sum with resource, scope and two point attributes | `e6e8b38fa4bd80bb551168b3df57bbc2` |
+| the same, point attributes in the other order | `e6e8b38fa4bd80bb551168b3df57bbc2` |
+| the same, delta and not monotonic | `e6e8b38f549b42e0b235a18efbc91750` |
+| the same as a histogram | `e6e8b38fa1737dd9a3793c897b86f9b6` |
+| the same as an exponential histogram | `e6e8b38f9bd435387a872d8e40a1bc38` |
+| the same as a summary | `e6e8b38f56743c1c06c54f4cc7e384a1` |
+| the same as a gauge with unit `By` | `e6e8b38fa37eade112287f7ba01c32bf` |
+| point attributes of every value type | `e6e8b38ff9896c855df64bc3f3f2a298` |
+| no resource attributes, a scope with a name only | `48b2c926abd6889b8f88260b31a9d82f` |
+| non-ASCII metric and scope names | `e6e8b38fb78fa10094ef8ebea086cb5f` |
+
+### Exemplars as JSON
+
+`write_exemplars(out, column)` writes the `exemplars` column as a JSON array of
+`{"time", "value", "trace_id", "span_id", "attributes"}`: `time` in
+nanoseconds; `value` the integer or the double (a non-finite double is the
+string `"NaN"`, `"Infinity"` or `"-Infinity"`, as elsewhere in this crate), or
+`null` when the exemplar has neither; `trace_id` and `span_id` as lower-case hex,
+left out when empty; `attributes` an object as for spans. An exemplar that
+cannot be read is written as `{"$unparsed": "<base64>"}`, so the output always
+parses.
+
+### Memory of decoding a metrics request
+
+`tests/metrics_memory.rs` measures the heap `MetricDecoder::decode` holds at its
+peak with the default batch limits, with a counting allocator, as the heap
+alive at the peak above what was alive before decoding, the batches included.
+It measures eight shapes at counts from 1 to at least 1,000,000, with counts
+just below and just past each power of two from 2^7 to 2^20 (the builders'
+buffers double there; the worst case is just past a power of two, as for logs).
+`METRICS_DECODE_FACTOR` (30) is the largest measured ratio, rounded up, after
+subtracting the fixed part, `METRICS_DECODE_FIXED` (96 KiB: a request of one
+point peaks at 90,000 bytes, which is more than the 64 KiB of the span and log
+bounds, because the metric builder has 37 columns). The test fails if any
+measurement exceeds `METRICS_DECODE_FACTOR` times the request plus
+`METRICS_DECODE_FIXED`. The worst rows of each shape, and its largest count:
+
+| Shape | Points | Request | Peak heap | Per byte | Beyond fixed, per byte |
+|---|---|---|---|---|---|
+| tiny points (a time and a flag, 13 bytes), worst | 4,097 | 53 KB | 1.65 MB | 31.0 | **29.2** |
+| the same, largest | 1,000,000 | 13.0 MB | 243 MB | 18.7 | 18.7 |
+| a metric of its own per point, worst | 4,097 | 122 KB | 2.04 MB | 16.8 | 15.9 |
+| the same, largest | 1,000,000 | 31.9 MB | 260 MB | 8.2 | 8.2 |
+| a scope per point, worst | 4,097 | 146 KB | 2.40 MB | 16.4 | 15.7 |
+| the same, largest | 1,000,000 | 37.9 MB | 281 MB | 7.4 | 7.4 |
+| a resource per point (with `service.name`), worst | 4,097 | 220 KB | 2.56 MB | 11.6 | 11.2 |
+| the same, largest | 1,000,000 | 55.9 MB | 296 MB | 5.3 | 5.3 |
+| one point, n zero exponential buckets, worst | 1,000,000 buckets | 1.00 MB | 16.1 MB | 16.1 | 16.0 |
+| 10,000 zero exponential buckets in each of n points, worst | 5 | 50 KB | 0.79 MB | 15.8 | 13.8 |
+| one point, n empty exemplars, worst | 262,145 | 524 KB | 0.87 MB | 1.7 | 1.5 |
+| one point, n unpacked bucket counts and bounds, worst | 262,145 | 4.72 MB | 12.6 MB | 2.7 | 2.7 |
+| one point, n unsorted attributes, worst | 8,193 | 114 KB | 0.66 MB | 5.8 | 4.9 |
+| one point, n empty attributes (2 bytes each), worst | 262,145 | 524 KB | 6.76 MB | 12.9 | 12.7 |
+
+The worst shape is the tiny point: a row of the buffer table costs about 200
+bytes while its batch is being built against 13 bytes on the wire, and a batch
+of 4,097 rows has just doubled its buffers (an 8,192-row batch is not doubled
+again, so a request of a million of them settles at 18.7). The compressed
+request, which the door also holds, is not in these numbers.
+
+### Decode speed
+
+A request of 50,000 number points (a cumulative double sum with three
+attributes each, 72 bytes a point) decodes at about 230,000 points a second on
+one core in the unoptimised test build inside the test container
+(`decode_speed_of_a_number_heavy_request` prints it). This is rough: it is one
+run, debug build, and the machine was shared; a release build is faster.
+
 ## Not handled
 
 - The bodies of `events` and `links`, and attribute values that are not
   promoted, are not looked into when decoding: they are stored as received and
   malformed contents there are not detected. The readers above cope with that.
 - OTLP/JSON and OTLP/HTTP framing, gzip, gRPC: the input is the protobuf body.
-- Metrics.
+- OTLP/JSON for metrics.
 - `encode_spans` groups on consecutive equal resource bytes and resource
   schema URL, and within those on equal scope bytes and scope schema URL, so
   two `ResourceSpans` or `ScopeSpans` that were adjacent and equal come back
