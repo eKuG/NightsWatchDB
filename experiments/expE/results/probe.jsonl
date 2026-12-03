@@ -1,0 +1,35 @@
+{"encoding":"PLAIN","physical":"INT32","result":"writes and reads back","type":"probe"}
+{"encoding":"RLE_DICTIONARY","physical":"INT32","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BINARY_PACKED","physical":"INT32","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_LENGTH_BYTE_ARRAY","physical":"INT32","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_BYTE_ARRAY","physical":"INT32","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"BYTE_STREAM_SPLIT","physical":"INT32","result":"writes and reads back","type":"probe"}
+{"encoding":"ALP","physical":"INT32","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"PLAIN","physical":"INT64","result":"writes and reads back","type":"probe"}
+{"encoding":"RLE_DICTIONARY","physical":"INT64","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BINARY_PACKED","physical":"INT64","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_LENGTH_BYTE_ARRAY","physical":"INT64","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_BYTE_ARRAY","physical":"INT64","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"BYTE_STREAM_SPLIT","physical":"INT64","result":"writes and reads back","type":"probe"}
+{"encoding":"ALP","physical":"INT64","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"PLAIN","physical":"FLOAT","result":"writes and reads back","type":"probe"}
+{"encoding":"RLE_DICTIONARY","physical":"FLOAT","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BINARY_PACKED","physical":"FLOAT","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_LENGTH_BYTE_ARRAY","physical":"FLOAT","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_BYTE_ARRAY","physical":"FLOAT","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"BYTE_STREAM_SPLIT","physical":"FLOAT","result":"writes and reads back","type":"probe"}
+{"encoding":"ALP","physical":"FLOAT","result":"writes and reads back","type":"probe"}
+{"encoding":"PLAIN","physical":"DOUBLE","result":"writes and reads back","type":"probe"}
+{"encoding":"RLE_DICTIONARY","physical":"DOUBLE","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BINARY_PACKED","physical":"DOUBLE","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_LENGTH_BYTE_ARRAY","physical":"DOUBLE","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_BYTE_ARRAY","physical":"DOUBLE","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"BYTE_STREAM_SPLIT","physical":"DOUBLE","result":"writes and reads back","type":"probe"}
+{"encoding":"ALP","physical":"DOUBLE","result":"writes and reads back","type":"probe"}
+{"encoding":"PLAIN","physical":"BYTE_ARRAY","result":"writes and reads back","type":"probe"}
+{"encoding":"RLE_DICTIONARY","physical":"BYTE_ARRAY","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BINARY_PACKED","physical":"BYTE_ARRAY","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"DELTA_LENGTH_BYTE_ARRAY","physical":"BYTE_ARRAY","result":"writes and reads back","type":"probe"}
+{"encoding":"DELTA_BYTE_ARRAY","physical":"BYTE_ARRAY","result":"writes and reads back","type":"probe"}
+{"encoding":"BYTE_STREAM_SPLIT","physical":"BYTE_ARRAY","result":"NOT SUPPORTED: panic","type":"probe"}
+{"encoding":"ALP","physical":"BYTE_ARRAY","result":"NOT SUPPORTED: panic","type":"probe"}
