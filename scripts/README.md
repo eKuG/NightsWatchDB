@@ -86,6 +86,32 @@ After the clean stop `logs_buffered` must also be 0 right after the start (a
 clean stop flushes) and `log_parts` at least 1. The paging is one function of
 the script, used at every point; it needs only `curl` and `awk`.
 
+Metrics: the gzip half of the load also sends metrics (`E2E_METRIC_HOSTS`
+hosts, default 5, with 50 series each, every 60 s over the one hour window,
+plus the GenAI histograms of its traces) through `MetricsService/Export`. The
+generator must report 0 rejected points. In each of the three states the
+script checks, with a query over the whole range (one bucket):
+
+1. `metric_points + metrics_buffered` of `/api/v1/stats` equals the points
+   sent.
+2. The `count` of each of the four host metrics (two gauges and two counters)
+   is the same in every state, and the four add up to the generator's number
+   of number points.
+3. For the two counters, `increase` over the whole range is more than 0, equals
+   the sum of `increase` over four 30 minute buckets, and is the same in every
+   state. The generator's summary has no per-counter total, so this is the
+   check the summary supports; it does not compare with a sent total.
+4. Every trace id in the exemplars of `gen_ai.client.operation.duration` (up
+   to 1000 exemplars) opens with `GET /api/v1/traces/{id}` (status 200).
+5. `/api/v1/metrics` lists all six metric names the generator sends.
+
+After the clean stop `metric_parts` must be at least 1. Then the script sends
+the same seed again (the traces too, with no logs and no content, so the spans
+arrive twice and are not checked any more) and runs the same checks twice, right
+after the send and once all metrics are flushed: the held points must be between
+one and two copies (a flush drops the copies of a point it holds), while the
+counts and increases must still be those of one copy.
+
 It prints `PASS` or `FAIL` and removes its containers, network and volume on
 exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 `E2E_TRACES` sets the number of traces (default 3000).
@@ -95,7 +121,7 @@ exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 Benchmarks the server image: one dataset on one resource profile.
 
 ```sh
-scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]
+scripts/bench.sh [--dataset d1|d2|smoke|l1|m1] [--profile small|standard] [--out DIR]
 ```
 
 - Profiles: `small` limits the server to 2 CPUs and 4 GB, `standard` to 8 CPUs
@@ -105,7 +131,10 @@ scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DI
   definitions of `experiments/expA`. `smoke` is `--no-content --spans 30000
   --seed 1`, for checking the harness (about a minute); it needs no corpus.
   `l1` is `smoke` with `--window 24h --logs-per-span 2 --service-logs 5000000`:
-  the same traces plus about 5.06 million logs, to measure logs.
+  the same traces plus about 5.06 million logs, to measure logs. `m1` is
+  `--no-content --traces 20000 --seed 1 --window 24h --metrics
+  --metrics-interval 60s --metrics-temporality cumulative --host-metrics 200`:
+  the traces plus 14.4 million metric points over 24 hours, to measure metrics.
 - `d1` and `d2` read the text corpus from the Docker volume `nwdb-bench-corpus`.
   The first run copies `.data/corpus` into it (read-only, once); later runs
   reuse it. If `.data/corpus` is missing the script says so and names
@@ -186,6 +215,59 @@ run and its output are as before. With logs:
   bytes received. The run fails if a kind has request errors or never returns
   a record.
 - No other system has been measured for logs yet, so there is no baseline;
+  `result.md` and `result.json` say so.
+
+### Metrics
+
+`BENCH_METRICS` holds extra generator flags that add metrics to any dataset,
+for example `BENCH_METRICS="--metrics --host-metrics 50"`; for `m1` it replaces
+the default flags (the metric queries are written for the `m1` data: a different
+interval, temporality or host count can make a query kind fail its checks).
+Empty (the default) means no metrics, and then the run and its output are as
+before. With metrics:
+
+- The load report adds the points sent (by kind), rejected, series, exemplars,
+  requests and wire bytes, points a second and wire MB a second (over the whole
+  load: spans and metrics are sent in one run and share its wall time) and the
+  server CPU seconds per million points. That CPU figure is the CPU of the
+  whole load divided by the metric points, so it includes the spans; for `m1`
+  the spans are a small part. After the load the server's `metric_points +
+  metrics_buffered` must equal the points sent minus the rejected ones; it is
+  checked again after the crash restart and after the metric queries.
+- The wait after the load also needs `metrics_buffered` to be 0.
+- Storage, read after the clean restart: `metric_points`, `metric_bytes`,
+  `metric_parts`, stored bytes per point (`metric_bytes / metric_points`), wire
+  bytes per point (uncompressed protobuf) and their ratio. Then the same stored
+  bytes against the whole request stream under zstd-3 and zstd-19 and against
+  each request alone under zstd-3, as bytes a point and as stored over
+  reference (1 or less beats the reference). The volume figures include the
+  metric parts.
+- The zstd sizes are not measured by the script (no tool here has zstd). Give
+  them as whole numbers of bytes in `BENCH_METRICS_ZSTD3_BYTES`,
+  `BENCH_METRICS_ZSTD19_BYTES` and `BENCH_METRICS_ZSTD3_PER_REQUEST_BYTES`; a
+  missing one shows as "not measured". Make them with `experiments/expE`: write
+  the generator's request stream with `--metrics-out-file` (`experiments/expE/gen.sh`
+  does that for the `m1` data, in the Docker volume `nwdb-expe-data`), then
+  `experiments/expE/refs.sh` runs its `refs` mode over each stream and writes
+  `results/refs-<name>.jsonl`, one line with `zstd3_stream`, `zstd19_stream` and
+  `zstd3_per_request`. For example, for `m1`:
+
+      f=experiments/expE/results/refs-m1-cumulative.jsonl
+      export BENCH_METRICS_ZSTD3_BYTES=$(grep -o '"zstd3_stream":[0-9]*' "$f" | cut -d: -f2)
+      export BENCH_METRICS_ZSTD19_BYTES=$(grep -o '"zstd19_stream":[0-9]*' "$f" | cut -d: -f2)
+      export BENCH_METRICS_ZSTD3_PER_REQUEST_BYTES=$(grep -o '"zstd3_per_request":[0-9]*' "$f" | cut -d: -f2)
+
+  The sizes must be those of the same request stream as the run, so a run with
+  other `BENCH_METRICS` flags needs its own `refs` figures.
+- A querybench run after the log run (if any) times the six metric kinds
+  (`-metrics -metrics-only`): `metrics_list`, `metrics_series`, `metrics_last`,
+  `metrics_rate`, `metrics_quantile` and `metrics_exemplars`, as described in
+  `bench/querybench/README.md`. The output is `querybench-metrics.json`;
+  `result.json` gets `metrics` and `metric_queries`, and `result.md` a table
+  with p50, p99, the number of results and the bytes received. The run fails
+  if there are not six kinds, if a kind has request errors or if a kind never
+  returns a result.
+- No other system has been measured for metrics yet, so there is no baseline;
   `result.md` and `result.json` say so.
 
 ### Query kinds
