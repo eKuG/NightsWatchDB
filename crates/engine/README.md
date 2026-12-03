@@ -331,7 +331,8 @@ does. The semantics of each function are in the server README, "Metrics API".
   groups (the group is carried with the state), and once per series per cluster
   for a series it leaves out. It must give the same answer every time.
 - **Limits.** Over budget is `InvalidArgument` ("the query needs more than 64
-  MiB of state; ..."), checked as the state grows, never growth past it. More
+  MiB of state; ..."), checked after every point and every new series or
+  group, so the state passes the budget by at most what one point adds. More
   listed groups than `max_groups` is `InvalidArgument` ("more than 100 groups;
   ..."). A range, step or function the server should have refused is
   `InvalidArgument` with the server's message. The limit of three `by` keys is
@@ -365,10 +366,16 @@ the read start. The read path keeps one `SeriesState` per series, an
 is done, then `GroupCells::finish` for each group. `push` makes a group's cells
 on its first valued point in `(from, to]` and returns true on a series' first
 such point, which is the count for `series`. The carry state is one chain per
-(series, start): under 100 bytes for numbers, plus a copy of the previous point
-for histograms (8 bytes per bucket, 16 per non-empty exponential bucket), plus
-the pending `last` value; a cell is 16 bytes, or a count vector for a quantile.
-`heap_bytes` on both states feeds the budget. Resets, chains, baselines,
+(series, start), kept in a map by start, so a point finds its chain in the same
+time however many starts its series has (a sender that puts start = time makes
+one chain per point): `CHAIN_BYTES` (about 200 bytes) for each, plus a copy of
+the previous point for histograms (8 bytes per bucket, 16 per non-empty
+exponential bucket), plus the pending `last` value; a cell is 16 bytes, or a
+count vector for a quantile. `heap_bytes` on both states gives the state's
+size; `SeriesState::push_measured` returns how much one point changed it,
+looking only at the chain and the cell the point reaches, and the read adds
+that to a running total and checks it against the budget after every point, so
+the state passes the budget by at most what one point adds. Resets, chains, baselines,
 quantiles on explicit and exponential histograms (at the lowest scale, by
 exponent arithmetic) and the null, NaN and incompatible states of a cell follow
 rules R1 to R28 of the read specification; HTTP, JSON and the reading of parts
