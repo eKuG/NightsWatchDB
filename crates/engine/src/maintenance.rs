@@ -102,6 +102,12 @@ impl Replaced {
     }
 }
 
+/// The error of a merge plan for metric parts, which the policy never makes:
+/// metric parts are not merged by this build.
+fn metrics_not_merged() -> Error {
+    Error::other("metric parts are not merged by this build")
+}
+
 /// The error of an annotation merge that found damage, with the damaged input
 /// named (the merge itself reports the file, not the part). Other errors pass
 /// through. Looks only on this error path, so a healthy merge verifies each
@@ -720,7 +726,9 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
-            PartKind::Metrics => unreachable!("no metric part is ever live"),
+            // `next_merge` offers only spans, annotations and logs: metric
+            // parts are not merged by this build.
+            PartKind::Metrics => return Err(metrics_not_merged()),
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
@@ -800,7 +808,7 @@ impl Inner {
                 )?;
                 (meta, 0, 0)
             }
-            PartKind::Metrics => unreachable!("no metric part is ever live"),
+            PartKind::Metrics => return Err(metrics_not_merged()),
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -848,7 +856,7 @@ impl Inner {
                 let reader = LogPartReader::open(&dir, &meta).map_err(abandon)?;
                 add.logs.push(LiveLogPart::new(meta, reader));
             }
-            PartKind::Metrics => unreachable!("no metric part is ever live"),
+            PartKind::Metrics => return Err(abandon(metrics_not_merged())),
         }
         if let Some(since) = quiet_since {
             if let Some(p) = add.spans.first_mut() {

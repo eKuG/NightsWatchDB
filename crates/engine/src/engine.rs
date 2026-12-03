@@ -21,7 +21,8 @@ use nwdb_manifest::{
 };
 use nwdb_segment::{
     Annotation, AnnotationReader, LogPartReader, MAX_BATCH_ITEMS, MetricPartReader, PartReader,
-    check_annotation_format_version, check_log_format_version, decode_batch, encode_batch,
+    check_annotation_format_version, check_log_format_version, check_metric_format_version,
+    decode_batch, encode_batch,
 };
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
@@ -924,6 +925,7 @@ impl Engine {
         let mut parts = Vec::new();
         let mut ann_parts = Vec::new();
         let mut log_parts = Vec::new();
+        let mut metric_parts = Vec::new();
         for meta in state.iter().flat_map(|s| s.parts.iter()) {
             // The version the manifest recorded is checked first, so an old
             // database is refused by version and not by what differs in its
@@ -952,15 +954,17 @@ impl Engine {
                     )));
                 }
                 PartKind::Metrics => {
-                    return Err(Error::corrupt(format!(
-                        "part {} holds metrics, which this engine does not store yet",
-                        meta.part_id
+                    check_metric_format_version(meta.format_version)?;
+                    metric_parts.push(Arc::new(LiveMetricPart::new(
+                        meta.clone(),
+                        MetricPartReader::open(dir, meta)?,
                     )));
                 }
             }
         }
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
         log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
+        metric_parts.sort_by_key(|p: &Arc<LiveMetricPart>| p.meta.part_id);
 
         // 3. The log, which must reach back to the manifest's position and
         // must not end below it: the records in between were acknowledged
@@ -1060,7 +1064,7 @@ impl Engine {
                     log_parts: Arc::new(log_parts),
                     metric_frozen: None,
                     metric_active: Arc::default(),
-                    metric_parts: Arc::default(),
+                    metric_parts: Arc::new(metric_parts),
                 },
                 active_bytes: 0,
                 active_oldest: None,
