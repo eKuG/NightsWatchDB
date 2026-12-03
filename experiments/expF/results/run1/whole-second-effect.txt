@@ -1,0 +1,10 @@
+a list against the request stream: equal 6 metrics
+b token series listed: equal 16 series of [16]
+c answers: equal 60 cells, 0 null
+d answers: DIFFERENT 2280 cells, 0 null
+    120 of 2280 cells differ
+    ('host-0083', 0) sql 3957426.966666667 ref 2729260.35
+    ('host-0083', 1) sql 3133235 ref 3957426.966666667
+    ('host-0083', 10) sql 2511975.15 ref 3220370
+e answers: equal 480 cells, 25 null
+f exemplars: equal 80 of 80 exemplars

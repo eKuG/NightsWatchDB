@@ -1,0 +1,85 @@
+{
+ "loss": {
+  "Points": 14434560,
+  "WithSubSecondTime": 14434560,
+  "DistinctTimesNs": 1153440,
+  "DistinctTimesSeconds": 80641,
+  "StartTimes": 10978560,
+  "StartTimesWithSubSecond": 0,
+  "DistinctStartNs": 201,
+  "DistinctStartSeconds": 201,
+  "ZeroStart": 0,
+  "SamePointSecondInSeries": 0,
+  "FlagsNonZero": 0,
+  "ExemplarTimes": 65619,
+  "ExemplarTimesWithSubSecond": 65619,
+  "ExemplarFilteredAttrs": 0,
+  "IntValuesAbove2p53": 0,
+  "ExpZeroThresholdNonZero": 0,
+  "ExpNegativeCounts": 0,
+  "MinMaxPresent": 69114,
+  "HistogramSumPresent": 34560
+ },
+ "metrics": [
+  {
+   "exemplars": 21873,
+   "kind": "histogram",
+   "monotonic": "",
+   "name": "gen_ai.client.operation.duration",
+   "points": 11520,
+   "series": 8,
+   "temporality": "cumulative",
+   "unit": "s"
+  },
+  {
+   "exemplars": 43746,
+   "kind": "histogram",
+   "monotonic": "",
+   "name": "gen_ai.client.token.usage",
+   "points": 23040,
+   "series": 16,
+   "temporality": "cumulative",
+   "unit": "{token}"
+  },
+  {
+   "exemplars": 0,
+   "kind": "sum",
+   "monotonic": "true",
+   "name": "system.cpu.time",
+   "points": 9216000,
+   "series": 6400,
+   "temporality": "cumulative",
+   "unit": "s"
+  },
+  {
+   "exemplars": 0,
+   "kind": "gauge",
+   "monotonic": "",
+   "name": "system.filesystem.usage",
+   "points": 2304000,
+   "series": 1600,
+   "temporality": "",
+   "unit": "By"
+  },
+  {
+   "exemplars": 0,
+   "kind": "gauge",
+   "monotonic": "",
+   "name": "system.memory.usage",
+   "points": 1152000,
+   "series": 800,
+   "temporality": "",
+   "unit": "By"
+  },
+  {
+   "exemplars": 0,
+   "kind": "sum",
+   "monotonic": "true",
+   "name": "system.network.io",
+   "points": 1728000,
+   "series": 1200,
+   "temporality": "cumulative",
+   "unit": "By"
+  }
+ ]
+}
