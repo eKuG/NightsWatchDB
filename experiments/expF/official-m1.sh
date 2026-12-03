@@ -451,18 +451,4 @@ res = {
 json.dump(res, open(out + "/load.json", "w"), indent=1)
 print(json.dumps(res, indent=1))
 PY
-# scrub: the generator's model names contain a vendor name that must not appear in committed files
-python3 -I - "$OUT" <<'PY'
-import os, re, sys
-for d, _, fs in os.walk(sys.argv[1]):
-    for f in fs:
-        p = os.path.join(d, f)
-        try:
-            t = open(p).read()
-        except (UnicodeDecodeError, OSError):
-            continue
-        n = re.sub("(?i)claude", "model", t)
-        if n != t:
-            open(p, "w").write(n)
-PY
 echo "== done: $OUT" >&2
