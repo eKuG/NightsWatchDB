@@ -4,7 +4,7 @@
 # storage, a clean restart, a crash restart and query latency over HTTP. Writes
 # result.json and result.md. See scripts/README.md.
 #
-#   scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]
+#   scripts/bench.sh [--dataset d1|d2|smoke|l1|m1] [--profile small|standard] [--out DIR]
 #
 # Everything it creates (containers, network, data volume) is removed on exit;
 # the images and the text corpus volume stay. Generated data never touches the
@@ -29,6 +29,18 @@
 # reports log ingest and storage, waits for the log buffer too, and runs
 # querybench a third time for the log queries. There is no baseline of another
 # system for logs yet.
+# Metrics: BENCH_METRICS holds extra generator flags that add metrics to any
+# dataset, for example BENCH_METRICS="--metrics --host-metrics 50"; the dataset
+# m1 is 20000 traces and 200 hosts over 24 h at 60 s
+# (BENCH_METRICS replaces its metric flags). Empty (the default) leaves the run
+# and its output as they were. With metrics the script also reports metric
+# ingest and storage, waits for the metric buffer too, and runs querybench a
+# fourth time for the six metric queries. The storage table compares with
+# zstd-3 and zstd-19 of the whole request stream and zstd-3 per request; no
+# tool here has zstd, so the three sizes come from BENCH_METRICS_ZSTD3_BYTES,
+# BENCH_METRICS_ZSTD19_BYTES and BENCH_METRICS_ZSTD3_PER_REQUEST_BYTES (made
+# with experiments/expE, see scripts/README.md) and show as "not measured"
+# when unset.
 # BENCH_CORPUS_DIR is the host directory the corpus volume is filled from
 # (default .data/corpus).
 set -eu
@@ -42,7 +54,7 @@ while [ $# -gt 0 ]; do
     --dataset) DATASET=${2:?--dataset needs a value}; shift 2 ;;
     --profile) PROFILE=${2:?--profile needs a value}; shift 2 ;;
     --out) OUT=${2:?--out needs a value}; shift 2 ;;
-    *) echo "usage: scripts/bench.sh [--dataset d1|d2|smoke|l1] [--profile small|standard] [--out DIR]" >&2; exit 2 ;;
+    *) echo "usage: scripts/bench.sh [--dataset d1|d2|smoke|l1|m1] [--profile small|standard] [--out DIR]" >&2; exit 2 ;;
   esac
 done
 
@@ -51,16 +63,28 @@ done
 # before the crash. Smoke has no content, so it needs no corpus: a small text
 # is made inside the generator container instead.
 LOGS_FLAGS=${BENCH_LOGS:-}
+METRICS_FLAGS=${BENCH_METRICS:-}
 case $DATASET in
   d1) GEN_FLAGS="--bytes 8GB --seed 1"; EXTRA="--traces 20 --seed 2"; NEEDS_CORPUS=1 ;;
   d2) GEN_FLAGS="--no-content --spans 10000000 --seed 1"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=1 ;;
   smoke) GEN_FLAGS="--no-content --spans 30000 --seed 1"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=0 ;;
   l1) GEN_FLAGS="--no-content --spans 30000 --seed 1 --window 24h"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=0
     LOGS_FLAGS=${BENCH_LOGS:-"--logs-per-span 2 --service-logs 5000000"} ;;
-  *) echo "unknown dataset: $DATASET (d1, d2, smoke or l1)" >&2; exit 2 ;;
+  m1) GEN_FLAGS="--no-content --traces 20000 --seed 1 --window 24h"; EXTRA="--no-content --traces 100 --seed 2"; NEEDS_CORPUS=0
+    METRICS_FLAGS=${BENCH_METRICS:-"--metrics --metrics-interval 60s --metrics-temporality cumulative --host-metrics 200"} ;;
+  *) echo "unknown dataset: $DATASET (d1, d2, smoke, l1 or m1)" >&2; exit 2 ;;
 esac
 LOGS_ON=0
 if [ -n "$LOGS_FLAGS" ]; then LOGS_ON=1; GEN_FLAGS="$GEN_FLAGS $LOGS_FLAGS"; fi
+METRICS_ON=0
+if [ -n "$METRICS_FLAGS" ]; then METRICS_ON=1; GEN_FLAGS="$GEN_FLAGS $METRICS_FLAGS"; fi
+# Sizes of the whole metric request stream under zstd, from expE (empty: not measured).
+ZSTD3=${BENCH_METRICS_ZSTD3_BYTES:-}
+ZSTD19=${BENCH_METRICS_ZSTD19_BYTES:-}
+ZSTD3_REQ=${BENCH_METRICS_ZSTD3_PER_REQUEST_BYTES:-}
+for z in "$ZSTD3" "$ZSTD19" "$ZSTD3_REQ"; do
+  case $z in *[!0-9]*) echo "BENCH_METRICS_ZSTD*_BYTES must be a whole number of bytes, got: $z" >&2; exit 2 ;; esac
+done
 case $PROFILE in
   small) CPUS=2; MEM=4g ;;
   standard) CPUS=8; MEM=12g ;;
@@ -219,6 +243,15 @@ rx_bytes() { docker exec "$SERVER" awk '/eth0:/ {sub(/.*:/, ""); print $1}' /pro
 # Reads a top-level number from a generator summary.
 num() { grep "^  \"$2\":" "$1" | head -n 1 | tr -dc '0-9.\n'; }
 
+# Reads a number of the metrics object (or of its points object) of a generator
+# summary: mnum FILE NAME.
+mnum() {
+  awk -v k="\"$2\":" '
+    /^  "metrics":/ {on = 1; next}
+    on && /^  }/ {on = 0}
+    on && $1 == k {gsub(/[^0-9]/, "", $2); print $2; exit}' "$1"
+}
+
 # Reads a number of the logs object of a generator summary: lnum FILE NAME.
 lnum() {
   awk -v k="\"$2\":" '
@@ -259,7 +292,8 @@ wait_compaction() {
     st=$(curl -fsS "http://$API/api/v1/stats") || fail "the server did not answer /api/v1/stats"
     if echo "$st" | grep -q '"merging":false' && echo "$st" | grep -q '"windows_with_many_parts":0[,}]' &&
       echo "$st" | grep -q '"buffered_bytes":0[,}]' &&
-      { [ "$LOGS_ON" != 1 ] || echo "$st" | grep -q '"logs_buffered":0[,}]'; }; then
+      { [ "$LOGS_ON" != 1 ] || echo "$st" | grep -q '"logs_buffered":0[,}]'; } &&
+      { [ "$METRICS_ON" != 1 ] || echo "$st" | grep -q '"metrics_buffered":0[,}]'; }; then
       ok=$((ok + 1)); [ "$ok" -lt 2 ] || break
     else
       ok=0
@@ -304,6 +338,23 @@ if [ "$LOGS_ON" = 1 ]; then
   got=$(server_logs)
   [ "$got" = "$LOGS_KEPT" ] ||
     fail "the server holds $got log records (log_rows + logs_buffered), the generator sent $LOGS_SENT and $LOGS_REJECTED were rejected, expected $LOGS_KEPT"
+fi
+if [ "$METRICS_ON" = 1 ]; then
+  M_NUMBER=$(mnum "$OUT/generator-load.json" number); M_HIST=$(mnum "$OUT/generator-load.json" histogram)
+  M_EXP=$(mnum "$OUT/generator-load.json" exponential_histogram); M_REJECTED=$(mnum "$OUT/generator-load.json" rejected)
+  M_WIRE=$(mnum "$OUT/generator-load.json" wire_bytes); M_REQS=$(mnum "$OUT/generator-load.json" requests)
+  M_SERIES=$(mnum "$OUT/generator-load.json" series); M_EXEMPLARS=$(mnum "$OUT/generator-load.json" exemplars)
+  [ -n "$M_NUMBER" ] && [ -n "$M_HIST" ] && [ -n "$M_EXP" ] && [ -n "$M_REJECTED" ] && [ -n "$M_WIRE" ] && [ -n "$M_REQS" ] &&
+    [ -n "$M_SERIES" ] && [ -n "$M_EXEMPLARS" ] ||
+    fail "the generator summary has no metrics object with points, rejected, requests, series, exemplars and wire_bytes (flags: $METRICS_FLAGS)"
+  M_SENT=$((M_NUMBER + M_HIST + M_EXP))
+  [ "$M_SENT" -gt 0 ] || fail "the generator sent no metric points (flags: $METRICS_FLAGS)"
+  M_KEPT=$((M_SENT - M_REJECTED))
+  # Points in parts plus points still in the buffer; the server has no single count.
+  server_metrics() { echo $(($(need_stat metric_points) + $(need_stat metrics_buffered))); }
+  got=$(server_metrics)
+  [ "$got" = "$M_KEPT" ] ||
+    fail "the server holds $got metric points (metric_points + metrics_buffered), the generator sent $M_SENT and $M_REJECTED were rejected, expected $M_KEPT"
 fi
 if [ -n "$CPU0" ] && [ -n "$CPU1" ]; then
   CPU_S=$(awk -v a="$CPU0" -v b="$CPU1" 'BEGIN {printf "%.2f", (b - a) / 1e6}')
@@ -356,6 +407,24 @@ if [ "$LOGS_ON" = 1 ]; then
   LOG_RATIO=$(awk -v w="$LOG_WIRE" -v b="$LOG_BYTES" 'BEGIN {printf "%.2f", w / b}')
   LOGS_PER_S=$(awk -v n="$LOGS_SENT" -v t="$LOAD_S" 'BEGIN {printf "%.0f", n / t}')
 fi
+if [ "$METRICS_ON" = 1 ]; then
+  # The stop has flushed the metrics: all of them are points in parts now.
+  M_BUF=$(need_stat metrics_buffered); M_POINTS=$(need_stat metric_points)
+  M_BYTES=$(need_stat metric_bytes); M_PARTS=$(need_stat metric_parts)
+  [ "$M_BUF" = 0 ] && [ "$M_POINTS" = "$M_KEPT" ] ||
+    fail "after the clean restart: metric_points $M_POINTS and metrics_buffered $M_BUF, expected $M_KEPT and 0"
+  [ "$M_BYTES" -gt 0 ] || fail "after the clean restart: metric_bytes is 0 for $M_POINTS metric points"
+  M_STORED_PER=$(awk -v b="$M_BYTES" -v n="$M_POINTS" 'BEGIN {printf "%.2f", b / n}')
+  M_WIRE_PER=$(awk -v b="$M_WIRE" -v n="$M_SENT" 'BEGIN {printf "%.2f", b / n}')
+  M_WIRE_RATIO=$(awk -v w="$M_WIRE" -v b="$M_BYTES" 'BEGIN {printf "%.2f", w / b}')
+  M_PER_S=$(awk -v n="$M_SENT" -v t="$LOAD_S" 'BEGIN {printf "%.0f", n / t}')
+  M_MBPS=$(awk -v b="$M_WIRE" -v t="$LOAD_S" 'BEGIN {printf "%.1f", b / 1e6 / t}')
+  M_CPU_PER_M=null
+  [ "$CPU_S" = null ] || M_CPU_PER_M=$(awk -v c="$CPU_S" -v n="$M_SENT" 'BEGIN {printf "%.2f", c / n * 1e6}')
+  # Stored bytes a point against each reference (a ratio at or under 1 beats it), or null.
+  zstd_per() { if [ -n "$1" ]; then awk -v z="$1" -v n="$M_SENT" 'BEGIN {printf "%.2f", z / n}'; else echo null; fi; }
+  zstd_ratio() { if [ -n "$1" ]; then awk -v b="$M_BYTES" -v z="$1" 'BEGIN {printf "%.2f", b / z}'; else echo null; fi; }
+fi
 BYTES_PER_SPAN=$(awk -v b="$TOTAL_B" -v s="$SPANS" 'BEGIN {printf "%.1f", b / s}')
 PARTS_PER_SPAN=$(awk -v b="$PARTS_B" -v s="$SPANS" 'BEGIN {printf "%.1f", b / s}')
 
@@ -369,6 +438,8 @@ TOTAL_SPANS=$((SPANS + EXTRA_SPANS))
 [ "$(server_spans)" = "$TOTAL_SPANS" ] || fail "after the crash restart the server counts $(server_spans) spans, expected $TOTAL_SPANS"
 [ "$LOGS_ON" != 1 ] || [ "$(server_logs)" = "$LOGS_KEPT" ] ||
   fail "after the crash restart the server holds $(server_logs) log records (log_rows + logs_buffered), expected $LOGS_KEPT"
+[ "$METRICS_ON" != 1 ] || [ "$(server_metrics)" = "$M_KEPT" ] ||
+  fail "after the crash restart the server holds $(server_metrics) metric points (metric_points + metrics_buffered), expected $M_KEPT"
 PEAK_START=$(mem_peak)
 
 echo "== queries ($QB_N per kind, $QB_WARMUP warm-up, concurrency $QB_CONC)" >&2
@@ -411,6 +482,27 @@ if [ "$LOGS_ON" = 1 ]; then
   [ -z "$empty" ] || fail "a log kind returned no records in any request: $empty"
   [ "$(server_logs)" = "$LOGS_KEPT" ] ||
     fail "after the log queries the server holds $(server_logs) log records, expected $LOGS_KEPT"
+fi
+
+PEAK_METQ=null
+if [ "$METRICS_ON" = 1 ]; then
+  echo "== metric queries" >&2
+  # The data starts at the generator's default start, which is querybench's default -from-ns.
+  docker run --rm --network "$NAME" "$QB_IMG" -addr "$SERVER:4320" -n "$QB_N" -warmup "$QB_WARMUP" \
+    -concurrency "$QB_CONC" -annotate=false -metrics -metrics-only > "$OUT/querybench-metrics.json" ||
+    fail "querybench failed in the metric phase"
+  PEAK_METQ=$(mem_peak)
+  QB_SPANS=$(grep -o '"server_span_count":[0-9]*' "$OUT/querybench-metrics.json" | cut -d: -f2)
+  [ "$QB_SPANS" = "$TOTAL_SPANS" ] || fail "querybench saw $QB_SPANS spans in the metric phase, expected $TOTAL_SPANS"
+  [ "$(grep -c '^{"kind":"metrics_' "$OUT/querybench-metrics.json")" = 6 ] ||
+    fail "querybench-metrics.json should have the six metrics_* kinds, it has: $(grep -o '^{"kind":"metrics_[a-z_0-9]*"' "$OUT/querybench-metrics.json" | tr '\n' ' ')"
+  bad=$(grep '^{"kind":"metrics_' "$OUT/querybench-metrics.json" | grep -v '"errors":0,' | head -n 1 || true)
+  [ -z "$bad" ] || fail "a metric kind had request errors: $bad"
+  # A kind with no results at all would only time an empty answer.
+  empty=$(grep '^{"kind":"metrics_' "$OUT/querybench-metrics.json" | grep -v '"results":[1-9]' | head -n 1 || true)
+  [ -z "$empty" ] || fail "a metric kind returned no results in any request: $empty"
+  [ "$(server_metrics)" = "$M_KEPT" ] ||
+    fail "after the metric queries the server holds $(server_metrics) metric points, expected $M_KEPT"
 fi
 
 # The annotation phase printed its step on one line starting with "annotation":
@@ -495,6 +587,29 @@ LOGJ
 )
 fi
 
+METRICS_JSON=
+if [ "$METRICS_ON" = 1 ]; then
+  METRICS_JSON=$(cat <<METJ
+,
+  "metrics": {
+    "flags": "$METRICS_FLAGS",
+    "points": {"number": $M_NUMBER, "histogram": $M_HIST, "exponential_histogram": $M_EXP, "total": $M_SENT},
+    "rejected": $M_REJECTED, "requests": $M_REQS, "series": $M_SERIES, "exemplars": $M_EXEMPLARS,
+    "wire_bytes": $M_WIRE, "points_per_s_over_the_load": $M_PER_S, "wire_mb_per_s_over_the_load": $M_MBPS,
+    "server_cpu_s_per_million_points_whole_load": $M_CPU_PER_M,
+    "metric_points": $M_POINTS, "metric_bytes": $M_BYTES, "metric_parts": $M_PARTS,
+    "stored_bytes_per_point": $M_STORED_PER, "wire_bytes_per_point": $M_WIRE_PER, "wire_to_stored_ratio": $M_WIRE_RATIO,
+    "zstd3_stream_bytes": $(nn "$ZSTD3"), "zstd19_stream_bytes": $(nn "$ZSTD19"), "zstd3_per_request_bytes": $(nn "$ZSTD3_REQ"),
+    "stored_over_zstd3_stream": $(zstd_ratio "$ZSTD3"), "stored_over_zstd19_stream": $(zstd_ratio "$ZSTD19"),
+    "stored_over_zstd3_per_request": $(zstd_ratio "$ZSTD3_REQ"),
+    "server_peak_memory_after_metric_queries_bytes": $(nn "$PEAK_METQ"),
+    "baseline": "none: no other system has been measured for metrics yet"
+  },
+  "metric_queries": $(cat "$OUT/querybench-metrics.json")
+METJ
+)
+fi
+
 cat > "$OUT/result.json" <<EOF
 {
   "commit": "$COMMIT",
@@ -530,7 +645,7 @@ cat > "$OUT/result.json" <<EOF
   "queries": $(cat "$OUT/querybench.json"),
   "annotation_queries": $(if [ -f "$OUT/querybench-annotations.json" ]; then cat "$OUT/querybench-annotations.json"; else echo null; fi),
   "server_peak_memory_after_queries_bytes": $(nn "$PEAK_QUERY"),
-  "server_peak_memory_after_annotations_bytes": $(nn "$PEAK_ANN")$LOGS_JSON
+  "server_peak_memory_after_annotations_bytes": $(nn "$PEAK_ANN")$LOGS_JSON$METRICS_JSON
 }
 EOF
 
@@ -627,6 +742,52 @@ mb() { awk -v b="$1" 'BEGIN {if (b == "null" || b == "") print "n/a"; else print
     echo "- logs_newest: the newest 100 logs. logs_service: the newest 100 of the busiest service. logs_errors: severity_min=ERROR."
     echo "- logs_trace: the logs of one of the sampled traces. logs_word and logs_phrase: the sample word and phrase of the generator (q=)."
     echo "- logs_page10: ten pages of 100 in a row with before=next; the tenth is timed."
+  fi
+  if [ "$METRICS_ON" = 1 ]; then
+    # ref_row LABEL BYTES: a stored-against-reference row, or "not measured".
+    ref_row() {
+      if [ -n "$2" ]; then
+        echo "| $1 (bytes / bytes per point) | $2 / $(zstd_per "$2") |"
+        echo "| Stored bytes / $1 (at or under 1 beats it) | $(zstd_ratio "$2") |"
+      else
+        echo "| $1 | not measured |"
+      fi
+    }
+    echo
+    echo "| Metrics ingest (generator flags: \`$METRICS_FLAGS\`; sent in the same run as the spans) | |"
+    echo "|---|---|"
+    echo "| Points sent (numbers / histograms / exponential histograms) / rejected | $M_SENT ($M_NUMBER / $M_HIST / $M_EXP) / $M_REJECTED |"
+    echo "| Server holds (metric_points + metrics_buffered), agrees with the generator | $M_KEPT |"
+    echo "| Series / exemplars / requests | $M_SERIES / $M_EXEMPLARS / $M_REQS |"
+    echo "| Points per second over the whole load (spans and metrics share the wall time of $LOAD_S s) | $M_PER_S |"
+    echo "| Wire MB per second (uncompressed protobuf, over the whole load) | $M_MBPS |"
+    echo "| Server CPU seconds per million points (the whole load, spans included) | $M_CPU_PER_M |"
+    echo "| Server peak memory during the load (MiB) | $(mb "$(nn "$PEAK_LOAD")") |"
+    echo
+    echo "| Metrics storage (after the clean restart) | |"
+    echo "|---|---|"
+    echo "| metric_points / metric_bytes / metric_parts | $M_POINTS / $M_BYTES / $M_PARTS |"
+    echo "| Stored bytes per point (metric_bytes / metric_points) | $M_STORED_PER |"
+    echo "| Wire bytes per point (uncompressed protobuf) | $M_WIRE_PER |"
+    echo "| Wire bytes / stored bytes | $M_WIRE_RATIO |"
+    ref_row "zstd-3 of the whole request stream" "$ZSTD3"
+    ref_row "zstd-19 of the whole request stream" "$ZSTD19"
+    ref_row "zstd-3 of each request alone" "$ZSTD3_REQ"
+    echo "| Server peak memory since the last start, after the metric queries (MiB) | $(mb "$(nn "$PEAK_METQ")") |"
+    echo
+    echo "The volume figures above (total on the volume, bytes per span) include the metric parts."
+    echo "There is no baseline of another system for metrics yet: these numbers stand alone."
+    echo
+    echo "Metric queries: $QB_N per kind after $QB_WARMUP warm-up, concurrency $QB_CONC, over the 24 hours of the dataset. Results is the number of metrics, series, groups or exemplars returned, summed over the $QB_N measured requests."
+    echo
+    echo "| Query | Count | Errors | p50 ms | p99 ms | Results | Bytes received |"
+    echo "|---|---|---|---|---|---|---|"
+    sed -n 's/^{"kind":"\(metrics_[a-z_0-9]*\)","count":\([0-9]*\),"errors":\([0-9]*\),"p50_ms":\([^,]*\),"p95_ms":\([^,]*\),"p99_ms":\([^,]*\),"max_ms":\([^,]*\),"bytes":\([0-9]*\),"results":\([0-9]*\).*/| \1 | \2 | \3 | \4 | \6 | \9 | \8 |/p' "$OUT/querybench-metrics.json"
+    echo
+    sed -n 's/^"metrics_params":\(.*\),$/Parameters of the metrics_* rows: `\1`./p' "$OUT/querybench-metrics.json"
+    echo "- metrics_list and metrics_series: the streams, and the series of the token histogram, over the whole dataset range. metrics_last: last of the memory gauge, one hour, step 60 s."
+    echo "- metrics_rate: rate of the network counter by host.name for one region. metrics_quantile: 0.99 quantile of the duration histogram by model. metrics_exemplars: five minutes of duration exemplars."
+    echo "- The exact requests are in bench/querybench/README.md."
   fi
 } > "$OUT/result.md"
 
