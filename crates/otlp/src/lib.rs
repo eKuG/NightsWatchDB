@@ -74,6 +74,7 @@
 
 mod decode;
 mod encode;
+mod metrics;
 mod repair;
 mod splitter;
 mod stream;
@@ -81,15 +82,16 @@ mod walk;
 mod wire;
 
 pub use decode::{
-    DEFAULT_MAX_ORIGIN_BYTES, DecodeStats, LogDecoder, RECORD_TAG_OTLP_LOGS,
+    DEFAULT_MAX_ORIGIN_BYTES, DecodeStats, LogDecoder, MetricDecoder, RECORD_TAG_OTLP_LOGS,
     RECORD_TAG_OTLP_METRICS, RECORD_TAG_OTLP_TRACES, TraceDecoder,
 };
 pub use encode::encode_spans;
+pub use metrics::{METRICS_DECODE_FACTOR, METRICS_DECODE_FIXED};
 pub use splitter::{
     CONTENT_KEYS, CONTENT_PREFIXES, DEFAULT_MIN_BYTES, MIN_AVERAGE_ELEMENT_BYTES,
     MIN_BODY_LEAF_BYTES, OtlpSplitter,
 };
 pub use stream::{
     MAX_DEPTH, resource_dropped_attributes, scope_dropped_attributes, write_any_value, write_attrs,
-    write_events, write_links, write_resource, write_scope_attrs,
+    write_events, write_exemplars, write_links, write_resource, write_scope_attrs,
 };

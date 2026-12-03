@@ -1,5 +1,6 @@
 use crate::wire::{At, Cur, Fault, R, put_varint, utf8};
 use arrow_array::RecordBatch;
+use nwdb_core::MetricBatchBuilder;
 use nwdb_core::{
     BatchLimits, LogBatchBuilder, LogRecord, Origin, OriginKeys, RecordDecoder, Result,
     SpanBatchBuilder, SpanId, SpanRecord, TraceId,
@@ -162,6 +163,60 @@ impl RecordDecoder for LogDecoder {
     }
 }
 
+/// Converts serialized OTLP metrics requests into batches of the metric
+/// buffer table (`nwdb_core::metric_schema()`), one row per data point.
+///
+/// Like [`LogDecoder`] it holds only its limits and shares the walk over
+/// resources and scopes. See the README for the rows, the series id and the
+/// points that are not stored.
+#[derive(Debug, Clone, Copy)]
+pub struct MetricDecoder {
+    limits: BatchLimits,
+    max_origin_bytes: usize,
+}
+
+impl MetricDecoder {
+    /// Creates a decoder that closes a batch when `limits` is reached and
+    /// refuses origin values over [`DEFAULT_MAX_ORIGIN_BYTES`].
+    pub fn new(limits: BatchLimits) -> Self {
+        Self {
+            limits,
+            max_origin_bytes: DEFAULT_MAX_ORIGIN_BYTES,
+        }
+    }
+
+    /// Sets the largest size of one origin value, as for
+    /// [`TraceDecoder::with_max_origin_bytes`]: every data point of a message
+    /// with a larger value is rejected and counted.
+    pub fn with_max_origin_bytes(mut self, max: usize) -> Self {
+        self.max_origin_bytes = max;
+        self
+    }
+
+    /// Decodes a serialized `ExportMetricsServiceRequest`.
+    ///
+    /// Rows come out in the order the points appear in the request. Batches
+    /// are closed and damaged input is handled as in
+    /// [`TraceDecoder::decode`]. A point that cannot be stored is skipped and
+    /// the rest decoded; replay of the write-ahead log uses this call, and it
+    /// skips exactly the points that
+    /// [`decode_with_stats`](Self::decode_with_stats) counts as rejected.
+    pub fn decode(&self, request: &[u8]) -> Result<Vec<RecordBatch>> {
+        self.decode_with_stats(request).map(|(batches, _)| batches)
+    }
+
+    /// Like [`decode`](Self::decode), and also reports what was converted.
+    pub fn decode_with_stats(&self, request: &[u8]) -> Result<(Vec<RecordBatch>, DecodeStats)> {
+        run::<MetricBatchBuilder>(self.limits, self.max_origin_bytes, request)
+    }
+}
+
+impl RecordDecoder for MetricDecoder {
+    fn decode(&self, record: &[u8]) -> Result<Vec<RecordBatch>> {
+        MetricDecoder::decode(self, record)
+    }
+}
+
 // The promoted attributes. Each row names a column and the attribute keys it
 // is copied from, the current semantic-convention name first and older names
 // after it. The first name whose value has a type the column can use wins, so
@@ -271,10 +326,11 @@ impl<'a> Seen<'a> {
 /// form of a repeated field has a tag byte before each element, so the column
 /// bytes are not contiguous in the request and cannot be borrowed from it.
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     attrs: Vec<u8>,
     events: Vec<u8>,
     links: Vec<u8>,
+    pub(crate) metrics: crate::metrics::MetricScratch,
 }
 
 impl Scratch {
@@ -289,7 +345,7 @@ fn non_empty(v: &[u8]) -> Option<&[u8]> {
     (!v.is_empty()).then_some(v)
 }
 
-fn push_prefixed(out: &mut Vec<u8>, msg: &[u8]) {
+pub(crate) fn push_prefixed(out: &mut Vec<u8>, msg: &[u8]) {
     put_varint(out, msg.len() as u64);
     out.extend_from_slice(msg);
 }
@@ -298,7 +354,7 @@ fn push_prefixed(out: &mut Vec<u8>, msg: &[u8]) {
 /// and the reader of the record at the bottom. The two tables share the field
 /// numbers of the three messages above the records, so one walk, compiled for
 /// each builder, serves both.
-trait Table: Sized {
+pub(crate) trait Table: Sized {
     /// What a record is called in the reply to the sender.
     const NOUN: &'static str;
     /// The names of the repeated fields, for the path of a decoding failure.
@@ -360,6 +416,22 @@ impl Table for SpanBatchBuilder {
     }
 }
 
+impl Table for MetricBatchBuilder {
+    const NOUN: &'static str = "data point";
+    const RESOURCES: &'static str = "resource_metrics";
+    const SCOPES: &'static str = "scope_metrics";
+    const RECORDS: &'static str = "metrics";
+    builder_methods!(MetricBatchBuilder);
+    fn record(
+        body: &[u8],
+        resource: &mut ResourceCtx<'_>,
+        scope: &mut ScopeCtx<'_>,
+        sink: &mut Sink<Self>,
+    ) -> R<()> {
+        crate::metrics::metric(body, resource, scope, sink)
+    }
+}
+
 impl Table for LogBatchBuilder {
     const NOUN: &'static str = "record";
     const RESOURCES: &'static str = "resource_logs";
@@ -393,12 +465,12 @@ fn run<B: Table>(
     Ok((sink.batches, sink.stats))
 }
 
-struct Sink<B> {
-    builder: B,
-    batches: Vec<RecordBatch>,
-    stats: DecodeStats,
-    scratch: Scratch,
-    max_origin_bytes: usize,
+pub(crate) struct Sink<B> {
+    pub(crate) builder: B,
+    pub(crate) batches: Vec<RecordBatch>,
+    pub(crate) stats: DecodeStats,
+    pub(crate) scratch: Scratch,
+    pub(crate) max_origin_bytes: usize,
 }
 
 impl<B: Table> Sink<B> {
@@ -413,7 +485,7 @@ impl<B: Table> Sink<B> {
 impl DecodeStats {
     /// Counts a span or record that was read and not stored. Only the first
     /// reason is kept, with the position among all of the request.
-    fn reject(&mut self, noun: &str, why: &str) {
+    pub(crate) fn reject(&mut self, noun: &str, why: &str) {
         self.rejected += 1;
         if self.rejected_reason.is_none() {
             let n = self.rows + self.rejected;
@@ -427,29 +499,35 @@ const TOO_BIG_SCOPE: &str = "its scope or scope schema URL is over the size limi
 
 /// What a span inherits from the `ResourceSpans` that holds it.
 #[derive(Clone, Copy)]
-struct ResourceCtx<'a> {
+pub(crate) struct ResourceCtx<'a> {
     /// The resource-level origin fields; the scope-level ones are unset.
-    origin: Origin<'a>,
+    pub(crate) origin: Origin<'a>,
     /// Set when a value is over the size limit: every span is rejected.
-    too_big: Option<&'static str>,
+    pub(crate) too_big: Option<&'static str>,
     /// The origin interned in the batch being built. Made when the first
     /// span needs it, so a message without spans stores nothing, and again
     /// after a batch has been finished.
-    keys: Option<OriginKeys>,
+    pub(crate) keys: Option<OriginKeys>,
+    /// The digest of the resource attributes in the series identity of a
+    /// metric, and the resource prefix of the series id; made when the first
+    /// data point needs them.
+    pub(crate) digest: Option<(u128, u32)>,
 }
 
 /// What a span inherits from its `ScopeSpans`.
 #[derive(Clone, Copy, Default)]
-struct ScopeCtx<'a> {
+pub(crate) struct ScopeCtx<'a> {
     /// The scope-level origin fields; the resource-level ones are unset.
-    origin: Origin<'a>,
-    too_big: Option<&'static str>,
-    keys: Option<OriginKeys>,
+    pub(crate) origin: Origin<'a>,
+    pub(crate) too_big: Option<&'static str>,
+    pub(crate) keys: Option<OriginKeys>,
+    /// The digest of the scope in the series identity of a metric.
+    pub(crate) digest: Option<u128>,
 }
 
 /// The keys of `origin` in the builder's current batch: `cached` if they are
 /// still valid, otherwise interned now.
-fn current_keys<B: Table>(
+pub(crate) fn current_keys<B: Table>(
     builder: &mut B,
     cached: &mut Option<OriginKeys>,
     origin: &Origin<'_>,
@@ -504,6 +582,7 @@ fn resource_spans<B: Table>(body: &[u8], sink: &mut Sink<B>) -> R<()> {
         },
         too_big: too_big.then_some(TOO_BIG_RESOURCE),
         keys: None,
+        digest: None,
     };
     sink.stats.resources += 1;
 
@@ -573,6 +652,7 @@ fn scope_spans<B: Table>(body: &[u8], resource: &mut ResourceCtx<'_>, sink: &mut
         origin: scope,
         too_big: too_big.then_some(TOO_BIG_SCOPE),
         keys: None,
+        digest: None,
     };
     sink.stats.scopes += 1;
 
@@ -589,7 +669,7 @@ fn scope_spans<B: Table>(body: &[u8], resource: &mut ResourceCtx<'_>, sink: &mut
 }
 
 /// Reads a string field where an empty value means absent, as proto3 does.
-fn optional_str(bytes: &[u8]) -> R<Option<&str>> {
+pub(crate) fn optional_str(bytes: &[u8]) -> R<Option<&str>> {
     let s = utf8(bytes)?;
     Ok((!s.is_empty()).then_some(s))
 }
