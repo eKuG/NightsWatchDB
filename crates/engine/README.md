@@ -274,7 +274,9 @@ pub struct MetricAnswer {
     pub cells: Vec<Option<f64>>,         // group-major, groups x buckets; None = null
     pub series: Vec<u64>,                // per listed group, series with a valued point in (from, to]
     pub incompatible: Vec<Vec<u32>>,     // per listed group, bucket indexes made null
-    pub points_read: u64,                // rows of kept series in the read range, before de-duplication
+    pub points_read: u64,                // rows of kept series in the read range, before de-duplication:
+                                         // each buffered copy counts, a part holds one copy, so it
+                                         // can fall after a flush or a merge
     pub reads: MetricReadStats,          // parts, blocks_read, series_ranges, point_ranges, series_rows_read, point_rows_read
 }
 pub struct StreamInfo { pub name: String, pub kind: u8, pub temporality: u8, pub monotonic: bool,

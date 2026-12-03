@@ -213,8 +213,10 @@ pub struct MetricAnswer {
     /// thresholds.
     pub incompatible: Vec<Vec<u32>>,
     /// Point rows of the series kept by `group_of` with a time in the read
-    /// range, from parts and buffer, before de-duplication. It does not
-    /// depend on how the points are split between parts and buffer.
+    /// range, from parts and buffer, before de-duplication: each buffered
+    /// copy of a point counts, and so does each part's, but a part holds one
+    /// copy (a flush or a merge keeps the first). So the number can fall after
+    /// a flush or a merge while the answer stays the same.
     pub points_read: u64,
     /// What was read from the parts.
     pub reads: MetricReadStats,

@@ -1,7 +1,8 @@
 //! Bounds and stated properties of the metric read path: the state budget is
 //! checked while one series is walked, a chain is found in constant time,
-//! the total `increase` over a range does not move with the step, and what
-//! `points_read` counts.
+//! the total `increase` over a range does not move with the step, what
+//! `points_read` counts, and series and exemplar reads hold one chunk
+//! whatever the number of parts.
 
 mod common;
 
@@ -191,6 +192,36 @@ fn chains_of_one_series_are_refused_at_the_budget_and_found_in_constant_time() {
         N / 4
     );
     drop(s);
+    e.shutdown().unwrap();
+}
+
+/// `points_read` counts each buffered copy of a point, and a flush keeps one:
+/// the same point sent twice reads 2 rows before the flush and 1 after, and
+/// the answer does not change.
+#[test]
+fn points_read_counts_each_buffered_copy_and_one_per_flushed_point() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let p = TMetric::gauge("g", "a", 1050, 5);
+    ingest_metrics(&e, std::slice::from_ref(&p), 0).unwrap();
+    ingest_metrics(
+        &e,
+        &[TMetric {
+            int: Some(9),
+            ..p.clone()
+        }],
+        0,
+    )
+    .unwrap();
+    let q = (1000, 1100, 100);
+    let before = query_all(&e.snapshot(), "g", q, MetricFn::Last).unwrap();
+    assert_eq!(before.cells, [Some(5.0)]);
+    assert_eq!(before.points_read, 2);
+    e.flush().unwrap();
+    let after = query_all(&e.snapshot(), "g", q, MetricFn::Last).unwrap();
+    assert_eq!(after.cells, before.cells);
+    assert_eq!(after.points_read, 1);
     e.shutdown().unwrap();
 }
 
