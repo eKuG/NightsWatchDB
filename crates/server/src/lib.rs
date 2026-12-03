@@ -7,6 +7,7 @@
 mod api;
 pub mod config;
 mod door;
+pub mod limits;
 mod serve;
 
 pub use door::{

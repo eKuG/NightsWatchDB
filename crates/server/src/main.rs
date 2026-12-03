@@ -56,6 +56,7 @@ async fn run(config: Config) -> ExitCode {
     if let Some(quiet) = config.compaction_quiet {
         options.engine.compaction.quiet = quiet;
     }
+    eprintln!("nightswatchdb: {}", nwdb_server::limits::raise_open_files());
     eprintln!(
         "nightswatchdb {}: opening {}",
         env!("CARGO_PKG_VERSION"),
@@ -78,6 +79,14 @@ async fn run(config: Config) -> ExitCode {
                     "nightswatchdb: log files were lost. To start anyway and give up the \
                      records acknowledged since the last flush, pass --accept-lost-log \
                      (or set NWDB_ACCEPT_LOST_LOG=1)."
+                );
+            }
+            if e.to_string().to_lowercase().contains("too many open files") {
+                eprintln!(
+                    "nightswatchdb: parts keep their files open (about 3 per metric part, \
+                     8 per log part, 9 per span part). Raise the open-files limit of the \
+                     process (`ulimit -n`, `LimitNOFILE=`, `--ulimit nofile=`) or shorten \
+                     retention."
                 );
             }
             return ExitCode::FAILURE;

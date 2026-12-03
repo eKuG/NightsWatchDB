@@ -30,6 +30,7 @@ http.workspace = true
 http-body-util.workspace = true
 flate2.workspace = true
 zstd.workspace = true
+rustix = { workspace = true, features = ["process"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
 axum = { workspace = true, features = ["http1", "tokio"] }
 

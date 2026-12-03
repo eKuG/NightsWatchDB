@@ -101,6 +101,19 @@ Point an OpenTelemetry Collector at it with the `otlp` exporter, endpoint
 `127.0.0.1:4317`, `tls: insecure: true`. gzip is the exporter's default and is
 accepted, as is zstd.
 
+**Open files.** Every live part keeps its files open: about 3 per metric part,
+8 per log part and 9 per span part. The number of open files therefore grows
+with the number of live parts, and so with retention. One sender for 30 days
+with everything kept needs about 1,100 open files for metrics and about 49,000
+for logs and spans. At start-up the server raises the soft open-files limit to
+the hard limit (on macOS, to the system cap if the hard limit is refused) and
+prints one line, for example `nightswatchdb: open files limit 1024 raised to
+1048576`; if the limit cannot be raised it says so and goes on. If the hard
+limit is still too low, a flush or the start fails with "too many open files":
+raise the limit of the process (`ulimit -n`, `LimitNOFILE=`, `--ulimit
+nofile=`) or shorten retention. Keeping part files closed until they are read
+is not built yet.
+
 ## Configuration
 
 Each setting is a flag, with an environment variable as fallback. A flag wins.
@@ -1197,9 +1210,7 @@ chain.
 - A query reads the whole 2-hour window of each part it touches. For a 5-minute
   range that is up to 24 times the needed points. Attribute filters cost one pass
   over the series of the stream in each part; there is no label index.
-- When duplicates hold different values, which copy is kept may change after a
-  merge. Retries hold equal copies, so answers do not change for them.
-- Metrics requests above about 5 to 8 MiB decompressed are refused at the
+- Metrics requests above about 5.95 MiB decompressed are refused at the
   default pool. Metric names and units above 1,024 bytes are rejected.
 
 ## Shutdown

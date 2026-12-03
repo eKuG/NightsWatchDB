@@ -48,15 +48,18 @@ fn start(dir: &std::path::Path) -> (Child, std::net::SocketAddr) {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut limit_line = false;
     let addr = loop {
         let line = lines
             .next()
             .expect("the server exited before listening")
             .unwrap();
+        limit_line |= line.starts_with("nightswatchdb: open files limit ");
         if let Some(rest) = line.strip_prefix("listening: OTLP gRPC on ") {
             break rest.split(',').next().unwrap().parse().unwrap();
         }
     };
+    assert!(limit_line, "no open files limit line before listening");
     // Keep reading so the server never blocks on a full pipe.
     std::thread::spawn(move || lines.for_each(drop));
     (child, addr)
