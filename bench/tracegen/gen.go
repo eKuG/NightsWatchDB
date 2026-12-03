@@ -443,6 +443,10 @@ func (t *traceGen) agentRun(depth int, ai int, parent [8]byte, hasParent bool, s
 			raw(names.SystemInst, ag.system),
 			raw(names.ToolDefs, ag.tool),
 		}
+		if t.c.metrics {
+			s.gen = &genObs{end: s.end, durNs: dur, model: m.name, in: int64((inLen + len(ag.system) + len(ag.tool)) / 4), out: outTok,
+				trace: s.traceID, span: s.id}
+		}
 		t.finish(s, isErr, et)
 		t.gap()
 		msgs = append(msgs, &message{b: base})

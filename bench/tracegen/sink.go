@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -41,6 +42,7 @@ type grpcSink struct {
 	sent     uint64
 	accepted uint64
 	logs     bool // send to LogsService; rejected records are counted, not fatal
+	metrics  bool // send to MetricsService; rejected points are counted, not fatal
 	rejected uint64
 }
 
@@ -70,6 +72,9 @@ func (s *grpcSink) write(frame []byte, spans int) error {
 	method, decode := "/opentelemetry.proto.collector.trace.v1.TraceService/Export", s.decodeTraces
 	if s.logs {
 		method, decode = "/opentelemetry.proto.collector.logs.v1.LogsService/Export", s.decodeLogs
+	}
+	if s.metrics {
+		method, decode = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export", s.decodeMetrics
 	}
 	var resp []byte
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -105,6 +110,14 @@ func (s *grpcSink) decodeLogs(resp []byte) (uint64, error) {
 		return 0, fmt.Errorf("decode export response: %w", err)
 	}
 	return uint64(er.PartialSuccess().RejectedLogRecords()), nil
+}
+
+func (s *grpcSink) decodeMetrics(resp []byte) (uint64, error) {
+	er := pmetricotlp.NewExportResponse()
+	if err := er.UnmarshalProto(resp); err != nil {
+		return 0, fmt.Errorf("decode export response: %w", err)
+	}
+	return uint64(er.PartialSuccess().RejectedDataPoints()), nil
 }
 
 func (s *grpcSink) close() error { return s.conn.Close() }

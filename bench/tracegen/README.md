@@ -50,6 +50,12 @@ Memory use is the loaded corpus (up to `--corpus-max-bytes`) plus roughly 100 MB
 | `--service-logs N` | 0 | N plain service logs without trace ids, spread over `--window` |
 | `--logs-out-file PATH` | | Write framed OTLP log requests (same framing as `--out-file`, but `ExportLogsServiceRequest`) |
 | `--batch-logs` | 2000 | Max log records per request (the byte limit is `--batch-bytes`) |
+| `--metrics` | off | Generate metrics, see Metrics below |
+| `--metrics-interval` | 60s | Time between exports over `--window`; at least 1s |
+| `--metrics-temporality` | cumulative | `cumulative` or `delta`, for sums and histograms |
+| `--metrics-exp-hist` | off | Send `gen_ai.client.operation.duration` as an exponential histogram |
+| `--host-metrics N` | 0 | N hosts with 50 host-style series each |
+| `--metrics-out-file PATH` | | Write framed OTLP metric requests (same framing as `--out-file`, but `ExportMetricsServiceRequest`) |
 
 At least one of `--out-file` / `--otlp-endpoint` is required. gRPC sends are synchronous. With `--otlp-endpoint`, logs go to the same address through
 `LogsService/Export`, with the same `--compression` and `--rate` (here counted in log records); a log record the
@@ -179,3 +185,78 @@ Example for `--logs-per-span 2 --service-logs 200000` over 30 traces (trimmed):
       "sample_phrase": {"text": "report pool", "records": 168}}
 
 Service log records are about 140 bytes on the wire, span log records about 100.
+
+## Metrics
+
+`--metrics` adds metrics to the run. Without it nothing changes: output is byte-identical to a run without the
+flag, and with it the traces are unchanged too. The other metric flags are an error without `--metrics`.
+With `--otlp-endpoint`, requests go to the same address through `MetricsService/Export`, with the same
+`--compression` and `--rate` (counted in data points). Points the server rejects through partial success are
+counted in the summary and do not stop the run. `--metrics-out-file` needs `--metrics`.
+
+Everything is deterministic by `--seed`. The window `--window` is cut into N = ceil(window / interval) intervals.
+The export that closes interval k (k from 0) is stamped `start + (k+1) * interval`, except the last one, which is
+stamped `max(start + window, latest span end)` so that no exemplar is newer than its point. Each interval's
+requests are sent one after the other; nothing is paced in real time. A request holds whole resources and at most
+2000 points (a resource has at most 50).
+
+### Series
+
+| Metric | Type | Unit | Attributes |
+|---|---|---|---|
+| `gen_ai.client.token.usage` | histogram, bounds 1, 4, 16, ... x4 ..., 67108864 | `{token}` | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.token.type` (`input`, `output`) |
+| `gen_ai.client.operation.duration` | histogram, bounds 0.01, 0.02, 0.04, ... x2 ..., 81.92; or exponential histogram, scale 3, with `--metrics-exp-hist` | `s` | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.response.model` |
+| `system.cpu.time` | sum, double, monotonic | `s` | `cpu` (int, 0-7), `state` (`user`, `system`, `wait`, `idle`) |
+| `system.memory.usage` | gauge, int | `By` | `state` (`used`, `free`, `cached`, `buffered`) |
+| `system.network.io` | sum, int, monotonic | `By` | `device` (`eth0`, `eth1`, `lo`), `network.io.direction` (`receive`, `transmit`) |
+| `system.filesystem.usage` | gauge, int | `By` | `device`, `mountpoint` (`/`, `/var`, `/data`, `/boot`), `type`, `state` (`used`, `free`) |
+
+The two GenAI histograms are recorded for every `chat` span, at the span's end time. The bounds are the advisory
+bounds of the GenAI semantic conventions; the metric and attribute names are constants at the top of `metrics.go`.
+The GenAI series share one resource (`service.name` = `tracegen.genai`), scope `tracegen.genai`. Host series have
+a resource per host (`host.name` = `host-0000`, ..., `os.type`), scope `tracegen.host`.
+
+Exemplars: each GenAI histogram point carries up to two, the first value of its interval and the largest of the
+later ones. Each has the real trace id and span id of a generated chat span, that span's end time as its time, and
+the recorded value (seconds or tokens). Cumulative points keep only the exemplars of their own interval.
+
+Host values: counters never decrease in cumulative mode; CPU time is counted in 1/1024 s so sums of deltas are
+exact. In delta mode each sum point is the increase over its interval and its start is the previous export time
+(the window start for the first). In cumulative mode the start of every sum and histogram point is the window
+start. Gauges have no start time.
+
+### Series and point counts
+
+With H = `--host-metrics`, N = ceil(window / interval), M = number of models that appear in a chat span (at most 8):
+
+- series = 50 * H + 3 * M (M duration series, 2M token series)
+- number points = 50 * H * N, in both temporalities
+- histogram points (or exponential, for duration) in cumulative mode = 3 * M * N; every observed series sends one
+  point per interval, a zero count before its first value
+- the same in delta mode = one point per series and interval that had at least one chat span, at most 3 * M * N
+- requests: about points / 2000 (a request closes before a resource would pass 2000 points)
+- bytes in `--metrics-out-file`: about 70 bytes a number point (1.0 GB for 14.4 million points)
+
+Example, 200 hosts, 24 h at 60 s, cumulative, with GenAI histograms from 300 traces: 10,024 series, 14,400,000 number
+points and 34,560 histogram points, 7,236 requests, 1,015,945,011 bytes in the file.
+
+    ./tracegen --corpus DIR --traces 300 --window 24h --metrics --metrics-interval 60s \
+      --metrics-temporality cumulative --host-metrics 200 --out-file traces.bin --metrics-out-file metrics.bin
+
+### Metrics output file
+
+Same framing as the trace and log files: a sequence of records, each a 4-byte big-endian length N followed by N
+bytes of one serialized `opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest`, exactly the bytes
+sent over gRPC, in send order (intervals in time order). No header or footer.
+
+### Summary: `metrics`
+
+Present with `--metrics`:
+
+| Field | Meaning |
+|---|---|
+| `points` | `{number, histogram, exponential_histogram}`: data points sent by kind |
+| `series` | Series count, by the formula above |
+| `exemplars` | Exemplars sent |
+| `rejected` | Points the server rejected (gRPC only) |
+| `requests`, `wire_bytes` | Requests made; protobuf bytes of all requests without the 4-byte framing |

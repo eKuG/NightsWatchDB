@@ -42,6 +42,12 @@ type config struct {
 	serviceLogs            int
 	batchLogs              int
 	logSinks               []sink
+	metrics                bool
+	metricsInterval        time.Duration
+	metricsDelta           bool
+	metricsExp             bool
+	hostMetrics            int
+	metricSinks            []sink
 }
 
 type sizeFlag int64
@@ -113,6 +119,7 @@ type enc struct {
 	b       []byte
 	payload int
 	chat    bool
+	gen     *genObs
 }
 
 type chunk struct {
@@ -272,7 +279,7 @@ func worker(ctx context.Context, c *config, cp *corpus, agents []agent, work <-c
 				}
 				b, p := s.encode()
 				t.acct.add(s, len(b))
-				cur = append(cur, enc{b, p, s.chat})
+				cur = append(cur, enc{b, p, s.chat, s.gen})
 				size += len(b)
 				if lrng != nil {
 					curLogs = spanLogs(curLogs, lrng, s, j.sess.service, c.logsPerSpan)
@@ -379,7 +386,8 @@ type summary struct {
 	crossRep, crossAll [2]uint64 // system instruction and tool definition bytes repeated from earlier traces, and total
 	overall            profStats
 	per                []profStats
-	logs               *logStats // nil unless logs were generated
+	logs               *logStats    // nil unless logs were generated
+	metrics            *metricStats // nil unless metrics were generated
 }
 
 func run(c *config) (*summary, error) {
@@ -405,6 +413,10 @@ func run(c *config) (*summary, error) {
 	b := &batcher{c: c, sinks: c.sinks, scope: scope, maxN: c.batchSpans}
 	lb := &batcher{c: c, sinks: c.logSinks, scope: logScope, maxN: c.batchLogs}
 	ls := newLogStats()
+	var mg *metricsGen
+	if c.metrics {
+		mg = newMetricsGen(c)
+	}
 	var last *session
 	seenAgent := map[int]bool{}
 	for j := range order {
@@ -419,6 +431,9 @@ func run(c *config) (*summary, error) {
 			for _, e := range ch.spans {
 				if err := b.add(ch.sess, e.b); err != nil {
 					return nil, err
+				}
+				if e.gen != nil {
+					mg.observe(e.gen)
 				}
 				nspans++
 				tbytes += uint64(len(e.b))
@@ -487,6 +502,11 @@ func run(c *config) (*summary, error) {
 	if err := lb.flush(); err != nil {
 		return nil, err
 	}
+	if mg != nil {
+		if sum.metrics, err = mg.emit(); err != nil {
+			return nil, err
+		}
+	}
 	if c.logsPerSpan > 0 || c.serviceLogs > 0 {
 		ls.wire = uint64(lb.total) - 4*uint64(lb.reqs)
 		ls.reqs = lb.reqs
@@ -516,6 +536,9 @@ func (s *summary) json() []byte {
 	if s.logs != nil {
 		doc["logs"] = s.logs.summary()
 	}
+	if s.metrics != nil {
+		doc["metrics"] = s.metrics.summary()
+	}
 	out, _ := json.MarshalIndent(doc, "", "  ")
 	return out
 }
@@ -535,7 +558,7 @@ func realMain() error {
 	var byteLimit, corpusMax, ctxCap, maxPayload, batchBytes sizeFlag
 	corpusMax, ctxCap, maxPayload, batchBytes = 1<<30, 500_000, 1<<20, 3<<20
 	mix := "simple=0.50,chat=0.25,task=0.17,coding=0.08"
-	var startStr, outFile, endpoint, compression, logsOut string
+	var startStr, outFile, endpoint, compression, logsOut, metricsOut, temporality string
 	flag.Uint64Var(&c.seed, "seed", 1, "seed for all randomness")
 	flag.IntVar(&traces, "traces", 0, "stop after N traces")
 	flag.Uint64Var(&c.spans, "spans", 0, "stop at the first trace boundary at or after N spans")
@@ -559,6 +582,12 @@ func realMain() error {
 	flag.IntVar(&c.serviceLogs, "service-logs", 0, "plain service log records without trace ids, spread over --window")
 	flag.IntVar(&c.batchLogs, "batch-logs", 2000, "max log records per request")
 	flag.StringVar(&logsOut, "logs-out-file", "", "write length-prefixed OTLP log requests to PATH")
+	flag.BoolVar(&c.metrics, "metrics", false, "generate metrics: GenAI client histograms from the generated spans and host-style series")
+	flag.DurationVar(&c.metricsInterval, "metrics-interval", time.Minute, "time between metric exports over --window")
+	flag.StringVar(&temporality, "metrics-temporality", "cumulative", "aggregation temporality of sums and histograms: cumulative or delta")
+	flag.BoolVar(&c.metricsExp, "metrics-exp-hist", false, "send gen_ai.client.operation.duration as an exponential histogram")
+	flag.IntVar(&c.hostMetrics, "host-metrics", 0, "number of hosts, each with 50 host-style series")
+	flag.StringVar(&metricsOut, "metrics-out-file", "", "write length-prefixed OTLP metric requests to PATH")
 	flag.StringVar(&compression, "compression", "none", "compression of OTLP gRPC requests: none or gzip")
 	flag.Parse()
 
@@ -576,6 +605,20 @@ func realMain() error {
 	}
 	if logsOut != "" && c.logsPerSpan == 0 && c.serviceLogs == 0 {
 		return errors.New("--logs-out-file needs --logs-per-span or --service-logs")
+	}
+	if !c.metrics {
+		set := false
+		flag.Visit(func(f *flag.Flag) { set = set || strings.HasPrefix(f.Name, "metrics-") || f.Name == "host-metrics" })
+		if set {
+			return errors.New("--metrics-* and --host-metrics flags need --metrics")
+		}
+	}
+	if temporality != "cumulative" && temporality != "delta" {
+		return fmt.Errorf("--metrics-temporality must be cumulative or delta, not %q", temporality)
+	}
+	c.metricsDelta = temporality == "delta"
+	if c.metricsInterval < time.Second || c.hostMetrics < 0 {
+		return errors.New("--metrics-interval >= 1s and --host-metrics >= 0 required")
 	}
 	if maxPayload < 4096 || c.batchSpans < 1 || c.tracesPerSession < 1 || batchBytes < 1<<16 {
 		return errors.New("--max-payload-bytes >= 4096, --batch-spans >= 1, --batch-bytes >= 64KiB, --traces-per-session >= 1 required")
@@ -604,7 +647,14 @@ func realMain() error {
 		}
 		c.logSinks = append(c.logSinks, newBufFileSink(f))
 	}
-	var gs, lgs *grpcSink
+	if metricsOut != "" {
+		f, err := os.Create(metricsOut)
+		if err != nil {
+			return err
+		}
+		c.metricSinks = append(c.metricSinks, newBufFileSink(f))
+	}
+	var gs, lgs, mgs *grpcSink
 	if endpoint != "" {
 		if gs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
 			return err
@@ -617,9 +667,16 @@ func realMain() error {
 			lgs.logs = true
 			c.logSinks = append(c.logSinks, lgs)
 		}
+		if c.metrics {
+			if mgs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
+				return err
+			}
+			mgs.metrics = true
+			c.metricSinks = append(c.metricSinks, mgs)
+		}
 	}
 	sum, err := run(c)
-	for _, s := range append(c.sinks, c.logSinks...) {
+	for _, s := range append(append(c.sinks, c.logSinks...), c.metricSinks...) {
 		if cerr := s.close(); err == nil {
 			err = cerr
 		}
@@ -630,6 +687,10 @@ func realMain() error {
 	if lgs != nil && sum.logs != nil {
 		sum.logs.rejected = lgs.rejected
 		fmt.Fprintf(os.Stderr, "server rejected %d of %d log records\n", lgs.rejected, sum.logs.records)
+	}
+	if mgs != nil {
+		sum.metrics.rejected = mgs.rejected
+		fmt.Fprintf(os.Stderr, "server rejected %d of %d metric points\n", mgs.rejected, sum.metrics.total())
 	}
 	sum.elapsed = time.Since(sum.begin)
 	fmt.Println(string(sum.json()))

@@ -154,8 +154,9 @@ type span struct {
 	start, end int64
 	attrs      []attr
 	isErr      bool
-	chat       bool // LLM call span
-	agent      int  // agent index for chat spans, -1 otherwise
+	chat       bool    // LLM call span
+	agent      int     // agent index for chat spans, -1 otherwise
+	gen        *genObs // set on chat spans when metrics are on
 }
 
 // encode returns the span as a ScopeSpans.spans entry (field 2) and the number
