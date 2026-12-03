@@ -195,9 +195,8 @@ With `--otlp-endpoint`, requests go to the same address through `MetricsService/
 counted in the summary and do not stop the run. `--metrics-out-file` needs `--metrics`.
 
 Everything is deterministic by `--seed`. The window `--window` is cut into N = ceil(window / interval) intervals.
-The export that closes interval k (k from 0) is stamped `start + (k+1) * interval`, except the last one, which is
-stamped `max(start + window, latest span end)` so that no exemplar is newer than its point. Each interval's
-requests are sent one after the other; nothing is paced in real time. A request holds whole resources and at most
+Export k (k from 0) closes interval k, see the time model below. Requests are sent one after the other;
+nothing is paced in real time. A request holds whole resources and at most
 2000 points (a resource has at most 50).
 
 ### Series
@@ -225,6 +224,35 @@ exact. In delta mode each sum point is the increase over its interval and its st
 (the window start for the first). In cumulative mode the start of every sum and histogram point is the window
 start. Gauges have no start time.
 
+### Time model and value model
+
+Times. Each host has its own phase, uniform in the interval, and export k is stamped
+`start + phase + (k+1) * interval + jitter`, jitter uniform in +-5 ms at nanosecond resolution (kept increasing).
+Inside a host export, the four families (cpu, memory, network, filesystem) are stamped by their own scrapers: the
+export time plus an increasing offset of 20 to 200 microseconds drawn per export; the points of one family share one
+timestamp. The GenAI resource has its own phase and jitter, never earlier than the end of its interval. Within an
+interval resources are written in time order. The last GenAI export is stamped no earlier than
+`max(start + window, latest span end)`. Hosts have no such rule, so their last export can pass the window end by
+the phase.
+
+Start times. Cumulative: every host has a boot time, up to 30 days before `--start` (at least 1 hour), used as the
+start of all its cumulative series for the whole run; the GenAI resource has its own. Counters begin at a value that
+matches that uptime (CPU time shares of about 25% user, 8% system, 1% wait, the rest idle; network bytes at an
+average rate), not at zero. The GenAI histograms count only what was generated, so their counts do not match the
+long start time. Delta: a point starts at the previous point of the same series; the first starts one interval
+before its time. Gauges have no start time.
+
+Values. CPU time moves in 1/1024 s steps; user takes 5 to 45% and system 2 to 17% of an interval, `wait` is zero in
+about 9 of 10 intervals per cpu. Network counters grow by a random amount per second. Memory and filesystem
+gauges move in whole 4096-byte pages as random walks within bounds; the `/boot` mount is read-only and never
+changes. Nothing else is correlated: series do not follow a daily pattern and hosts do not share load.
+
+Hosts have resources of 8 attributes: `host.name`, `host.id` (32 hex), `host.arch` (amd64, arm64), `os.type`,
+`cloud.provider`, `cloud.region` and `cloud.availability_zone` (four consistent sets: aws us-east-1 and eu-west-1,
+gcp us-central1, azure westeurope), and `deployment.environment.name` (prod, staging). The GenAI resource has
+`service.name`, `service.instance.id` and `deployment.environment.name`. All of it is drawn from the host's own
+random stream, so a host looks the same at any host count.
+
 ### Series and point counts
 
 With H = `--host-metrics`, N = ceil(window / interval), M = number of models that appear in a chat span (at most 8):
@@ -235,10 +263,10 @@ With H = `--host-metrics`, N = ceil(window / interval), M = number of models tha
   point per interval, a zero count before its first value
 - the same in delta mode = one point per series and interval that had at least one chat span, at most 3 * M * N
 - requests: about points / 2000 (a request closes before a resource would pass 2000 points)
-- bytes in `--metrics-out-file`: about 70 bytes a number point (1.0 GB for 14.4 million points)
+- bytes in `--metrics-out-file`: about 75 bytes a number point (1.08 GB for 14.4 million points)
 
 Example, 200 hosts, 24 h at 60 s, cumulative, with GenAI histograms from 300 traces: 10,024 series, 14,400,000 number
-points and 34,560 histogram points, 7,236 requests, 1,015,945,011 bytes in the file.
+points and 34,560 histogram points, 7,236 requests, 1,076,085,171 bytes in the file.
 
     ./tracegen --corpus DIR --traces 300 --window 24h --metrics --metrics-interval 60s \
       --metrics-temporality cumulative --host-metrics 200 --out-file traces.bin --metrics-out-file metrics.bin

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -264,7 +265,7 @@ func TestCumulativeCountersNeverDecrease(t *testing.T) {
 	c := metricsConfig(t, 8)
 	_, mp, _ := generateMetrics(t, c)
 	reqs := readMetrics(t, mp)
-	last := map[string]float64{}
+	last, starts := map[string]float64{}, map[string]int64{}
 	start := c.start.UnixNano()
 	eachNumber(reqs, func(id string, m pmetric.Metric, dp pmetric.NumberDataPoint) {
 		if m.Type() != pmetric.MetricTypeSum {
@@ -277,9 +278,10 @@ func TestCumulativeCountersNeverDecrease(t *testing.T) {
 		if v < last[id] {
 			t.Errorf("%s decreased from %v to %v", id, last[id], v)
 		}
-		if int64(dp.StartTimestamp()) != start {
-			t.Errorf("cumulative start %d, want %d", dp.StartTimestamp(), start)
+		if st := int64(dp.StartTimestamp()); st > start-3600e9 || st < start-30*86400e9 || st != starts[id] && starts[id] != 0 {
+			t.Errorf("cumulative start %d is not a constant boot time up to 30 days before %d", st, start)
 		}
+		starts[id] = int64(dp.StartTimestamp())
 		last[id] = v
 	})
 	hl := map[string]uint64{}
@@ -300,13 +302,18 @@ func TestDeltaSumsEqualCumulativeLast(t *testing.T) {
 	dc := metricsConfig(t, 8)
 	dc.metricsDelta = true
 	_, dp, _ := generateMetrics(t, dc)
-	last := map[string]float64{}
+	// The increase over the run is the last cumulative value minus the value
+	// before the first interval, which is the first value minus its increase.
+	last, first := map[string]float64{}, map[string]float64{}
 	eachNumber(readMetrics(t, cp), func(id string, m pmetric.Metric, p pmetric.NumberDataPoint) {
 		if m.Type() == pmetric.MetricTypeSum {
 			last[id] = p.DoubleValue() + float64(p.IntValue())
+			if _, ok := first[id]; !ok {
+				first[id] = last[id]
+			}
 		}
 	})
-	sum := map[string]float64{}
+	sum, firstDelta := map[string]float64{}, map[string]float64{}
 	prev := map[string]int64{}
 	eachNumber(readMetrics(t, dp), func(id string, m pmetric.Metric, p pmetric.NumberDataPoint) {
 		if m.Type() != pmetric.MetricTypeSum {
@@ -317,10 +324,11 @@ func TestDeltaSumsEqualCumulativeLast(t *testing.T) {
 		}
 		want, ok := prev[id]
 		if !ok {
-			want = dc.start.UnixNano()
+			want = int64(p.Timestamp()) - time.Hour.Nanoseconds()
+			firstDelta[id] = p.DoubleValue() + float64(p.IntValue())
 		}
 		if int64(p.StartTimestamp()) != want {
-			t.Errorf("start %d, previous time %d", p.StartTimestamp(), want)
+			t.Errorf("start %d, want %d", p.StartTimestamp(), want)
 		}
 		prev[id] = int64(p.Timestamp())
 		sum[id] += p.DoubleValue() + float64(p.IntValue())
@@ -329,8 +337,11 @@ func TestDeltaSumsEqualCumulativeLast(t *testing.T) {
 		t.Fatal("no counters")
 	}
 	for id, v := range last {
-		if sum[id] != v {
-			t.Errorf("%s: deltas add to %v, cumulative ends at %v", id, sum[id], v)
+		if want := v - first[id] + firstDelta[id]; sum[id] != want {
+			t.Errorf("%s: deltas add to %v, cumulative increase is %v", id, sum[id], want)
+		}
+		if first[id] == firstDelta[id] && !strings.Contains(id, "wait") {
+			t.Errorf("%s: cumulative counter starts from zero", id)
 		}
 	}
 	hc := map[string]uint64{}
@@ -418,5 +429,89 @@ func TestMetricsGRPC(t *testing.T) {
 		if want := uint64(reject) * uint64(sum.metrics.requests); gs.rejected != want {
 			t.Errorf("rejected %d, want %d", gs.rejected, want)
 		}
+	}
+}
+
+func TestHostExportTimesDifferAcrossHostsAndAreNotRound(t *testing.T) {
+	c := metricsConfig(t, 6)
+	c.hostMetrics = 20
+	_, mp, _ := generateMetrics(t, c)
+	phases := map[int64]bool{}
+	var n, round int
+	prev := map[string]int64{}
+	eachNumber(readMetrics(t, mp), func(id string, _ pmetric.Metric, dp pmetric.NumberDataPoint) {
+		tm := int64(dp.Timestamp())
+		n++
+		if tm%1e6 == 0 {
+			round++
+		}
+		if tm <= prev[id] {
+			t.Fatalf("%s: time did not increase", id)
+		}
+		if prev[id] == 0 { // first point of a series: its offset inside the first interval
+			phases[tm%time.Hour.Nanoseconds()] = true
+		}
+		prev[id] = tm
+	})
+	if round*100 >= n {
+		t.Errorf("%d of %d timestamps are whole milliseconds", round, n)
+	}
+	if len(phases) < 20*4 { // 20 hosts, each with 4 family offsets
+		t.Errorf("only %d distinct first-export offsets", len(phases))
+	}
+}
+
+func TestStartTimesFollowTemporality(t *testing.T) {
+	// Covered per series by the counter tests; here the GenAI histograms.
+	for _, delta := range []bool{false, true} {
+		c := metricsConfig(t, 9)
+		c.metricsDelta = delta
+		_, mp, _ := generateMetrics(t, c)
+		prev, boot := map[string]int64{}, map[string]int64{}
+		eachHist(readMetrics(t, mp), func(id string, dp pmetric.HistogramDataPoint) {
+			st, tm := int64(dp.StartTimestamp()), int64(dp.Timestamp())
+			if delta {
+				want, ok := prev[id]
+				if !ok {
+					want = tm - time.Hour.Nanoseconds()
+				}
+				if st != want {
+					t.Errorf("delta start %d, want %d", st, want)
+				}
+			} else if b, ok := boot[id]; ok && b != st || st >= c.start.UnixNano() {
+				t.Errorf("cumulative start %d changes or is not before the window", st)
+			}
+			prev[id], boot[id] = tm, st
+		})
+		if len(prev) == 0 {
+			t.Fatal("no histograms")
+		}
+	}
+}
+
+func TestHostGaugesMoveInPagesAndOneMountIsConstant(t *testing.T) {
+	c := metricsConfig(t, 6)
+	_, mp, _ := generateMetrics(t, c)
+	vals := map[string]map[int64]bool{}
+	eachNumber(readMetrics(t, mp), func(id string, m pmetric.Metric, dp pmetric.NumberDataPoint) {
+		if m.Type() != pmetric.MetricTypeGauge {
+			return
+		}
+		if dp.IntValue()%4096 != 0 {
+			t.Fatalf("%s: %d is not a multiple of 4096", id, dp.IntValue())
+		}
+		if vals[id] == nil {
+			vals[id] = map[int64]bool{}
+		}
+		vals[id][dp.IntValue()] = true
+	})
+	constant := 0
+	for _, v := range vals {
+		if len(v) == 1 {
+			constant++
+		}
+	}
+	if constant != 3*2 { // the read-only mount, used and free, on each of 3 hosts
+		t.Errorf("%d constant gauge series, want 6", constant)
 	}
 }
