@@ -247,3 +247,19 @@ func TestMetricQueryRejectsOtherRequestEcho(t *testing.T) {
 		t.Error("a reply with another step passed")
 	}
 }
+
+func TestMetricQueryNeedsACellThatHoldsANumber(t *testing.T) {
+	w := queryShape{name: "m", fn: "quantile", from: 0, to: 120, step: 60}
+	reply := func(values string) []byte {
+		return []byte(`{"name":"m","fn":"quantile","step":60,"from":0,"to":120,"by":[],"groups":[{"key":{},"series":1,"values":[` +
+			values + `],"incompatible":[]}],"points_read":1}`)
+	}
+	if err := checkQuery(w)(reply(`0.5,"NaN"`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, values := range []string{`null,null`, `"NaN","NaN"`, `"+Inf",null`} {
+		if checkQuery(w)(reply(values)) == nil {
+			t.Errorf("a reply with the cells %s passed", values)
+		}
+	}
+}

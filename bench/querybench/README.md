@@ -37,14 +37,15 @@ shown in the order they are sent, unescaped:
 |---|---|---|
 | `metrics_list` | `GET /api/v1/metrics?from=1767225600000000000&to=1767315600000000000&limit=1000` | status 200; `metrics` has at least one item, each with name, kind and unit |
 | `metrics_series` | `GET /api/v1/metrics/series?name=gen_ai.client.token.usage&kind=histogram&unit={token}&temporality=cumulative&monotonic=false&from=1767225600000000000&to=1767315600000000000&limit=1000` | at least one and at most 1000 series, each with a 32 hex digit id, resource and attributes |
-| `metrics_last` | `GET /api/v1/metrics/query?name=system.memory.usage&kind=gauge&unit=By&monotonic=false&fn=last&step=60000000000&from=1767249720000000000&to=1767253320000000000` | the reply repeats name, fn, step, from, to; `by` is `[]`; exactly one group; 60 values; at least one non-null cell |
-| `metrics_rate` | `GET /api/v1/metrics/query?name=system.network.io&kind=sum&unit=By&temporality=cumulative&monotonic=true&attr.cloud.region=us-east-1&fn=rate&by=host.name&step=60000000000&from=1767237360000000000&to=1767240960000000000` | as above with `by` = `["host.name"]`; at most 100 groups, each keyed by `host.name`, 60 values each; at least one non-null cell |
+| `metrics_last` | `GET /api/v1/metrics/query?name=system.memory.usage&kind=gauge&unit=By&monotonic=false&fn=last&step=60000000000&from=1767249720000000000&to=1767253320000000000` | the reply repeats name, fn, step, from, to; `by` is `[]`; exactly one group; 60 values; at least one cell that holds a number |
+| `metrics_rate` | `GET /api/v1/metrics/query?name=system.network.io&kind=sum&unit=By&temporality=cumulative&monotonic=true&attr.cloud.region=us-east-1&fn=rate&by=host.name&step=60000000000&from=1767237360000000000&to=1767240960000000000` | as above with `by` = `["host.name"]`; at most 100 groups, each keyed by `host.name`, 60 values each; at least one cell that holds a number |
 | `metrics_quantile` | `GET /api/v1/metrics/query?name=gen_ai.client.operation.duration&kind=histogram&unit=s&temporality=cumulative&monotonic=false&fn=quantile&q=0.99&by=gen_ai.request.model&step=60000000000&from=1767280980000000000&to=1767284580000000000` | as `metrics_rate` with `by` = `["gen_ai.request.model"]` |
 | `metrics_exemplars` | `GET /api/v1/metrics/exemplars?name=gen_ai.client.operation.duration&kind=histogram&unit=s&temporality=cumulative&monotonic=false&from=1767311700000000000&to=1767312000000000000` | `exemplars` and `truncated` present; at least one exemplar; each has `series`, `point_time` and either `$unparsed` or `time` and `attributes` |
 
 Every group of a query reply must also have `key`, `series` of at least 1 and
-`incompatible`; the reply must have `points_read`. The checks do not look at
-values beyond null: a cell of `"NaN"` counts as non-null.
+`incompatible`; the reply must have `points_read`. At least one cell must hold
+a number: `null` and the strings of values that are not finite (`"NaN"`,
+`"+Inf"`, `"-Inf"`) do not count. The checks do not look at values beyond that.
 
 Notes:
 

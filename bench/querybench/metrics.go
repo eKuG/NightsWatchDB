@@ -149,14 +149,16 @@ func checkQuery(w queryShape) metricCheck {
 					return fmt.Errorf("a group key is not {%q: ...}", w.by)
 				}
 			}
+			// A cell is null, a number, or a string for a value that is not
+			// finite ("NaN", "+Inf", "-Inf"). Only numbers count as answers.
 			for _, v := range x.Values {
-				if string(v) != "null" {
+				if len(v) > 0 && v[0] != 'n' && v[0] != '"' {
 					cells++
 				}
 			}
 		}
 		if cells == 0 {
-			return fmt.Errorf("every cell is null")
+			return fmt.Errorf("no cell holds a number")
 		}
 		return nil
 	}
