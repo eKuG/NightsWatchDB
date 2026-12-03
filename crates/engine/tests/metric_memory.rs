@@ -5,13 +5,15 @@
 //! rows being made, the batch the points are copied into and the row group
 //! being filled. A merge holds a range of each input and the row groups being
 //! filled, whatever the size of its inputs. A query whose state would pass its
-//! budget is refused before the state grows past it.
+//! budget is refused before the state grows past it. A buffered batch of any
+//! table is counted at no less than the heap it holds.
 
 mod common;
 
+use arrow_array::RecordBatch;
 use common::*;
 use nwdb_core::{Error, METRIC_WINDOW_NS};
-use nwdb_engine::{MetricFn, MetricQuery, SeriesView, Snapshot};
+use nwdb_engine::{Engine, MetricFn, MetricQuery, SeriesView, Snapshot};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 
 #[global_allocator]
@@ -71,6 +73,85 @@ fn metric_flush_peak_is_the_buffer_plus_keys() {
         "a flush grew {grown} bytes, more than the {buffer} bytes of the buffer it writes"
     );
     e.shutdown().unwrap();
+}
+
+/// What one record's batches hold and what the engine counts for them:
+/// `build` makes the batches (measured on the heap, then dropped), `ingest`
+/// sends the same rows to `e`, whose `buffered_bytes` grows by its count.
+/// Returns the failure, if the count is below the heap held.
+fn counted_against_held(
+    e: &Engine,
+    what: &str,
+    build: impl Fn() -> Vec<RecordBatch>,
+    ingest: impl FnOnce(&Engine),
+) -> Option<String> {
+    // Statics (the schemas) are made on first use: not part of a batch.
+    drop(build());
+    let base = live();
+    let batches = build();
+    let held = (live() - base) as usize;
+    let arrays: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    let columns: usize = batches.iter().map(RecordBatch::num_columns).sum();
+    drop(batches);
+    let before = e.stats().buffered_bytes;
+    ingest(e);
+    let counted = e.stats().buffered_bytes - before;
+    eprintln!(
+        "{what}: {columns} columns, heap held {held}, arrays {arrays}, counted {counted}, \
+         {} a column needed",
+        held.saturating_sub(arrays).div_ceil(columns)
+    );
+    (counted < held).then(|| format!("{what}: counted {counted} < held {held}"))
+}
+
+/// The engine counts a buffered batch as Arrow's `get_array_memory_size` and
+/// a fixed number of bytes per column, and says that is never below the heap
+/// held. Batches of 1, 5 and 20 rows of each table, as the builders of
+/// `nwdb-core` make them for one record: spans, logs, and gauges, explicit
+/// and exponential histograms. Metric batches need up to 209 bytes a column.
+#[test]
+fn batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let mut short = Vec::new();
+    for n in [1i64, 5, 20] {
+        let spans: Vec<TSpan> = (0..n).map(|k| TSpan::new(1, k as u64 + 1, k)).collect();
+        let logs: Vec<TLog> = (0..n).map(TLog::new).collect();
+        let gauges: Vec<TMetric> = (0..n).map(|k| TMetric::gauge("g", "a", k + 1, k)).collect();
+        let explicit: Vec<TMetric> = (0..n)
+            .map(|k| TMetric::histogram("h", "a", 1, k + 2, &[1.0, 2.0], &[1, 2, 3]))
+            .collect();
+        let exponential: Vec<TMetric> = (0..n)
+            .map(|k| TMetric::exponential("x", "a", k + 1, 0, 0, &[1, 2, 3]))
+            .collect();
+        short.extend(counted_against_held(
+            &e,
+            &format!("spans, {n} rows"),
+            || to_batches(&spans),
+            |e| ingest(e, &spans).unwrap(),
+        ));
+        short.extend(counted_against_held(
+            &e,
+            &format!("logs, {n} rows"),
+            || to_log_batches(&logs, 0),
+            |e| ingest_logs(e, &logs, 0).unwrap(),
+        ));
+        for (what, rows) in [
+            ("gauges", &gauges),
+            ("explicit histograms", &explicit),
+            ("exponential histograms", &exponential),
+        ] {
+            short.extend(counted_against_held(
+                &e,
+                &format!("{what}, {n} rows"),
+                || to_full_metric_batches(rows, 0),
+                |e| ingest_metrics(e, rows, 0).unwrap(),
+            ));
+        }
+    }
+    e.shutdown().unwrap();
+    assert!(short.is_empty(), "{}", short.join("\n"));
 }
 
 /// A flush of explicit histograms with 100 bounds, where the batch the points

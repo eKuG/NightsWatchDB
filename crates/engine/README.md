@@ -116,7 +116,7 @@ tag are registered as for spans; the engine knows no log tag.
   after a restart, and the key is unique.
 - The rows go to their own buffer, active and frozen like the others. They are
   visible to queries when `on_durable` is called, never before. Their memory
-  (Arrow's `get_array_memory_size` of the batches plus 190 bytes per column,
+  (Arrow's `get_array_memory_size` of the batches plus 216 bytes per column,
   as for spans, see Known limits) is counted with the
   span and annotation buffers: in admission (`Unavailable` over
   `max_buffered_bytes`, the same rule), in `buffered_bytes`, in the size
@@ -1755,21 +1755,27 @@ lists of the parts a flush writes have the budgets
   holds one window of its rows (16,384) however many the trace has, but its
   time is linear in the rows of the trace when the filters reject them
   (about 33 ns a row).
-- Memory accounting of span and log batches uses Arrow's own memory estimate,
-  including spare capacity of the builders, plus 190 bytes per column of each
-  batch, which the estimate leaves out (the array structs, their `Arc`s and
-  buffer headers, the allocator's rounding). Measured with the counting
+- Memory accounting of span, log and metric batches uses Arrow's own memory
+  estimate, including spare capacity of the builders, plus 216 bytes per column
+  of each batch, which the estimate leaves out (the array structs, their `Arc`s
+  and buffer headers, the allocator's rounding). Measured with the counting
   allocator of `nwdb-testkit` on the batches of one request of 1 to 20 rows:
   a log batch (21 columns) holds 25,197 bytes against an estimate of 21,236
   (3,961 more, 189 a column), a span batch (37 columns) holds 37,017 against
-  30,303 (6,714 more, 181 a column), whatever the number of rows; without the
-  addition the count was 15 to 20% below the heap held, and
-  `max_buffered_bytes` was not a bound. There is no per-batch constant: the fit
-  of one comes out negative. The same function counts a request in admission,
-  in the buffer, in `buffered_bytes`, in the flush trigger and after a replay.
-  A test for logs and one for spans pin that the counted bytes are never below
-  the heap a flush gives back. Small batches count for more than their
-  values. The bound is on the buffer, not on in-flight query results.
+  30,303 (6,714 more, 181 a column), and a metric batch (37 columns) needs 202
+  to 209 a column (a one-point gauge holds 80,089 bytes against 72,361),
+  whatever the number of rows; without the addition the count was 15 to 20%
+  below the heap held, and `max_buffered_bytes` was not a bound, and at 190 a
+  column metric batches were counted about 1% below it. One value serves the
+  three tables: the largest, 209, with a few bytes to spare. There is no
+  per-batch constant: the fit of one comes out negative. The same function
+  counts a request in admission, in the buffer, in `buffered_bytes`, in the
+  flush trigger and after a replay. A test for logs and one for spans pin that
+  the counted bytes are never below the heap a flush gives back, and
+  `batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold` that
+  the count of a batch of each table is never below the heap it holds. Small
+  batches count for more than their values. The bound is on the buffer, not on
+  in-flight query results.
 - Back-pressure is checked before a request is admitted, and the bytes of
   requests already in flight (admitted, not yet in the buffer) are counted at
   the check, so concurrent requests do not overshoot `max_buffered_bytes`. A

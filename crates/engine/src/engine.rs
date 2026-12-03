@@ -84,8 +84,13 @@ fn annotation_bytes(a: &Annotation) -> usize {
 /// against 30,303, 6,714 more; the difference does not move with the number of
 /// rows (3,960 to 3,971 for logs). It follows the columns, 189 each for logs
 /// and 181 for spans; the fit has no per-batch constant (it comes out
-/// negative), so there is none. 190 is the larger, rounded up.
-const BATCH_COLUMN_OVERHEAD_BYTES: usize = 190;
+/// negative), so there is none. Metric batches (37 columns) need more: 202 a
+/// column for exponential histograms, 206 for explicit ones and 209 for
+/// gauges, at which 190 counted a batch about 1% below its heap. One value
+/// serves the three tables: 216, the largest with a few bytes to spare for
+/// the variation between requests
+/// (`batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold`).
+const BATCH_COLUMN_OVERHEAD_BYTES: usize = 216;
 
 /// The bytes a request's batches count for, everywhere: in admission, in the
 /// buffer, in `buffered_bytes`, after a replay. Never below the heap held.

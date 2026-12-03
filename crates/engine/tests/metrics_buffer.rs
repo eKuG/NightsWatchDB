@@ -12,7 +12,7 @@ use nwdb_core::Error;
 use nwdb_engine::Engine;
 
 /// The bytes the engine counts for one column of a batch, besides its arrays.
-const COLUMN_OVERHEAD: usize = 190;
+const COLUMN_OVERHEAD: usize = 216;
 
 fn buffered(e: &Engine) -> Vec<TPoint> {
     from_metric_batches(&e.snapshot().buffered_metric_batches())
