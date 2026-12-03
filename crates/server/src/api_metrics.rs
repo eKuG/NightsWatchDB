@@ -13,7 +13,9 @@ use nwdb_engine::{
     ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesPage, SeriesQuery,
     SeriesView, StreamSel,
 };
-use nwdb_otlp::{write_any_value, write_attrs, write_exemplars, write_resource, write_scope_attrs};
+use nwdb_otlp::{
+    write_any_value, write_attrs, write_exemplar_members, write_resource, write_scope_attrs,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 
@@ -730,72 +732,17 @@ pub(super) async fn exemplars(
     Ok(stream(slot, move |out| render_exemplars(out, &page)))
 }
 
-/// The length-prefixed form of one exemplar message, the form of the column
-/// the writer reads.
-fn prefixed_message(m: &[u8]) -> Vec<u8> {
-    let mut col = Vec::with_capacity(m.len() + 10);
-    let mut n = m.len();
-    loop {
-        let b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            col.push(b);
-            break;
-        }
-        col.push(b | 0x80);
-    }
-    col.extend_from_slice(m);
-    col
-}
-
-/// One item of the reply. The writer of the column gives
-/// `{"time":T,"value":V,...}` with `null` for a missing value and
-/// `"Infinity"` for an infinite one, or `{"$unparsed":"..."}`; the first
-/// three fields are put right here, the rest is the writer's.
+/// One item of the reply: the series and the point time, then the members of
+/// the exemplar as the writer of the column gives them.
 fn exemplar_item(series: &[u8; 16], point_time: i64, message: &[u8]) -> Vec<u8> {
-    let mut column = Vec::new();
-    // Writing to a Vec cannot fail.
-    let _ = write_exemplars(&mut column, &prefixed_message(message));
-    let item = column
-        .strip_prefix(b"[")
-        .and_then(|c| c.strip_suffix(b"]"))
-        .unwrap_or(&[]);
     let mut out = format!(
-        "{{\"series\":\"{}\",\"point_time\":{point_time}",
+        "{{\"series\":\"{}\",\"point_time\":{point_time},",
         hex(series)
     )
     .into_bytes();
-    let head = b"{\"time\":";
-    let parsed = item.strip_prefix(head).and_then(|rest| {
-        let at = rest.windows(9).position(|w| w == b",\"value\":")?;
-        let tail = &rest[at + 9..];
-        let end = tail.iter().position(|b| *b == b',')?;
-        Some((&rest[..at], &tail[..end], &tail[end..]))
-    });
-    match parsed {
-        Some((time, value, rest)) => {
-            out.extend_from_slice(b",\"time\":");
-            out.extend_from_slice(time);
-            match value {
-                b"null" => {}
-                b"\"Infinity\"" => out.extend_from_slice(b",\"value\":\"+Inf\""),
-                b"\"-Infinity\"" => out.extend_from_slice(b",\"value\":\"-Inf\""),
-                v => {
-                    out.extend_from_slice(b",\"value\":");
-                    out.extend_from_slice(v);
-                }
-            }
-            out.extend_from_slice(rest);
-        }
-        None => {
-            // `{"$unparsed":"..."}`: its members, without the braces.
-            if let Some(inner) = item.strip_prefix(b"{").and_then(|i| i.strip_suffix(b"}")) {
-                out.push(b',');
-                out.extend_from_slice(inner);
-            }
-            out.push(b'}');
-        }
-    }
+    // Writing to a Vec cannot fail.
+    let _ = write_exemplar_members(&mut out, message);
+    out.push(b'}');
     out
 }
 

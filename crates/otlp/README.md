@@ -529,11 +529,11 @@ Golden values (the requests are in `tests/metrics_identity.rs`):
 `write_exemplars(out, column)` writes the `exemplars` column as a JSON array of
 `{"time", "value", "trace_id", "span_id", "attributes"}`: `time` in
 nanoseconds; `value` the integer or the double (a non-finite double is the
-string `"NaN"`, `"Infinity"` or `"-Infinity"`, as elsewhere in this crate), or
-`null` when the exemplar has neither; `trace_id` and `span_id` as lower-case hex,
+string `"NaN"`, `"+Inf"` or `"-Inf"`), left out when the exemplar has neither; `trace_id` and `span_id` as lower-case hex,
 left out when empty; `attributes` an object as for spans. An exemplar that
 cannot be read is written as `{"$unparsed": "<base64>"}`, so the output always
-parses.
+parses. `write_exemplar_members(out, message)` writes the members of one
+exemplar message, without the braces.
 
 ### Memory of decoding a metrics request
 

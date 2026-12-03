@@ -93,5 +93,6 @@ pub use splitter::{
 };
 pub use stream::{
     MAX_DEPTH, resource_dropped_attributes, scope_dropped_attributes, write_any_value, write_attrs,
-    write_events, write_exemplars, write_links, write_resource, write_scope_attrs,
+    write_events, write_exemplar_members, write_exemplars, write_links, write_resource,
+    write_scope_attrs,
 };

@@ -9,7 +9,7 @@ mod mw;
 use common::*;
 use mw::*;
 use nwdb_core::{BatchLimits, Error, MetricColumns};
-use nwdb_otlp::{MetricDecoder, RECORD_TAG_OTLP_METRICS, write_exemplars};
+use nwdb_otlp::{MetricDecoder, RECORD_TAG_OTLP_METRICS, write_exemplar_members, write_exemplars};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -1238,6 +1238,21 @@ fn exemplars_and_summary_quantiles_are_kept_byte_for_byte() {
         (&json[0]["value"], &json[1]["value"]),
         (&serde_json::json!(2.5), &serde_json::json!("NaN"))
     );
+
+    // Infinities are strings, a missing value is left out, and the members
+    // are the same text without the braces.
+    for (d, s) in [(f64::INFINITY, "+Inf"), (f64::NEG_INFINITY, "-Inf")] {
+        let mut out = Vec::new();
+        write_exemplar_members(&mut out, &exemplar_of(3, d).encode_to_vec()).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("\"value\":\"{s}\"")), "{text}");
+    }
+    let mut out = Vec::new();
+    write_exemplar_members(&mut out, &[]).unwrap();
+    assert_eq!(out, br#""time":0,"attributes":{}"#);
+    let mut out = Vec::new();
+    write_exemplar_members(&mut out, &[0x11]).unwrap();
+    assert!(out.starts_with(br#""$unparsed":""#));
 
     // Summary quantiles: every bit pattern comes back.
     let pairs = [

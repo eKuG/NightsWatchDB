@@ -141,10 +141,19 @@ pub fn write_links(out: &mut dyn Write, column: &[u8]) -> io::Result<()> {
 
 /// The `exemplars` column of a metric point as a JSON array of
 /// `{time, value, trace_id, span_id, attributes}`: `time` in nanoseconds;
-/// `value` the integer or double (`null` when the exemplar has neither);
-/// `trace_id` and `span_id` as lower-case hex, left out when empty.
+/// `value` the integer or double, left out when the exemplar has neither; a
+/// non-finite double is the string `"+Inf"`, `"-Inf"` or `"NaN"`; `trace_id`
+/// and `span_id` as lower-case hex, left out when empty. An exemplar that
+/// cannot be read is `{"$unparsed":"<base64>"}`.
 pub fn write_exemplars(out: &mut dyn Write, column: &[u8]) -> io::Result<()> {
     run(out, |s| array_of(s, column, exemplar))
+}
+
+/// The members of one exemplar message, as [`write_exemplars`] writes them,
+/// without the braces around them, so that a caller can put members of its
+/// own in front.
+pub fn write_exemplar_members(out: &mut dyn Write, message: &[u8]) -> io::Result<()> {
+    run(out, |s| exemplar_members(s, message))
 }
 
 /// The `dropped_attributes_count` of a `Resource` message: 0 when it is absent
@@ -371,6 +380,12 @@ fn event(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
 }
 
 fn exemplar(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
+    s.put(b"{")?;
+    exemplar_members(s, msg)?;
+    s.put(b"}")
+}
+
+fn exemplar_members(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
     let (mut time, mut value) = (0u64, None);
     let (mut trace_id, mut span_id) = (&[][..], &[][..]);
     let mut r = Rd::new(msg);
@@ -383,15 +398,24 @@ fn exemplar(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
             Next::Item((4, Val::Len(b))) => span_id = b,
             Next::Item((5, Val::Len(b))) => trace_id = b,
             Next::Item((7, Val::Len(_))) => {}
-            Next::Bad | Next::Item((2..=7, _)) => return unparsed(s, msg),
+            Next::Bad | Next::Item((2..=7, _)) => return unparsed_member(s, msg),
             Next::Item(_) => {}
         }
     }
-    write!(s, "{{\"time\":{time},\"value\":")?;
+    write!(s, "\"time\":{time}")?;
     match value {
-        Some((true, x)) => write!(s, "{}", x as i64)?,
-        Some((false, x)) => double(s, f64::from_bits(x))?,
-        None => s.put(b"null")?,
+        Some((true, x)) => write!(s, ",\"value\":{}", x as i64)?,
+        Some((false, x)) => {
+            let d = f64::from_bits(x);
+            s.put(b",\"value\":")?;
+            match d {
+                _ if d.is_nan() => s.put(b"\"NaN\"")?,
+                f64::INFINITY => s.put(b"\"+Inf\"")?,
+                f64::NEG_INFINITY => s.put(b"\"-Inf\"")?,
+                _ => double(s, d)?,
+            }
+        }
+        None => {}
     }
     if !trace_id.is_empty() {
         s.put(b",\"trace_id\":\"")?;
@@ -404,8 +428,7 @@ fn exemplar(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
         s.put(b"\"")?;
     }
     s.put(b",\"attributes\":")?;
-    object_of(s, msg, 7, 0)?;
-    s.put(b"}")
+    object_of(s, msg, 7, 0)
 }
 
 fn link(s: &mut Sink<'_>, msg: &[u8]) -> io::Result<()> {
