@@ -27,6 +27,8 @@ pub struct SeriesMeta {
     pub scope_ver: String,
     pub scope_url: String,
     pub attrs: Vec<u8>,
+    /// Digest of resource and scope (for the host-adjacent ordering).
+    pub rs: [u8; 16],
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -275,6 +277,7 @@ pub fn load(path: &str) -> Data {
                                 scope_ver: sv.to_string(),
                                 scope_url: s.schema_url.clone(),
                                 attrs: kvs_blob(attrs),
+                                rs: { let mut h = H128::new(); h.w(&rd); h.w(&sd); h.fin() },
                             });
                             (sm.len() - 1) as u32
                         });
@@ -345,9 +348,12 @@ pub fn load(path: &str) -> Data {
     }
     // Series in the order of the design: (name, kind, temporality, monotonic, unit, id).
     let mut ord: Vec<usize> = (0..sm.len()).collect();
+    // env ORDER=host: inside a stream, series sort by (resource-and-scope digest, id).
+    let host = std::env::var("ORDER").is_ok_and(|v| v == "host");
     ord.sort_by(|&a, &b| {
         let (x, y) = (&sm[a], &sm[b]);
-        (&x.name, x.kind, x.temp, x.mono, &x.unit, x.id).cmp(&(&y.name, y.kind, y.temp, y.mono, &y.unit, y.id))
+        let (rx, ry) = if host { (x.rs, y.rs) } else { ([0; 16], [0; 16]) };
+        (&x.name, x.kind, x.temp, x.mono, &x.unit, rx, x.id).cmp(&(&y.name, y.kind, y.temp, y.mono, &y.unit, ry, y.id))
     });
     let mut rank = vec![0u32; sm.len()];
     for (new, &old) in ord.iter().enumerate() {

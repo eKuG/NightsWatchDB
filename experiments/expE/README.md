@@ -1058,3 +1058,53 @@ BEST time=dict,start=dict,dbl=alp,int=delta128,bounds=bin,counts=varint,rg=10485
 - ALP, expected to be missing, exists in 60.2.0 for both FLOAT and DOUBLE and round-trips; on this data it is the worst double encoding after the dictionary.
 - The 15-minute window wins on the 15 s data.
 - Page row limits count rows, which for a list layout are series.
+
+## Addendum: series order, dictionary fallback, series table
+
+Run by `stage5.sh` (L2, 2 h, zstd 3, the decided config with `bounds` as a List, so the base is 3.893 bytes a point on
+`m1-cumulative`). Results in `results/order-{cur,host}-*.jsonl`. Every run passed the read-back guard. The data was regenerated
+(same seed, same bytes).
+
+### 1. Series ordered by (resource-and-scope digest, series_id) inside a stream
+
+`cur` = ordered by the hash only (the decided layout). `host` = the series of one resource adjacent (the experiment sorts by the
+pair; the series id itself is still one random hash, so the id column is not shrunk here). Bytes a point:
+
+| data set | order | `time_ns` dict | `time_ns` bss | `time_ns` plain | `start_ns` (dict) | `double_value` | `int_value` | series table | **total, best time encoding** |
+|---|---|---|---|---|---|---|---|---|---|
+| m1-cumulative | cur | 1.310 | 1.459 | 2.404 | 0.013 | 1.325 | 0.951 | 0.179 | 3.893 (dict) |
+| m1-cumulative | host | 0.591 | **0.317** | 0.517 | 0.004 | 1.319 | 0.953 | 0.172 | **2.878 (bss)** |
+| m1-delta | cur | 1.304 | 1.461 | 2.421 | 0.780 | 0.886 | 0.885 | 0.179 | 4.161 (dict) |
+| m1-delta | host | 0.591 | **0.319** | 0.518 | 0.290 | 0.887 | 0.885 | 0.172 | **2.680 (bss)** |
+| m1-cum15 | cur | 1.316 | 1.325 | 2.433 | 0.004 | 1.178 | 0.879 | 0.049 | 3.738 (dict) |
+| m1-cum15 | host | 0.597 | **0.313** | 0.528 | 0.002 | 1.165 | 0.883 | 0.047 | **2.722 (bss)** |
+
+The total falls by **26.1%** (`m1-cumulative`), **35.6%** (`m1-delta`) and **27.2%** (`m1-cum15`), far above the 3% line, so the
+two-half id is worth it. The gain is nearly all `time_ns` (1.31 to 0.32) and, on delta, `start_ns` (0.78 to 0.29, it is the previous
+time). Values do not change. **The best `time_ns` encoding changes**: byte-stream-split wins (0.317 against 0.591 for the
+dictionary, 46% less) once neighbouring series repeat their time sequences; PLAIN is second. Choose `time_ns` BSS with the
+host order. At this order the dictionary's win on `start_ns` is not tested against BSS here (it is 0.004 to 0.29).
+Bias: the generator stamps all 50 series of a host's family with one timestamp, so the repeat is exact; a real scraper
+does the same per scrape, but series of one host from several scrapers or SDKs would repeat less. Not measured: the id column
+with a shared high half (its high 8 bytes would repeat within a host and compress; the series table is already only 4% of the total).
+
+### 2. Dictionary with BYTE_STREAM_SPLIT as the fallback
+
+`time_ns` and `start_ns` get `set_column_dictionary_enabled(true)` and `set_column_encoding(BYTE_STREAM_SPLIT)`. The writer then
+uses the dictionary and, when the dictionary page outgrows its limit, switches the rest of the column chunk to BYTE_STREAM_SPLIT instead of PLAIN.
+Confirmed from the footer (`encodings` of the column chunk, `results/order-*.jsonl`, `m1-cumulative`, cur):
+- Normal 4 MiB limit, fallback set: `PLAIN+RLE_DICTIONARY`, identical file size to the plain dictionary (3.893): no fallback happened,
+  the dictionary fits.
+- Limit forced down to 64 KiB, fallback set: `BYTE_STREAM_SPLIT+PLAIN+RLE_DICTIONARY` (the BSS data pages appear), 4.130 bytes a
+  point, `time_ns` 1.547 (delta: 4.785, `start_ns` also falls back, 1.152).
+- Limit 64 KiB without the fallback setting: encodings stay `PLAIN+RLE_DICTIONARY` (PLAIN data pages after the overflow are not
+  listed separately), 5.144, `time_ns` 2.561 (delta 6.492).
+So a fallback costs +6% (cumulative, here, at 64 KiB) with BSS and +32% with PLAIN, and the setting is worth having. Under the host
+order the same forced fallback gives 2.951 (BSS fallback) against 3.120 (PLAIN fallback), 3.153 for the dictionary alone and 2.878 for BSS from the start.
+
+### 3. The series table at the decided config (2 h, zstd 3)
+
+Bytes a point of `series.parquet`: 0.179 (`m1-cumulative`, `m1-delta`, 2.58 MB) and 0.049 (`m1-cum15`, 0.70 MB), 4.6% and 1.3% of the total.
+Largest columns (compressed bytes, `m1-cumulative`; the others are the same to 1%):
+`series_id` 2,085,486 (81%, 16 random bytes a series row, not compressible), `attrs` 220,714, `resource` 212,719 (105,144 under the host order),
+then every other column under 3 KB. On `m1-cum15`: `series_id` 525,408, `attrs` 65,546, `resource` 50,219.

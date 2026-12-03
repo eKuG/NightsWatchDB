@@ -68,11 +68,15 @@ pub struct Cfg {
     pub page: usize,
     /// L3 only: count row groups and pages in points, not in series rows.
     pub l3eq: bool,
+    /// time_ns and start_ns: dictionary with BYTE_STREAM_SPLIT as the fallback encoding.
+    pub fb: bool,
+    /// Dictionary page size limit in bytes.
+    pub dlimit: usize,
 }
 impl Cfg {
     /// The defaults of section C.
     pub fn base() -> Cfg {
-        Cfg { time: Enc::Dict, start: Enc::Dict, dbl: Enc::Bss, int: Enc::Bss, bounds_bin: false, counts: 0, rg: 1 << 20, page: 65536, l3eq: false }
+        Cfg { time: Enc::Dict, start: Enc::Dict, dbl: Enc::Bss, int: Enc::Bss, bounds_bin: false, counts: 0, rg: 1 << 20, page: 65536, l3eq: false, fb: false, dlimit: 4 << 20 }
     }
     pub fn parse(s: &str) -> Cfg {
         let mut c = Cfg::base();
@@ -88,6 +92,8 @@ impl Cfg {
                 "rg" => c.rg = v.parse().unwrap(),
                 "page" => c.page = v.parse().unwrap(),
                 "l3eq" => c.l3eq = v == "1",
+                "fb" => c.fb = v == "1",
+                "dlimit" => c.dlimit = v.parse().unwrap(),
                 _ => panic!("key {k}"),
             }
         }
@@ -95,7 +101,7 @@ impl Cfg {
     }
     pub fn show(&self) -> String {
         format!(
-            "time={},start={},dbl={},int={},bounds={},counts={},rg={},page={}{}",
+            "time={},start={},dbl={},int={},bounds={},counts={},rg={},page={}{}{}{}",
             self.time.name(),
             self.start.name(),
             self.dbl.name(),
@@ -104,7 +110,9 @@ impl Cfg {
             ["plain", "delta", "varint"][self.counts as usize],
             self.rg,
             self.page,
-            if self.l3eq { ",l3eq=1" } else { "" }
+            if self.l3eq { ",l3eq=1" } else { "" },
+            if self.fb { ",fb=1" } else { "" },
+            if self.dlimit != 4 << 20 { format!(",dlimit={}", self.dlimit) } else { String::new() }
         )
     }
 }
@@ -178,7 +186,7 @@ fn props(c: &Cfg, codec: Codec, tbl: Tbl, schema: &Schema) -> WriterProperties {
         .set_bloom_filter_enabled(false)
         .set_max_row_group_row_count(Some(c.rg))
         .set_data_page_size_limit(1 << 20)
-        .set_dictionary_page_size_limit(4 << 20)
+        .set_dictionary_page_size_limit(c.dlimit)
         .set_data_page_row_count_limit(c.page)
         .set_write_batch_size(1024);
     for col in pq.columns() {
@@ -187,7 +195,12 @@ fn props(c: &Cfg, codec: Codec, tbl: Tbl, schema: &Schema) -> WriterProperties {
         let r = rule(tbl, c, &top);
         match r.enc {
             Enc::Plain => {}
-            Enc::Dict => b = b.set_column_dictionary_enabled(p.clone(), true),
+            Enc::Dict => {
+                b = b.set_column_dictionary_enabled(p.clone(), true);
+                if c.fb && matches!(top.as_str(), "time_ns" | "start_ns") {
+                    b = b.set_column_encoding(p.clone(), Encoding::BYTE_STREAM_SPLIT);
+                }
+            }
             Enc::Bss => b = b.set_column_encoding(p.clone(), Encoding::BYTE_STREAM_SPLIT),
             Enc::Alp => b = b.set_column_encoding(p.clone(), Encoding::ALP),
             Enc::Delta(n) => {
@@ -1024,6 +1037,13 @@ pub fn run(file: &str, name: &str, plan: &str, cfg: Option<&str>) {
                 let c = Cfg::parse(cfg.unwrap());
                 for l in if c.l3eq { vec![Layout::L3] } else { vec![Layout::L2, Layout::L1, Layout::L3] } {
                     jobs.push(mk(l, win, codec, &c, "final"));
+                }
+            }
+            "list" => {
+                if win == "2h" && matches!(codec, Codec::Zstd) {
+                    for c in cfg.unwrap().split(';') {
+                        jobs.push(mk(Layout::L2, win, codec, &Cfg::parse(c), c));
+                    }
                 }
             }
             _ => panic!("plan"),

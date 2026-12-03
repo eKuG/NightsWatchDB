@@ -1,7 +1,7 @@
 {
-  "elapsed_seconds": 5.997,
+  "elapsed_seconds": 7.141,
   "encoded_bytes": 132336300,
-  "mb_per_second": 22.1,
+  "mb_per_second": 18.5,
   "metrics": {
     "exemplars": 65607,
     "points": {
