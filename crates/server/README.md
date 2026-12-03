@@ -1072,9 +1072,13 @@ made null by mismatched bounds or zero thresholds; `[]` when none). Groups are
 sorted by key. `points_read` is the number of point rows read from parts and
 buffer, including baselines, duplicates and flagged points.
 
-A query holds its cells (groups times buckets, about 50 bytes each at most while
-it runs: 10 MiB at the limits of 100 groups and 2000 buckets) and the chunks of
-its reply, never the reply as JSON. Like the logs listing, it reads everything
+A query holds its cells (groups times buckets) and the chunks of its reply,
+never the reply as JSON. A cell is 16 bytes, 3.1 MiB at the limits of 100
+groups and 2000 buckets. A `quantile` cell holds the counts it adds up: 64
+bytes and 8 x (2B + 1) for an explicit histogram of B bounds, 80 bytes and 16
+per non-empty bucket for an exponential one. With 14 bounds that is 296 bytes,
+about 56 MiB at those limits, near the 64 MiB state budget, which refuses a
+query whose cells would pass it. Like the logs listing, it reads everything
 from one snapshot before the first byte is sent and drops the snapshot, so a
 client that reads slowly holds no part files or buffer rows.
 

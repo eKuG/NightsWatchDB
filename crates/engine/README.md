@@ -1685,6 +1685,15 @@ lists of the parts a flush writes have the budgets
   step rewrites the output of the step before: about `parts / max_parts`
   rewrites of the window where span parts need one. Metric merges must take
   the newest parts to keep the copy a read keeps (see Compaction).
+- A metric query's carry map is not pruned: a series it groups stays in it
+  from its first cluster of windows to the end of the query, after its last
+  point too, at about 176 bytes (`CARRY_BYTES`) plus its state. So even a
+  `count` of a gauge or a `sum` of a delta sum, which carry nothing else, can
+  reach the state budget over a long range with many short-lived series: about
+  380,000 series ever seen at the 64 MiB default.
+- `group_of` is called once per query for a series it groups, and the group is
+  carried with the series' state; the read specification says once per part.
+  A series it leaves out is asked again in each cluster of windows.
 - A search (`text`) over log parts is bounded by `SearchLimits`. With the
   default `max_leaf_rows` of 10,000,000 equal to the row cap, no word, prefix
   or negation on one part is refused as too broad, since a part has no more
