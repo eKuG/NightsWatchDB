@@ -55,7 +55,7 @@ pub const TEMPORALITY_CUMULATIVE: u8 = 2;
 pub const MAX_BUCKETS: u32 = 2000;
 
 /// The `flags` bit that marks a point with no recorded value.
-const NO_RECORDED_VALUE: u32 = 1;
+pub(crate) const NO_RECORDED_VALUE: u32 = 1;
 /// 60 s, the smallest default step.
 const MIN_DEFAULT_STEP_NS: i128 = 60_000_000_000;
 

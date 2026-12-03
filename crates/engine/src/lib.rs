@@ -25,6 +25,7 @@ mod flush;
 mod logs;
 mod maintenance;
 pub mod metric_math;
+mod metric_read;
 mod query;
 mod rows;
 mod search;
@@ -46,7 +47,11 @@ pub use engine::{
     ANNOTATION_RECORD_TAG, Annotated, Clock, Engine, EngineOptions, EngineStats, Stage, StageHook,
 };
 pub use logs::{LogKey, LogListStats, LogPage, LogQuery, MAX_LOG_LIMIT};
-pub use nwdb_segment::Annotation;
+pub use metric_read::{
+    ExemplarItem, ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery,
+    MetricReadStats, SeriesItem, SeriesPage, SeriesQuery, SeriesView, StreamInfo, StreamSel,
+};
+pub use nwdb_segment::{Annotation, StreamEntry};
 pub use query::{
     AggQuery, AnnotationFilter, AnnotationStats, ListQuery, ListStats, Snapshot, TokenAgg,
 };

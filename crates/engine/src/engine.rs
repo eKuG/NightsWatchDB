@@ -30,6 +30,9 @@ use crate::compaction::{CompactionOptions, PartInfo, can_merge_more};
 use crate::flush::log_part_rows;
 use crate::lock;
 use crate::logs::{LogPage, LogQuery};
+use crate::metric_read::{
+    ExemplarPage, ExemplarQuery, MetricAnswer, MetricQuery, SeriesPage, SeriesQuery, StreamInfo,
+};
 use crate::query::{AggQuery, ListQuery, Snapshot, TokenAgg};
 use crate::search::{SearchQuery, SearchResults};
 use crate::split::SplitMap;
@@ -1375,6 +1378,32 @@ impl Engine {
     /// [`Snapshot::list_logs`] on a fresh snapshot.
     pub fn list_logs(&self, query: &LogQuery) -> Result<LogPage> {
         self.snapshot().list_logs(query)
+    }
+
+    /// [`Snapshot::list_metrics`] on a fresh snapshot.
+    pub fn list_metrics(
+        &self,
+        from_ns: i64,
+        to_ns: i64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<StreamInfo>> {
+        self.snapshot().list_metrics(from_ns, to_ns, after, limit)
+    }
+
+    /// [`Snapshot::metric_series`] on a fresh snapshot.
+    pub fn metric_series(&self, query: &SeriesQuery<'_>) -> Result<SeriesPage> {
+        self.snapshot().metric_series(query)
+    }
+
+    /// [`Snapshot::metric_query`] on a fresh snapshot.
+    pub fn metric_query(&self, query: &mut MetricQuery<'_>) -> Result<MetricAnswer> {
+        self.snapshot().metric_query(query)
+    }
+
+    /// [`Snapshot::metric_exemplars`] on a fresh snapshot.
+    pub fn metric_exemplars(&self, query: &ExemplarQuery<'_>) -> Result<ExemplarPage> {
+        self.snapshot().metric_exemplars(query)
     }
 
     /// [`Snapshot::search`] on a fresh snapshot, with the log position the
