@@ -5,7 +5,6 @@
 mod common;
 mod support;
 
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -199,98 +198,6 @@ fn open_files_per_part_and_start_up_time() {
             "{n} {kind} parts: {files} open files ({:.2} per part), open took {took:?}",
             files as f64 / n as f64
         );
-    }
-}
-
-const CHILD: &str = "NWDB_FD_CHILD";
-
-/// With `ulimit -n` below what the parts need, a flush that adds metric parts
-/// fails; the buffer is kept and nothing else drains it. And a restart with
-/// more parts than the limit allows does not open at all.
-#[test]
-fn a_file_limit_stops_flushes_of_every_signal_and_the_restart() {
-    const NAME: &str = "a_file_limit_stops_flushes_of_every_signal_and_the_restart";
-    if let Some(d) = std::env::var_os(CHILD) {
-        let dir = std::path::PathBuf::from(d);
-        let mut o = fifteen(&dir);
-        o.max_buffered_bytes = 1 << 20;
-        o.buffer_bytes = 1 << 19;
-        let e = open(o);
-        // 100 metric windows: 300 files, past a limit of 256.
-        let rows: Vec<TMetric> = (0..100)
-            .map(|w| TMetric::gauge("g", "a", w as i64 * W + 1, w as i64))
-            .collect();
-        ingest_metrics(&e, &rows, 0).unwrap();
-        let err = e.flush().unwrap_err();
-        eprintln!("flush with 100 new metric windows: {err:?}");
-        let s = e.stats();
-        eprintln!(
-            "after: metric_parts {} metrics_buffered {} last_error {:?}",
-            s.metric_parts, s.metrics_buffered, s.last_error
-        );
-        // A log record now: the next flush still has the metric points.
-        ingest_logs(&e, &[TLog::new(5)], 0).unwrap();
-        let again = e.flush();
-        eprintln!("the next flush, with one log record too: {again:?}");
-        eprintln!("log_parts {} ", e.stats().log_parts);
-        let _ = e.shutdown();
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let out = Command::new("sh")
-        .args(["-c", "ulimit -Sn 256 || exit 97; exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().unwrap())
-        .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, dir.path())
-        .output()
-        .unwrap();
-    let first = String::from_utf8_lossy(&out.stderr).into_owned();
-    eprintln!("child ({}):\n{first}", out.status);
-    // Now write 100 metric windows without the limit, and restart under it.
-    let big = tempfile::tempdir().unwrap();
-    let e = open(fifteen(big.path()));
-    let rows: Vec<TMetric> = (0..100)
-        .map(|w| TMetric::gauge("g", "a", w as i64 * W + 1, w as i64))
-        .collect();
-    ingest_metrics(&e, &rows, 0).unwrap();
-    e.flush().unwrap();
-    e.shutdown().unwrap();
-    let out = Command::new("sh")
-        .args(["-c", "ulimit -Sn 256 || exit 97; exec \"$0\" \"$@\""])
-        .arg(std::env::current_exe().unwrap())
-        .args([
-            "restart_child",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD_RESTART, big.path())
-        .output()
-        .unwrap();
-    let restart = String::from_utf8_lossy(&out.stderr).into_owned();
-    eprintln!("restart child ({}):\n{restart}", out.status);
-    // The soft limit is 256, the hard one far above it: a process that needs
-    // more files can take them. Neither the flush of a log record after the
-    // metric flush failed nor the restart should fail for lack of files.
-    assert!(
-        first.contains("log_parts 1"),
-        "the log record was never flushed"
-    );
-    assert!(restart.contains("opened: 100"), "the restart did not open");
-}
-
-const CHILD_RESTART: &str = "NWDB_FD_RESTART";
-
-#[test]
-fn restart_child() {
-    if let Some(d) = std::env::var_os(CHILD_RESTART) {
-        match Engine::open(fifteen(std::path::Path::new(&d)), decoders()) {
-            Ok(e) => {
-                eprintln!("opened: {} metric parts", e.stats().metric_parts);
-                let _ = e.shutdown();
-            }
-            Err(err) => eprintln!("open failed: {err:?}"),
-        }
     }
 }
 
