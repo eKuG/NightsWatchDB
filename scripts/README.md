@@ -216,8 +216,8 @@ run and its output are as before. With logs:
   `result.md` a table with p50, p99, the number of records returned and the
   bytes received. The run fails if a kind has request errors or never returns
   a record.
-- No other system has been measured for logs yet, so there is no baseline;
-  `result.md` and `result.json` say so.
+- The run measures the server only. Other systems measured on the same data
+  set are in `experiments/expD`; `result.md` and `result.json` point there.
 
 ### Metrics
 
@@ -269,8 +269,8 @@ before. With metrics:
   with p50, p99, the number of results and the bytes received. The run fails
   if there are not six kinds, if a kind has request errors or if a kind never
   returns a result.
-- No other system has been measured for metrics yet, so there is no baseline;
-  `result.md` and `result.json` say so.
+- The run measures the server only. ClickHouse measured on the same data set
+  is in `experiments/expF`; `result.md` and `result.json` point there.
 
 ### Query kinds
 

@@ -27,8 +27,8 @@
 # the smoke traces with those flags (BENCH_LOGS replaces them). Empty (the
 # default) leaves the run and its output as they were. With logs the script also
 # reports log ingest and storage, waits for the log buffer too, and runs
-# querybench a third time for the log queries. There is no baseline of another
-# system for logs yet.
+# querybench a third time for the log queries. Other systems measured on the
+# same data set are in experiments/expD.
 # Metrics: BENCH_METRICS holds extra generator flags that add metrics to any
 # dataset, for example BENCH_METRICS="--metrics --host-metrics 50"; the dataset
 # m1 is 20000 traces and 200 hosts over 24 h at 60 s
@@ -580,7 +580,7 @@ if [ "$LOGS_ON" = 1 ]; then
     "log_rows": $LOG_ROWS, "log_bytes": $LOG_BYTES, "log_parts": $LOG_PARTS,
     "stored_bytes_per_record": $LOG_STORED_PER, "wire_bytes_per_record": $LOG_WIRE_PER, "wire_to_stored_ratio": $LOG_RATIO,
     "server_peak_memory_after_log_queries_bytes": $(nn "$PEAK_LOGQ"),
-    "baseline": "none: no other system has been measured for logs yet"
+    "baseline": "other systems on this data set: experiments/expD"
   },
   "log_queries": $(cat "$OUT/querybench-logs.json")
 LOGJ
@@ -603,7 +603,7 @@ if [ "$METRICS_ON" = 1 ]; then
     "stored_over_zstd3_stream": $(zstd_ratio "$ZSTD3"), "stored_over_zstd19_stream": $(zstd_ratio "$ZSTD19"),
     "stored_over_zstd3_per_request": $(zstd_ratio "$ZSTD3_REQ"),
     "server_peak_memory_after_metric_queries_bytes": $(nn "$PEAK_METQ"),
-    "baseline": "none: no other system has been measured for metrics yet"
+    "baseline": "ClickHouse on this data set: experiments/expF"
   },
   "metric_queries": $(cat "$OUT/querybench-metrics.json")
 METJ
@@ -729,7 +729,7 @@ mb() { awk -v b="$1" 'BEGIN {if (b == "null" || b == "") print "n/a"; else print
     echo "| Server peak memory since the last start, after the log queries (MiB) | $(mb "$(nn "$PEAK_LOGQ")") |"
     echo
     echo "The volume figures above (total on the volume, bytes per span) include the log parts."
-    echo "There is no baseline of another system for logs yet: these numbers stand alone."
+    echo "Other systems measured on this data set: experiments/expD."
     echo
     echo "Log queries: $QB_N per kind after $QB_WARMUP warm-up, concurrency $QB_CONC, newest first, limit 100, over the whole dataset range. Results is the number of records returned, summed over the $QB_N measured requests."
     echo
@@ -776,7 +776,7 @@ mb() { awk -v b="$1" 'BEGIN {if (b == "null" || b == "") print "n/a"; else print
     echo "| Server peak memory since the last start, after the metric queries (MiB) | $(mb "$(nn "$PEAK_METQ")") |"
     echo
     echo "The volume figures above (total on the volume, bytes per span) include the metric parts."
-    echo "There is no baseline of another system for metrics yet: these numbers stand alone."
+    echo "ClickHouse measured on this data set: experiments/expF."
     echo
     echo "Metric queries: $QB_N per kind after $QB_WARMUP warm-up, concurrency $QB_CONC, over the 24 hours of the dataset. Results is the number of metrics, series, groups or exemplars returned, summed over the $QB_N measured requests."
     echo
