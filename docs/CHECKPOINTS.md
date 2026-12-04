@@ -1025,7 +1025,7 @@ kinds with the same values as a reference computed from the points; it keeps
 times in whole seconds, so 120 of 2,280 cells of the rate query differ from a
 reference that uses the true nanosecond times, and equal one that uses whole
 seconds. Its exponential-histogram quantile was checked only on a small
-separate data set. See "Baseline for metrics" in
+separate data set. On queries the server has the lower median on all six: 3.2 to 6.7 times lower on the five that compare (series 2.344 ms against 7.505, last value 6.464 against 21.112, rate 6.04 against 23.327, quantile 1.298 against 8.642, exemplars 0.59 against 3.54), and ClickHouse scans every row for the list of the streams (2,370.35 ms against 0.16). ClickHouse loaded faster, 246,366 points a second against 136,188; the rates are not the same measurement (the server acknowledges a request after it is in the log and synced, and used 11% of its two CPUs, so round trips set its rate). See "Baseline for metrics" in
 [benchmarks](benchmarks/README.md).
 
 What was cut, and why: a cap on the number of series, because a cap that drops
@@ -1035,9 +1035,7 @@ and cost little (0.07 bytes a point in the experiment); attribute columns
 promoted out of the attributes; summary quantiles, which are stored and listed
 and wait for SQL; a label index; rollups; extrapolation in `rate`; splitting a
 point's amount over its interval, so that the buckets of a range add up to its
-total; a conversion between delta and cumulative; and a timed ClickHouse run on
-an idle machine, which was not done when this was written (see the benchmark
-page).
+total; and a conversion between delta and cumulative.
 
 Known limits at this checkpoint:
 
