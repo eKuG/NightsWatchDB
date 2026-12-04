@@ -665,3 +665,162 @@ Files in `experiments/expD/`: [SPEC.md](../../experiments/expD/SPEC.md),
 [results/RESULTS-cassandra-logs.md](../../experiments/expD/results/RESULTS-cassandra-logs.md),
 [official-l1.sh](../../experiments/expD/official-l1.sh),
 [official-l1-iceberg.sh](../../experiments/expD/official-l1-iceberg.sh).
+
+
+### Results at checkpoint 9
+
+Run on <!-- BENCH: date of the run --> with the `small` profile (2 CPUs, 4 GB) on the same machine, nothing else
+running, commit <!-- BENCH: commit of the run -->. Checkpoint 9 adds metrics: the same door, parts of their own, and the routes
+`/api/v1/metrics`, `/series`, `/query` and `/exemplars`. One new dataset, `m1`,
+is reported. The files are in [server/](server/). <!-- BENCH: add the file names if the run's output is committed there; otherwise delete this sentence -->
+
+`m1` is `tracegen --no-content --traces 20000 --seed 1 --window 24h --metrics
+--metrics-interval 60s --metrics-temporality cumulative --host-metrics 200`:
+the spans of 20,000 traces, and the metrics of 200 simulated hosts and of the
+GenAI client histograms of those traces, exported every 60 s for 24 hours with
+cumulative temporality: **10,024 series, 14,434,560 points (3,456,000 gauge,
+10,944,000 sum and 34,560 histogram), 65,619 exemplars, and 1,079,065,935
+bytes of OTLP requests** before compression, 74.8 bytes a point. There are six
+metric names: `system.cpu.time`, `system.memory.usage`, `system.network.io`,
+`system.filesystem.usage`, `gen_ai.client.token.usage` and
+`gen_ai.client.operation.duration`. Each host exports at a phase of its own
+inside the minute, with a few milliseconds of jitter, so the times of different
+hosts do not line up; the cumulative start times are boot times. The gzip
+load sends the spans and the metrics in one run and they share its wall time.
+The harness runs its metric queries after the trace and log queries, one
+request at a time, on the restarted server, over HTTP. Ranges are drawn with a
+fixed seed: the listings cover the whole window, the last value, the rate and
+the quantile a random hour at a 60 s step (60 buckets), and the exemplars a
+random 5 minutes. The six queries are written out in
+[METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md), as the
+contract that the ClickHouse side follows.
+
+**Metrics (`m1`): 14,434,560 points, 1,079,065,935 bytes of OTLP requests.**
+
+| Ingest | |
+|---|---|
+| Points sent / rejected | 14,434,560 / <!-- BENCH: rejected --> and the server holds <!-- BENCH: points held after the load --> |
+| Points a second over the whole load | <!-- BENCH: points a second (the spans of the run share the wall time of the load) --> |
+| Server peak memory during the load | <!-- BENCH: MiB --> |
+| Server peak memory after the metric queries (since the last start) | <!-- BENCH: MiB --> |
+| Clean restart / after `kill -9` | <!-- BENCH: ms / ms --> |
+
+| Storage | Bytes | Bytes a point | Against the metric parts |
+|---|---|---|---|
+| Requests on the wire, uncompressed protobuf | 1,079,065,935 | 74.8 | <!-- BENCH: ratio --> |
+| Requests, zstd level 3, whole stream | 100,397,045 | 6.96 | <!-- BENCH: ratio --> |
+| Requests, zstd level 19, whole stream | 72,786,893 | 5.04 | <!-- BENCH: ratio --> |
+| Requests, zstd level 3, each request on its own | <!-- BENCH: bytes from the same reference run, or delete the row --> | <!-- BENCH --> | <!-- BENCH --> |
+| ClickHouse, the Collector exporter's tables, after `OPTIMIZE` | 111,530,553 | 7.73 | <!-- BENCH: ratio --> |
+| **Metric parts of the server** (<!-- BENCH: number of parts --> parts) | **<!-- BENCH: bytes -->** | **<!-- BENCH: bytes a point -->** | |
+
+The zstd rows were measured once, outside the server, on the generated request
+stream, with the framing of the generator's file (a 4-byte length before each
+request); the ClickHouse row is its data directory of the five metric tables.
+A breakdown of a metric part by file was <!-- BENCH: say whether it was measured: series.parquet against points.parquet, from the volume -->.
+
+| Metric query | p50 ms | p95 ms | p99 ms |
+|---|---|---|---|
+| List the streams | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+| List the series of `gen_ai.client.token.usage` | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+| Last value of `system.memory.usage`, all hosts, one hour at 60 s | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+| Rate of `system.network.io` by host, `cloud.region=us-east-1`, one hour at 60 s | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+| 0.99 quantile of `gen_ai.client.operation.duration` by model, one hour at 60 s | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+| Exemplars of `gen_ai.client.operation.duration`, 5 minutes | <!-- BENCH --> | <!-- BENCH --> | <!-- BENCH --> |
+
+<!-- BENCH: add a "before" column only if a first run was made and something was changed because of it; otherwise leave the table as it is -->
+
+**Traces and logs beside checkpoint 8.** <!-- BENCH: the checkpoint changed shared code (the part writer, the merge policy, the manifest, the door). If d1, d2 and l1 were run again, give the same comparison as at checkpoint 8 (spans a second, volume, restart, how many query rows moved by more than 10%); if they were not, say so here and delete this paragraph's table. -->
+
+**What the numbers say.** <!-- BENCH: write after the numbers are in. Points to cover: the ingest rate against the logs' 173,248 records a second and what share is the spans; the memory peak against the 889 MiB of the log load; the stored bytes a point against the zstd level 3 stream (6.96), the zstd level 19 stream (5.04) and ClickHouse (7.73), said plainly whether the store is smaller or larger; which of the six queries is slowest and why (the quantile and rate read the whole 2-hour window of each part and every series of the stream, there is no label index); the 99th percentiles. -->
+
+**What this run does not show.**
+
+- **The data is synthetic.** Six metric names, 200 hosts with a fixed set of
+  series each, and the GenAI client histograms. Every series of a host's metric
+  family is stamped with one time per export, so neighbouring series repeat
+  their times exactly; several SDKs on one host would not, and the bytes a point
+  may well be higher on real data. The series set is fixed for the whole 24 hours, and no attribute has an unbounded set of values.
+- **Cumulative only.** `m1` is cumulative with explicit-bounds histograms. Delta
+  and exponential-histogram data were measured for storage in the experiment
+  that chose the layout, outside the server, and not in a server run. The
+  exponential quantile is tested by the engine's tests and by the ClickHouse
+  side only on a small separate data set.
+- **The queries are one hour at a 60 s step.** Longer ranges, finer steps,
+  `by` on high-cardinality keys, filters that match few series, and series
+  counts far above 10,024 were not measured. A query reads whole 2-hour
+  windows and every series of its stream, so a range of 5 minutes reads up to
+  24 times the points it needs; the exemplar query, a 5-minute range, is the
+  one that shows it.
+- **Late data and retention were not part of the run.** The 316 bytes rewritten
+  per byte of late data arriving every 90 s was measured by a test of the
+  engine, not by this benchmark (decision 22 of the [design](../DESIGN.md)).
+- One run on a laptop. Concurrent queries, summary points (which cannot be
+  queried) and large exemplar sets were not measured.
+
+#### Baseline for metrics
+
+The same `m1` data was loaded into ClickHouse on the same machine, limited to 2
+CPUs and 4 GB, through the Collector's ClickHouse exporter (Collector contrib
+0.166.0, ClickHouse 26.11.7.10) into the five `otel_metrics_*` tables the
+exporter creates, unchanged, and the six queries were written as SQL against
+those tables, to the contract in
+[METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md). The results are
+in [RESULTS.md](../../experiments/expF/results/run1/RESULTS.md) and the method
+in [SPEC.md](../../experiments/expF/SPEC.md).
+
+| | Server | ClickHouse |
+|---|---|---|
+| Points loaded | 14,434,560 | 14,434,560 (3,456,000 gauge, 10,944,000 sum, 34,560 histogram), 65,619 exemplars, 10,024 series, 0 rejected |
+| Points a second over the load | <!-- BENCH --> | <!-- BENCH: not quotable: the first run was on a busy machine; fill in from the timed run, or write "not measured" --> |
+| Peak memory during the load | <!-- BENCH --> | <!-- BENCH: as above --> |
+| Stored bytes a point | <!-- BENCH --> | 7.73 (gauge 8.06, sum 7.50, histogram 45.31; skip indexes 24.6 KB of 111.5 MB) |
+| Requests, zstd level 3, one stream | 6.96 bytes a point, as a reference | same |
+| List the streams, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+| List the series, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+| Last value, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+| Rate by host, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+| 0.99 quantile by model, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+| Exemplars, p50 ms | <!-- BENCH --> | <!-- BENCH: timed run --> |
+
+<!-- BENCH: one or two sentences comparing storage (the server against ClickHouse 7.73 and the zstd streams) and queries (which is lower on how many of the six) once the numbers are in -->
+
+What was checked, and what differs between the runs:
+
+- **Correctness.** All six query kinds returned the same values on ClickHouse
+  as a reference computed independently from the decoded request stream, over
+  ranges drawn with the benchmark's contract, and the counts of points,
+  exemplars and series equal those of the generator. The server's answers were
+  <!-- BENCH: say whether the server's answers to the six queries were compared with the same reference, and with what result; if not compared, say so -->.
+- **ClickHouse keeps whole seconds.** Its tables hold the point, start and
+  exemplar times as `DateTime`, whole seconds. All 14,434,560 point times carry
+  a sub-second part, and 1,153,440 distinct nanosecond times become 80,641
+  distinct seconds. The effect on answers: the last value, the quantile and the
+  exemplars are unchanged, and 120 of the 2,280 cells of the rate query (38
+  hosts and 60 buckets) differ from a reference that uses the true nanosecond
+  times, because points just after a whole-second edge land in the earlier
+  bucket; they equal a reference that uses whole seconds. A store that keeps
+  nanoseconds, as the server does, pays for the digits ClickHouse drops, and
+  that is part of the storage figure.
+- **The table is the exporter's as shipped.** Its sort key is `(ServiceName,
+  MetricName, toStartOfHour(TimeUnix), cityHash64(Attributes), TimeUnix)`, and
+  the hash of the point attributes is not a series key: 2,400 gauge series have
+  12 distinct hash values, because the resource attributes (the hosts) are not
+  in it. A tuned table, with a sort key of the series, would do better on size
+  and on the queries that filter or group by host. The exporter also adds seven
+  skip indexes to each table; they are 24.6 KB in all here.
+- **The Collector is in ClickHouse's path.** The server was fed directly; the
+  Collector's CPU and memory are not in the ClickHouse load figures, so the
+  rate, the wall time and the CPU are not like for like.
+- **The exponential-histogram quantile** was proved only on a small separate
+  data set (`exp-mini`), as `m1` holds no exponential histograms.
+- **Latencies.** The first official run of the ClickHouse side was on a busy
+  machine: its counts, storage and answers are valid, and every latency, rate,
+  CPU and memory figure it took is marked in its results file as not quotable.
+  The timed run on an idle machine is <!-- BENCH: say whether it was done and when; if not, say that no ClickHouse latency is quoted and that the cells above read "not measured" -->.
+- One small synthetic data set, one machine, one client at a time.
+
+Files in `experiments/expF/`: [SPEC.md](../../experiments/expF/SPEC.md),
+[results/run1/RESULTS.md](../../experiments/expF/results/run1/RESULTS.md),
+[official-m1.sh](../../experiments/expF/official-m1.sh). The queries of the
+server's benchmark: [METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md).
