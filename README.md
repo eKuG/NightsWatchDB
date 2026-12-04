@@ -157,15 +157,15 @@ real data from several SDKs on one host would not.
 |---|---|---|
 | Stored, bytes a point | 2.86 | 7.73 (gauge 8.06, sum 7.50, histogram 45.31) |
 | ... the same requests compressed with zstd level 3 as one stream | 6.96 bytes a point | same |
-| Load 14.4 million points, points a second | 136,188 (the spans of the run share the time) | <!-- BENCH --> |
-| ... list the streams, median | 0.16 ms | <!-- BENCH --> |
-| ... list the series of one stream, median | 2.344 ms | <!-- BENCH --> |
-| ... last value over one hour at 60 s, median | 6.464 ms | <!-- BENCH --> |
-| ... rate by host over one hour at 60 s, median | 6.04 ms | <!-- BENCH --> |
-| ... 0.99 quantile by model over one hour at 60 s, median | 1.298 ms | <!-- BENCH --> |
-| ... exemplars of 5 minutes, median | 0.59 ms | <!-- BENCH --> |
+| Load 14.4 million points, points a second | 136,000 (the spans share the time) | 246,000, with the Collector in the path |
+| ... list the streams, median | 0.16 ms | 2,400 ms |
+| ... list the series of one stream, median | 2.3 ms | 7.5 ms |
+| ... last value over one hour at 60 s, median | 6.5 ms | 21 ms |
+| ... rate by host over one hour at 60 s, median | 6.0 ms | 23 ms |
+| ... 0.99 quantile by model over one hour at 60 s, median | 1.3 ms | 8.6 ms |
+| ... exemplars of 5 minutes, median | 0.59 ms | 3.5 ms |
 
-The server's parts are smaller than both: 2.86 bytes a point, 0.37 of ClickHouse's 7.73 and 0.41 of the zstd level 3 stream (6.96), on generated data whose series repeat their times exactly. Its answers to the six queries were checked by the benchmark's own checks and the end-to-end run, not cell by cell against the reference used for ClickHouse. <!-- BENCH: on how many of the six queries the server is faster, once the ClickHouse timed run on an idle machine is in -->
+The server's parts are smaller than both: 2.86 bytes a point, 0.37 of ClickHouse's 7.73 and 0.41 of the zstd level 3 stream (6.96), on generated data whose series repeat their times exactly. Its answers to the six queries were checked by the benchmark's own checks and the end-to-end run, not cell by cell against the reference used for ClickHouse. On queries it has the lower median on all six: 3.2 to 6.7 times lower on the five that compare, and the list of the streams is not comparable in kind, because ClickHouse scans every row for it. ClickHouse loaded faster, 246,000 points a second against 136,000, but the two rates are not the same measurement: the server answers a request only after it is in the log and synced, the generator sent one request at a time with the spans sharing the time, and the server used 11% of its two CPUs, so its rate is set by round trips and not by its CPU. The comparison has limits. The ClickHouse tables are the exporter's as shipped, and a tuned schema would differ. ClickHouse was loaded through the Collector, the server directly. It is one run each on generated data, measured separately on the same machine.
 
 Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
 3,004 of 26,008 records in a small test, because its table key has no time and
