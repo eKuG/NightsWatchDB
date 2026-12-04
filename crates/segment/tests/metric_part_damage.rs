@@ -432,7 +432,7 @@ fn a_directory_out_of_order_is_refused_though_every_checksum_agrees() {
     blocks[0].swap(0, 1);
     let (dir, meta) = with_index(&same, &index_of(&bytes, &blocks));
     let r = MetricPartReader::open(&dir, &meta).unwrap();
-    let msg = corrupt(r.find(&name).err().expect("find must fail"));
+    let msg = corrupt(r.find(&name).expect_err("find must fail"));
     assert!(msg.starts_with(METRIC_INDEX_FILE), "{msg}");
 
     // The last record of a block and the first of the next swapped: each block
@@ -445,7 +445,7 @@ fn a_directory_out_of_order_is_refused_though_every_checksum_agrees() {
     blocks[1][0] = x;
     let (dir, meta) = with_index(&same, &index_of(&bytes, &blocks));
     let r = MetricPartReader::open(&dir, &meta).unwrap();
-    let msg = corrupt(r.streams(None, &mut |_| Ok(true)).err().expect("must fail"));
+    let msg = corrupt(r.streams(None, &mut |_| Ok(true)).expect_err("must fail"));
     assert!(
         msg.starts_with(METRIC_INDEX_FILE) && msg.contains("does not follow"),
         "{msg}"
@@ -465,7 +465,7 @@ fn a_directory_out_of_order_is_refused_though_every_checksum_agrees() {
     reseal(&mut early);
     let (dir, meta) = with_index(&spread, &early);
     let r = MetricPartReader::open(&dir, &meta).unwrap();
-    let msg = corrupt(r.find(&name_of(&blocks[0][0])).err().expect("must fail"));
+    let msg = corrupt(r.find(&name_of(&blocks[0][0])).expect_err("must fail"));
     assert!(msg.starts_with(METRIC_INDEX_FILE), "{msg}");
 
     let mut low = rebuilt.clone();
@@ -473,7 +473,7 @@ fn a_directory_out_of_order_is_refused_though_every_checksum_agrees() {
     reseal(&mut low);
     let (dir, meta) = with_index(&spread, &low);
     let r = MetricPartReader::open(&dir, &meta).unwrap();
-    let msg = corrupt(r.find(&name_of(&blocks[0][0])).err().expect("must fail"));
+    let msg = corrupt(r.find(&name_of(&blocks[0][0])).expect_err("must fail"));
     assert!(msg.starts_with(METRIC_INDEX_FILE), "{msg}");
 }
 
@@ -523,7 +523,7 @@ fn what_the_footer_records_of_each_table_is_checked() {
             put_u32(v, crc_at, n ^ 1);
         });
         let r = MetricPartReader::open(&dir, &meta).unwrap();
-        let msg = corrupt(r.verify().err().expect("verify must fail"));
+        let msg = corrupt(r.verify().expect_err("verify must fail"));
         assert!(
             msg.starts_with(name) && msg.contains("checksum"),
             "{name}: {msg}"
@@ -758,8 +758,7 @@ fn verify_err(dir: &std::path::Path, meta: &PartMeta) -> String {
         MetricPartReader::open(dir, meta)
             .unwrap()
             .verify()
-            .err()
-            .expect("verify must fail"),
+            .expect_err("verify must fail"),
     )
 }
 
