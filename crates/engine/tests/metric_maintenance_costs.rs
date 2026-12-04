@@ -107,7 +107,13 @@ fn late_stream(quiet: Duration, late: usize) -> (u64, u64, u64, usize, usize) {
     }
     let s = e.stats();
     e.shutdown().unwrap();
-    (big, flushed, s.merge_input_bytes - base, s.metric_parts, most)
+    (
+        big,
+        flushed,
+        s.merge_input_bytes - base,
+        s.metric_parts,
+        most,
+    )
 }
 
 #[test]
@@ -252,7 +258,12 @@ fn a_file_limit_stops_flushes_of_every_signal_and_the_restart() {
     let out = Command::new("sh")
         .args(["-c", "ulimit -Sn 256 || exit 97; exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().unwrap())
-        .args(["restart_child", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "restart_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD_RESTART, big.path())
         .output()
         .unwrap();
@@ -261,7 +272,10 @@ fn a_file_limit_stops_flushes_of_every_signal_and_the_restart() {
     // The soft limit is 256, the hard one far above it: a process that needs
     // more files can take them. Neither the flush of a log record after the
     // metric flush failed nor the restart should fail for lack of files.
-    assert!(first.contains("log_parts 1"), "the log record was never flushed");
+    assert!(
+        first.contains("log_parts 1"),
+        "the log record was never flushed"
+    );
     assert!(restart.contains("opened: 100"), "the restart did not open");
 }
 
@@ -362,14 +376,28 @@ fn noisy_late_stream(quiet: Duration, late: usize) -> (u64, u64, u64, usize, usi
     }
     let s = e.stats();
     e.shutdown().unwrap();
-    (big, flushed, s.merge_input_bytes - base, s.metric_parts, most)
+    (
+        big,
+        flushed,
+        s.merge_input_bytes - base,
+        s.metric_parts,
+        most,
+    )
 }
 
 #[test]
 fn late_parts_into_a_merged_window_of_incompressible_data() {
     for (name, quiet, late) in [
-        ("every 30 s for 2 h, never quiet (tiered only)", Duration::from_secs(3600), 240),
-        ("every 90 s for 2 h, quiet at each pass (final rule)", Duration::ZERO, 80),
+        (
+            "every 30 s for 2 h, never quiet (tiered only)",
+            Duration::from_secs(3600),
+            240,
+        ),
+        (
+            "every 90 s for 2 h, quiet at each pass (final rule)",
+            Duration::ZERO,
+            80,
+        ),
     ] {
         let (big, flushed, rewritten, parts, most) = noisy_late_stream(quiet, late);
         eprintln!(
