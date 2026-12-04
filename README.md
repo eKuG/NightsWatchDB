@@ -158,7 +158,7 @@ real data from several SDKs on one host would not.
 | Stored, bytes a point | 2.86 | 7.73 (gauge 8.06, sum 7.50, histogram 45.31) |
 | ... the same requests compressed with zstd level 3 as one stream | 6.96 bytes a point | same |
 | Load 14.4 million points, points a second | 136,188 (the spans of the run share the time) | <!-- BENCH --> |
-| ... list the streams, median | 0.16 ms | <!-- BENCH --> | <!-- BENCH --> |
+| ... list the streams, median | 0.16 ms | <!-- BENCH --> |
 | ... list the series of one stream, median | 2.344 ms | <!-- BENCH --> |
 | ... last value over one hour at 60 s, median | 6.464 ms | <!-- BENCH --> |
 | ... rate by host over one hour at 60 s, median | 6.04 ms | <!-- BENCH --> |
