@@ -952,7 +952,9 @@ on decoding every shape of request, on a read, on a flush and on a merge; and
 the end-to-end run, which now sends metrics, queries them, and checks the held
 points from memory, after `kill -9` and after a clean stop, and then sends the
 same data a second time and checks that every answer is the same as for one
-copy. <!-- TODO: whole-suite test count at the final code, and the ignored timing tests --> <!-- TODO: how far the removal checks of the fixes got (a fix removed again to see its test fail) -->
+copy. At the final code the whole suite passes with 1,365 tests, and 4 more are ignored (timing or long measurements); the end-to-end run passes.
+
+Removal checks took a rule or a fix out again to see a test fail: 75 removals over the engine, the part format and the decoder. 59 were caught by tests that already existed. 15, all in the part format (the order of the stream directory, the footer's record of the length and tail of each table, and the consistency checks of `verify`), were caught by no test; five tests were added, each shown to fail with the rule removed and pass with it in place. One removal changed nothing that can be observed: the engine repeats a format-version check that the part reader already makes. One removal (the order in which metric parts of a window are merged) is caught by a unit test and also makes another test run without end instead of failing.
 
 Three independent examinations found more than twenty defects, most of them
 proven with a failing test before they were fixed and the others argued from
@@ -999,17 +1001,15 @@ the quantiles, the bucket edges and the de-duplication sound, and the series
 id, the flush order, replay, start-up, the part format and the order of merges
 and retention sound.
 
-<!-- BENCH: anything the benchmark of m1 found that the tests had not (a slow query, a memory peak), or delete this line if nothing -->
-
 Measured with the benchmark harness (2 CPUs, 4 GB; full results in
-[benchmarks](benchmarks/README.md)), commit <!-- TODO: commit of the benchmark run -->, one run. On `m1`, 10,024
+[benchmarks](benchmarks/README.md)), commit `25ab4c2`, one run. On `m1`, 10,024
 series with 14,434,560 points over 24 hours (1,079,065,935 bytes of
 requests), the points were loaded at
-<!-- BENCH: ingest rate, points a second, with the spans of the run sharing the time --> and the metric parts take
-<!-- BENCH: bytes a point on disk and number of metric parts -->. Medians over HTTP, one request at a time, for a
+136,188 points a second, with the 365,207 spans of the run sharing the time, and the metric parts take
+2.86 bytes a point on disk, 41,300,114 bytes in 13 parts. Medians over HTTP, one request at a time, for a
 list of the streams, a list of the series of one, the last value, the rate
 by host, the 0.99 quantile by model and the exemplars of 5 minutes:
-<!-- BENCH: six query medians in ms, in that order -->.
+0.16, 2.344, 6.464, 6.04, 1.298 and 0.59 ms.
 
 Storage against the wire and against general compression, on `m1`
 (14,434,560 points, with 65,619 exemplars): the requests are 1,079,065,935
@@ -1018,9 +1018,9 @@ bytes on the wire, 74.8 bytes a point. Compressed as one stream they are
 with zstd at level 19 (5.04). ClickHouse, loaded through the Collector's
 exporter into the tables it creates, holds 111,530,553 bytes, 7.73 bytes a
 point, which is larger than the zstd level 3 stream. The metric parts of the
-server hold <!-- BENCH: bytes and bytes a point, with the ratio to the zstd level 3 stream and to ClickHouse -->. The experiment that chose the layout, with its own
-writer on similar generated data, measured 2.88 bytes a point; parts written by
-the server are what the benchmark measures. ClickHouse answered all six query
+server hold 41,300,114 bytes, 2.86 bytes a point: 0.41 of the zstd level 3 stream and 0.37 of ClickHouse, which holds 2.70 times as much. The experiment that chose the layout, with its own
+writer on similar generated data, measured 2.88 bytes a point; the parts written by
+the server measured 2.86. ClickHouse answered all six query
 kinds with the same values as a reference computed from the points; it keeps
 times in whole seconds, so 120 of 2,280 cells of the rate query differ from a
 reference that uses the true nanosecond times, and equal one that uses whole
