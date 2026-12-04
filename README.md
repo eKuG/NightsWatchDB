@@ -87,15 +87,15 @@ and every number: [docs/benchmarks](docs/benchmarks/README.md).
 |---|---|---|
 | 8 GB of agent-trace text, stored with a text index | 88 MB | 496 MB + 119 MB index |
 | ... newest 50 traces with an error and one model, median | 0.9 ms | 586 ms |
-| ... token totals of chat spans by model, median | 2.2 ms | 420 ms |
+| ... token totals of chat spans by model, median | 2.3 ms | 420 ms |
 | ... search for a word, newest 20 spans, median | 0.3 ms | not measured on this run |
-| ... search for a phrase, median | 1.6 ms | not measured on this run |
+| ... search for a phrase, median | 1.7 to 1.8 ms (two runs) | not measured on this run |
 | 10M spans without text, stored | 431 MB | 469 MB |
-| ... open a trace, median | 0.7 ms | 11.5 ms |
+| ... open a trace, median | 0.5 ms | 11.5 ms |
 | ... newest 50 traces of one service, median | 0.8 ms | 4.9 ms |
 | ... newest 50 traces with an error and one model, median | 0.8 ms | 773 ms |
 | ... token totals of chat spans by model, median | 153 ms | 272 ms |
-| ... write 60,000 scores over HTTP | 39,500 a second, 29 bytes each on disk | not measured |
+| ... write 60,000 scores over HTTP | 38,900 a second, 29 bytes each on disk | not measured |
 | ... newest 50 traces that have a score (one in ten does), median | 1.5 ms | not measured |
 | ... newest 50 traces with a rare score value (one in ten thousand), median | 240 ms | not measured |
 
@@ -181,9 +181,9 @@ at about 1 GB of memory. For logs: the store is the largest of the three
 systems measured (33.5 bytes a record against 20.63 for ClickHouse and 17.47
 for Iceberg, and 1.46 times a plain zstd level 3 stream at 22.9), a log search
 takes about 10 ms because it collects every match of a part before taking the
-newest 100, and the logs of one trace probe every part in the range. A phrase search on traces was 15% slower than a
-checkpoint ago at checkpoint 7 for a reason only partly found; it is 1.6 ms
-now, 8% under that and 5% over checkpoint 6, and the cause is still not found.
+newest 100, and the logs of one trace probe every part in the range. A phrase search on traces has moved between checkpoints without its code
+changing: 1.50 ms at checkpoint 6, 1.73 at 7, 1.59 at 8 and 1.71 to 1.82 in
+two runs now, and the cause is still not found.
 For metrics: there is no label index, so a filter or a `by` reads every series
 of the stream in the time range, and a query reads the whole 2-hour window of
 each part it touches. There is no PromQL, Prometheus API or remote write, and

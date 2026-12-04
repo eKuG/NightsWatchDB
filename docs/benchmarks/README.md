@@ -672,7 +672,7 @@ Files in `experiments/expD/`: [SPEC.md](../../experiments/expD/SPEC.md),
 Run on 2026-12-04 with the `small` profile (2 CPUs, 4 GB) on the same machine, nothing else
 running, commit `25ab4c2`. Checkpoint 9 adds metrics: the same door, parts of their own, and the routes
 `/api/v1/metrics`, `/series`, `/query` and `/exemplars`. One new dataset, `m1`,
-is reported. The files are in [server/](server/): `20261204T110944Z-25ab4c2baa-m1-small.md` and `.json`. One run, on an Apple M4 Pro with Docker 29.9.3.
+is reported. The files are in [server/](server/): `20261204T110626Z-25ab4c2baa-m1-small.md` and `.json`. One run, on an Apple M4 Pro with Docker 29.9.3.
 
 `m1` is `tracegen --no-content --traces 20000 --seed 1 --window 24h --metrics
 --metrics-interval 60s --metrics-temporality cumulative --host-metrics 200`:
@@ -729,7 +729,40 @@ A breakdown of a metric part by file was not measured. The zstd level 3 figure f
 
 200 requests of each kind after 20 warm-up, one at a time, against the restarted server, over the 24 hours of the data set; no errors. p95 was not recorded for the metric queries. There is no earlier run: metrics are new at this checkpoint.
 
-**Traces and logs beside checkpoint 8.** <!-- BENCH: the checkpoint changed shared code (the part writer, the merge policy, the manifest, the door). If d1, d2 and l1 were run again, give the same comparison as at checkpoint 8 (spans a second, volume, restart, how many query rows moved by more than 10%); if they were not, say so here and delete this paragraph's table. -->
+**Traces and logs beside checkpoint 8 (commit `4d067b2`).** The checkpoint
+changed shared code (the part writer, the merge policy, the manifest, the
+door), so `d1`, `d2` and `l1` were run again with the same method at commit
+`25ab4c2`: one run each, and `d1` a second time. The files are in
+[server/](server/), named `20261204T11…-25ab4c2baa-<data set>-small`.
+
+| | `d1` checkpoint 8 | `d1` now (two runs) | `d2` checkpoint 8 | `d2` now | `l1` checkpoint 8 | `l1` now |
+|---|---|---|---|---|---|---|
+| Spans a second during the load | 984 | 942, 962 | 39,670 | 40,741 | 1,034 | 965 |
+| Log records a second (the spans share the time) | | | | | 173,248 | 161,741 |
+| Server CPU per million spans | 268.76 s | 282.11 s, 277.08 s | 4.70 s | 4.59 s | 355.70 s | 357.36 s |
+| Server peak memory during the load | 930.2 MiB | 909.6, 888.7 MiB | 1,141.1 MiB | 1,129.5 MiB | 889.0 MiB | 899.2 MiB |
+| Volume, bytes | 88,073,326 | 88,073,310 (both) | 431,488,917 | 431,488,469 | 174,100,637 | 174,100,614 |
+| Clean restart to `/healthz` | 82.6 ms | 78.0, 78.2 ms | 128.6 ms | 129.4 ms | 107.5 ms | 110.3 ms |
+| Crash restart to `/healthz` | 125.3 ms | 129.7, 123.1 ms | 136.2 ms | 137.4 ms | 108.8 ms | 100.8 ms |
+
+Storage is the same to within 500 bytes on all three, and the log store is
+still 33.5 bytes a record. The load of `l1` was 7% slower in spans and in log
+records a second, with the same CPU per span; `d1` was 2% to 4% slower and
+`d2` 3% faster. One run each does not say whether the `l1` difference is the
+code or the day.
+
+Of the 82 query rows (25 on `d1`, 25 on `d2`, 32 on `l1`), these moved by
+more than 10% at the median. Faster: `open_trace` on `d2` (0.662 to 0.547 ms),
+and on `l1` `list_newest_50` (0.753 to 0.670), `exp_agg` (1.641 to 1.449) and
+`open_trace_annotated` (0.344 to 0.302). Slower: `search_phrase` on `d1`,
+1.585 to 1.817 ms in the first run (15%) and 1.714 in the second (8%), and
+`exp_list1` on `d1` in the second run only (0.733 to 0.822; 0.743 in the
+first). `annotate_post_500` is five requests and moved both ways (1.411 to
+2.267 ms on `l1`, 3.295 to 1.865 and 2.014 on `d1`). The seven log queries are
+within 10% (the largest move is `logs_errors`, 1.638 to 1.796 ms). The phrase
+search on `d1` has now been 1.50, 1.73, 1.59 and 1.71 to 1.82 ms at
+checkpoints 6 to 9; this checkpoint did not change the search code, and the
+cause of the movement is still not found.
 
 **What the numbers say.**
 
