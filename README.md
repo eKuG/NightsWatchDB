@@ -155,17 +155,17 @@ real data from several SDKs on one host would not.
 
 | | NightsWatchDB server | ClickHouse |
 |---|---|---|
-| Stored, bytes a point | <!-- BENCH --> | 7.73 (gauge 8.06, sum 7.50, histogram 45.31) |
+| Stored, bytes a point | 2.86 | 7.73 (gauge 8.06, sum 7.50, histogram 45.31) |
 | ... the same requests compressed with zstd level 3 as one stream | 6.96 bytes a point | same |
-| Load 14.4 million points, points a second | <!-- BENCH --> | <!-- BENCH --> |
-| ... list the streams, median | <!-- BENCH --> | <!-- BENCH --> |
-| ... list the series of one stream, median | <!-- BENCH --> | <!-- BENCH --> |
-| ... last value over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
-| ... rate by host over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
-| ... 0.99 quantile by model over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
-| ... exemplars of 5 minutes, median | <!-- BENCH --> | <!-- BENCH --> |
+| Load 14.4 million points, points a second | 136,188 (the spans of the run share the time) | <!-- BENCH --> |
+| ... list the streams, median | 0.16 ms | <!-- BENCH --> | <!-- BENCH --> |
+| ... list the series of one stream, median | 2.344 ms | <!-- BENCH --> |
+| ... last value over one hour at 60 s, median | 6.464 ms | <!-- BENCH --> |
+| ... rate by host over one hour at 60 s, median | 6.04 ms | <!-- BENCH --> |
+| ... 0.99 quantile by model over one hour at 60 s, median | 1.298 ms | <!-- BENCH --> |
+| ... exemplars of 5 minutes, median | 0.59 ms | <!-- BENCH --> |
 
-<!-- BENCH: one or two sentences saying where the server is larger or smaller than ClickHouse and the zstd stream, and on how many of the six queries it is faster, once the numbers are in. ClickHouse latencies come from the timed run on an idle machine, which was not done when this was written. -->
+The server's parts are smaller than both: 2.86 bytes a point, 0.37 of ClickHouse's 7.73 and 0.41 of the zstd level 3 stream (6.96), on generated data whose series repeat their times exactly. Its answers to the six queries were checked by the benchmark's own checks and the end-to-end run, not cell by cell against the reference used for ClickHouse. <!-- BENCH: on how many of the six queries the server is faster, once the ClickHouse timed run on an idle machine is in -->
 
 Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
 3,004 of 26,008 records in a small test, because its table key has no time and
