@@ -75,4 +75,4 @@ Plain and primary-key forms return identical results for b to f.
 | peak memory | not quotable (machine busy) |
 | query p50, p95, p99, max for every kind | not quotable (machine busy) |
 
-Raw figures are kept in `load.json` and `queries.jsonl` for the record only. Rows read by the last request: a 14,434,560; b 26,368; c 73,131; d 132,321; e 16,384; f 8,192 (counts, not timings).
+The timed run on an idle machine is in `../run2/RESULTS.md`. Raw figures are kept in `load.json` and `queries.jsonl` for the record only. Rows read by the last request: a 14,434,560; b 26,368; c 73,131; d 132,321; e 16,384; f 8,192 (counts, not timings).

@@ -1,0 +1,7 @@
+run run2 2026-12-04T11:10:46Z source=generator temporality=cumulative
+docker 29.9.3
+14 CPUs, 16787087360 bytes in the VM
+gen flags: --no-content --traces 20000 --seed 1 --window 24h --metrics --metrics-interval 60s --metrics-temporality cumulative --host-metrics 200
+clickhouse: clickhouse/clickhouse-server:26.11.7.10@sha256:307d2af270723594bc712088f1dc752c57701966d3d161e3ef64816db9b7ea3e
+collector: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+client image: sha256:563cc531f9e98be81c02493660c9a5e56412dfbeee0017dd6d36c50286be37d2

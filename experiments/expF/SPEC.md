@@ -9,8 +9,9 @@ what a ClickHouse user gets without tuning. The method, the file layout and the
 honesty rules are experiment D's. Every choice is written down here, including
 the ones that could favour either side.
 
-Status: the real data set has been run once (`results/run1`, counts and storage valid, rates, CPU and latencies taken
-on a busy machine and marked as such). The timed query run is still to do on a quiet machine. The harness was first
+Status: the real data set has been run twice: `results/run1` (counts and storage valid, rates, CPU and latencies taken
+on a busy machine and marked as such) and `results/run2`, the timed run on an idle machine, whose latencies, load rate,
+CPU and memory are the ones to quote. The harness was first
 proved on small stand-in data (`results/smoke-*`, never to be quoted as results) and the exponential-histogram
 quantile on a small `--metrics-exp-hist` load (`results/exp-mini`, also not a result).
 

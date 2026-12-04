@@ -1,0 +1,6 @@
+{"name":"gen_ai.client.operation.duration","kind":"histogram","temporality":"cumulative","monotonic":"","unit":"s","points":11520,"series":8}
+{"name":"gen_ai.client.token.usage","kind":"histogram","temporality":"cumulative","monotonic":"","unit":"{token}","points":23040,"series":16}
+{"name":"system.cpu.time","kind":"sum","temporality":"cumulative","monotonic":"true","unit":"s","points":9216000,"series":6400}
+{"name":"system.filesystem.usage","kind":"gauge","temporality":"","monotonic":"","unit":"By","points":2304000,"series":1600}
+{"name":"system.memory.usage","kind":"gauge","temporality":"","monotonic":"","unit":"By","points":1152000,"series":800}
+{"name":"system.network.io","kind":"sum","temporality":"cumulative","monotonic":"true","unit":"By","points":1728000,"series":1200}
