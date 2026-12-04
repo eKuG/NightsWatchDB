@@ -785,24 +785,24 @@ CPUs and 4 GB, through the Collector's ClickHouse exporter (Collector contrib
 exporter creates, unchanged, and the six queries were written as SQL against
 those tables, to the contract in
 [METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md). The results are
-in [RESULTS.md](../../experiments/expF/results/run1/RESULTS.md) and the method
+in [RESULTS.md](../../experiments/expF/results/run1/RESULTS.md) (counts, storage, answers) and [RESULTS.md](../../experiments/expF/results/run2/RESULTS.md) (the timed run) and the method
 in [SPEC.md](../../experiments/expF/SPEC.md).
 
 | | Server | ClickHouse |
 |---|---|---|
 | Points loaded | 14,434,560 | 14,434,560 (3,456,000 gauge, 10,944,000 sum, 34,560 histogram), 65,619 exemplars, 10,024 series, 0 rejected |
-| Points a second over the load | 136,188 (the spans of the run share the time) | <!-- BENCH: not quotable: the first run was on a busy machine; fill in from the timed run, or write "not measured" --> |
-| Peak memory during the load | 627.6 MiB | <!-- BENCH: as above --> |
+| Points a second over the load | 136,188 (the spans of the run share the time) | 246,366, with the Collector in the path (58.59 s to all points in ClickHouse; ClickHouse CPU 88.51 s, 6.13 CPU seconds per million points; the Collector another 70.04 s, 4.85 per million) |
+| Peak memory during the load | 627.6 MiB | 3,649 MiB (the Collector 2,138 MiB); 2,056 MiB after the queries |
 | Stored bytes a point | 2.86 | 7.73 (gauge 8.06, sum 7.50, histogram 45.31; skip indexes 24.6 KB of 111.5 MB) |
 | Requests, zstd level 3, one stream | 6.96 bytes a point, as a reference | same |
-| List the streams, p50 ms | 0.16 | <!-- BENCH: timed run --> |
-| List the series, p50 ms | 2.344 | <!-- BENCH: timed run --> |
-| Last value, p50 ms | 6.464 | <!-- BENCH: timed run --> |
-| Rate by host, p50 ms | 6.04 | <!-- BENCH: timed run --> |
-| 0.99 quantile by model, p50 ms | 1.298 | <!-- BENCH: timed run --> |
-| Exemplars, p50 ms | 0.59 | <!-- BENCH: timed run --> |
+| List the streams, p50 ms | 0.16 | 2,370.35 (reads all 14,434,560 rows) |
+| List the series, p50 ms | 2.344 | 7.505 |
+| Last value, p50 ms | 6.464 | 21.112 |
+| Rate by host, p50 ms | 6.04 | 23.327 |
+| 0.99 quantile by model, p50 ms | 1.298 | 8.642 |
+| Exemplars, p50 ms | 0.59 | 3.54 |
 
-Storage: the server holds 2.86 bytes a point against ClickHouse's 7.73 (0.37 of it) and 6.96 for the zstd level 3 stream (0.41 of it). <!-- BENCH: queries, which is lower on how many of the six, once the ClickHouse timed run is in -->
+Storage: the server holds 2.86 bytes a point against ClickHouse's 7.73 (0.37 of it) and 6.96 for the zstd level 3 stream (0.41 of it). Queries: The server has the lower median on all six queries: 3.2 times lower on the series list (2.344 ms against 7.505), 3.3 on the last value (6.464 against 21.112), 3.9 on the rate (6.04 against 23.327), 6.7 on the quantile (1.298 against 8.642) and 6.0 on the exemplars (0.59 against 3.54). The list of the streams (0.16 ms against 2,370.35) is not comparable in kind: ClickHouse scans all 14,434,560 rows for it because the exporter's tables have no table of metric names, and one would fix that. ClickHouse loaded faster, 246,366 points a second against 136,188, but the two rates are not the same measurement: the server answers a request only after it is in the log and synced, the generator sent one request at a time and the spans of the run shared the time, and the server used 11% of its two CPUs during the load (22.55 CPU seconds in 105.99 s), so its rate is set by round trips and not by its CPU; the Collector batches, and ClickHouse's acknowledgement is not the same promise. Per million points the server used 1.56 CPU seconds, spans included, and ClickHouse 6.13 plus 4.85 in the Collector; the peak memory in the load was 627.6 MiB for the server and 3,649 MiB for ClickHouse plus 2,138 MiB for the Collector. The limits: the ClickHouse tables are the exporter's as shipped and a tuned schema would differ; one run each, on generated data; ClickHouse was loaded through the Collector and the server directly; the server's answers were not compared cell by cell with the reference; the two systems were measured in separate runs on the same machine on 2026-12-04.
 
 What was checked, and what differs between the runs:
 
@@ -836,10 +836,11 @@ What was checked, and what differs between the runs:
 - **Latencies.** The first official run of the ClickHouse side was on a busy
   machine: its counts, storage and answers are valid, and every latency, rate,
   CPU and memory figure it took is marked in its results file as not quotable.
-  The timed run on an idle machine is <!-- BENCH: say whether it was done and when; if not, say that no ClickHouse latency is quoted and that the cells above read "not measured" -->.
+  The timed run on an idle machine was done on 2026-12-04 (nothing else in Docker, 2 CPUs and 4 GB for ClickHouse, the same data set and flags); the latency, load, CPU and memory figures above are from it. Its storage is 111,617,435 bytes, 7.73 bytes a point, as in the first run, and its answers are the same as the first run's.
 - One small synthetic data set, one machine, one client at a time.
 
 Files in `experiments/expF/`: [SPEC.md](../../experiments/expF/SPEC.md),
 [results/run1/RESULTS.md](../../experiments/expF/results/run1/RESULTS.md),
+[results/run2/RESULTS.md](../../experiments/expF/results/run2/RESULTS.md),
 [official-m1.sh](../../experiments/expF/official-m1.sh). The queries of the
 server's benchmark: [METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md).
