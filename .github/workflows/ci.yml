@@ -10,22 +10,37 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    # Every test file is its own binary, and with full debug information the
+    # target directory outgrows the runner's disk. No debug information and no
+    # incremental data keep it small; a panic still names its file and line.
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+      # Tool chains this job never uses; removing them frees about 20 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android
+          df -h /
       # rust-toolchain.toml pins the version and components.
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@v4
         with:
+          # The target directory is not cached: it is several GB, and a
+          # restored one keeps the binaries of tests that no longer exist.
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Disk after the tests
+        if: always()
+        run: df -h / && du -sh target
 
   tracegen:
     runs-on: ubuntu-latest
