@@ -80,7 +80,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 
 ## What the server measures today
 
-At checkpoint 8, on a laptop in Docker with 2 CPUs and 4 GB. Method, caveats
+At checkpoint 9, on a laptop in Docker with 2 CPUs and 4 GB. Method, caveats
 and every number: [docs/benchmarks](docs/benchmarks/README.md).
 
 | | NightsWatchDB server | ClickHouse baseline (earlier run) |
@@ -139,6 +139,34 @@ while the server and ClickHouse were timed over the network. Iceberg has no
 index, so a search is a scan that grows with the data. It is one small
 synthetic data set.
 
+Metrics, on 14.4 million generated points (10,024 series, 65,619 exemplars,
+1,079 MB of OTLP requests: 200 simulated hosts and the GenAI histograms of
+20,000 traces, exported every 60 s for 24 hours, cumulative), the same machine
+and profile. ClickHouse was loaded through the Collector's ClickHouse exporter
+into the tables the exporter creates. All six query kinds returned the same
+answers on ClickHouse as a reference computed from the points; its tables keep
+times in whole seconds, so 120 of 2,280 cells of the rate query differ from a
+reference that uses the true nanosecond times (they equal one that uses whole
+seconds). Its exponential-histogram quantile was checked only on a small
+separate data set. Results: [ClickHouse](experiments/expF/results/run1/RESULTS.md);
+the six queries: [METRICS_QUERIES.md](bench/querybench/METRICS_QUERIES.md). The
+metrics are synthetic and neighbouring series repeat their times exactly, which
+real data from several SDKs on one host would not.
+
+| | NightsWatchDB server | ClickHouse |
+|---|---|---|
+| Stored, bytes a point | <!-- BENCH --> | 7.73 (gauge 8.06, sum 7.50, histogram 45.31) |
+| ... the same requests compressed with zstd level 3 as one stream | 6.96 bytes a point | same |
+| Load 14.4 million points, points a second | <!-- BENCH --> | <!-- BENCH --> |
+| ... list the streams, median | <!-- BENCH --> | <!-- BENCH --> |
+| ... list the series of one stream, median | <!-- BENCH --> | <!-- BENCH --> |
+| ... last value over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
+| ... rate by host over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
+| ... 0.99 quantile by model over one hour at 60 s, median | <!-- BENCH --> | <!-- BENCH --> |
+| ... exemplars of 5 minutes, median | <!-- BENCH --> | <!-- BENCH --> |
+
+<!-- BENCH: one or two sentences saying where the server is larger or smaller than ClickHouse and the zstd stream, and on how many of the six queries it is faster, once the numbers are in. ClickHouse latencies come from the timed run on an idle machine, which was not done when this was written. -->
+
 Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
 3,004 of 26,008 records in a small test, because its table key has no time and
 records without a span id are refused ([results](experiments/expD/results/RESULTS-cassandra-logs.md)).
@@ -156,6 +184,20 @@ takes about 10 ms because it collects every match of a part before taking the
 newest 100, and the logs of one trace probe every part in the range. A phrase search on traces was 15% slower than a
 checkpoint ago at checkpoint 7 for a reason only partly found; it is 1.6 ms
 now, 8% under that and 5% over checkpoint 6, and the cause is still not found.
+For metrics: there is no label index, so a filter or a `by` reads every series
+of the stream in the time range, and a query reads the whole 2-hour window of
+each part it touches. There is no PromQL, Prometheus API or remote write, and
+`rate` does not extrapolate, so it is not Prometheus `rate()`. Summary points
+are stored and listed but cannot be queried. A metrics request larger than
+about 5.95 MiB decompressed is refused at the default memory pool, because
+decoding costs up to 42 times the request. Open files grow with live parts (3
+for a metric part, 8 for a log part, 9 for a span part), so the server raises
+its soft file limit to the hard limit at start-up; readers that open files on
+demand are left for a later checkpoint. Data that arrives later and more slowly
+than the compaction quiet period rewrites its whole 2-hour window each time:
+316 bytes rewritten per byte of late data arriving every 90 s, against 1.5 when
+it arrives every 30 s. Cumulative increase, rate and quantile look back the
+larger of one step and 10 minutes for the previous point.
 
 ## Running it
 
