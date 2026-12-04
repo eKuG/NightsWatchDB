@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [█████████░░░░░░░]  9 of 16 checkpoints
+Progress  [██████████░░░░░░]  10 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -19,7 +19,7 @@ Progress  [█████████░░░░░░░]  9 of 16 checkpoint
 | 6 | Compaction, retention, late spans | done |
 | 7 | Scores and annotations | done |
 | 8 | Logs | done |
-| 9 | Metrics | |
+| 9 | Metrics | done |
 | 10 | SQL and a Postgres-compatible endpoint | |
 | 11 | OTel-Arrow door | |
 | 12 | Semantic-convention mapping | |
@@ -855,5 +855,229 @@ Known limits at this checkpoint:
   (8,192 rows); a program that embeds the server with a row limit of 1 is not
   covered.
 - The fixes of the second round have not had a further independent
+  examination.
+- No authentication or TLS.
+
+
+## Checkpoint 9: metrics
+
+Metrics are the third signal. A metric point is stored in immutable
+time-windowed parts of its own, beside the span, annotation and log parts, and
+can be listed, aggregated and read back over HTTP.
+
+- **Door.** OTLP gRPC `MetricsService/Export` on the same port as traces and
+  logs, with the same framing, compression, limits and deadlines. The reply
+  comes after the points are in the log and synced. A point that cannot be
+  stored (a temporality that is neither delta nor cumulative, bucket bounds
+  that are not finite and increasing, a non-finite zero threshold, a name or
+  unit over 1,024 bytes, a resource or scope over the limit) is skipped and
+  counted in the reply's partial success (`rejected_data_points`), and the rest
+  of the request is stored. A field replaced within a request is counted as
+  rejected, so the points stored and the points rejected add up to the points
+  sent. The memory a request may take while it is decoded is charged to the
+  same budget, at 43 times its size plus 96 KiB, because a point of 11 bytes
+  on the wire is about 200 bytes as a row in the buffer. A metrics request
+  whose charge is above the pool is refused with `RESOURCE_EXHAUSTED`, where
+  traces and logs over the pool still run alone. At the default pool of 256
+  MiB the largest metrics request is about 5.95 MiB decompressed.
+- **The point.** Gauges, sums, histograms, exponential histograms and
+  summaries are all kept as sent: value (integer or double), start time and
+  time, flags, temporality and the monotonic flag, bucket bounds and counts,
+  the exponential buckets with scale, zero count and zero threshold, minimum
+  and maximum, the summary's quantiles, the attributes of the point, the
+  resource and the scope, and the exemplars with their trace and span ids.
+  Delta and cumulative are stored as they arrive; nothing is converted.
+- **The series.** A series is identified by a 16-byte id computed once, at
+  decode, from the resource, the scope, the metric's name, unit, kind,
+  temporality and monotonic flag, and the attributes of the point, each list
+  of attributes sorted by bytes, so the order of attributes in a request does
+  not matter. The first 4 bytes depend on the resource alone, so that the
+  series of one resource sit next to each other; the other 12 are the
+  identity. The id is frozen once stored.
+- **Metric parts.** One part holds the points of one 2-hour window, filed by
+  the point's own time, and has three files: `series.parquet` (one row per
+  series, sorted by stream and then id), `points.parquet` (one row per point,
+  in the order of the series rows and then by time) and `metrics.idx` (the
+  list of the streams of the part). A stream is a metric name with its kind,
+  unit, temporality and monotonic flag. A point carries no series id; its
+  series row says where its points begin and how many there are. The manifest
+  is format version 4 (versions 1 to 3 are still read). The encodings of the
+  columns were chosen by measurement on generated host and model metrics
+  before the part was written.
+- **Identity of a point and duplicates.** A point is identified by its series
+  and its time. Of points with the same identity the first copy in snapshot
+  order is kept, at flush, at merge and at every read, so a request that the
+  sender retries does not double a sum. Snapshot order is parts by part id,
+  then the frozen buffer, then the active buffer.
+- **Flush, merge, retention.** The buffer holds metric points beside spans,
+  annotations and logs and counts toward the same byte limit; a flush writes
+  one part per window in the same manifest edit as the others. The metric
+  parts of a window are merged newest first, and the output takes an id above
+  every live part, which keeps the order in which copies are read. A part is
+  removed with its window by retention. A merge reads its inputs in ranges
+  sized by the bytes measured for each stream, not by rows.
+- **Reading.** Four routes, all over the last hour unless `from` is given and
+  all on ranges `(from, to]`: `GET /api/v1/metrics` lists the streams,
+  `/api/v1/metrics/series` lists the series of a stream with their
+  attributes, `/api/v1/metrics/query` aggregates a stream into buckets of
+  `step`, and `/api/v1/metrics/exemplars` lists exemplars with their trace
+  ids. A query names one stream, by name, and by kind, unit, temporality and
+  monotonic flag when the name has several; if that is ambiguous the reply says
+  which parameters tell them apart. The functions are `last`, `min`, `max`,
+  `avg`, `count`, `sum`, `increase`, `rate` and `quantile`, each allowed only
+  for the kinds and temporalities where it has a meaning, with `by` (up to
+  three keys) and `attr.<key>=<value>` filters. A cumulative stream is read as
+  chains, one per series and start time, a value below its predecessor is a
+  reset, and `increase`, `rate` and `quantile` look back the larger of one step
+  and 10 minutes for the predecessor. Quantiles come from bucket counts,
+  explicit or exponential. The whole amount of a point goes to the bucket of
+  its time. A read is bounded by 64 MiB of state, 2,000 buckets, 100 groups and
+  a page of at most 4 MiB.
+- **Exemplars lead to traces.** An exemplar carries the trace and span id it
+  was recorded under. The exemplar route lists them for a stream and a range,
+  and the trace id opens the trace.
+
+Not built: PromQL, the Prometheus API and remote write, a label index, rollups,
+queries of summary points, a cap on the number of series, conversion between
+delta and cumulative, extrapolation in `rate`, OTLP/HTTP, and SQL.
+
+How it was tested: the part files against truncation and damaged bytes; the
+series id against fixed ids; the bucket math against 37 hand-computed cases
+written down before the code, with a property test of random series; random
+walks of ingest, flush, restart, merge, expiry and crash against a model that
+keeps every copy and answers every read; the process aborted at every stage of
+a flush, of a merge of metric parts and of a retention step, with every
+acknowledged point required exactly once afterwards; counting-allocator bounds
+on decoding every shape of request, on a read, on a flush and on a merge; and
+the end-to-end run, which now sends metrics, queries them, and checks the held
+points from memory, after `kill -9` and after a clean stop, and then sends the
+same data a second time and checks that every answer is the same as for one
+copy. <!-- TODO: whole-suite test count at the final code, and the ignored timing tests --> <!-- TODO: how far the removal checks of the fixes got (a fix removed again to see its test fail) -->
+
+Three independent examinations found more than twenty defects, most of them
+proven with a failing test before they were fixed and the others argued from
+the code:
+
+- **The memory bound of the decoder did not hold.** A request of tiny
+  histogram or summary points, 11 bytes each, took 1.137 times the bound at
+  decode and 1.134 times its charge at the door. The factor went from 30 to
+  42 (43 at the door), with the shape added to the tests; the worst measured
+  decode is now 0.83 of its bound and the worst door 0.84 of its charge.
+- **Open files were unbounded, for every signal.** Each live part keeps its
+  files open, 3 for a metric part, 8 for a log part, 9 for a span part, and
+  nothing raised the process's limit. At the limit every flush failed, and so
+  did the restart. This is older than metrics. The server now raises its soft
+  limit to the hard limit at start-up, says so, and says what to do on "too
+  many open files". Keeping files closed until read is not built.
+- **Merges and reads held more than they said.** Merge ranges were sized by
+  rows, so points of 160 or 640 buckets took 3.4 and 8.2 times the memory of
+  number points; they are sized by measured bytes per stream, and a mixed case
+  of 32 inputs went from 30.0 MB to 10.2 MB. A series or exemplar read held a
+  chunk for every part in range (206 MB over 48 parts for a page of one item);
+  the parts now share one chunk (11.4 MB). A query checked its state budget
+  only after a whole series (16 MB used against a budget of 1 MiB); it is
+  checked after every point. The buffer's byte count was too low for metric
+  batches; it counts 216 bytes per column now.
+- **Answers depended on things they should not.** The total increase over a
+  range depended on the step, because a step shorter than the export interval
+  lost the first amount; the look-back is now at least 10 minutes. Whether a
+  stream existed (a 404 or an empty 200) depended on whether a flush had
+  happened; a stream is now found by the windows the range touches, in parts
+  and buffer alike.
+- **Smaller ones.** Looking up a series' chains was quadratic in the number of
+  distinct start times; it is a map. A non-finite zero threshold made every
+  cumulative point a reset; it is refused. Replaced fields in a request were
+  neither stored nor counted as rejected. A benchmark check counted `NaN` as a
+  cell holding a number. Several README sentences about merges, request size
+  and the files of a part directory were untrue and were corrected.
+- **A test that was loosened.** The test that merge memory is flat as inputs
+  grow measured a 10.2% spread against its limit of 10%, because memory fell
+  as inputs were added. It now checks growth above the peak of one input.
+
+The examinations found the arithmetic of the functions, the chains, the resets,
+the quantiles, the bucket edges and the de-duplication sound, and the series
+id, the flush order, replay, start-up, the part format and the order of merges
+and retention sound.
+
+<!-- BENCH: anything the benchmark of m1 found that the tests had not (a slow query, a memory peak), or delete this line if nothing -->
+
+Measured with the benchmark harness (2 CPUs, 4 GB; full results in
+[benchmarks](benchmarks/README.md)), commit <!-- TODO: commit of the benchmark run -->, one run. On `m1`, 10,024
+series with 14,434,560 points over 24 hours (1,079,065,935 bytes of
+requests), the points were loaded at
+<!-- BENCH: ingest rate, points a second, with the spans of the run sharing the time --> and the metric parts take
+<!-- BENCH: bytes a point on disk and number of metric parts -->. Medians over HTTP, one request at a time, for a
+list of the streams, a list of the series of one, the last value, the rate
+by host, the 0.99 quantile by model and the exemplars of 5 minutes:
+<!-- BENCH: six query medians in ms, in that order -->.
+
+Storage against the wire and against general compression, on `m1`
+(14,434,560 points, with 65,619 exemplars): the requests are 1,079,065,935
+bytes on the wire, 74.8 bytes a point. Compressed as one stream they are
+100,397,045 bytes with zstd at level 3 (6.96 bytes a point) and 72,786,893
+with zstd at level 19 (5.04). ClickHouse, loaded through the Collector's
+exporter into the tables it creates, holds 111,530,553 bytes, 7.73 bytes a
+point, which is larger than the zstd level 3 stream. The metric parts of the
+server hold <!-- BENCH: bytes and bytes a point, with the ratio to the zstd level 3 stream and to ClickHouse -->. The experiment that chose the layout, with its own
+writer on similar generated data, measured 2.88 bytes a point; parts written by
+the server are what the benchmark measures. ClickHouse answered all six query
+kinds with the same values as a reference computed from the points; it keeps
+times in whole seconds, so 120 of 2,280 cells of the rate query differ from a
+reference that uses the true nanosecond times, and equal one that uses whole
+seconds. Its exponential-histogram quantile was checked only on a small
+separate data set. See "Baseline for metrics" in
+[benchmarks](benchmarks/README.md).
+
+What was cut, and why: a cap on the number of series, because a cap that drops
+points is a second rule to keep right and the cost is stated instead (see the
+limits); exemplars as a table of their own, because they stay with their point
+and cost little (0.07 bytes a point in the experiment); attribute columns
+promoted out of the attributes; summary quantiles, which are stored and listed
+and wait for SQL; a label index; rollups; extrapolation in `rate`; splitting a
+point's amount over its interval, so that the buckets of a range add up to its
+total; a conversion between delta and cumulative; and a timed ClickHouse run on
+an idle machine, which was not done when this was written (see the benchmark
+page).
+
+Known limits at this checkpoint:
+
+- There is no label index. An attribute filter or a `by` reads every series of
+  the stream in each part of the range.
+- No PromQL, no Prometheus API and no remote write. Metrics are read through
+  the four routes, and `rate` has no extrapolation, so it is not Prometheus
+  `rate()`.
+- Summary points are stored and listed, and cannot be queried.
+- Open files grow with live parts: 3 for a metric part, 8 for a log part and 9
+  for a span part. The server raises its soft limit to the hard limit at
+  start-up. Readers that open files on demand are left for a later checkpoint.
+- Late data that arrives more slowly than the quiet period of compaction
+  rewrites its whole 2-hour window each time. Measured: 316 bytes rewritten
+  for each byte of late data arriving every 90 s, against 1.5 when it arrives
+  every 30 s.
+- A metrics request larger than the memory pool allows is refused: about 5.95
+  MiB decompressed at the default 256 MiB pool, because decoding costs up to
+  42 times the request. A sender with more than that sends several requests.
+- Cumulative `increase`, `rate` and `quantile` look back the larger of one step
+  and 10 minutes for the previous point. A sender that exports less often than
+  every 10 minutes, read with a shorter step, still loses the amount of the
+  first point in range.
+- A query reads the whole 2-hour window of each part it touches, up to 24 times
+  the points of a 5-minute range.
+- There is no cap on series: a sender whose attribute values are unbounded
+  makes a series for each value, and each costs a series row in every part of
+  its window.
+- A query's carry map is not pruned: about 380,000 series seen in one query
+  reach its budget of 64 MiB.
+- A buffered metric point costs about 200 bytes of heap, about 400 at the peak
+  just after the builder's buffers double; this is what sets the door factor.
+- A step that is not a multiple of the export interval makes `increase`, `rate`
+  and `last` alternate between buckets; totals over the range are right.
+- Two writers on one series are added as two chains.
+- The generator gives every series of a host's family the same time on each
+  export, so neighbouring series repeat their times exactly; the layout may be
+  smaller on generated data than on data from several SDKs on one host.
+- The previous build cannot open a directory that holds metric parts: it refuses
+  a version 4 manifest.
+- The fixes of the examinations have not had a further independent
   examination.
 - No authentication or TLS.
