@@ -27,7 +27,10 @@ pub enum ErrorClass {
     Deadline,
     /// The caller cancelled the statement.
     Cancelled,
-    /// A bug or a failure of the storage.
+    /// A value could not be computed: division by zero, a cast that fails, a value out of range, an
+    /// argument a function cannot take. An error of this statement with these data, not of the server.
+    DataException,
+    /// A bug, a failure of the storage, or a failure of the SQL library that is none of the classes above.
     Internal,
 }
 
@@ -101,6 +104,7 @@ fn classify(e: &DataFusionError) -> ErrorClass {
         DataFusionError::SQL(..) => Syntax,
         DataFusionError::NotImplemented(_) => FeatureNotSupported,
         DataFusionError::ResourcesExhausted(_) => ResourceLimit,
+        DataFusionError::Execution(_) => DataException,
         DataFusionError::SchemaError(inner, _) => match inner.as_ref() {
             SchemaError::FieldNotFound { .. } => UndefinedColumn,
             _ => Syntax,
@@ -114,6 +118,13 @@ fn classify(e: &DataFusionError) -> ErrorClass {
             ArrowError::ExternalError(x) => x
                 .downcast_ref::<DataFusionError>()
                 .map_or(Internal, classify),
+            ArrowError::DivideByZero
+            | ArrowError::CastError(_)
+            | ArrowError::ComputeError(_)
+            | ArrowError::ArithmeticOverflow(_)
+            | ArrowError::ParseError(_)
+            | ArrowError::InvalidArgumentError(_)
+            | ArrowError::OffsetOverflowError(_) => DataException,
             _ => Internal,
         },
         // The library has no typed variant for a missing table or function: it is a planning error with

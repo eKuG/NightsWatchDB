@@ -1,6 +1,7 @@
 //! The engine of the crate: limits, a fresh session per statement, prepare and a streaming execute.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +86,7 @@ impl Sql {
         sql: &str,
         parameter_types: &[Option<DataType>],
     ) -> Result<Prepared, SqlError> {
-        let parsed = statement::parse(sql)?;
+        let parsed = guarded(async { statement::parse(sql) }).await?;
         let mut prepared = Prepared {
             shared: self.shared.clone(),
             kind: parsed.kind,
@@ -94,7 +95,7 @@ impl Sql {
             parameter_types: vec![],
         };
         if let Some(stmt) = &prepared.statement {
-            let planned = self.shared.plan(stmt).await?;
+            let planned = guarded(self.shared.plan(stmt)).await?;
             prepared.parameter_types = parameter_types_of(&planned.plan, parameter_types)?;
             // A placeholder has no type in the plan: the columns computed from one are typed once the
             // placeholders carry the types they are bound with.
@@ -183,14 +184,13 @@ impl Prepared {
                     )
                 })?
                 .map_err(|_| SqlError::new(ErrorClass::Internal, "statement slots closed"))?;
-        let planned = self.shared.plan(stmt).await?;
+        let planned = guarded(self.shared.plan(stmt)).await?;
         let plan = bind(planned.plan, &self.parameter_types, parameters)?;
-        let stream = planned
-            .ctx
-            .execute_logical_plan(plan)
-            .await?
-            .execute_stream()
-            .await?;
+        let stream = guarded(async {
+            let df = planned.ctx.execute_logical_plan(plan).await?;
+            Ok(df.execute_stream().await?)
+        })
+        .await?;
         let (schema, keep) = present(stream.schema().as_ref());
         Ok(RowStream {
             schema,
@@ -201,6 +201,28 @@ impl Prepared {
             permit: Some(permit),
         })
     }
+}
+
+/// A panic while a statement is prepared or run ends that statement with an `Internal` error; the
+/// process, the slots and the engine are unharmed.
+async fn guarded<T>(f: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
+    use futures::FutureExt;
+    AssertUnwindSafe(f)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|p| Err(panicked(p)))
+}
+
+fn panicked(payload: Box<dyn std::any::Any + Send>) -> SqlError {
+    let what = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    SqlError::new(
+        ErrorClass::Internal,
+        format!("the statement failed unexpectedly\n{what}"),
+    )
 }
 
 struct Planned {
@@ -500,7 +522,9 @@ impl Stream for RowStream {
             ))));
         }
         let inner = this.inner.as_mut().expect("checked above");
-        match inner.as_mut().poll_next(cx) {
+        let polled = catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll_next(cx)));
+        let own = |p| datafusion::error::DataFusionError::External(Box::new(panicked(p)));
+        match polled.unwrap_or_else(|p| Poll::Ready(Some(Err(own(p))))) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.finish();

@@ -4,14 +4,22 @@
 //! The planner wants unique output names, PostgreSQL does not. Where a rewrite needs a name of its own it
 //! uses [`HIDDEN`] to keep it unique: the name shown to the client is the text before that character, and a
 //! column whose name starts with it is helper data and is not shown.
+//!
+//! A rewrite that can change what a statement means (a scalar subquery made one row, `ARRAY(SELECT ...)`
+//! made an aggregate, a condition hoisted out of a subquery, `COLLATE` dropped, an `ORDER BY` subquery moved
+//! into the select list) runs only when every table the statement reads is a catalog table. Any other
+//! statement gets the rewrites that keep its meaning (names, casts, operators, functions in `FROM`); what the
+//! library cannot plan of it is the library's own error.
 
 use std::ops::ControlFlow;
+
+use datafusion::sql::sqlparser::ast;
 
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
     ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionArguments, Ident, ObjectName,
     ObjectNamePart, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    SetExpr, Statement as Sql, TableFactor, VisitMut, VisitorMut,
+    SetExpr, Statement as Sql, TableFactor, VisitMut, Visitor, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -136,19 +144,110 @@ fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
     }
 }
 
+/// The name a table factor goes by in its select: its alias, else the last part of its name.
+fn factor_names(t: &TableFactor, out: &mut Vec<String>) {
+    match t {
+        TableFactor::Table { name, alias, .. } => out.push(alias.as_ref().map_or_else(
+            || name.0.last().map(|p| p.to_string()).unwrap_or_default(),
+            |a| a.name.value.clone(),
+        )),
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias: None,
+        } => {
+            factor_names(&table_with_joins.relation, out);
+            for j in &table_with_joins.joins {
+                factor_names(&j.relation, out);
+            }
+        }
+        TableFactor::Derived { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::UNNEST { alias, .. } => {
+            out.extend(alias.iter().map(|a| a.name.value.clone()))
+        }
+        _ => {}
+    }
+}
+
 fn inner_aliases(sel: &Select) -> Vec<String> {
     let mut v = vec![];
     for f in &sel.from {
-        for t in std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)) {
-            if let TableFactor::Table { name, alias, .. } = t {
-                v.push(alias.as_ref().map_or_else(
-                    || name.0.last().map(|p| p.to_string()).unwrap_or_default(),
-                    |a| a.name.value.clone(),
-                ));
-            }
+        factor_names(&f.relation, &mut v);
+        for j in &f.joins {
+            factor_names(&j.relation, &mut v);
         }
     }
     v
+}
+
+/// Whether every table a statement reads is a catalog table. Only then may a rewrite that can change
+/// what a statement means run: those exist for the statements of client tools, which read the catalog.
+/// A statement with a storage table, an unknown table or no table at all is not one of them.
+struct CatalogOnly {
+    ctes: Vec<String>,
+    catalog: bool,
+    storage: bool,
+}
+
+impl Visitor for CatalogOnly {
+    type Break = ();
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        if let Some(w) = &q.with {
+            self.ctes.extend(
+                w.cte_tables
+                    .iter()
+                    .map(|c| c.alias.name.value.to_lowercase()),
+            );
+        }
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        // A table function reads no table; a non-table factor has its tables visited on their own.
+        let TableFactor::Table {
+            name, args: None, ..
+        } = t
+        else {
+            return ControlFlow::Continue(());
+        };
+        let part = |i: usize| match name.0.get(i) {
+            Some(ObjectNamePart::Identifier(i)) => i.value.to_lowercase(),
+            _ => String::new(),
+        };
+        let last = name.0.len().wrapping_sub(1);
+        let is_catalog = match name.0.len() {
+            1 => part(0).starts_with("pg_"),
+            n if n >= 2 => ["pg_catalog", "information_schema"].contains(&part(last - 1).as_str()),
+            _ => false,
+        };
+        if is_catalog {
+            self.catalog = true;
+        } else if !(name.0.len() == 1 && self.ctes.contains(&part(0))) {
+            self.storage = true;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn reads_only_catalog(s: &Sql) -> bool {
+    let mut v = CatalogOnly {
+        ctes: vec![],
+        catalog: false,
+        storage: false,
+    };
+    let _ = ast::Visit::visit(s, &mut v);
+    v.catalog && !v.storage
+}
+
+/// Whether an expression holds a subquery.
+struct HasQuery;
+
+impl Visitor for HasQuery {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
 }
 
 /// Conditions of a scalar subquery that mention only outer tables are moved out as `CASE WHEN cond THEN (subquery) END`,
@@ -157,6 +256,14 @@ fn hoist_outer_conditions(q: &mut Query) -> Option<Expr> {
     let SetExpr::Select(sel) = &mut *q.body else {
         return None;
     };
+    // An aggregate over no rows is a value (`count` is 0), a `CASE` without a match is NULL.
+    if sel
+        .projection
+        .iter()
+        .any(|i| i.to_string().to_lowercase().contains("count("))
+    {
+        return None;
+    }
     let inner = inner_aliases(sel);
     let sel_expr = sel.selection.take()?;
     let mut all = vec![];
@@ -189,19 +296,35 @@ fn hoist_outer_conditions(q: &mut Query) -> Option<Expr> {
     }
 }
 
-fn regclass_oid(name: &str) -> i64 {
+/// The oid of a catalog table, as `pg_class` of the real server has it; `None` for any other name.
+fn catalog_oid(name: &str) -> Option<i64> {
     match name.trim_start_matches("pg_catalog.") {
-        "pg_class" => 1259,
-        "pg_namespace" => 2615,
-        "pg_constraint" => 2606,
-        "pg_type" => 1247,
-        "pg_attribute" => 1249,
-        "pg_proc" => 1255,
-        "pg_database" => 1262,
-        "pg_index" => 2610,
-        "pg_description" => 2609,
-        n => n.parse().unwrap_or(0),
+        "pg_class" => Some(1259),
+        "pg_namespace" => Some(2615),
+        "pg_constraint" => Some(2606),
+        "pg_type" => Some(1247),
+        "pg_attribute" => Some(1249),
+        "pg_proc" => Some(1255),
+        "pg_database" => Some(1262),
+        "pg_index" => Some(2610),
+        "pg_description" => Some(2609),
+        n => n.parse().ok(),
     }
+}
+
+/// `'name'::regclass` gives the oid of the table: a constant for a catalog table or a number, else the
+/// `regclass_oid` function, which knows the tables of the statement and fails for an unknown name.
+fn regclass_expr(name: &str) -> Option<Expr> {
+    if let Some(oid) = catalog_oid(name) {
+        return parse_expr(&oid.to_string());
+    }
+    let name = name.trim();
+    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => quoted.to_string(),
+        None => name.to_lowercase(),
+    };
+    let name = name.strip_prefix("public.").unwrap_or(&name);
+    parse_expr(&format!("regclass_oid('{}')", name.replace('\'', "''")))
 }
 
 fn is_regclass(dt: &DataType) -> bool {
@@ -209,7 +332,10 @@ fn is_regclass(dt: &DataType) -> bool {
         || matches!(dt, DataType::Custom(n, _) if n.to_string().to_lowercase().ends_with("regclass"))
 }
 
-struct Pg;
+struct Pg {
+    /// The statement reads catalog tables only: see [`CatalogOnly`].
+    catalog: bool,
+}
 
 impl VisitorMut for Pg {
     type Break = ();
@@ -219,8 +345,11 @@ impl VisitorMut for Pg {
             Expr::Function(f) => {
                 last_only(&mut f.name);
                 // ARRAY(SELECT x ...) -> (SELECT array_agg(x) ...)
-                if f.name.to_string().eq_ignore_ascii_case("array")
+                if self.catalog
+                    && f.name.to_string().eq_ignore_ascii_case("array")
                     && let FunctionArguments::Subquery(q) = &mut f.args
+                    && q.limit_clause.is_none()
+                    && q.fetch.is_none()
                 {
                     let mut q = q.clone();
                     q.order_by = None;
@@ -229,7 +358,7 @@ impl VisitorMut for Pg {
                     }
                 }
             }
-            Expr::Subquery(q) => {
+            Expr::Subquery(q) if self.catalog => {
                 // A scalar subquery must be provably one row for the engine: aggregate the single output.
                 wrap_single_projection(q, "min");
                 if let Some(cond) = hoist_outer_conditions(q)
@@ -238,7 +367,7 @@ impl VisitorMut for Pg {
                     *e = new;
                 }
             }
-            Expr::Collate { expr, .. } => {
+            Expr::Collate { expr, .. } if self.catalog => {
                 let inner = std::mem::replace(&mut **expr, Expr::Identifier(Ident::new("x")));
                 *e = inner;
             }
@@ -248,7 +377,7 @@ impl VisitorMut for Pg {
                 if is_regclass(data_type)
                     && let Expr::Value(v) = &**expr
                     && let Some(name) = v.value.clone().into_string()
-                    && let Some(lit) = parse_expr(&regclass_oid(&name).to_string())
+                    && let Some(lit) = regclass_expr(&name)
                 {
                     **expr = lit;
                 }
@@ -315,7 +444,9 @@ impl VisitorMut for Pg {
     }
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        hide_order_subqueries(q);
+        if self.catalog {
+            hide_order_subqueries(q);
+        }
         fix_set_expr(&mut q.body);
         ControlFlow::Continue(())
     }
@@ -330,7 +461,7 @@ fn hide_order_subqueries(q: &mut Query) {
         return;
     };
     for (i, o) in list.iter_mut().enumerate() {
-        if o.expr.to_string().to_lowercase().contains("select") {
+        if ast::Visit::visit(&o.expr, &mut HasQuery).is_break() {
             let alias = internal("", format!("ord{i}"));
             let expr = std::mem::replace(&mut o.expr, Expr::Identifier(alias.clone()));
             sel.projection
@@ -367,7 +498,7 @@ fn fix_set_expr(body: &mut SetExpr) {
                     }
                     let key = expr.to_string();
                     if seen.contains(&key) {
-                        let alias = internal("?column?", idx);
+                        let alias = internal(&shown_name(expr), idx);
                         let expr = expr.clone();
                         *item = SelectItem::ExprWithAlias { expr, alias };
                     } else {
@@ -388,7 +519,8 @@ fn fix_set_expr(body: &mut SetExpr) {
 pub(crate) fn statement(stmt: &mut Statement) {
     match stmt {
         Statement::Statement(s) => {
-            let _ = s.visit(&mut Pg);
+            let catalog = reads_only_catalog(s);
+            let _ = s.visit(&mut Pg { catalog });
             if let Sql::Query(q) = &mut **s {
                 name_outputs(&mut q.body);
             }
@@ -410,6 +542,15 @@ fn pg_name(e: &Expr) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The name of an output that has none of its own: a column keeps its name, else as [`pg_name`].
+fn shown_name(e: &Expr) -> String {
+    match e {
+        Expr::Identifier(i) => i.value.clone(),
+        Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.clone()).unwrap_or_default(),
+        _ => pg_name(e).unwrap_or_else(|| "?column?".into()),
     }
 }
 

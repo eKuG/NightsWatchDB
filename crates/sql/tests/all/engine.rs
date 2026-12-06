@@ -491,3 +491,69 @@ async fn a_finished_statement_frees_its_slot_before_its_stream_is_dropped() {
     while second.next().await.is_some() {}
     drop(first);
 }
+
+/// A table whose scan panics.
+struct PanicTable;
+
+impl Table for PanicTable {
+    fn name(&self) -> &str {
+        "boom"
+    }
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        FixedTable::schema_of(&[("n", DataType::Int64, false)])
+    }
+    fn hints(&self) -> nwdb_sql::TableHints {
+        Default::default()
+    }
+    fn scan(
+        &self,
+        _request: nwdb_sql::ScanRequest,
+    ) -> Result<nwdb_sql::ScanIter, nwdb_sql::SqlError> {
+        panic!("the scan went wrong")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_a_statement_is_an_internal_error_and_the_engine_goes_on() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let source = TestSource::new(
+            vec![Arc::new(PanicTable) as Arc<dyn Table>],
+            Default::default(),
+        );
+        let limits = Limits {
+            max_statements: 1,
+            ..Limits::default()
+        };
+        let sql = engine(source, limits);
+        // Run on a task of its own: a panic that spread would end the task.
+        let first = {
+            let sql = sql.clone();
+            tokio::spawn(async move { run(&sql, "SELECT n FROM boom").await })
+        };
+        let err = first.await.expect("the statement panicked").unwrap_err();
+        assert_eq!(err.class(), ErrorClass::Internal, "{err}");
+        // The only slot is free again and the same engine answers.
+        let t = Instant::now();
+        assert_eq!(scalar(&sql, "SELECT 1 + 1").await.as_deref(), Some("2"));
+        assert!(t.elapsed() < STATEMENT_WAIT / 2, "waited {:?}", t.elapsed());
+        assert_eq!(
+            error_class(&sql, "SELECT n FROM boom").await,
+            ErrorClass::Internal
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn regclass_of_an_unknown_name_is_an_undefined_table() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (sql, _) = product_engine();
+        assert_eq!(
+            error_class(&sql, "SELECT 'nosuch'::regclass::oid").await,
+            ErrorClass::UndefinedTable
+        );
+    })
+    .await
+    .unwrap();
+}
