@@ -1270,7 +1270,7 @@ Altogether 69 proofs failed over the six sets of examinations (7 and 5, 6, 13,
 Live clients found what the recorded statements could not. The first run of
 CloudBeaver against the real server showed every scalar column as one generic
 type (the rows of `pg_type` were not PostgreSQL's), array columns as
-`{"{claude-sonnet-4-5}"}`, timestamps without a zone, about twenty folders of
+`{"{gpt-4o}"}`, timestamps without a zone, about twenty folders of
 the navigator failing to open, and a "Dependencies" statement that joined more
 than 12 tables and was refused. The type rows now are PostgreSQL 17's, the
 folders open (empty, because the database has no triggers, rules or policies),
