@@ -445,7 +445,7 @@ async fn a_column_beside_a_cube_of_thirty_columns_does_not_end_the_server_proces
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cube_of_twenty_columns_fails_with_its_memory_limit() {
+async fn a_cube_of_twenty_columns_is_refused_before_it_is_planned() {
     limited(300, async {
         let seen = outcome(
             Some(LIMIT_KIB),
@@ -454,10 +454,102 @@ async fn a_cube_of_twenty_columns_fails_with_its_memory_limit() {
         .await;
         assert!(seen.ended.is_empty(), "{:#?}", seen.ended);
         assert!(
-            seen.answers.iter().any(|a| a.contains("53200")),
+            seen.answers.iter().any(|a| a.contains("54001")),
             "{:#?}",
             seen.answers
         );
+    })
+    .await;
+}
+
+/// `GROUP BY` of `items` over a table of the one-row columns `c1` to `c13`, read in a CTE.
+fn grouped(items: &str) -> String {
+    format!(
+        "with t as (select {}) select count(*) from t group by {items}",
+        columns(13)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_by_makes_at_most_four_thousand_ninety_six_grouping_sets() {
+    limited(120, async {
+        let (sql, _) = crate::support::product_engine();
+        let sets = |n: usize| {
+            (1..=n)
+                .map(|i| format!("(c{})", 1 + i % 13))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for ok in [
+            grouped("rollup(c1, c2)"),
+            grouped("cube(c1, c2, c3)"),
+            grouped(&format!("cube({})", names(1, 12))),
+            grouped(&format!("c13, cube({})", names(1, 12))),
+            grouped(&format!("grouping sets ({})", sets(4_096))),
+            grouped("grouping sets ((c1, c2), (c1), ())"),
+            "select service_name, count(*) from spans group by rollup(service_name, name)".into(),
+        ] {
+            let r = crate::support::run(&sql, &ok).await;
+            assert!(
+                r.is_ok(),
+                "{}: {:?}",
+                &ok[ok.len() - 60..],
+                r.err().map(|e| e.to_string())
+            );
+        }
+        for refused in [
+            grouped(&format!("cube({})", names(1, 13))),
+            grouped(&format!("rollup(c13), cube({})", names(1, 12))),
+            grouped(&format!("cube({}), cube({})", names(1, 6), names(7, 13))),
+            grouped(&format!("c1, cube({}), rollup(c1)", names(1, 12))),
+            grouped(&format!("grouping sets ({})", sets(4_097))),
+            grouped(&format!("cube({}{})", names(1, 13), ", c1".repeat(60))),
+            format!("select * from ({}) s", cube(13)),
+            format!("with x as ({}) select * from x", cube(13)),
+            format!(
+                "select (select count(*) from (select {}) t group by cube({})) as n",
+                columns(13),
+                names(1, 13)
+            ),
+        ] {
+            match crate::support::run(&sql, &refused).await {
+                Ok(_) => panic!("answered: {}", &refused[refused.len() - 60..]),
+                Err(e) => assert_eq!(
+                    e.class(),
+                    nwdb_sql::ErrorClass::TooComplex,
+                    "{}",
+                    e.message()
+                ),
+            }
+        }
+        // Not accepted by the parser of this dialect: refused, not planned.
+        assert!(
+            crate::support::run(&sql, &grouped("c1 with rollup"))
+                .await
+                .is_err()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_cube_leaves_the_session_usable() {
+    limited(120, async {
+        let mut server = Child3::start(Some(LIMIT_KIB));
+        let mut c = Raw::open(server.addr).await;
+        for sql in [
+            cube(30),
+            format!(
+                "select count(*) from (select {}) t group by c31, cube({})",
+                columns(31),
+                names(1, 30)
+            ),
+        ] {
+            let (code, seen) = refused_then_usable(&mut c, &q(&sql)).await;
+            assert_eq!(code.as_deref(), Some("54001"), "{seen}");
+            assert!(seen.ends_with("/TDCZ"), "{seen}");
+        }
+        assert!(server.ended().is_none(), "the process ended");
     })
     .await;
 }

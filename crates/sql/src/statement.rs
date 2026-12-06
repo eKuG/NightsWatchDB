@@ -4,7 +4,7 @@ use datafusion::sql::parser::{DFParser, ResetStatement, Statement as Df};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr,
+    Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr,
     Statement as Sql, TableFactor, Visit, Visitor, visit_relations,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -65,6 +65,9 @@ const MAX_EXPLAIN: usize = 2;
 /// parser builds the `[]` after a type in a loop its recursion limit does not see, and much of the
 /// library recurses once per level of a type (casting, formatting, comparing, dropping it).
 pub(crate) const MAX_TYPE_DEPTH: usize = 32;
+/// Grouping sets one GROUP BY may expand to (PostgreSQL's own limit): the planner lists every one of
+/// them, outside the memory pool, and a CUBE of `n` columns has `2^n`.
+pub(crate) const MAX_GROUPING_SETS: usize = 4_096;
 
 fn too_complex(what: String) -> SqlError {
     SqlError::new(
@@ -377,6 +380,17 @@ impl Visitor for Expanded {
                 "its select list has more than {MAX_TABLES} wildcards"
             ));
         }
+        if let GroupByExpr::Expressions(items, _) = &s.group_by
+            && items
+                .iter()
+                .fold(1usize, |n, e| n.saturating_mul(grouping_sets(e)))
+                > MAX_GROUPING_SETS
+        {
+            return ControlFlow::Break(format!(
+                "its GROUP BY makes more than {MAX_GROUPING_SETS} grouping sets (a CUBE of n \
+                 columns makes 2^n, a ROLLUP n + 1)"
+            ));
+        }
         ControlFlow::Continue(())
     }
 
@@ -418,6 +432,21 @@ impl Visitor for Expanded {
         }
         self.now -= 1;
         ControlFlow::Continue(())
+    }
+}
+
+/// The grouping sets one item of a GROUP BY makes (the items of one GROUP BY multiply), saturating.
+fn grouping_sets(e: &Expr) -> usize {
+    match e {
+        Expr::Cube(v) => 1usize.checked_shl(v.len() as u32).unwrap_or(usize::MAX),
+        Expr::Rollup(v) => v.len().saturating_add(1),
+        Expr::GroupingSets(sets) => sets.iter().fold(0usize, |t, set| {
+            t.saturating_add(
+                set.iter()
+                    .fold(1usize, |n, e| n.saturating_mul(grouping_sets(e))),
+            )
+        }),
+        _ => 1,
     }
 }
 
