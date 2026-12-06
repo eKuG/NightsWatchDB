@@ -8,15 +8,17 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::arrow::array::{
     ArrayRef, BooleanArray, Float32Array, Int16Array, Int16Builder, Int32Array, ListBuilder,
-    RecordBatch, StringArray, StringBuilder, UInt32Array,
+    RecordBatch, StringArray, StringBuilder, TimestampMicrosecondArray, UInt32Array, UInt32Builder,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{MemorySchemaProvider, SchemaProvider, TableFunctionImpl, TableProvider};
 use datafusion::common::Result;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::DataType as SqlType;
+
+mod columns;
 
 use crate::bounded;
 use crate::functions::{self, SETTINGS, TYPES, pg_type_oid};
@@ -35,6 +37,8 @@ enum T {
     Bool,
     TextArr,
     Int2Arr,
+    OidArr,
+    Tstz,
 }
 
 impl T {
@@ -49,6 +53,8 @@ impl T {
             T::Bool => DataType::Boolean,
             T::TextArr => list(DataType::Utf8),
             T::Int2Arr => list(DataType::Int16),
+            T::OidArr => list(DataType::UInt32),
+            T::Tstz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         }
     }
 }
@@ -114,6 +120,12 @@ fn array(t: T, cells: Vec<Option<C>>) -> ArrayRef {
             cells.iter().for_each(|_| b.append_null());
             Arc::new(b.finish())
         }
+        OidArr => {
+            let mut b = ListBuilder::new(UInt32Builder::new());
+            cells.iter().for_each(|_| b.append_null());
+            Arc::new(b.finish())
+        }
+        Tstz => Arc::new(TimestampMicrosecondArray::new_null(cells.len()).with_timezone("UTC")),
     }
 }
 
@@ -172,17 +184,24 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
         .iter()
         .flat_map(|t| {
             t.schema.fields().iter().enumerate().map(|(i, f)| {
+                let oid = pg_type_oid(f.data_type());
+                let ty = TYPES.iter().find(|t| t.oid == oid).expect("a listed type");
                 vec![
                     ("attrelid", I(t.oid)),
                     ("attstattarget", I(-1)),
                     ("attname", O(f.name().clone())),
-                    ("atttypid", I(pg_type_oid(f.data_type()))),
+                    ("atttypid", I(oid)),
+                    ("attlen", I(ty.len)),
                     ("attnum", I(i as i64 + 1)),
+                    ("attndims", I((ty.elem != 0) as i64)),
                     ("atttypmod", I(-1)),
+                    ("attbyval", B(ty.by_val())),
+                    ("attalign", O(ty.align.to_string())),
                     ("attnotnull", B(!f.is_nullable())),
-                    ("attstorage", S("p")),
+                    ("attstorage", O(ty.storage.to_string())),
                     ("attidentity", S("")),
                     ("attgenerated", S("")),
+                    ("attislocal", B(true)),
                 ]
             })
         })
@@ -194,29 +213,26 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 ("oid", I(t.oid)),
                 ("typname", S(t.name)),
                 ("typnamespace", I(11)),
+                ("typowner", I(10)),
                 ("typlen", I(t.len)),
+                ("typbyval", B(t.by_val())),
                 ("typtype", S("b")),
-                ("typcategory", S(if t.elem == 0 { "U" } else { "A" })),
+                ("typcategory", O(t.category.to_string())),
+                ("typispreferred", B(t.preferred)),
+                ("typisdefined", B(true)),
+                ("typdelim", S(",")),
                 ("typelem", I(t.elem)),
-                (
-                    "typinput",
-                    S(if t.elem == 0 {
-                        "-"
-                    } else {
-                        "pg_catalog.array_in"
-                    }),
-                ),
+                ("typarray", I(t.array)),
+                ("typinput", O(t.func("in"))),
+                ("typoutput", O(t.func("out"))),
+                ("typreceive", O(t.func("recv"))),
+                ("typsend", O(t.func("send"))),
+                ("typalign", O(t.align.to_string())),
+                ("typstorage", O(t.storage.to_string())),
+                ("typtypmod", I(-1)),
+                ("typcollation", I(t.collation)),
             ]
         })
-        .chain([vec![
-            ("oid", I(1034)),
-            ("typname", S("_aclitem")),
-            ("typnamespace", I(11)),
-            ("typtype", S("b")),
-            ("typcategory", S("A")),
-            ("typelem", I(1033)),
-            ("typinput", S("pg_catalog.array_in")),
-        ]])
         .collect();
     let class_rows: Vec<Row> = infos
         .iter()
@@ -363,6 +379,11 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                     ("typelem", Oid),
                     ("typarray", Oid),
                     ("typinput", Text),
+                    ("typoutput", Text),
+                    ("typreceive", Text),
+                    ("typsend", Text),
+                    ("typalign", Char),
+                    ("typstorage", Char),
                     ("typbasetype", Oid),
                     ("typtypmod", Int4),
                     ("typnotnull", Bool),
@@ -566,20 +587,14 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
         (
             "pg_roles",
             table(
-                &[
-                    ("oid", Oid),
-                    ("rolname", Text),
-                    ("rolsuper", Bool),
-                    ("rolinherit", Bool),
-                    ("rolcreaterole", Bool),
-                    ("rolcreatedb", Bool),
-                    ("rolcanlogin", Bool),
-                ],
+                columns::PG_ROLES,
                 vec![vec![
                     ("oid", I(10)),
                     ("rolname", S("nwdb")),
                     ("rolsuper", B(false)),
+                    ("rolinherit", B(true)),
                     ("rolcanlogin", B(true)),
+                    ("rolconnlimit", I(-1)),
                 ]],
             ),
         ),
@@ -595,19 +610,7 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 vec![],
             ),
         ),
-        (
-            "pg_proc",
-            table(
-                &[
-                    ("oid", Oid),
-                    ("proname", Text),
-                    ("pronamespace", Oid),
-                    ("proowner", Oid),
-                    ("prokind", Char),
-                ],
-                vec![],
-            ),
-        ),
+        ("pg_proc", table(columns::PG_PROC, vec![])),
         (
             "pg_policy",
             table(
@@ -662,13 +665,32 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 vec![],
             ),
         ),
+        ("pg_extension", table(columns::PG_EXTENSION, vec![])),
+        ("pg_trigger", table(columns::PG_TRIGGER, vec![])),
+        ("pg_policies", table(columns::PG_POLICIES, vec![])),
+        ("pg_aggregate", table(columns::PG_AGGREGATE, vec![])),
+        ("pg_tablespace", table(columns::PG_TABLESPACE, vec![])),
+        ("pg_rewrite", table(columns::PG_REWRITE, vec![])),
+        ("pg_event_trigger", table(columns::PG_EVENT_TRIGGER, vec![])),
+        ("pg_subscription", table(columns::PG_SUBSCRIPTION, vec![])),
         (
-            "pg_extension",
-            table(
-                &[("oid", Oid), ("extname", Text), ("extversion", Text)],
-                vec![],
-            ),
+            "pg_available_extensions",
+            table(columns::PG_AVAILABLE_EXTENSIONS, vec![]),
         ),
+        (
+            "pg_foreign_data_wrapper",
+            table(columns::PG_FOREIGN_DATA_WRAPPER, vec![]),
+        ),
+        (
+            "pg_foreign_server",
+            table(columns::PG_FOREIGN_SERVER, vec![]),
+        ),
+        ("pg_shdescription", table(columns::PG_SHDESCRIPTION, vec![])),
+        ("pg_auth_members", table(columns::PG_AUTH_MEMBERS, vec![])),
+        ("pg_conversion", table(columns::PG_CONVERSION, vec![])),
+        ("pg_language", table(columns::PG_LANGUAGE, vec![])),
+        ("pg_opclass", table(columns::PG_OPCLASS, vec![])),
+        ("pg_opfamily", table(columns::PG_OPFAMILY, vec![])),
     ]
 }
 

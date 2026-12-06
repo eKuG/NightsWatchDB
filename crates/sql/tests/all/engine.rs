@@ -403,13 +403,22 @@ async fn memory_over_the_limit_is_an_error_and_never_spills() {
         };
         let sql = gen_engine(&gen_table, limits);
         let before = temp_entries();
-        for text in [
-            "SELECT s, count(*) FROM gen GROUP BY s",
-            "SELECT s FROM gen ORDER BY s DESC",
-            "SELECT count(DISTINCT s) FROM gen",
+        for (text, what) in [
+            ("SELECT s, count(*) FROM gen GROUP BY s", "an aggregate"),
+            ("SELECT s FROM gen ORDER BY s DESC", "a sort"),
+            ("SELECT count(DISTINCT s) FROM gen", "an aggregate"),
         ] {
             let e = run(&sql, text).await.unwrap_err();
             assert_eq!(e.class(), ErrorClass::ResourceLimit, "{text}: {e}");
+            assert!(
+                e.message().starts_with(&format!(
+                    "the statement needed more memory for {what} than its memory limit"
+                )) && e
+                    .message()
+                    .ends_with(" allows: add a LIMIT or a WHERE, or select fewer columns"),
+                "{text}: {e}"
+            );
+            assert!(!e.message().contains('\n'), "{text}: {e}");
         }
         assert_eq!(
             temp_entries(),
@@ -431,6 +440,32 @@ async fn memory_over_the_limit_is_an_error_and_never_spills() {
     })
     .await
     .expect("test hung");
+}
+
+#[tokio::test]
+async fn errors_of_the_parser_are_sentences_and_copy_is_refused() {
+    let (sql, _) = product_engine();
+    let e = run(&sql, "selec * form spans").await.unwrap_err();
+    assert_eq!(e.class(), ErrorClass::Syntax);
+    assert_eq!(
+        e.message(),
+        "syntax error: expected an SQL statement, found: selec at line 1, column 1"
+    );
+    let e = run(&sql, "SELECT 'abc").await.unwrap_err();
+    assert_eq!(e.class(), ErrorClass::Syntax);
+    assert!(e.message().starts_with("syntax error: "), "{e}");
+    for text in [
+        "copy spans to stdout",
+        "COPY (select 1) TO STDOUT",
+        "copy spans from stdin;",
+        "  /* c */ COPY spans TO 'x.csv'",
+    ] {
+        let e = run(&sql, text).await.unwrap_err();
+        assert_eq!(e.class(), ErrorClass::ReadOnly, "{text}");
+        assert!(e.message().starts_with("COPY is refused"), "{text}: {e}");
+    }
+    // A column or a string that is called copy is no COPY statement.
+    assert_eq!(scalar(&sql, "SELECT 'copy'").await.unwrap(), "copy");
 }
 
 #[tokio::test]
