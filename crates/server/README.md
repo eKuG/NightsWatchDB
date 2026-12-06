@@ -64,7 +64,7 @@ model output. For that reason all listeners default to the loopback address
 - **Docker.** The container image listens on `0.0.0.0` inside the container,
   so the published port is the access control for other machines. Publish the
   ports on the loopback address only: `-p 127.0.0.1:4317:4317 -p
-  127.0.0.1:4320:4320`. `-p 4320:4320` publishes to every interface of the
+  127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322`. `-p 4320:4320` publishes to every interface of the
   host, and anything that can reach it can read and write (there is no
   authentication); a network firewall or `-p 127.0.0.1:...` is what stops that.
   The host check is on in the container too, so a web page in the user's own
@@ -72,6 +72,9 @@ model output. For that reason all listeners default to the loopback address
   rebound name; reached by the address or `localhost` it works as before. A
   client that uses another name sets `NWDB_API_ALLOWED_HOSTS` (see the Docker
   network case above).
+- **The SQL endpoint.** `--pg-addr` has no authentication and no TLS either, and
+  no host check: any client that can reach the port can read every stored value
+  and can load the server with statements (see SQL endpoint). It is read-only.
 - **Files.** A data directory that the server creates has mode 0700. An
   existing directory is not changed.
 
@@ -90,7 +93,7 @@ Container (build from the repository root):
 docker build -t nightswatchdb .
 docker run -d --name nwdb \
   -v nwdb-data:/var/lib/nightswatchdb \
-  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 \
+  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   nightswatchdb
 ```
 
@@ -154,8 +157,9 @@ psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
 Any user name and database name are accepted and no password is asked for.
 
 **There is no authentication and no TLS on this endpoint, as on the HTTP API.
-Anyone who can reach the address can read all stored data, so a bind address
-other than loopback needs a network you trust.** The container image binds it
+Anyone who can reach the address can read all stored data and can load the
+server with statements, so a bind address other than loopback needs a network
+you trust.** The endpoint is read-only: nothing can be written through it. The container image binds it
 on every interface (as it does the other two ports), so publish `4322` on the
 loopback address only: `-p 127.0.0.1:4322:4322`.
 
@@ -166,11 +170,14 @@ and giving it (or `NWDB_PG_ADDR`) with an address is a usage error (exit code
 2).
 
 SQL work does not run on the runtime that serves OTLP ingest and the HTTP API.
-Planning a statement, and the table scans (which are blocking threads), run on
-a runtime of its own with two worker threads named `nwdb-sql`, so a heavy query
-cannot take a thread that ingest needs (it still shares the machine's CPUs and
-memory; each statement is bounded by the limits in `crates/sql/README.md`).
-The limits and the wire settings are the defaults: 64 sessions at once.
+The sessions run on a runtime of its own with two worker threads named
+`nwdb-sql`. Each statement is planned and run on threads that the SQL library
+owns (a thread of its own for each running statement, a few for planning, and
+blocking threads for the table scans), so a heavy query cannot take a thread
+that ingest needs. It still shares the machine's CPUs and memory; each
+statement is bounded by the limits in `crates/sql/README.md`. The limits and
+the wire settings are the defaults: 64 sessions at once, 8 statements running
+at once.
 
 ### Retention
 
@@ -935,10 +942,13 @@ metrics request is then about 5.95 MiB decompressed, and a larger one gets
 
 **What is built**: list streams; query with `last`, `min`, `max`, `avg`, `sum`, `count`,
 `rate`, `increase` and `by`; explicit histogram quantile; exemplars; series
-listing; exponential quantile. **What waits for SQL**: joins with spans and
+listing; exponential quantile. **What the routes leave out**: joins with spans and
 logs, expressions and arithmetic between metrics, top-k, gap filling and
 interpolation, regex and negative filters, offsets and comparisons, summary
-quantiles, rollups.
+quantiles, rollups. A statement over `metric_series` and `metric_points` in the
+SQL endpoint can express joins with spans and logs, arithmetic, top-k, regex
+and negative filters and summary quantiles (they are columns); gap filling,
+interpolation and rollups are not built.
 
 Where the OTLP metrics protocol and the OpenTelemetry metrics data model have a
 rule, these rules follow it. A point covers (start, time]. A start equal to the
@@ -1290,7 +1300,7 @@ acknowledged, and their senders retry.
 ## What is missing
 
 - OTLP over HTTP (traces, logs and metrics go over gRPC only).
-- Authentication and TLS.
+- Authentication and TLS, on all three listeners.
 - Writing spans or traces through the API (it takes annotations only), and
   annotating a trace before its spans have arrived.
 - Searching or aggregating by annotation beyond the list filter.
