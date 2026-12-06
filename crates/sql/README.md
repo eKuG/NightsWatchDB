@@ -610,9 +610,11 @@ A client that stops reading blocks the socket write, so the server takes no
 more rows. While the write is blocked the statement's deadline still runs:
 when it passes, the slot is freed and the connection is closed without a
 message (part of a message may be on the wire). The deadline of a suspended
-portal is watched during every write of the connection too: when it passes
-the portal's statement ends and its slot is free, whether or not the client
-ever reads again (a later `Execute` of it fails with 57014). A cancel while the
+portal is watched while the connection reads and writes too: when it passes
+the portal's statement is dropped, whether or not the client ever reads
+again (a later `Execute` of it fails with 57014), and its slot is free once
+its driver has ended, at the next batch any of its operators asks for (see
+Where statements run). A cancel while the
 write is blocked ends the statement and keeps the session (see CancelRequest).
 Rows already encoded are sent when no further batch is ready, so a slow table's
 first rows arrive without waiting for a full buffer.
@@ -647,14 +649,29 @@ Worst case at the defaults, in bytes:
                            times their size at the peak)
                            = 8 * (256 + 64 + 64 + 65 + 12) MiB          = about 3.6 GiB
     outside the pool       one value of at most 16 MiB for each call of a
-                           capped function in progress, the batches of the
-                           scan channels (two for each of at most 8 scans per
-                           statement) and of the channel to the caller (two),
-                           and values grown by repeated concatenation (see
-                           Bounded functions)
+                           capped function in progress (calls side by side
+                           add up), the batches of the scan channels (two for
+                           each of at most 8 scans per statement) and of the
+                           channel to the caller (two), the batch being
+                           encoded and one row of it
 
 The first two lines are the cost of the front end, and move with the limits
-they name.
+they name. The last line has no fixed bound: a batch is up to 8,192 rows, and
+a constant is copied into every row of it. Measured in a debug build, each
+statement on a server in a child process limited to 7 GiB of address space
+(standing for a machine of 8 GB), alone and eight at once:
+
+| statement | alone | eight at once |
+|---|---|---|
+| `select repeat('x', 16000000) from generate_series(1, 8192)` | `XX000` in 0.3 s (the library panics before it builds an array over 2 GiB of text, and the panic ends the statement), peak 191 MB | the same for all eight, peak 0.8 GB |
+| the same value through a cross join | the same, peak 223 MB | the same, peak 1.1 GB |
+| a 200 KiB literal over 100,000 rows | answered, 19.5 GB sent in 3.5 s, peak 3.0 GB | some answered, the others `XX000` when an allocation failed, peak 4.9 GB; the process lived |
+| the same literal in 1,000 columns | rows of 200 MB each, 787 sent in 30 s, peak 5.4 GB | the process ended with SIGABRT |
+
+Where an allocation of the library's buffers fails, the statement ends with
+`XX000` and the process lives; where an allocation of a standard collection
+fails, the process aborts, and where the machine commits memory it cannot
+hold, the system ends the process.
 
 ### Transactions
 
@@ -715,9 +732,12 @@ what it produced. `execute` does not use these threads: it parses, rewrites,
 plans, optimizes, builds the physical plan, runs it and drops all of it on
 the statement's driver (see Where statements run), whose stack is 64 MiB.
 What a `Prepared`, an error and a wire message hold is flat (text, a schema,
-types, strings), so nothing that recurses is cloned, displayed or dropped on
-the caller's runtime or on a connection's task: `Describe` and `Bind` read
-the stored schema and types.
+types, strings) except the types of the result columns and parameters, which
+can nest. They nest at most 32 levels, checked before any formatter, encoder
+or description is built from them (see the bounds below), so what is
+cloned, displayed or dropped on the caller's runtime or on a connection's task
+recurses at most 32 levels: `Describe` and `Bind` read the stored schema and
+types.
 
 Parsing, our rewrite, cloning, displaying and dropping the tree, planning,
 optimizing and running the plan all recurse once per level of nesting, and
@@ -731,7 +751,8 @@ three times:
   and separators) number at most 20,000, which bounds how deep the parser's
   tree can be, and so how deep dropping it recurses; `UNION`, `INTERSECT` and
   `EXCEPT` appear at most 100 times; `EXPLAIN` at most twice (the parser
-  recurses once for each, with no limit of its own).
+  recurses once for each, with no limit of its own); a run of `[]` (the
+  dimensions of an array type, or empty subscripts) is at most 32 long.
 - On its tree, after it is parsed and before anything else walks it, as the
   plan will have it, every reference to a CTE expanded:
   - it nests at most 512 levels: a query, an expression (a chain of `a + b +
@@ -760,8 +781,9 @@ three times:
   (2^40 reads) is measured in one walk of its text. The walk recurses once
   per level of the tree and stops at the first level over 512, so it
   recurses at most that deep whatever the tree is; what it does not count as
-  a level is bounded by the parser (types, brackets) or by the tokens (a
-  chain of set operations).
+  a level is bounded by the parser's recursion limit (brackets, `ARRAY<...>`),
+  by the run of `[]` above (the parser reads the `[]` of a type in a loop
+  that its limit does not see) or by the tokens (a chain of set operations).
 - On its logical plan, after it is planned and before it is optimized: at
   most 70,000 nodes (plan nodes and the nodes of their expressions,
   sub-queries included, a part used twice counted twice; an IN list of
@@ -777,7 +799,18 @@ Besides these:
   a thread and a state of its own): counted in the plan, subqueries and
   repeated uses of a table included, catalog tables (in memory) not;
 - a parameter number is at most 65,535 (checked before anything is sized by
-  it).
+  it);
+- a type nests at most 32 levels (each list, struct, map, union, dictionary
+  and run-end-encoded type is a level): the casts of the logical plan are
+  checked with its count, and the type of every result column and every
+  parameter before anything is built from it (`TooComplex`);
+- a GROUP BY makes at most 4,096 grouping sets, counted on the parsed
+  statement with saturating arithmetic before anything is planned, in every
+  sub-select and CTE: a CUBE of `n` columns makes 2^n, a ROLLUP of `n` makes
+  `n + 1`, GROUPING SETS the sum of its sets (a CUBE or ROLLUP inside one
+  expanded), and the items of one GROUP BY multiply (`TooComplex`). `WITH
+  ROLLUP` and `WITH CUBE` are syntax errors in this dialect. Planning 4,096
+  sets takes under 0.1 s; running them is 4,096 aggregates (see Known gaps).
 
 The parser has a recursion limit of its own (50 levels of brackets, function
 calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
@@ -809,13 +842,16 @@ shape ended the process at any size it reached: time binds, not the stack.
 
 So the bounds are a quarter or less of the largest sizes that ran: 512
 levels against chains of 2,048, 64 relations against joins of 1,024 and
-more, 100 set operations against 2,048. Within them the slowest statements
-found take about 2 s in a debug build: a `concat` of 70,000 arguments (0.9 s
-on a planning thread, 1.9 s on its driver), and chains of `+` that weigh
-600,000 together (about 2 s on the driver). The longest a planning job runs
-is a statement at the statement limit that its plan budget refuses once it
-is planned: 1.7 s for that `concat` of 131,050 arguments. A release build is
-several times faster.
+more, 100 set operations against 2,048. Within them a `concat` of 70,000
+arguments takes 0.9 s on a planning thread and 1.9 s on its driver, and
+chains of `+` that weigh 600,000 together about 2 s on the driver, in a
+debug build. The slowest statement found is a stack of 480 window functions
+at the weight bound: 0.6 s on a planning thread, then about 25 s on its
+driver, almost all of it optimizing and building the physical plan, which
+cannot be interrupted (`checks3::what_the_bounds_cost`). The longest a
+planning job runs is a statement at the statement limit that its plan budget
+refuses once it is planned: 1.7 s for that `concat` of 131,050 arguments. A
+release build is several times faster.
 
 `StatementKind` says who answers a statement:
 
@@ -843,8 +879,17 @@ splits it.
   The driver parses, measures, rewrites and plans the statement, counts its
   plan, converts the parameters into it, optimizes it, builds the physical
   plan, and polls the result stream, racing every poll against the statement's
-  stop signal and its deadline. It sends batches through a channel of two
-  batches. Scans run on blocking threads of the driver's runtime.
+  stop signal and its deadline. Each operator of the physical plan is also
+  wrapped, after the plan is optimized, so that its output stream looks at
+  the stop signal and the deadline before each batch it gives: an operator
+  that takes many batches from its child in one poll (a join that emits a
+  batch per row, an aggregate, a window) ends at its child's next batch. The
+  wrapper changes no result, order, partitioning or statistics and is not
+  shown by `EXPLAIN`; it adds no measurable time (a scan and aggregate of
+  30,000,000 rows, five runs each in a debug build: 0.64 to 0.67 s with it,
+  0.66 to 0.67 s without, `checks3::what_the_stop_wrapper_costs`). It
+  sends batches through a channel of two batches. Scans run on blocking
+  threads of the driver's runtime.
 - **The caller's stream.** `RowStream` receives from that channel and watches
   the deadline and the `Cancel` with timers of the caller's runtime. When
   either fires it answers `Deadline` or `Cancelled` at once, whatever the
@@ -853,14 +898,16 @@ splits it.
   poll is that error. Dropping the stream tells the driver to stop.
 - **The slot.** The driver holds the statement's slot, and the slot is released
   only when the driver has really ended (after its scans have ended). A driver
-  between two polls ends at once when told to stop. A driver inside one call
-  of a function, or one planning step, cannot be interrupted: it finishes the
-  call first, and keeps its slot, its thread and its CPU until then. That is
-  the bound on threads and CPU: at most `max_statements` drivers exist, so
-  the process holds a fixed number of them however many statements are
-  abandoned, and a new statement waits for a slot (and fails after
-  `STATEMENT_WAIT`) while they finish. How long one call can run is bounded by
-  the limits on functions below.
+  told to stop ends at the next batch any of its operators asks for. What
+  runs between two batches cannot be interrupted: one call of a function, one
+  planning or optimizing step, and the work one operator does on one batch.
+  The driver finishes it first, and keeps its slot, its thread and its CPU
+  until then. How long one call can run is bounded by the limits on functions
+  below; how long one batch or one planning step can run is not bounded (see
+  Known gaps). At most `max_statements` drivers exist, so the process holds a
+  fixed number of threads however many statements are abandoned, and a new
+  statement waits for a slot (and fails after `STATEMENT_WAIT`) while they
+  finish.
 - **A panic** on a driver ends the statement with `Internal` and releases its
   slot.
 
@@ -876,7 +923,7 @@ anything is allocated:
 
 | what | functions | limit |
 |---|---|---|
-| value size | `repeat`, `lpad`, `rpad` (counted in characters, so up to 4 times as many bytes), `array_repeat`, `array_resize`, the list forms of `range` and `generate_series` (integers only; over dates and timestamps they are available as table functions only), `replace`, `regexp_replace` (a bound from the lengths, not the matches), `array_to_string`, `concat_ws`, `array_replace`, `array_replace_n`, `array_replace_all`, and their aliases (`list_*`, `array_join`) | one call builds at most the smaller of 16 MiB and `memory_bytes` |
+| value size | `repeat`, `lpad`, `rpad` (counted in characters, so up to 4 times as many bytes), `array_repeat`, `array_resize`, the list forms of `range` and `generate_series` (integers only; over dates and timestamps they are available as table functions only), `replace`, `regexp_replace` (a bound from the lengths, not the matches), `array_to_string`, `concat_ws`, `array_replace`, `array_replace_n`, `array_replace_all`, the operator `\|\|` (of texts, bytes and lists), `concat`, `array_concat`, `array_append`, `array_prepend`, and their aliases (`list_*`, `array_join`, `array_cat`, `array_push_*`) | one call builds at most the smaller of 16 MiB and `memory_bytes` |
 | work | `levenshtein`, `btrim`, `ltrim`, `rtrim`, `trim` with a set of characters | the product of the lengths in bytes of the two arguments, summed over the rows of the call, is at most 16,000,000 (about 0.2 s in a debug build) |
 | not registered | `arrow_cast`, `arrow_try_cast`, `cast_to_type`, `try_cast_to_type` | they reach large strings, lists and views, which the tables never produce |
 
@@ -886,12 +933,25 @@ debug build), and its result is no larger than a fixed multiple of them. A test 
 registry of the session with its list of classified functions, so a library
 upgrade that adds a function fails it until the function is classified.
 
+`||` is an operator, which the library computes outside any function. The
+session plans it as a call of the library's own kernel, with the operator's
+types, implicit casts and NULL handling (`x || NULL` is NULL), through the
+same check; the library's planner writes `||` of lists as calls of its own
+`array_concat`, `array_append` and `array_prepend`, which the session puts
+through their capped forms. The test also compares the list of the
+library's expression planners (which write operators as calls) with the ones
+looked at, so a planner that an upgrade adds fails it too. So a value grown
+by repeated concatenation stops at the cap: the step that would pass it is
+refused.
+
 What this does not bound:
 
-- A value can still grow by repeated concatenation (`||`, `concat`,
-  `array_concat`, `array_union`, nested calls of the functions above), each
-  step at most doubling it, up to the string array limit of the library (2 GiB
-  for text). Such a value is built outside the memory pool.
+- The cap is on one call. Many capped values side by side (a select list or
+  `make_array` of many `repeat` calls, each under 16 MiB) or one capped value
+  repeated over many rows add up outside the memory pool, up to what the
+  statement's text and plan bounds allow (see the worst case under Memory).
+- `array_union`, `make_array` and the other functions that hold each argument
+  once are not capped: their result is the sum of their arguments.
 - Matching a regular expression (`regexp_*`, `~`, `LIKE`) takes time
   proportional to the text and to the compiled size of the pattern, and a
   pattern with nested counted repetitions (`((a{1,30}){1,30}){1,30}`) can keep
@@ -905,15 +965,16 @@ What this does not bound:
 | limit | default | what happens |
 |---|---|---|
 | `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels, the channel to the caller and buffers an operator does not register are not counted. Values built by one call of a function are not counted either, but the functions that build them are capped (see Bounded functions). |
-| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not. At the deadline the caller's stream ends with a `Deadline` error at once and tells the driver to stop; the driver stops at its next poll, and a call already running finishes first and keeps the slot (see Where statements run). |
+| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not. At the deadline the caller's stream ends with a `Deadline` error at once and tells the driver to stop; the driver stops at the next batch any of its operators asks for, and a call, a planning step or the work on a batch already running finishes first and keeps the slot (see Where statements run). |
 | `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held by the statement's driver until the driver has ended, not until the caller is done with the stream. `prepare` takes no slot; it uses one of the 4 planning threads (see Statement text and depth). |
 | `scan_state_bytes` | 64 MiB per statement | divided evenly between the scans of the statement (one scan gets all of it, eight get 8 MiB each) and handed to each table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
 | scans | 8 per statement | a statement that reads more than 8 storage tables at once (a table read twice is two scans) fails with `TooComplex` before anything is read. Catalog tables are in memory and do not count. |
 
 `Cancel` is a handle the caller keeps: `cancel()` makes the stream answer
 `Cancelled` at once, also while rows are flowing, and tells the driver to
-stop; the driver stops at its next poll (a call already running finishes
-first). Dropping the stream tells the driver to stop without an error.
+stop; the driver stops at the next batch any of its operators asks for (a
+call or the work on a batch already running finishes first). Dropping the
+stream tells the driver to stop without an error.
 
 ### Errors
 
@@ -921,7 +982,8 @@ first). Dropping the stream tells the driver to stop without an error.
 `Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
 `UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
 `ResourceLimit`, `TooComplex` (tokens, nesting, relations, weight, wildcards,
-the plan's size, scans or parameter number over the bounds above),
+the plan's size, scans, parameter number, the nesting of a type or the
+grouping sets of a GROUP BY over the bounds above),
 `Deadline`, `Cancelled`, `DataException`, `DatetimeOverflow`, `Internal`. A parameter value that
 does not convert to its type is a `DataException`.
 `DataException` is a value that cannot be computed (division by zero, a cast
@@ -1004,17 +1066,34 @@ Limits).
 ## Known gaps
 
 - The memory pool does not count everything (see Limits and Bounded
-  functions): the batches in the channels, the values of capped functions
-  and values grown by repeated concatenation are outside it. The caps and the
-  deadline bound the rest, except what Bounded functions lists as not bound.
+  functions): the batches in the channels and the values of capped functions
+  are outside it. The caps and the deadline bound the rest, except what
+  Bounded functions lists as not bound, and except a constant copied into
+  every row of a batch: a literal of 200 KiB over many rows makes batches of
+  1.6 GB, and a few such statements at once can end the process on a machine
+  of 8 GB (see Memory).
 - The operators of a statement run on one thread, its driver, and each scan
   has a thread of its own: a heavy aggregate uses one core.
 - A call of a function that has begun cannot be interrupted. The caller is
   answered at the deadline or the cancel, but the driver finishes the call and
   holds its slot until then.
 - Planning and optimizing cannot be interrupted either: a statement within
-  the bounds can keep a planning thread or its driver for up to about 2 s in a
-  debug build (see Statement text and depth).
+  the bounds can keep a planning thread for up to about 2 s and its driver
+  for about 25 s (480 window functions at the weight bound) in a debug build
+  (see Statement text and depth).
+- The work one operator does on one batch cannot be interrupted either, and
+  for two operators it has no bound but the size of the input:
+  - a join on a condition that never holds (`on x + y < 0`) compares every
+    row of its build side with each batch of its probe side in one poll:
+    with 200,000 rows on its build side it held its slot 30 s after a
+    deadline of 3 s, with 2,000,000 rows 300 s, in a debug build; the time
+    grows with the build side, up to what the memory limit lets it hold;
+  - an aggregate of many grouping sets computes all of them for one batch in
+    one poll: a CUBE of 12 columns (4,096 sets) over 10,000 rows ran 40 s in
+    a debug build before the memory limit refused it.
+
+  The caller is answered at the deadline or the cancel; the driver keeps its
+  slot until the batch is done.
 - Two kinds of statement over storage tables are refused with
   `FeatureNotSupported`, because the library cannot run them there and an
   answer from a rewrite would not always be right: a correlated scalar

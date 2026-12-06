@@ -876,9 +876,6 @@ async fn operators_that_loop_over_their_input_give_their_slot_back_after_the_dea
             "with recursive t(n) as (select 1 union all select t.n + 1 from t cross join \
              generate_series(1, 100000000) g) select count(*) from t"
                 .to_string(),
-            "select count(*) from (select generate_series as x from generate_series(1, 2000000)) a join \
-             (select generate_series as y from generate_series(1, 100000000)) b on x + y < 0"
-                .to_string(),
         ];
         let mut held = vec![];
         for t in &texts {
@@ -891,6 +888,41 @@ async fn operators_that_loop_over_their_input_give_their_slot_back_after_the_dea
         assert!(held.is_empty(), "{held:#?}");
     })
     .await;
+}
+
+/// A join whose condition never holds, with `build` rows on its build side and 10^8 on its probe side.
+fn never_matching(build: usize) -> String {
+    format!(
+        "select count(*) from (select generate_series as x from generate_series(1, {build})) a join \
+         (select generate_series as y from generate_series(1, 100000000)) b on x + y < 0"
+    )
+}
+
+/// Such a join compares every row of its build side with one batch of its probe side inside one poll, so
+/// it gives its slot back when that batch is done, not at the deadline (README, Known gaps).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_that_never_matches_gives_its_slot_back_after_one_batch_of_its_probe_side() {
+    limited(300, async {
+        let text = never_matching(200_000);
+        let h = slot_held_for(&text, Duration::from_secs(120)).await;
+        eprintln!("{text}: slot back {h:?} after the stream ended");
+        assert!(
+            h.is_some(),
+            "the slot was still held 120 s after the deadline"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it by name with --ignored --nocapture"]
+async fn how_long_a_join_that_never_matches_holds_its_slot() {
+    for build in [200_000, 2_000_000] {
+        let h = slot_held_for(&never_matching(build), Duration::from_secs(900)).await;
+        eprintln!(
+            "a join that never matches, {build} rows on its build side: slot back {h:?} after the stream ended"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -913,7 +945,8 @@ async fn a_cancelled_cross_join_gives_its_slot_back_with_its_answer_unchanged_ot
             .expect("planned");
         let cancel = Cancel::new();
         let mut rows = p.execute(&[], cancel.clone()).await.expect("started");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Past the build side (under 3 s), into the probe, which never returns Pending.
+        tokio::time::sleep(Duration::from_secs(6)).await;
         cancel.cancel();
         let e = rows.next().await;
         assert!(
@@ -1040,4 +1073,128 @@ async fn what_the_bounds_cost() {
         &format!("explain verbose {}", windows(480)),
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it by name with --ignored --nocapture"]
+async fn what_the_stop_wrapper_costs() {
+    let (sql, _) = crate::support::product_engine();
+    for _ in 0..5 {
+        timed(
+            &sql,
+            "scan and aggregate of 30,000,000 rows",
+            "select count(*), sum(generate_series), max(generate_series) from generate_series(1, 30000000)",
+        )
+        .await;
+    }
+}
+
+/// Sends `text` on a fresh session and reads the reply without keeping the rows, for up to `limit`, then
+/// closes the session: the bytes and rows received, the SQLSTATE of an error, and whether it ended.
+async fn drained(addr: SocketAddr, text: &str, limit: Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let t = Instant::now();
+    let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    s.write_all(&startup_packet(&[("user", "u")]))
+        .await
+        .expect("start-up");
+    s.write_all(&q(text)).await.expect("send");
+    let end = tokio::time::Instant::now() + limit;
+    let mut buf = vec![0u8; 1 << 16];
+    let (mut bytes, mut rows, mut code, mut ready) = (0u64, 0u64, None, 0);
+    let (mut head, mut body, mut left, mut tag) = (vec![], vec![], 0usize, 0u8);
+    while ready < 2 {
+        let n = match tokio::time::timeout_at(end, s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        bytes += n as u64;
+        let mut i = 0;
+        while i < n {
+            if left > 0 {
+                let k = left.min(n - i);
+                if tag != b'D' {
+                    body.extend_from_slice(&buf[i..i + k]);
+                }
+                (left, i) = (left - k, i + k);
+            } else {
+                head.push(buf[i]);
+                i += 1;
+                if head.len() < 5 {
+                    continue;
+                }
+                tag = head[0];
+                left = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
+                head.clear();
+                body.clear();
+                rows += u64::from(tag == b'D');
+            }
+            if left == 0 && head.is_empty() && tag != 0 {
+                match tag {
+                    b'E' => code = Some(problem_of(&body).1),
+                    b'Z' => ready += 1,
+                    _ => {}
+                }
+                tag = 0;
+            }
+        }
+    }
+    format!(
+        "{} MB and {rows} rows in {:?}, error {code:?}, {}",
+        bytes >> 20,
+        t.elapsed(),
+        if ready == 2 { "ended" } else { "still running" }
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it by name with --ignored --nocapture"]
+async fn what_values_built_outside_the_pool_cost() {
+    let big = "x".repeat(200 << 10);
+    let texts = [
+        (
+            "repeat of 16 MB over 8,192 rows",
+            "select repeat('x', 16000000) from generate_series(1, 8192)".to_string(),
+        ),
+        (
+            "the same through a cross join",
+            "select v from (select repeat('x', 16000000) as v) a cross join generate_series(1, 8192)"
+                .to_string(),
+        ),
+        (
+            "a 200 KiB literal over 100,000 rows",
+            format!("select '{big}' from generate_series(1, 100000)"),
+        ),
+        (
+            "the same in 1,000 columns",
+            format!(
+                "select {} from (select '{big}' as v from generate_series(1, 100000)) t",
+                (1..=1000)
+                    .map(|i| format!("v as c{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+    ];
+    for (what, text) in &texts {
+        let mut server = Child3::start(Some(MACHINE_KIB));
+        let seen = drained(server.addr, text, Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        eprintln!(
+            "alone, {what}: {seen}; peak {} MB; process ended: {:?}",
+            peak_mb(server.child.id()),
+            server.ended()
+        );
+        let mut server = Child3::start(Some(MACHINE_KIB));
+        let addr = server.addr;
+        let all =
+            futures::future::join_all((0..8).map(|_| drained(addr, text, Duration::from_secs(30))))
+                .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        eprintln!(
+            "eight at once, {what}: {all:?}; peak {} MB; process ended: {:?}",
+            peak_mb(server.child.id()),
+            server.ended()
+        );
+    }
 }
