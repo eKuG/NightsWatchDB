@@ -3,7 +3,12 @@
 
 use std::collections::BTreeSet;
 
+use arrow_schema::{DataType, TimeUnit};
+use futures::StreamExt;
+use nwdb_sql::Cancel;
+
 use super::data::{self, Model};
+use super::run;
 use super::world::*;
 use super::{query, scalar};
 
@@ -217,6 +222,36 @@ fn a_time_filter_makes_the_engine_read_fewer_rows() {
             "{table}: {by_twin} rows with the twin filter, {full} without"
         );
     }
+}
+
+/// A time bound that arrives as a parameter, declared as a timestamp with time zone, prunes too.
+#[test]
+fn a_time_parameter_makes_the_engine_read_fewer_rows() {
+    let (w, _m) = world();
+    let hints = [Some(DataType::Timestamp(
+        TimeUnit::Microsecond,
+        Some("UTC".into()),
+    ))];
+    let read = |text: &str, params: &[Option<String>]| {
+        rows_read(&w, || {
+            run(60, async {
+                let p = w.sql.prepare(text, &hints).await.unwrap();
+                let mut rows = p.execute(params, Cancel::new()).await.unwrap();
+                while let Some(b) = rows.next().await {
+                    b.unwrap();
+                }
+            })
+        })
+    };
+    let full = read("SELECT count(*) FROM spans", &[]);
+    let by_param = read(
+        "SELECT count(*) FROM spans WHERE start_time >= $1",
+        &[Some("1970-01-01 00:00:00.000050+00".into())],
+    );
+    assert!(
+        by_param < full,
+        "{by_param} rows with the parameter, {full} without"
+    );
 }
 
 #[test]
