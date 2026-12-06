@@ -218,7 +218,7 @@ impl Prepared {
         let text = self.text.clone();
         let types = self.parameter_types.clone();
         let parameters = parameters.to_vec();
-        let stream = self
+        let (ctx, plan) = self
             .shared
             .threads
             .run(move |handle| -> Result<_, SqlError> {
@@ -228,17 +228,15 @@ impl Prepared {
                     })?;
                     let planned = handle.block_on(shared.plan(stmt))?;
                     let plan = bind(planned.plan, &types, &parameters)?;
-                    Ok(handle.block_on(async {
-                        planned
-                            .ctx
-                            .execute_logical_plan(plan)
-                            .await?
-                            .execute_stream()
-                            .await
-                    })?)
+                    Ok((planned.ctx, plan))
                 })
             })
             .await??;
+        let stream = guarded(async {
+            let df = ctx.execute_logical_plan(plan).await?;
+            Ok(df.execute_stream().await?)
+        })
+        .await?;
         let (schema, keep) = present(stream.schema().as_ref());
         Ok(RowStream {
             schema,
@@ -253,6 +251,15 @@ impl Prepared {
 
 /// A panic while a statement is prepared or run ends that statement with an `Internal` error; the
 /// process, the slots and the engine are unharmed.
+async fn guarded<T>(f: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
+    use futures::FutureExt;
+    AssertUnwindSafe(f)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|p| Err(panicked(p)))
+}
+
+/// [`guarded`] for a job on a planning thread.
 fn guarded_job<T>(f: impl FnOnce() -> Result<T, SqlError>) -> Result<T, SqlError> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(panicked(p)))
 }
