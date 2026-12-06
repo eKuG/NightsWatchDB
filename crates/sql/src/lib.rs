@@ -18,7 +18,7 @@ mod tables;
 mod threads;
 pub mod wire;
 
-pub use bounded::{bounded_functions, registered_functions};
+pub use bounded::{bounded_functions, expression_planners, registered_functions};
 pub use engine::{Cancel, Limits, Prepared, RowStream, STATEMENT_WAIT, Sql};
 pub use error::{ErrorClass, SqlError};
 pub use functions::SERVER_VERSION;

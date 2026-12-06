@@ -609,21 +609,101 @@ fn grown(k: usize) -> String {
     )
 }
 
+/// `||` is capped like the functions that build values, so the text stops growing at the cap on a value
+/// (16 MiB): the statement is refused there, and the session goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn one_text_grown_by_concatenation_to_its_largest_is_answered_alone() {
+async fn one_text_grown_by_concatenation_is_refused_at_the_value_cap() {
     limited(300, async {
-        let mut server = Child3::start(None);
+        let server = Child3::start(None);
         let mut c = Raw::open(server.addr).await;
-        c.send(&q(&grown(7))).await;
-        let msgs = c.reply(Duration::from_secs(120)).await;
+        let t = Instant::now();
+        let (code, seen) = refused_then_usable(&mut c, &q(&grown(7))).await;
         let peak = peak_mb(server.child.id());
-        assert!(server.ended().is_none(), "the process ended");
         eprintln!(
-            "a text of 1,792 MB: {:?} {:?}, peak of the process {peak} MB",
-            msgs.as_ref().map(|m| tags(m)),
-            msgs.as_ref().map(|m| message_of(m)),
+            "a text grown by ||: {code:?} {seen} in {:?}, peak of the process {peak} MB",
+            t.elapsed()
         );
-        assert!(msgs.is_some_and(|m| tags(&m).contains('D')));
+        assert_eq!(code.as_deref(), Some("53200"), "{seen}");
+        assert!(seen.ends_with("/TDCZ"), "{seen}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concatenation_over_the_value_cap_is_refused_for_texts_bytes_and_lists() {
+    limited(120, async {
+        let (sql, _) = crate::support::product_engine();
+        let over = [
+            "select repeat('x', 10000000) || repeat('y', 10000000)",
+            "select 'a' || repeat('x', 10000000) || 'b' || repeat('y', 10000000)",
+            "with t as (select decode(repeat('ab', 8000000), 'hex') as b) select b || b || b from t",
+            "select range(1500000) || range(1500000)",
+            "select make_array(repeat('x', 10000000)) || repeat('y', 10000000)",
+            "select repeat('y', 10000000) || make_array(repeat('x', 10000000))",
+            "select (select repeat('x', 10000000)) || (select repeat('y', 10000000))",
+            "with t as (select repeat('x', 10000000) as v) select length(v || v) from t",
+        ];
+        let mut wrong = vec![];
+        for text in over {
+            match crate::support::run(&sql, text).await {
+                Err(e)
+                    if e.class() == nwdb_sql::ErrorClass::ResourceLimit
+                        && e.message().contains("concatenation would take a value of") => {}
+                r => wrong.push(format!("{text}: {:?}", r.map(|_| ()))),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // Just under the cap of 16 MiB: two halves of 8,000,000 bytes.
+        let at = crate::support::rows(
+            &sql,
+            "select length(repeat('x', 8000000) || repeat('y', 8000000))",
+        )
+        .await;
+        assert_eq!(at, vec![vec![Some("16000000".into())]]);
+        let at = crate::support::rows(&sql, "select cardinality(range(1000000) || range(1000000))")
+            .await;
+        assert_eq!(at, vec![vec![Some("2000000".into())]]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concatenation_within_the_cap_keeps_its_meaning() {
+    limited(120, async {
+        let (sql, _) = crate::support::product_engine();
+        let got = crate::support::rows(
+            &sql,
+            "select 'x' || null is null, null || 'x' is null, 1 || 'a', 'a' || 2.5, 'ab' || 'cd', \
+             array_to_string([1] || [2], ','), array_to_string([1, 2] || 3, ','), \
+             array_to_string(0 || [1], ','), concat('a', null, 'b'), \
+             encode(decode('ab', 'hex') || decode('cd', 'hex'), 'hex')",
+        )
+        .await;
+        let want: Vec<Option<String>> = [
+            "true", "true", "1a", "a2.5", "abcd", "1,2", "1,2,3", "0,1", "ab", "abcd",
+        ]
+        .iter()
+        .map(|s| Some(s.to_string()))
+        .collect();
+        assert_eq!(got, vec![want]);
+        // Over a table: each row once, NULL where the column is NULL.
+        let got = crate::support::rows(
+            &sql,
+            "select count(*), count(name), \
+             sum(case when 'a' || name || 'b' = concat('a', name, 'b') then 1 else 0 end), \
+             sum(case when ('a' || name || 'b') is null then 1 else 0 end) from spans",
+        )
+        .await;
+        let n: Vec<i64> = got[0]
+            .iter()
+            .map(|c| c.as_deref().unwrap_or("0").parse().unwrap())
+            .collect();
+        assert!(n[0] > 0 && n[2] == n[1] && n[3] == n[0] - n[1], "{got:?}");
+        // The column keeps the name PostgreSQL gives an operator.
+        let batches = crate::support::run(&sql, "select 'a' || name from spans limit 1")
+            .await
+            .expect("answered");
+        assert_eq!(batches[0].schema().field(0).name(), "?column?");
     })
     .await;
 }

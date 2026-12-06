@@ -12,30 +12,30 @@ use crate::support::*;
 #[rustfmt::skip]
 const UNCHANGED: &[&str] = &[
     "abs", "acos", "acosh", "any_match", "array_add", "array_any_match", "array_any_value",
-    "array_append", "array_avg", "array_cat", "array_compact", "array_concat", "array_contains",
+    "array_avg", "array_compact", "array_contains",
     "array_dims", "array_distance", "array_distinct", "array_element", "array_empty",
     "array_except", "array_extract", "array_filter", "array_first", "array_has", "array_has_all",
     "array_has_any", "array_indexof", "array_intersect", "array_length", "array_lower", "array_max",
     "array_min", "array_ndims", "array_normalize", "array_pop_back", "array_pop_front",
-    "array_position", "array_positions", "array_prepend", "array_product", "array_push_back",
-    "array_push_front", "array_remove", "array_remove_all", "array_remove_n", "array_reverse",
+    "array_position", "array_positions", "array_product", 
+    "array_remove", "array_remove_all", "array_remove_n", "array_reverse",
     "array_scale", "array_slice", "array_sort", "array_subtract", "array_sum", "array_transform",
     "array_union", "array_upper", "arrays_overlap", "arrays_zip", "arrow_field", "arrow_metadata",
     "arrow_typeof", "ascii", "asin", "asinh", "atan", "atan2", "atanh", "attr", "bit_length",
     "cardinality", "cbrt", "ceil", "char_length", "character_length", "chr", "coalesce",
-    "col_description", "concat", "contains", "cos", "cosh", "cosine_distance", "cot",
+    "col_description", "contains", "cos", "cosh", "cosine_distance", "cot",
     "current_database", "current_date", "current_schema", "current_schemas", "current_setting",
     "current_time", "current_timestamp", "current_user", "date_bin", "date_format", "date_part",
     "date_trunc", "datepart", "datetrunc", "decode", "degrees", "dot_product", "element_at",
     "empty", "encode", "ends_with", "exp", "factorial", "file_row_index", "find_in_set", "flatten",
     "floor", "format_type", "from_unixtime", "gcd", "get_field", "greatest", "ifnull", "initcap",
     "inner_product", "input_file_name", "instr", "isnan", "iszero", "lcm", "least", "left",
-    "length", "list_add", "list_any_match", "list_any_value", "list_append", "list_avg", "list_cat",
-    "list_compact", "list_concat", "list_contains", "list_dims", "list_distance", "list_distinct",
+    "length", "list_add", "list_any_match", "list_any_value", "list_avg", 
+    "list_compact", "list_contains", "list_dims", "list_distance", "list_distinct",
     "list_element", "list_empty", "list_except", "list_extract", "list_filter", "list_first",
     "list_has", "list_has_all", "list_has_any", "list_indexof", "list_intersect", "list_length",
     "list_max", "list_ndims", "list_normalize", "list_pop_back", "list_pop_front", "list_position",
-    "list_positions", "list_prepend", "list_product", "list_push_back", "list_push_front",
+    "list_positions", "list_product", 
     "list_remove", "list_remove_all", "list_remove_n", "list_reverse", "list_scale", "list_slice",
     "list_sort", "list_subtract", "list_sum", "list_transform", "list_union", "list_zip", "ln",
     "log", "log10", "log2", "lower", "make_array", "make_date", "make_list", "make_time", "map",
@@ -83,6 +83,33 @@ const CAPPED: &[&str] = &[
     "list_replace_n",
     "array_replace_all",
     "list_replace_all",
+    "concat",
+    "array_concat",
+    "array_cat",
+    "list_concat",
+    "list_cat",
+    "array_append",
+    "array_push_back",
+    "list_append",
+    "list_push_back",
+    "array_prepend",
+    "array_push_front",
+    "list_prepend",
+    "list_push_front",
+];
+
+/// The planners of the session, which write operators as function calls. They were looked at: none
+/// writes an operator as a call that builds a value, except that `NestedFunctionPlanner` writes `||` of
+/// lists as `array_concat`, `array_append` and `array_prepend`, which the session puts through their
+/// capped forms; `||` of texts and bytes is the operator, which the session plans as a capped call.
+const PLANNERS: &[&str] = &[
+    "CoreFunctionPlanner",
+    "NestedFunctionPlanner",
+    "FieldAccessPlanner",
+    "DatetimeFunctionPlanner",
+    "UnicodeFunctionPlanner",
+    "AggregateFunctionPlanner",
+    "WindowFunctionPlanner",
 ];
 
 /// Functions whose time grows faster than their input: a call over the cap on work is refused.
@@ -128,6 +155,11 @@ fn every_registered_function_is_classified() {
             "{name} is registered"
         );
     }
+    let planners = nwdb_sql::expression_planners();
+    assert_eq!(
+        planners, PLANNERS,
+        "a planner that writes operators as calls was added or removed: look at what it writes"
+    );
     // What the engine wraps and drops is what this file lists.
     let (wrapped, absent) = nwdb_sql::bounded_functions();
     let listed = sorted(&[CAPPED, INPUT_CAPPED, ABSENT]);
@@ -214,6 +246,58 @@ async fn a_call_over_its_limit_is_refused_by_every_capped_function() {
         (
             "list_replace_all",
             "SELECT list_replace_all(array_repeat('a', 1000), 'a', repeat('b', 100000))",
+        ),
+        (
+            "concat",
+            "SELECT concat(repeat('x', 10000000), repeat('y', 10000000))",
+        ),
+        (
+            "array_concat",
+            "SELECT array_concat(range(1500000), range(1500000))",
+        ),
+        (
+            "array_cat",
+            "SELECT array_cat(range(1500000), range(1500000))",
+        ),
+        (
+            "list_concat",
+            "SELECT list_concat(range(1500000), range(1500000))",
+        ),
+        (
+            "list_cat",
+            "SELECT list_cat(range(1500000), range(1500000))",
+        ),
+        (
+            "array_append",
+            "SELECT array_append(make_array(repeat('x', 10000000)), repeat('y', 10000000))",
+        ),
+        (
+            "array_push_back",
+            "SELECT array_push_back(make_array(repeat('x', 10000000)), repeat('y', 10000000))",
+        ),
+        (
+            "list_append",
+            "SELECT list_append(make_array(repeat('x', 10000000)), repeat('y', 10000000))",
+        ),
+        (
+            "list_push_back",
+            "SELECT list_push_back(make_array(repeat('x', 10000000)), repeat('y', 10000000))",
+        ),
+        (
+            "array_prepend",
+            "SELECT array_prepend(repeat('y', 10000000), make_array(repeat('x', 10000000)))",
+        ),
+        (
+            "array_push_front",
+            "SELECT array_push_front(repeat('y', 10000000), make_array(repeat('x', 10000000)))",
+        ),
+        (
+            "list_prepend",
+            "SELECT list_prepend(repeat('y', 10000000), make_array(repeat('x', 10000000)))",
+        ),
+        (
+            "list_push_front",
+            "SELECT list_push_front(repeat('y', 10000000), make_array(repeat('x', 10000000)))",
         ),
         (
             "levenshtein",

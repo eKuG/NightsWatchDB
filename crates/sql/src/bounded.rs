@@ -15,13 +15,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::error::DataFusionError;
+use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{
-    ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature,
+    BinaryExpr, ColumnarValue, Documentation, Expr, Operator, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::prelude::SessionContext;
 
@@ -63,6 +69,10 @@ const CHECKS: &[(&str, Check)] = &[
     ("array_replace", array_replace),
     ("array_replace_n", array_replace),
     ("array_replace_all", array_replace),
+    ("concat", joined),
+    ("array_concat", joined),
+    ("array_append", joined),
+    ("array_prepend", joined),
     ("levenshtein", levenshtein),
     ("btrim", trim),
     ("ltrim", trim),
@@ -97,6 +107,20 @@ pub fn registered_functions() -> Vec<String> {
     names
 }
 
+/// The planners that write an operator as a function call (their debug names, in order). A planner can
+/// write it as a call of a library function that builds a value, bypassing the registry: a test compares
+/// this list with the planners it has looked at.
+#[doc(hidden)]
+pub fn expression_planners() -> Vec<String> {
+    let ctx = crate::engine::session(&Limits::default()).expect("session");
+    let state = ctx.state();
+    state
+        .expr_planners()
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect()
+}
+
 /// The functions whose results or running time are bounded, and the ones that are not registered.
 #[doc(hidden)]
 pub fn bounded_functions() -> (Vec<&'static str>, Vec<&'static str>) {
@@ -107,6 +131,7 @@ pub fn bounded_functions() -> (Vec<&'static str>, Vec<&'static str>) {
 /// `memory_bytes`.
 pub(crate) fn install(ctx: &SessionContext, memory_bytes: usize) {
     let value_cap = VALUE_BYTES.min(memory_bytes) as u128;
+    let mut wrapped = vec![];
     for (name, check) in CHECKS {
         let Some(inner) = ctx.state().scalar_functions().get(*name).cloned() else {
             continue;
@@ -116,9 +141,116 @@ pub(crate) fn install(ctx: &SessionContext, memory_bytes: usize) {
             check: *check,
             value_cap,
         }));
+        wrapped.extend(ctx.state().scalar_functions().get(*name).cloned());
     }
     for name in ABSENT {
         ctx.deregister_udf(name);
+    }
+    let concat = Arc::new(ScalarUDF::new_from_impl(Guard {
+        inner: Arc::new(Concat(Signature::user_defined(Volatility::Immutable))),
+        check: joined,
+        value_cap,
+    }));
+    let _ = ctx
+        .state_ref()
+        .write()
+        .register_function_rewrite(Arc::new(Capped { concat, wrapped }));
+}
+
+/// Puts every `||` and every call of a wrapped function through its capped form before the plan is
+/// typed and optimized (so constant folding is capped too). `||` is an operator, which the library
+/// computes outside any function, and its planner writes `||` of lists as calls of its own
+/// `array_concat`, `array_append` and `array_prepend`, not of the ones the session registers.
+#[derive(Debug)]
+struct Capped {
+    concat: Arc<ScalarUDF>,
+    wrapped: Vec<Arc<ScalarUDF>>,
+}
+
+impl FunctionRewrite for Capped {
+    fn name(&self) -> &str {
+        "capped values"
+    }
+
+    fn rewrite(&self, expr: Expr, _: &DFSchema, _: &ConfigOptions) -> Result<Transformed<Expr>> {
+        Ok(match expr {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::StringConcat,
+                right,
+            }) => Transformed::yes(self.concat.call(vec![*left, *right])),
+            Expr::ScalarFunction(mut f) => {
+                match self.wrapped.iter().find(|w| w.name() == f.func.name()) {
+                    Some(w) if !Arc::ptr_eq(w, &f.func) => {
+                        f.func = w.clone();
+                        Transformed::yes(Expr::ScalarFunction(f))
+                    }
+                    _ => Transformed::no(Expr::ScalarFunction(f)),
+                }
+            }
+            e => Transformed::no(e),
+        })
+    }
+}
+
+/// The library's `||` of texts and bytes as a function: the operand types, the result type and the
+/// kernel are the operator's own, and its output is named as the operator's.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Concat(Signature);
+
+impl ScalarUDFImpl for Concat {
+    fn name(&self) -> &str {
+        "||"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.0
+    }
+
+    fn coerce_types(&self, t: &[DataType]) -> Result<Vec<DataType>> {
+        let (l, r) =
+            BinaryTypeCoercer::new(&t[0], &Operator::StringConcat, &t[1]).get_input_types()?;
+        Ok(vec![l, r])
+    }
+
+    fn return_type(&self, t: &[DataType]) -> Result<DataType> {
+        BinaryTypeCoercer::new(&t[0], &Operator::StringConcat, &t[1]).get_result_type()
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let t: Vec<DataType> = args
+            .arg_fields
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        Ok(Arc::new(Field::new(
+            self.name(),
+            self.return_type(&t)?,
+            nullable,
+        )))
+    }
+
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        Ok(format!(
+            "{} || {}",
+            args[0].schema_name(),
+            args[1].schema_name()
+        ))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let scalar = args
+            .args
+            .iter()
+            .all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let a = ColumnarValue::values_to_arrays(&args.args)?;
+        let out = concat_elements_dyn(a[0].as_ref(), a[1].as_ref())?;
+        Ok(if scalar {
+            ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+        } else {
+            ColumnarValue::Array(out)
+        })
     }
 }
 
@@ -167,6 +299,10 @@ impl ScalarUDFImpl for Guard {
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
         self.inner.return_field_from_args(args)
+    }
+
+    fn schema_name(&self, args: &[Expr]) -> Result<String> {
+        self.inner.schema_name(args)
     }
 
     fn is_strict(&self) -> bool {
@@ -285,6 +421,25 @@ fn array_bytes(arr: &ArrayRef) -> Vec<u128> {
             .iter()
             .map(|v| v.map_or(0, |s| s.len() as u128))
             .collect(),
+        DataType::Binary => arr
+            .as_binary::<i32>()
+            .iter()
+            .map(|v| v.map_or(0, |s| s.len() as u128))
+            .collect(),
+        DataType::LargeBinary => arr
+            .as_binary::<i64>()
+            .iter()
+            .map(|v| v.map_or(0, |s| s.len() as u128))
+            .collect(),
+        DataType::BinaryView => arr
+            .as_binary_view()
+            .iter()
+            .map(|v| v.map_or(0, |s| s.len() as u128))
+            .collect(),
+        DataType::FixedSizeBinary(w) => vec![*w as u128; arr.len()],
+        // The values a dictionary stands for, as the kernels unpack them.
+        DataType::Dictionary(_, v) => cast_with_options(arr, v, &CastOptions::default())
+            .map_or(vec![HUGE; arr.len()], |a| array_bytes(&a)),
         DataType::List(_) => {
             let l = arr.as_list::<i32>();
             (0..l.len())
@@ -506,6 +661,23 @@ fn concat_ws(a: &[ColumnarValue], n: usize) -> Result<(Cap, &'static str, u128)>
                 .fold(all[0].at(i).saturating_mul(separators), |t, p| {
                     t.saturating_add(p.at(i))
                 })
+        }),
+    )
+}
+
+/// `||`, `concat` and the list concatenations: the result holds each argument once. Arguments that are
+/// all one value make one value.
+fn joined(a: &[ColumnarValue], n: usize) -> Result<(Cap, &'static str, u128)> {
+    let n = if a.iter().all(|c| matches!(c, ColumnarValue::Scalar(_))) {
+        1
+    } else {
+        n
+    };
+    let all: Vec<Per> = a.iter().map(bytes).collect();
+    value(
+        "concatenation",
+        total(n, |i| {
+            all.iter().fold(0u128, |t, p| t.saturating_add(p.at(i)))
         }),
     )
 }
