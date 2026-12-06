@@ -1565,6 +1565,50 @@ impl PartReader {
         self.summary.read_groups(groups, None)
     }
 
+    /// The part row numbers of the summary row groups whose `start_ns`
+    /// statistics include `start_ns`, from the file's metadata alone.
+    pub fn summary_groups_at(&self, start_ns: i64) -> Result<Vec<Range<u64>>> {
+        Ok(self
+            .summary
+            .overlapping("start_ns", Some(start_ns), Some(start_ns))?
+            .into_iter()
+            .map(|g| self.summary.group_range(g))
+            .collect())
+    }
+
+    /// The `(start_ns, trace_id)` of each summary row in `rows`, in file
+    /// order: only these two columns are read.
+    pub fn summary_keys(&self, rows: Range<u64>) -> Result<Vec<(i64, TraceId)>> {
+        let projection = self.summary.projection(Some(&["start_ns", "trace_id"]))?;
+        let mut out = Vec::with_capacity(rows.end.saturating_sub(rows.start) as usize);
+        // A slice at a time, so that only a slice of the two columns is
+        // decoded at once besides the keys.
+        let mut at = rows.start;
+        while at < rows.end {
+            let count = (rows.end - at).min(512);
+            for b in &self
+                .summary
+                .read_rows(at, count, projection.as_ref(), true)?
+            {
+                let starts = b.column(0).as_primitive::<arrow_array::types::Int64Type>();
+                let ids = b.column(1).as_fixed_size_binary();
+                for i in 0..b.num_rows() {
+                    let id = ids.value(i).try_into().map_err(|_| {
+                        Error::corrupt_in(SUMMARY_FILE, "a trace id is not 16 bytes")
+                    })?;
+                    out.push((starts.value(i), TraceId(id)));
+                }
+            }
+            at += count;
+        }
+        Ok(out)
+    }
+
+    /// The summary rows `first..first + count`.
+    pub fn read_summary_rows(&self, first: u64, count: u64) -> Result<Vec<RecordBatch>> {
+        self.summary.read_rows(first, count, None, true)
+    }
+
     /// Like [`scan_summary`](Self::scan_summary), but lazy and newest first:
     /// the row groups that overlap the inclusive range are read one at a time,
     /// starting with the group that holds the latest starts.

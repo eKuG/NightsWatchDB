@@ -15,6 +15,9 @@ use crate::query::Snapshot;
 /// their rows counted, and this is the narrowest.
 const COUNT_COLUMN: &str = col::TIME_NS;
 
+/// Rows read first from a row group, before their rebuilt size is known.
+const FIRST_CHUNK: u64 = 64;
+
 impl Snapshot {
     /// Every log record of the snapshot, as batches of the columns `columns`.
     ///
@@ -46,7 +49,9 @@ impl Snapshot {
     /// [`BatchLimits::DEFAULT`] for records of parts (the part reader's bound);
     /// one record larger than the byte bound is a batch alone. Besides the
     /// batch it is producing the scan holds the batches of one chunk of rows of
-    /// a part, sized from the part's stored bytes to about the same byte bound.
+    /// a part: the first chunk of a row group is at most 64 rows, and each next
+    /// one is as many rows as the byte bound allows at the size of the rows
+    /// just rebuilt.
     ///
     /// **Limits.** `limits.stop` is checked before every batch is returned and
     /// before every read, so a scan that skips a lot still stops; a stopped
@@ -154,6 +159,11 @@ impl LogScan {
         let reader = &self.snap.vis.log_parts[self.part].reader;
         let batches = reader.read_rows(self.rest.start, count, Some(&names))?;
         self.rest.start += count;
+        // The next chunk is sized from what these rows are as rebuilt, which
+        // is what the scan holds, not from their stored size.
+        let held: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let per_row = (held as u64 / count.max(1)).max(1);
+        self.chunk = self.rows_for(per_row);
         // A read of at most `chunk` rows, which is at most `max_rows`, returns
         // batches within the row limit.
         for b in batches {
@@ -200,13 +210,20 @@ impl LogScan {
         Ok(())
     }
 
-    /// Sets the group to read next and how many rows to read at a time from
-    /// it: as many as the byte bound allows at the group's average row size.
+    /// How many rows of `per_row` bytes the byte bound allows, within the row
+    /// limit (a limit of 0 is 1), and at least one.
+    fn rows_for(&self, per_row: u64) -> u64 {
+        let limits = self.snap.limits;
+        (limits.max_bytes as u64 / per_row.max(1)).clamp(1, (limits.max_rows as u64).max(1))
+    }
+
+    /// Sets the group to read next. The first chunk is sized from the stored
+    /// row size but is at most `FIRST_CHUNK` rows, since a stored row can be a
+    /// short reference to a large body; later chunks follow the rebuilt size.
     fn open_group(&mut self, group: Range<u64>) {
         let reader = &self.snap.vis.log_parts[self.part].reader;
         let est = reader.estimated_row_bytes(group.start);
-        let limits = self.snap.limits;
-        self.chunk = (limits.max_bytes as u64 / est).clamp(1, limits.max_rows as u64);
+        self.chunk = self.rows_for(est).min(FIRST_CHUNK);
         self.rest = group;
     }
 

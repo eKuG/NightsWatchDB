@@ -725,12 +725,24 @@ impl Snapshot {
 
     /// Partial summaries of the traces in the buffers, one per trace.
     pub(crate) fn buffer_summaries(&self) -> Result<HashMap<TraceId, TraceSummary>> {
+        self.buffer_summaries_with(|_| Ok(()))
+    }
+
+    /// [`buffer_summaries`](Self::buffer_summaries), calling `each` with every
+    /// summary as it is built, and with `None` before and after the buffered rows
+    /// are grouped; an error from it ends the work and is returned.
+    pub(crate) fn buffer_summaries_with(
+        &self,
+        mut each: impl FnMut(Option<&TraceSummary>) -> Result<()>,
+    ) -> Result<HashMap<TraceId, TraceSummary>> {
         let batches: Vec<&Arc<RecordBatch>> = self.buffer().collect();
         let cols = batches
             .iter()
             .map(|b| SpanColumns::try_new(b))
             .collect::<Result<Vec<_>>>()?;
+        each(None)?;
         let grouped = group_traces(&cols);
+        each(None)?;
         let mut out = HashMap::with_capacity(grouped.traces.len());
         for t in &grouped.traces {
             let mut b = SummaryBuilder::new();
@@ -738,6 +750,7 @@ impl Snapshot {
                 b.push(&cols[e.batch as usize].record(e.row as usize))?;
             }
             if let Some(s) = b.finish_trace() {
+                each(Some(&s))?;
                 out.insert(t.trace_id, s);
             }
         }

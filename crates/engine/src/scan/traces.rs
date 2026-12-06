@@ -6,10 +6,11 @@ use nwdb_core::{
     summary_schema,
 };
 use nwdb_segment::SummaryScanRev;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 use super::{ScanLimits, column_positions};
-use crate::query::{ListStats, Snapshot, column};
+use crate::query::{Snapshot, column};
 
 impl Snapshot {
     /// Every trace of the snapshot, one summary row each, as batches of the
@@ -52,8 +53,11 @@ impl Snapshot {
     /// on a tie: every part reads its summary rows, and a row of a split trace
     /// is emitted only by that holder, which reads one summary row of each
     /// other holder and merges them in part order. No set of the traces seen
-    /// is kept, and the cost is a summary row read per extra holder of a
-    /// split trace and an index search per holder (in memory).
+    /// is kept. The row of another holder is found from the `(start_ns,
+    /// trace_id)` keys of its summary row group and read with a few rows
+    /// after it; keys and rows are kept for the next lookups: the cost is a
+    /// block read per extra holder of a split trace (shared with the traces
+    /// next to it) and an index search per holder (in memory).
     ///
     /// **Order and size.** No order of rows is promised. A batch holds at most
     /// the rows of the engine's `batch_limits`, and at most as many bytes of
@@ -64,15 +68,19 @@ impl Snapshot {
     /// **Memory.** Besides the batch it is producing the scan holds the
     /// summaries of the buffers' traces (as `list_traces` does) and their ids,
     /// which are bounded by the buffer, the summary row group being read of
-    /// one part, and the partial summaries of the split trace being merged.
-    /// All of it is charged to `limits.state_bytes`, at its size in memory;
-    /// over it is [`Error::InvalidArgument`], never growth. The buffers'
-    /// summaries are built when the scan starts, before they can be counted.
+    /// one part, the keys and rows of summary row groups of other holders
+    /// (least recently used dropped to stay within the limit), and the partial
+    /// summaries of the split trace being merged. All of it is charged to
+    /// `limits.state_bytes`, at its size in memory; over it is
+    /// [`Error::InvalidArgument`], never growth. The buffers' summaries are
+    /// charged as each is built. Reading a row decodes a data page of each
+    /// column (1 MiB at most), freed at once and not charged.
     ///
     /// **Limits.** `limits.stop` is checked before every batch, before every
-    /// row of a part's summaries and before every read of a partial summary,
-    /// so a scan that skips a lot, or merges a trace with many holders, still
-    /// stops; a stopped scan returns [`Error::Unavailable`] once and then
+    /// row of a part's summaries, before every read of a partial summary and
+    /// for every buffered trace summarised when the scan starts, so a scan
+    /// that skips a lot, merges a trace with many holders or starts over a
+    /// large buffer still stops; a stopped scan returns [`Error::Unavailable`] once and then
     /// ends. After any error the iterator ends.
     ///
     /// The iterator does synchronous file IO and is meant to be driven from a
@@ -98,6 +106,9 @@ impl Snapshot {
             started: false,
             buffer: HashMap::new(),
             buffer_bytes: 0,
+            keys: VecDeque::new(),
+            blocks: VecDeque::new(),
+            cache_bytes: 0,
             queue: Vec::new(),
             next_part: 0,
             scan: None,
@@ -132,6 +143,25 @@ fn value_bytes(s: &TraceSummary) -> usize {
             .sum::<usize>()
 }
 
+/// The keys of one summary row group of a part, in file order.
+struct GroupKeys {
+    part: usize,
+    rows: Range<u64>,
+    keys: Vec<(i64, TraceId)>,
+}
+
+/// Summary rows decoded together, so that lookups close to each other cost
+/// one read.
+struct RowBlock {
+    part: usize,
+    first: u64,
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+/// Most summary rows of a row group read at once for one lookup.
+const BLOCK: u64 = 8;
+
 struct TraceScan {
     snap: Snapshot,
     from_ns: i64,
@@ -144,6 +174,14 @@ struct TraceScan {
     /// emit from them.
     buffer: HashMap<TraceId, TraceSummary>,
     buffer_bytes: usize,
+    /// The `(start_ns, trace_id)` keys of summary row groups of other
+    /// holders, by (part, rows of the group), the most recently used first.
+    /// They find the row of a trace without decoding the group.
+    keys: VecDeque<GroupKeys>,
+    /// Decoded rows of those groups, `BLOCK` at most each, by (part, first
+    /// row), the most recently used first; and the bytes of keys and blocks.
+    blocks: VecDeque<RowBlock>,
+    cache_bytes: usize,
     queue: Vec<TraceId>,
     /// The next part to open, the part being read, its remaining row groups
     /// and the group being read.
@@ -166,30 +204,167 @@ impl TraceScan {
     /// Builds the buffers' summaries and charges them.
     fn start(&mut self) -> Result<()> {
         self.started = true;
-        self.buffer = self.snap.buffer_summaries()?;
+        let limits = &self.limits;
+        let mut bytes = 0usize;
+        // Each summary is charged as it is built, with its id's share of the
+        // queue and the map; a stop is seen before each one.
+        self.buffer = self.snap.buffer_summaries_with(|s| {
+            limits.check_stop()?;
+            if let Some(s) = s {
+                bytes += summary_bytes(s) + 3 * size_of::<TraceId>();
+                limits.check_state(bytes)?;
+            }
+            Ok(())
+        })?;
         self.queue = self.buffer.keys().copied().collect();
-        self.buffer_bytes = self.buffer.values().map(summary_bytes).sum::<usize>()
-            + self.buffer.len() * 3 * size_of::<TraceId>();
+        self.buffer_bytes = bytes;
         self.limits.check_state(self.buffer_bytes)
     }
 
     /// Charges the state held now, with `extra` more bytes.
     fn charge(&self, extra: usize) -> Result<()> {
         self.limits
-            .check_state(self.buffer_bytes + self.group_bytes + extra)
+            .check_state(self.buffer_bytes + self.group_bytes + self.cache_bytes + extra)
     }
 
     fn in_range(&self, start: i64) -> bool {
         (self.from_ns..=self.to_ns).contains(&start)
     }
 
-    /// The partial summary one part holds for a trace.
-    fn partial(&self, part: usize, id: TraceId) -> Result<TraceSummary> {
+    /// Drops cached blocks, then cached keys, least recently used first, until
+    /// `bytes` more fit besides `held` and the rest of the state, or nothing
+    /// is cached.
+    fn make_room(&mut self, held: usize, bytes: usize) {
+        let base = self.buffer_bytes + self.group_bytes + held + bytes;
+        while base + self.cache_bytes > self.limits.state_bytes {
+            if let Some(b) = self.blocks.pop_back() {
+                self.cache_bytes -= b.bytes;
+            } else if let Some(k) = self.keys.pop_back() {
+                self.cache_bytes -= k.keys.len() * size_of::<(i64, TraceId)>();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The part row of a trace's summary, and the rows of its group, from the
+    /// keys of the group (cached).
+    fn locate(
+        &mut self,
+        part: usize,
+        id: TraceId,
+        start: i64,
+        held: usize,
+    ) -> Result<(u64, Range<u64>)> {
+        let groups = self.snap.vis.parts[part].reader.summary_groups_at(start)?;
+        for rows in groups {
+            let at = match self
+                .keys
+                .iter()
+                .position(|k| k.part == part && k.rows == rows)
+            {
+                Some(at) => at,
+                None if (rows.end - rows.start) as usize * size_of::<(i64, TraceId)>()
+                    > self.limits.state_bytes / 4 =>
+                {
+                    // Keys that would take over the state are not kept: the
+                    // group is searched a slice at a time.
+                    let mut from = rows.start;
+                    while from < rows.end {
+                        self.limits.check_stop()?;
+                        let to = rows.end.min(from + 512);
+                        let keys = self.snap.vis.parts[part].reader.summary_keys(from..to)?;
+                        if let Ok(i) = keys.binary_search(&(start, id)) {
+                            return Ok((from + i as u64, rows));
+                        }
+                        from = to;
+                    }
+                    continue;
+                }
+                None => {
+                    let keys = self.snap.vis.parts[part]
+                        .reader
+                        .summary_keys(rows.clone())?;
+                    let bytes = keys.len() * size_of::<(i64, TraceId)>();
+                    self.make_room(held, bytes);
+                    self.cache_bytes += bytes;
+                    self.keys.push_front(GroupKeys {
+                        part,
+                        rows: rows.clone(),
+                        keys,
+                    });
+                    self.charge(held)?;
+                    0
+                }
+            };
+            if let Ok(i) = self.keys[at].keys.binary_search(&(start, id)) {
+                let entry = self.keys.remove(at).expect("found");
+                let row = entry.rows.start + i as u64;
+                self.keys.push_front(entry);
+                return Ok((row, rows));
+            }
+        }
+        Err(Error::corrupt(format!(
+            "trace {id} is in a part's index but not in its summary"
+        )))
+    }
+
+    /// The partial summary one part holds for a trace, with `held` bytes
+    /// charged besides what is cached here.
+    ///
+    /// The row is found from the keys of the summary row group it is in
+    /// (`start_ns` and trace id, 24 bytes a row) and read with the rows of its
+    /// block (`BLOCK` rows counted from the group's first), so no row group is decoded whole. Keys
+    /// and blocks are kept for the next lookups and dropped least recently
+    /// used first to stay within the state limit; a block that alone passes
+    /// the limit is [`Error::InvalidArgument`].
+    fn partial(&mut self, part: usize, id: TraceId, held: usize) -> Result<TraceSummary> {
         self.limits.check_stop()?;
-        let reader = &self.snap.vis.parts[part].reader;
-        Snapshot::part_summary(reader, id, &mut ListStats::default())?.ok_or_else(|| {
-            Error::corrupt(format!("trace {id} is in the split map but not in a part"))
-        })
+        let missing =
+            || Error::corrupt(format!("trace {id} is in the split map but not in a part"));
+        let start = self.snap.vis.parts[part]
+            .reader
+            .find_trace(id)
+            .ok_or_else(missing)?
+            .start_ns;
+        let (row, group) = self.locate(part, id, start, held)?;
+        let first = group.start + (row - group.start) / BLOCK * BLOCK;
+        let at = match self
+            .blocks
+            .iter()
+            .position(|b| b.part == part && b.first == first)
+        {
+            Some(at) => at,
+            None => {
+                let count = (group.end - first).min(BLOCK);
+                let batches = self.snap.vis.parts[part]
+                    .reader
+                    .read_summary_rows(first, count)?;
+                let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+                self.make_room(held, bytes);
+                self.cache_bytes += bytes;
+                self.blocks.push_front(RowBlock {
+                    part,
+                    first,
+                    batches,
+                    bytes,
+                });
+                self.charge(held)?;
+                0
+            }
+        };
+        let block = self.blocks.remove(at).expect("found");
+        let mut local = (row - block.first) as usize;
+        let mut found = None;
+        for b in &block.batches {
+            if local < b.num_rows() {
+                found = Some(SummaryColumns::try_new(b)?.summary(local));
+                break;
+            }
+            local -= b.num_rows();
+        }
+        self.blocks.push_front(block);
+        found.ok_or_else(missing)
     }
 
     /// The start of the trace in a part's index, held in memory.
@@ -220,6 +395,7 @@ impl TraceScan {
         while let Some(id) = self.queue.pop() {
             self.limits.check_stop()?;
             let own = &self.buffer[&id];
+            let (own_start, own_bytes) = (own.start_ns, summary_bytes(own));
             // The parts that hold the trace: the split map's, or the first
             // part whose index has it.
             let holders: Vec<usize> = match self.snap.vis.split.holders(&id) {
@@ -235,7 +411,7 @@ impl TraceScan {
             };
             // The merged start is the smallest start of the partials, and the
             // parts' are in memory.
-            let mut start = own.start_ns;
+            let mut start = own_start;
             for &h in &holders {
                 start = start.min(self.index_start(h, id)?);
             }
@@ -243,10 +419,10 @@ impl TraceScan {
                 continue;
             }
             let mut partials = Vec::with_capacity(holders.len() + 1);
-            let mut held = summary_bytes(own);
+            let mut held = own_bytes;
             for &h in &holders {
                 self.charge(held)?;
-                let s = self.partial(h, id)?;
+                let s = self.partial(h, id, held)?;
                 held += summary_bytes(&s);
                 partials.push(s);
             }
@@ -276,7 +452,7 @@ impl TraceScan {
     /// The summary of the trace of row `row` of the group, if this part is
     /// the one that emits it.
     fn emit_row(
-        &self,
+        &mut self,
         cols: &SummaryColumns<'_>,
         ids: &FixedSizeBinaryArray,
         row: usize,
@@ -286,13 +462,13 @@ impl TraceScan {
         if !self.in_range(own.start_ns) || self.buffer.contains_key(&id) {
             return Ok(None);
         }
-        let Some(holders) = self.snap.vis.split.holders(&id) else {
+        let Some(holders) = self.snap.vis.split.holders(&id).map(<[u32]>::to_vec) else {
             return Ok(Some(own));
         };
         // The holder with the earliest start in its index emits the trace,
         // the lowest part on a tie.
         let mut designated = None;
-        for &h in holders {
+        for &h in &holders {
             let key = (self.index_start(h as usize, id)?, h as usize);
             if designated.is_none_or(|d| key < d) {
                 designated = Some(key);
@@ -304,12 +480,12 @@ impl TraceScan {
         let mut partials = Vec::with_capacity(holders.len());
         let mut held = summary_bytes(&own);
         let mut own = Some(own);
-        for &h in holders {
+        for &h in &holders {
             self.charge(held)?;
             let s = if h as usize == self.part {
                 own.take().expect("the part holds the trace once")
             } else {
-                let s = self.partial(h as usize, id)?;
+                let s = self.partial(h as usize, id, held)?;
                 held += summary_bytes(&s);
                 s
             };
