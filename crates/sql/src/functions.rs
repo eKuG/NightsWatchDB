@@ -759,16 +759,7 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
             &[1, 2],
             |a, _| {
                 Ok(str_list(
-                    strs(&a[0])?
-                        .iter()
-                        .map(|s| {
-                            s.map(|s| {
-                                s.split('.')
-                                    .map(|p| p.trim_matches('"').to_string())
-                                    .collect()
-                            })
-                        })
-                        .collect(),
+                    strs(&a[0])?.iter().map(|s| s.map(ident_parts)).collect(),
                 ))
             },
         ),
@@ -783,4 +774,24 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
             )))
         }),
     ]
+}
+
+/// The parts of a qualified name: split at the dots outside double quotes, the quotes removed (a doubled
+/// quote inside quotes is one quote).
+fn ident_parts(s: &str) -> Vec<String> {
+    let (mut parts, mut cur, mut quoted) = (vec![], String::new(), false);
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                cur.push('"');
+            }
+            '"' => quoted = !quoted,
+            '.' if !quoted => parts.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    parts
 }

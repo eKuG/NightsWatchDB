@@ -4,12 +4,14 @@
 mod bounded;
 mod catalog;
 mod checks;
+mod checks2;
 mod corpus;
 mod engine;
 mod exec;
 mod functions;
 mod hints;
 mod readonly;
+mod shapes;
 mod support;
 mod tables;
 mod wire;

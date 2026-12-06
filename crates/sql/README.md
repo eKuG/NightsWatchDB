@@ -100,26 +100,67 @@ once over all clones of one `Sql`. A job that cannot start within
 planned"). The caller only waits for the result: a caller that stops waiting
 (a cancel, a disconnect) leaves the job to finish on its thread, which drops
 what it produced. `execute` does not use these threads: it parses, rewrites,
-plans, builds the physical plan, runs it and drops all of it on the
-statement's driver (see Where statements run), whose stack is 64 MiB.
+plans, optimizes, builds the physical plan, runs it and drops all of it on
+the statement's driver (see Where statements run), whose stack is 64 MiB.
+What a `Prepared`, an error and a wire message hold is flat (text, a schema,
+types, strings), so nothing that recurses is cloned, displayed or dropped on
+the caller's runtime or on a connection's task: `Describe` and `Bind` read
+the stored schema and types.
 
-Parsing, our rewrite, cloning, displaying and dropping the tree, planning and
-running the plan all recurse once per level of nesting. Every one of these
-stages now runs on a thread this crate owns, but the bounds below were
-measured when the physical plan ran on the caller's 2 MiB worker threads and
-have not been measured again, so the nesting is bounded before anything but
-the checks touches the tree, and a statement over a bound fails with
-`TooComplex`:
+Parsing, our rewrite, cloning, displaying and dropping the tree, planning,
+optimizing and running the plan all recurse once per level of nesting, and
+planning and optimizing take time that grows with the statement once every
+reference to a CTE is expanded (a CTE read twice is in the plan twice). A
+statement over a bound below fails with `TooComplex` (54001). It is measured
+three times:
 
-- the tokens that can open a level (operators, keywords, brackets: anything
-  but names, literals and separators) number at most 20,000; this is flat (no
-  recursion), and bounds the depth the next check can meet;
-- `UNION`, `INTERSECT` and `EXCEPT` appear at most 50 times;
-- expressions and sub-selects nest at most 50 levels (a chain of `a + b + c`
-  nests one level per operator); the measure stops at the first level over
-  the limit, so it recurses at most that deep;
-- a FROM clause names at most 12 tables (each is a level of joins in the plan; a
-  `UNION` of many selects is not a chain, and is bounded by the count above);
+- On its tokens, before it is parsed, with no recursion: the tokens that can
+  open a level (operators, keywords, brackets: anything but names, literals
+  and separators) number at most 20,000, which bounds how deep the parser's
+  tree can be, and so how deep dropping it recurses; `UNION`, `INTERSECT` and
+  `EXCEPT` appear at most 100 times; `EXPLAIN` at most twice (the parser
+  recurses once for each, with no limit of its own).
+- On its tree, after it is parsed and before anything else walks it, as the
+  plan will have it, every reference to a CTE expanded:
+  - it nests at most 512 levels: a query, an expression (a chain of `a + b +
+    c` nests one level per operator), a table of a FROM clause (a
+    parenthesised join one more per join) and the set operations of a query
+    open one level each, and a reference to a CTE adds the levels of the CTE;
+  - it has at most 64 relations: a table, a table function, a sub-select
+    anywhere (FROM, the select list, WHERE, HAVING, ORDER BY, IN, EXISTS, the
+    arms of a set operation) and a CTE definition count one each, and a
+    reference to a CTE counts one plus the relations of the CTE;
+  - it weighs at most 600,000: each node of an expression, query or table
+    counts once for each level it is nested in (a chain of `n` operators
+    weighs about `n * n`), and a reference to a CTE adds the weight of the
+    CTE. What the optimizer works on more than once counts that many times:
+    the operand of `BETWEEN` twice (it becomes `x >= a AND x <= b`), the
+    operand of an IN list of up to 3 items once per item (it becomes
+    `x = a OR ...`), and what is inside a sub-select in an expression twice
+    for each such sub-select around it (measured: each level of nesting
+    takes 1.8 to 1.9 times the time of the one inside it);
+  - a select list has at most 64 wildcards (`*`, `t.*`): the planner expands
+    each to every column it names before it refuses a repeated column.
+
+  This is one walk of the tree. A CTE is measured once, when its body has
+  been walked, and its cost is added at each reference with saturating
+  arithmetic, so a chain of 40 CTEs that each read the one before twice
+  (2^40 reads) is measured in one walk of its text. The walk recurses once
+  per level of the tree and stops at the first level over 512, so it
+  recurses at most that deep whatever the tree is; what it does not count as
+  a level is bounded by the parser (types, brackets) or by the tokens (a
+  chain of set operations).
+- On its logical plan, after it is planned and before it is optimized: at
+  most 70,000 nodes (plan nodes and the nodes of their expressions,
+  sub-queries included, a part used twice counted twice; an IN list of
+  65,536 items fits), at most 1,000 levels and a weight of at most 600,000
+  (as above). This sees what the planner adds that the text does not show.
+  The count stops at the first limit passed, so it costs at most the
+  limits, and recurses through the library's guarded recursion, which grows
+  the stack on the heap.
+
+Besides these:
+
 - the statement reads at most 8 storage tables at once (each read is a scan with
   a thread and a state of its own): counted in the plan, subqueries and
   repeated uses of a table included, catalog tables (in memory) not;
@@ -130,14 +171,39 @@ The parser has a recursion limit of its own (50 levels of brackets, function
 calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
 too, and in a few places it backtracks over it and reports a syntax error.
 
-How the numbers were measured (debug build, a runtime worker with the 2 MiB
-stack that is the default, which is where the physical plan then ran; the largest input that ran, and the smallest that
-overflowed): a chain of `n+n+...` or `s||s||...` over a column ran at 200
-operators in the select list and overflowed at 300 (in `WHERE` it ran at 400
-and overflowed at 600); tables in one `FROM` list or one join chain ran at 50
-and overflowed at 100 (the nested streams of a join cost far more per level
-than an expression). The limits are a quarter of the smallest sizes that ran:
-50 levels and 12 tables.
+How the numbers were measured: `shapes::how_large_each_shape_grows` (an
+ignored test) sends each shape through the wire protocol to a server in a
+child process with these bounds lifted, in a debug build (planning threads
+of 256 MiB, drivers of 64 MiB), doubling its size until it is refused, ends
+the process, or its `Parse` or its `Bind` and `Execute` take over 20 s. No
+shape ended the process at any size it reached: time binds, not the stack.
+
+| shape | largest that ran | `Parse`, then `Bind` and `Execute` | next size | bound now |
+|---|---|---|---|---|
+| chain of `+` over a column | 2,048 | 1.2 s, 12.4 s | over 20 s | 512 levels (512: 0.1 s, 0.8 s) |
+| chain of `\|\|` | 2,048 | 1.9 s, 5.4 s | over 20 s | 512 levels |
+| AND, OR of comparisons in WHERE | 4,096 | 0.2 s, 9.0 s; 0.2 s, 12.8 s | over 20 s | 512 levels (512: 0.2 s in all) |
+| JOIN ... ON, comma join, parenthesised join | 1,024; 2,048; 2,048 | 1.2 s, 6.0 s; 1.6 s, 8.6 s; 3.4 s, 10.5 s | over 20 s | 64 relations (64: under 0.1 s) |
+| JOIN ... ON of catalog tables | 256 | 2.4 s, 6.4 s | over 20 s | 64 relations (64: 0.2 s, 0.4 s) |
+| chain of CTEs | 1,024 | 5.7 s, 6.1 s | over 20 s | 64 relations |
+| CTEs that each read the one before twice | 8 | 11 ms, 127 ms | over 20 s | 64 relations (4 CTEs) |
+| IN, EXISTS sub-selects side by side | 4,096 | 0.5 s, 6.8 s; 0.7 s, 6.1 s | over 20 s | 64 relations |
+| scalar sub-selects side by side | 1,024 | 0.1 s, 0.4 s | 54011 (columns) | 64 relations |
+| sub-selects nested in the select list, IN, EXISTS | 16 | 5.1 s; 3.7 s; 2.0 s | the parser's limit | weight, about 13 levels |
+| UNION, UNION ALL, INTERSECT, EXCEPT | 2,048 | 5 to 7 s, 11 to 13 s | over 20 s | 100 (under 0.2 s) |
+| nested functions, CASE, derived tables, parenthesised joins | 16 to 32 | under 0.1 s | the parser's limit | the parser's limit |
+| CASE branches, VALUES rows, IN list at the statement limit | 10,530; 34,151; 45,533 | under 0.5 s, about 1 s | the statement limit | the statement limit |
+| `concat` arguments | 131,050 (the statement limit) | 1.7 s, 3.5 s | the statement limit | 70,000 plan nodes |
+
+So the bounds are a quarter or less of the largest sizes that ran: 512
+levels against chains of 2,048, 64 relations against joins of 1,024 and
+more, 100 set operations against 2,048. Within them the slowest statements
+found take about 2 s in a debug build: a `concat` of 70,000 arguments (0.9 s
+on a planning thread, 1.9 s on its driver), and chains of `+` that weigh
+600,000 together (about 2 s on the driver). The longest a planning job runs
+is a statement at the statement limit that its plan budget refuses once it
+is planned: 1.7 s for that `concat` of 131,050 arguments. A release build is
+several times faster.
 
 `StatementKind` says who answers a statement:
 
@@ -162,7 +228,8 @@ splits it.
 - **Drivers.** Each running statement has a driver: a thread of this crate with
   a stack of 64 MiB and a current-thread runtime of its own, started by
   `execute` once it holds a slot. There are at most `max_statements` of them.
-  The driver parses, rewrites and plans the statement, builds the physical
+  The driver parses, measures, rewrites and plans the statement, counts its
+  plan, converts the parameters into it, optimizes it, builds the physical
   plan, and polls the result stream, racing every poll against the statement's
   stop signal and its deadline. It sends batches through a channel of two
   batches. Scans run on blocking threads of the driver's runtime.
@@ -241,8 +308,10 @@ first). Dropping the stream tells the driver to stop without an error.
 `SqlError` has a message (first line is the summary) and an `ErrorClass`:
 `Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
 `UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
-`ResourceLimit`, `TooComplex` (nesting, table count or parameter number over
-the bounds above), `Deadline`, `Cancelled`, `DataException`, `Internal`.
+`ResourceLimit`, `TooComplex` (tokens, nesting, relations, weight, wildcards,
+the plan's size, scans or parameter number over the bounds above),
+`Deadline`, `Cancelled`, `DataException`, `Internal`. A parameter value that
+does not convert to its type is a `DataException`.
 `DataException` is a value that cannot be computed (division by zero, a cast
 that fails, a value out of range, an argument a function cannot take): an
 error of that statement with those data. `Internal` is a bug, a failure of
@@ -728,7 +797,10 @@ this crate's. No type of the SQL library is in the public API.
 - Types, in text and in binary: `bool`, `int2`, `int4`, `int8`, `float4`,
   `float8`, `text` and `varchar`, `timestamptz` and `timestamp` (microseconds;
   a parameter declared with either type carries 0001-01-01 to 9999-12-31 in
-  text and in binary), `oid`,
+  text and in binary; compared with a time column of the tables, which holds
+  nanoseconds, a value before 1677-09-21 or after 2262-04-11 becomes the
+  earliest or the latest nanosecond, before or after every stored time, and
+  a value that is not a timestamp is a data error, 22000), `oid`,
   `int8[]`, `float8[]`, `text[]`. The Arrow Null type is sent as `text` with
   NULL in every row. Any other type is sent as text, in text format only; a
   binary result format for it is refused at `Bind` with 0A000, as is a binary
@@ -749,13 +821,15 @@ the message is read. An array parameter has one dimension.
 
 | Limit | Default | At the limit |
 |---|---|---|
-| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them are open, and when a newer one arrives the oldest of them is closed (without a message), so a flood of silent sockets cannot turn a client that starts up away |
+| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them are open. When a newer one arrives, the oldest of them that has sent nothing is closed (without a message), or the oldest of all when every one has sent something, so a flood of silent sockets cannot close a client in the middle of its start-up |
 | `max_message_bytes` | 4 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
 | `max_statement_bytes` | 256 KiB | the text of a `Query` or `Parse` message over it is refused with 54000 (the session goes on; after a `Parse` the messages up to `Sync` are skipped), before the text is decoded, tokenized or copied |
-| `max_stored_bytes` | 64 MiB for the whole server | prepared statements and bound portals of all connections are charged to one budget: a statement its text plus 2 KiB plus 128 bytes per result column and parameter, a portal 2 KiB plus 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
+| `max_stored_bytes` | 64 MiB for the whole server | each connection has an equal share, `max_stored_bytes / max_connections` (1 MiB at the defaults), that no other connection can take. Its prepared statements and bound portals are charged to it: a statement its name, its text, 2 KiB and 128 bytes per result column and parameter (an empty statement too); a portal its name, 2 KiB, and 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
+| names | 255 bytes | a `Parse` or `Bind` that names a statement or portal with a longer name fails with 42622 |
+| parameter values | `max_statement_bytes` each | a `Bind` with a longer value fails with 54000: a value is converted at a multiple of its size, as a text is parsed |
 | result columns | 1,664 per statement | a statement with more fails at `Parse` with 54011 (the count in a RowDescription is 16 bits) |
 | parameters | 65,535 per statement | a statement that uses a parameter number over it fails at `Parse` with 54001 |
-| nesting, tables | 50 levels, 12 tables in one FROM clause | 54001 (see Statement text and depth) |
+| statement size | 512 levels, 64 relations, weight 600,000, 100 set operations, 64 wildcards in a select list, a plan of 70,000 nodes (CTE references expanded) | 54001 (see Statement text and depth) |
 | `startup_timeout` | 10 s | a client that has not finished start-up is closed |
 | `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
 | statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |
@@ -782,7 +856,7 @@ doubling only as bytes arrive and never past that, so a large declared length
 reserves nothing, and its capacity is given back once a large message is
 consumed); output of at most 32 KiB plus one row, which is written to the
 socket before more rows are taken; one batch of the result being encoded; and
-its statements and portals (charged to the server-wide budget below). The scans
+its statements and portals (charged to its share of `max_stored_bytes`). The scans
 behind a statement keep what the engine documents (two batches each, plus the
 one being built). So a result of any size streams in a fixed amount of memory,
 as fast as the client reads.
@@ -806,7 +880,10 @@ densest text there is (a token per byte, `v in (1,1,1,...)`), 262,122 bytes
 cost 68 MB over the process (260 bytes per byte of text); text with longer
 tokens costs less per byte. A stored statement keeps its text once (4
 statements of 131,098 bytes held 900,465 bytes, 1.7 times their text, the
-connection's read buffer included) and no tree.
+connection's read buffer included) and no tree. A parameter value is at most
+`max_statement_bytes`; converting the densest one, a `text[]` of 131,071
+one-letter elements (262,143 bytes), cost 786,514 bytes at the peak, 3 times
+its size.
 
 Worst case at the defaults, in bytes:
 
@@ -814,11 +891,16 @@ Worst case at the defaults, in bytes:
                            = 64 * about 4.1 MiB                         = about 262 MiB
     parsing and planning   4 threads * 260 * max_statement_bytes
                            = 4 * 260 * 256 KiB                          = about 260 MiB
-    stored statements      max_stored_bytes                             = 64 MiB
+    stored statements      max_stored_bytes, names included             = 64 MiB
     running statements     max_statements * (memory_bytes + scan_state_bytes
                            + driver stack, at most 64 MiB, touched only as deep
-                           as the statement recurses)
-                           = 8 * (256 + 64 + 64) MiB                    = about 3 GiB
+                           as the statement recurses
+                           + parsing and planning the text again, 260 *
+                           max_statement_bytes
+                           + converting the parameters of its Bind, which
+                           hold at most max_message_bytes together, about 3
+                           times their size at the peak)
+                           = 8 * (256 + 64 + 64 + 65 + 12) MiB          = about 3.6 GiB
     outside the pool       one value of at most 16 MiB for each call of a
                            capped function in progress, the batches of the
                            scan channels (two for each of at most 8 scans per
@@ -858,6 +940,9 @@ array parameters.
 - A call of a function that has begun cannot be interrupted. The caller is
   answered at the deadline or the cancel, but the driver finishes the call and
   holds its slot until then.
+- Planning and optimizing cannot be interrupted either: a statement within
+  the bounds can keep a planning thread or its driver for up to about 2 s in a
+  debug build (see Statement text and depth).
 - Two kinds of statement over storage tables are refused with
   `FeatureNotSupported`, because the library cannot run them there and an
   answer from a rewrite would not always be right: a correlated scalar
@@ -883,9 +968,10 @@ array parameters.
   `LIMIT` or a `WHERE` or to select fewer columns; the viewer's own filter
   box (a `WHERE`) or the SQL editor does that. The same sort on the smaller
   tables works.
-- DBeaver and CloudBeaver: the "Dependencies" folder of a table fails with
-  `TooComplex` (54001), because its statement joins more than 12 tables. The
-  "Jobs" folder reads `pgagent.pga_job`, which does not exist (as on a
+- DBeaver and CloudBeaver: the "Dependencies" folder of a table sends a
+  statement that joins more than 12 catalog tables; it is accepted if it has
+  at most 64 relations, CTE references expanded (see Statement text and
+  depth). The "Jobs" folder reads `pgagent.pga_job`, which does not exist (as on a
   PostgreSQL server without pgAgent) and shows no entries. The folders that
   read the stub tables (triggers, rules, policies, event triggers,
   subscriptions, extensions, tablespaces, foreign data wrappers and servers,
