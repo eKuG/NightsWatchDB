@@ -19,7 +19,7 @@ use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as Df;
 use futures::{FutureExt, Stream, StreamExt};
@@ -29,7 +29,7 @@ use tokio::time::Sleep;
 use crate::catalog::{self, PgTypes};
 use crate::rewrite::HIDDEN;
 use crate::scan::Provider;
-use crate::statement::{self, Segment, StatementKind};
+use crate::statement::{self, MAX_TYPE_DEPTH, Segment, StatementKind};
 use crate::table::{Source, Table};
 use crate::threads::Threads;
 use crate::{ErrorClass, SqlError};
@@ -482,6 +482,8 @@ impl Shared {
         // Before anything else walks the plan: it is a tree whose shared parts (a CTE read twice) count
         // once for each use, as every later stage sees them.
         plan_budget(&plan)?;
+        // Every result column, before a description, an encoder or a formatter is built from it.
+        shallow(plan.schema().fields().iter().map(|f| f.data_type()))?;
         // The scan state budget of the statement is divided between its scans, which all exist at once.
         let scans = storage_scans(&plan)?;
         budget.store(
@@ -519,6 +521,8 @@ struct PlanSize {
     depth: usize,
     deepest: usize,
     weight: usize,
+    /// A cast to a type that nests more than [`MAX_TYPE_DEPTH`] levels was seen.
+    deep_type: bool,
 }
 
 impl PlanSize {
@@ -538,6 +542,7 @@ impl PlanSize {
         self.nodes > MAX_PLAN_NODES
             || self.deepest > MAX_PLAN_DEPTH
             || self.weight > MAX_PLAN_WEIGHT
+            || self.deep_type
     }
 }
 
@@ -562,7 +567,10 @@ struct ExprSize<'a>(&'a mut PlanSize);
 impl<'n> TreeNodeVisitor<'n> for ExprSize<'_> {
     type Node = Expr;
 
-    fn f_down(&mut self, _: &'n Expr) -> datafusion::common::Result<TreeNodeRecursion> {
+    fn f_down(&mut self, e: &'n Expr) -> datafusion::common::Result<TreeNodeRecursion> {
+        if let Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) = e {
+            self.0.deep_type |= too_deep(field.data_type(), MAX_TYPE_DEPTH);
+        }
         Ok(self.0.enter())
     }
 
@@ -577,6 +585,9 @@ impl<'n> TreeNodeVisitor<'n> for ExprSize<'_> {
 fn plan_budget(plan: &LogicalPlan) -> Result<(), SqlError> {
     let mut size = PlanSize::default();
     plan.visit_with_subqueries(&mut size)?;
+    if size.deep_type {
+        return Err(deep_type());
+    }
     if size.over() {
         return Err(SqlError::new(
             ErrorClass::TooComplex,
@@ -587,6 +598,40 @@ fn plan_budget(plan: &LogicalPlan) -> Result<(), SqlError> {
         ));
     }
     Ok(())
+}
+
+/// Whether `t` nests more than `left` levels of lists, structs, maps, unions or dictionaries. It stops at
+/// the limit, so it recurses at most that deep.
+fn too_deep(t: &DataType, left: usize) -> bool {
+    let inner: Vec<&DataType> = match t {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => vec![f.data_type()],
+        DataType::Struct(fs) => fs.iter().map(|f| f.data_type()).collect(),
+        DataType::Union(fs, _) => fs.iter().map(|(_, f)| f.data_type()).collect(),
+        DataType::Dictionary(_, v) => vec![v.as_ref()],
+        DataType::RunEndEncoded(_, v) => vec![v.data_type()],
+        _ => return false,
+    };
+    left == 0 || inner.into_iter().any(|t| too_deep(t, left - 1))
+}
+
+fn deep_type() -> SqlError {
+    SqlError::new(
+        ErrorClass::TooComplex,
+        format!("statement is too complex: a type in it nests more than {MAX_TYPE_DEPTH} levels"),
+    )
+}
+
+/// Types of result columns and parameters nest at most [`MAX_TYPE_DEPTH`] levels.
+fn shallow<'a>(types: impl IntoIterator<Item = &'a DataType>) -> Result<(), SqlError> {
+    match types.into_iter().any(|t| too_deep(t, MAX_TYPE_DEPTH)) {
+        true => Err(deep_type()),
+        false => Ok(()),
+    }
 }
 
 /// The number of scans of storage tables in the plan (subqueries included; catalog tables are in memory
@@ -682,7 +727,7 @@ fn parameter_types_of(
             ),
         ));
     }
-    Ok((1..=count)
+    let types: Vec<DataType> = (1..=count)
         .map(|i| {
             found
                 .get(&format!("${i}"))
@@ -691,7 +736,9 @@ fn parameter_types_of(
                 .or_else(|| hints.get(i - 1).cloned().flatten())
                 .unwrap_or(DataType::Utf8)
         })
-        .collect())
+        .collect();
+    shallow(&types)?;
+    Ok(types)
 }
 
 fn bind(

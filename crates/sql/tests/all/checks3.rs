@@ -261,6 +261,139 @@ async fn array_types_nested_within_what_the_stacks_take_are_answered() {
     .await;
 }
 
+/// A list literal nested `n` levels: `[[[1]]]`. The parser counts each level against its own limit.
+fn nested_list(n: usize) -> String {
+    format!("{}1{}", "[".repeat(n), "]".repeat(n))
+}
+
+/// A list nested `5 * k` levels without a cast or a run of `[]`: `k` CTEs, each nesting the one before
+/// five levels.
+fn nested_by_ctes(k: usize) -> String {
+    let mut s = String::from("with c0 as (select 1 as v)");
+    for i in 1..=k {
+        s.push_str(&format!(
+            ", c{i} as (select [[[[[v]]]]] as v from c{})",
+            i - 1
+        ));
+    }
+    format!("{s} select v from c{k}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_nests_at_most_thirty_two_levels() {
+    limited(120, async {
+        let (sql, _) = crate::support::product_engine();
+        for ok in [
+            format!("select null::{}", nested_type("int", 32)),
+            format!("select {}", nested_list(32)),
+            "select array['a', 'b']::text[]".into(),
+            "select null::text[]".into(),
+            "select array[array[1, 2], array[3, 4]]::int[][]".into(),
+        ] {
+            let r = crate::support::run(&sql, &ok).await;
+            assert!(r.is_ok(), "{ok}: {:?}", r.err().map(|e| e.to_string()));
+        }
+        let p = sql
+            .prepare(
+                &format!("select $1::{} is null", nested_type("int", 32)),
+                &[],
+            )
+            .await;
+        assert!(p.is_ok(), "{:?}", p.err().map(|e| e.to_string()));
+        for refused in [
+            format!("select null::{}", nested_type("int", 33)),
+            format!("select (null::{}) is null", nested_type("text", 33)),
+            format!("select null::array<{}>", nested_type("int", 32)),
+            format!("select {}", nested_list(40)),
+            nested_by_ctes(7),
+            format!("select {}", nested_list(512)),
+        ] {
+            let what: String = refused.chars().take(60).collect();
+            match crate::support::run(&sql, &refused).await {
+                Ok(_) => panic!("{what}...: answered"),
+                Err(e) => assert_eq!(
+                    e.class(),
+                    nwdb_sql::ErrorClass::TooComplex,
+                    "{what}...: {}",
+                    e.message()
+                ),
+            }
+        }
+        let p = sql
+            .prepare(&format!("select $1::{}", nested_type("int", 33)), &[])
+            .await;
+        assert!(
+            p.as_ref()
+                .is_err_and(|e| e.class() == nwdb_sql::ErrorClass::TooComplex),
+            "{:?}",
+            p.err().map(|e| e.to_string())
+        );
+    })
+    .await;
+}
+
+/// Sends `sql` and then `select 1` on one session; the SQLSTATE of the first and whether the second was
+/// answered.
+async fn refused_then_usable(c: &mut Raw, bytes: &[u8]) -> (Option<String>, String) {
+    c.send(bytes).await;
+    let first = c.reply(Duration::from_secs(60)).await.unwrap_or_default();
+    c.send(&q("select 1")).await;
+    let second = c.reply(Duration::from_secs(60)).await.unwrap_or_default();
+    (code_of(&first), tags(&first) + "/" + &tags(&second))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_over_the_bound_is_refused_with_the_session_usable_and_one_at_it_is_sent() {
+    limited(300, async {
+        let mut server = Child3::start(None);
+        let mut c = Raw::open(server.addr).await;
+        let deep = nested_type("int", 33);
+        for (what, bytes) in [
+            ("a cast 33 levels", q(&format!("select null::{deep}"))),
+            (
+                "a literal 40 levels",
+                q(&format!("select {}", nested_list(40))),
+            ),
+            (
+                "a literal 512 levels",
+                q(&format!("select {}", nested_list(512))),
+            ),
+            ("CTEs nesting 35 levels", q(&nested_by_ctes(7))),
+            (
+                "Parse of a parameter cast 33 levels",
+                [
+                    parse("", &format!("select $1::{deep} is null"), &[]),
+                    sync(),
+                ]
+                .concat(),
+            ),
+        ] {
+            let (code, seen) = refused_then_usable(&mut c, &bytes).await;
+            assert_eq!(code.as_deref(), Some("54001"), "{what}: {seen}");
+            assert!(
+                seen.ends_with("/TDCZ"),
+                "{what}: the session after it: {seen}"
+            );
+        }
+        for (what, sql) in [
+            (
+                "a NULL of 32 levels",
+                format!("select null::{}", nested_type("int", 32)),
+            ),
+            (
+                "a value of 32 levels",
+                format!("select {}", nested_list(32)),
+            ),
+        ] {
+            c.send(&q(&sql)).await;
+            let m = c.reply(Duration::from_secs(60)).await.unwrap_or_default();
+            assert_eq!(tags(&m), "TDCZ", "{what}: {:?}", message_of(&m));
+        }
+        assert!(server.ended().is_none(), "the process ended");
+    })
+    .await;
+}
+
 // ---- CUBE ----
 
 #[tokio::test(flavor = "multi_thread")]

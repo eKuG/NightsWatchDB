@@ -61,6 +61,10 @@ pub(crate) const MAX_SET_OPERATIONS: usize = 100;
 pub(crate) const MAX_STRUCTURE: usize = 20_000;
 /// `EXPLAIN`s one text may have: the parser recurses once for each, without a limit of its own.
 const MAX_EXPLAIN: usize = 2;
+/// Levels a type may nest (lists, structs, maps): PostgreSQL itself allows 6 array dimensions. The
+/// parser builds the `[]` after a type in a loop its recursion limit does not see, and much of the
+/// library recurses once per level of a type (casting, formatting, comparing, dropping it).
+pub(crate) const MAX_TYPE_DEPTH: usize = 32;
 
 fn too_complex(what: String) -> SqlError {
     SqlError::new(
@@ -76,7 +80,28 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
         return Ok(());
     };
     let (mut structure, mut sets, mut explains) = (0usize, 0usize, 0usize);
+    // Runs of `[]` or `[n]`: the array dimensions of a type (subscripts are counted too).
+    let (mut run, mut longest, mut open) = (0usize, 0usize, 0u8);
     for t in &tokens {
+        if !matches!(t, Token::Whitespace(_)) {
+            open = match (open, t) {
+                (0, Token::LBracket) => 1,
+                (1, Token::Number(..)) => 2,
+                (1 | 2, Token::RBracket) => {
+                    run += 1;
+                    longest = longest.max(run);
+                    0
+                }
+                (_, Token::LBracket) => {
+                    run = 0;
+                    1
+                }
+                _ => {
+                    run = 0;
+                    0
+                }
+            };
+        }
         match t {
             Token::Whitespace(_)
             | Token::EOF
@@ -112,6 +137,11 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
     if explains > MAX_EXPLAIN {
         return Err(too_complex(format!(
             "it has more than {MAX_EXPLAIN} EXPLAIN"
+        )));
+    }
+    if longest > MAX_TYPE_DEPTH {
+        return Err(too_complex(format!(
+            "it has an array type or subscript with more than {MAX_TYPE_DEPTH} dimensions"
         )));
     }
     Ok(())
