@@ -1,28 +1,31 @@
 //! The engine of the crate: limits, a fresh session per statement, prepare and a streaming execute.
 
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
+use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as Df;
-use futures::Stream;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use futures::{FutureExt, Stream, StreamExt};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Sleep;
 
 use crate::catalog::{self, PgTypes};
 use crate::rewrite::HIDDEN;
+use crate::scan::Provider;
 use crate::statement::{self, Segment, StatementKind};
 use crate::table::{Source, Table};
 use crate::threads::Threads;
@@ -41,7 +44,8 @@ pub struct Limits {
     pub deadline: Duration,
     /// Statements running at once; one more waits [`STATEMENT_WAIT`] and then fails. Default 8.
     pub max_statements: usize,
-    /// State a single table scan may hold, handed to the table in `ScanRequest::state_bytes`. Default 64 MiB.
+    /// State the table scans of one statement may hold together, divided evenly between its scans and
+    /// handed to each table in `ScanRequest::state_bytes`. Default 64 MiB.
     pub scan_state_bytes: usize,
 }
 
@@ -177,7 +181,8 @@ impl Prepared {
     /// Run the statement with text parameters (`None` is NULL). Every run plans again in a fresh session
     /// over a fresh `Source::statement()`, so a prepared statement holds no snapshot between runs. The
     /// returned stream ends with an error of class `Deadline` or `Cancelled` when the deadline passes or
-    /// `cancel` fires, also while rows are flowing; dropping it stops the scans.
+    /// `cancel` fires, also while rows are flowing; dropping it tells the statement's driver to stop, which
+    /// frees the slot once the driver has ended.
     pub async fn execute(
         &self,
         parameters: &[Option<String>],
@@ -214,52 +219,233 @@ impl Prepared {
                     )
                 })?
                 .map_err(|_| SqlError::new(ErrorClass::Internal, "statement slots closed"))?;
-        let shared = self.shared.clone();
-        let text = self.text.clone();
-        let types = self.parameter_types.clone();
-        let parameters = parameters.to_vec();
-        let (ctx, plan) = self
-            .shared
-            .threads
-            .run(move |handle| -> Result<_, SqlError> {
-                guarded_job(|| {
-                    let stmt = statement::parse(&text)?.statement.ok_or_else(|| {
-                        SqlError::new(ErrorClass::Internal, "statement has no query")
-                    })?;
-                    let planned = handle.block_on(shared.plan(stmt))?;
-                    let plan = bind(planned.plan, &types, &parameters)?;
-                    Ok((planned.ctx, plan))
-                })
-            })
-            .await??;
-        let stream = guarded(async {
-            let df = ctx.execute_logical_plan(plan).await?;
-            Ok(df.execute_stream().await?)
-        })
-        .await?;
-        let (schema, keep) = present(stream.schema().as_ref());
+        let stop = Cancel::new();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (tx, rx) = mpsc::channel(ROW_QUEUE);
+        let driver = Driver {
+            shared: self.shared.clone(),
+            text: self.text.clone(),
+            types: self.parameter_types.clone(),
+            parameters: parameters.to_vec(),
+            deadline: deadline.into(),
+            stop: stop.clone(),
+            ready: Some(ready_tx),
+            tx,
+            permit,
+        };
+        // The permit moves into the closure: when the thread cannot start, it is released here.
+        std::thread::Builder::new()
+            .name("nwdb-sql-run".into())
+            .stack_size(DRIVER_STACK_BYTES)
+            .spawn(move || driver.run())
+            .map_err(|e| {
+                SqlError::new(ErrorClass::Internal, format!("cannot start a thread: {e}"))
+            })?;
+        let mut deadline = Box::pin(tokio::time::sleep_until(deadline.into()));
+        let again = cancel.clone();
+        let mut cancelled: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(cancel.cancelled());
+        // The statement is parsed and planned on its driver: the caller stops waiting at the deadline or a
+        // cancel, whatever the driver is doing. The stream it then gets ends with that error at its first
+        // poll, as a stream does when the limit passes later.
+        let ready = tokio::select! {
+            biased;
+            _ = &mut cancelled => None,
+            _ = &mut deadline => None,
+            r = ready_rx => Some(r.unwrap_or_else(|_| {
+                Err(SqlError::new(ErrorClass::Internal, "the statement failed unexpectedly"))
+            })),
+        };
+        let schema = match ready {
+            Some(Ok(schema)) => schema,
+            Some(Err(e)) => {
+                stop.cancel();
+                return Err(e);
+            }
+            None => {
+                stop.cancel();
+                // A future that has completed is not polled again.
+                cancelled = Box::pin(again.cancelled());
+                self.schema.clone()
+            }
+        };
         Ok(RowStream {
             schema,
-            keep,
-            inner: Some(stream),
-            deadline: Box::pin(tokio::time::sleep_until(deadline.into())),
-            cancelled: Box::pin(cancel.cancelled()),
-            permit: Some(permit),
+            rx,
+            deadline,
+            cancelled,
+            stop,
+            ended: false,
         })
     }
 }
 
-/// A panic while a statement is prepared or run ends that statement with an `Internal` error; the
-/// process, the slots and the engine are unharmed.
-async fn guarded<T>(f: impl Future<Output = Result<T, SqlError>>) -> Result<T, SqlError> {
-    use futures::FutureExt;
-    AssertUnwindSafe(f)
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|p| Err(panicked(p)))
+/// Stack of a driver thread. The memory is only used as deep as a statement recurses.
+pub(crate) const DRIVER_STACK_BYTES: usize = 64 << 20;
+
+/// Batches in flight between a driver and its [`RowStream`].
+const ROW_QUEUE: usize = 2;
+
+/// What a driver sends to its stream.
+enum Msg {
+    Batch(RecordBatch),
+    /// The statement produced all its rows.
+    Done,
+    Error(SqlError),
 }
 
-/// [`guarded`] for a job on a planning thread.
+/// One running statement. It owns a thread (at most `max_statements` exist: the thread holds the slot
+/// until it ends) that parses, plans and runs the statement on a current-thread runtime of its own, so
+/// no SQL computation runs on the runtime of the caller. The caller's [`RowStream`] only receives.
+struct Driver {
+    shared: Arc<Shared>,
+    text: Arc<str>,
+    types: Vec<DataType>,
+    parameters: Vec<Option<String>>,
+    deadline: tokio::time::Instant,
+    stop: Cancel,
+    /// The schema of the result, or why there is none; taken once the stream is built.
+    ready: Option<oneshot::Sender<Result<SchemaRef, SqlError>>>,
+    tx: mpsc::Sender<Msg>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Driver {
+    fn run(mut self) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match rt {
+            Ok(rt) => {
+                rt.block_on(async {
+                    // A panic ends the statement with an Internal error; the slot is released below.
+                    let ended = AssertUnwindSafe(self.drive()).catch_unwind().await;
+                    if let Err(p) = ended {
+                        self.send_error(panicked(p)).await;
+                    }
+                });
+                // Waits for the scan threads, which were told to stop when the stream was dropped.
+                drop(rt);
+            }
+            Err(e) => {
+                if let Some(ready) = self.ready.take() {
+                    let _ = ready.send(Err(SqlError::new(
+                        ErrorClass::Internal,
+                        format!("cannot start a runtime: {e}"),
+                    )));
+                }
+            }
+        }
+        drop(self.permit);
+    }
+
+    /// Tell the caller the statement failed: as the answer to its wait for the stream if that is still
+    /// open, else as the next item of the stream.
+    async fn send_error(&mut self, e: SqlError) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Err(e));
+            return;
+        }
+        let stopped = self.stop.clone().cancelled();
+        tokio::select! {
+            _ = self.tx.send(Msg::Error(e)) => {}
+            _ = stopped => {}
+        }
+    }
+
+    async fn drive(&mut self) {
+        let stopped = self.stop.clone().cancelled();
+        tokio::pin!(stopped);
+        let timeout = tokio::time::sleep_until(self.deadline);
+        tokio::pin!(timeout);
+        let built = tokio::select! {
+            biased;
+            _ = &mut stopped => return,
+            _ = &mut timeout => return,
+            b = build(
+                self.shared.clone(),
+                self.text.clone(),
+                self.types.clone(),
+                std::mem::take(&mut self.parameters),
+            ) => b,
+        };
+        let (mut stream, schema, keep) = match built {
+            Ok(b) => b,
+            Err(e) => return self.send_error(e).await,
+        };
+        let Some(ready) = self.ready.take() else {
+            return;
+        };
+        if ready.send(Ok(schema.clone())).is_err() {
+            return;
+        }
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = &mut stopped => return,
+                _ = &mut timeout => {
+                    let _ = self.tx.try_send(Msg::Error(SqlError::new(
+                        ErrorClass::Deadline,
+                        "statement ran past its deadline",
+                    )));
+                    return;
+                }
+                n = stream.next() => n,
+            };
+            let msg = match next {
+                None => Msg::Done,
+                Some(Err(e)) => Msg::Error(e.into()),
+                Some(Ok(batch)) => match shown(&batch, &keep, &schema) {
+                    Ok(b) => Msg::Batch(b),
+                    Err(e) => Msg::Error(e),
+                },
+            };
+            let last = !matches!(msg, Msg::Batch(_));
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return,
+                _ = &mut timeout => return,
+                sent = self.tx.send(msg) => if sent.is_err() { return },
+            }
+            if last {
+                return;
+            }
+        }
+    }
+}
+
+/// Parse, plan, bind and start the stream of a statement.
+async fn build(
+    shared: Arc<Shared>,
+    text: Arc<str>,
+    types: Vec<DataType>,
+    parameters: Vec<Option<String>>,
+) -> Result<(SendableRecordBatchStream, SchemaRef, Vec<usize>), SqlError> {
+    let stmt = statement::parse(&text)?
+        .statement
+        .ok_or_else(|| SqlError::new(ErrorClass::Internal, "statement has no query"))?;
+    let planned = shared.plan(stmt).await?;
+    let plan = bind(planned.plan, &types, &parameters)?;
+    let df = planned.ctx.execute_logical_plan(plan).await?;
+    let stream = df.execute_stream().await?;
+    let (schema, keep) = present(stream.schema().as_ref());
+    Ok((stream, schema, keep))
+}
+
+/// A batch with the columns a client sees.
+fn shown(batch: &RecordBatch, keep: &[usize], schema: &SchemaRef) -> Result<RecordBatch, SqlError> {
+    batch
+        .project(keep)
+        .and_then(|b| {
+            RecordBatch::try_new_with_options(
+                schema.clone(),
+                b.columns().to_vec(),
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+            )
+        })
+        .map_err(|e| SqlError::new(ErrorClass::Internal, e.to_string()))
+}
+
+/// Runs a job of a planning thread; a panic in it is an `Internal` error of that statement.
 fn guarded_job<T>(f: impl FnOnce() -> Result<T, SqlError>) -> Result<T, SqlError> {
     std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(panicked(p)))
 }
@@ -287,8 +473,15 @@ impl Shared {
         let tables = self.source.statement()?;
         validate(&tables)?;
         let ctx = session(&self.limits)?;
-        catalog::install(&ctx, &tables, self.limits.scan_state_bytes);
+        let budget = Arc::new(AtomicUsize::new(self.limits.scan_state_bytes));
+        catalog::install(&ctx, &tables, budget.clone(), self.limits.memory_bytes);
         let plan = ctx.state().statement_to_plan(stmt).await?;
+        // The scan state budget of the statement is divided between its scans, which all exist at once.
+        let scans = storage_scans(&plan)?;
+        budget.store(
+            self.limits.scan_state_bytes / scans.max(1),
+            Ordering::Relaxed,
+        );
         // Every statement goes through this check: DDL, DML, COPY and engine statements are refused.
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -301,8 +494,37 @@ impl Shared {
     }
 }
 
+/// Scans of storage tables one statement may hold at once; each has a thread and its own state.
+pub(crate) const MAX_SCANS: usize = 8;
+
+/// The number of scans of storage tables in the plan (subqueries included; catalog tables are in memory
+/// and do not count). More than [`MAX_SCANS`] is an error.
+fn storage_scans(plan: &LogicalPlan) -> Result<usize, SqlError> {
+    let mut scans = 0;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = source_as_provider(&scan.source)
+        {
+            let any: &dyn std::any::Any = provider.as_ref();
+            if any.is::<Provider>() {
+                scans += 1;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if scans > MAX_SCANS {
+        return Err(SqlError::new(
+            ErrorClass::TooComplex,
+            format!(
+                "statement is too complex: it reads {scans} storage tables at once, at most {MAX_SCANS} are allowed"
+            ),
+        ));
+    }
+    Ok(scans)
+}
+
 /// A fresh session: PostgreSQL dialect, UTC, one partition, a memory pool of its own and no spilling.
-fn session(limits: &Limits) -> Result<SessionContext, SqlError> {
+pub(crate) fn session(limits: &Limits) -> Result<SessionContext, SqlError> {
     let runtime = RuntimeEnvBuilder::new()
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
@@ -510,14 +732,20 @@ impl Cancel {
 }
 
 /// The rows of a running statement. Ends with an error after the deadline or a cancel; dropping it stops
-/// the table scans and frees the statement's slot.
+/// the statement's driver, which frees the slot once it has ended.
 pub struct RowStream {
     schema: SchemaRef,
-    keep: Vec<usize>,
-    inner: Option<SendableRecordBatchStream>,
+    rx: mpsc::Receiver<Msg>,
     deadline: Pin<Box<Sleep>>,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
-    permit: Option<OwnedSemaphorePermit>,
+    stop: Cancel,
+    ended: bool,
+}
+
+impl Drop for RowStream {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 impl RowStream {
@@ -532,31 +760,36 @@ impl RowStream {
     }
 
     fn finish(&mut self) {
-        self.inner = None;
-        self.permit = None;
+        self.ended = true;
+        self.stop.cancel();
+        self.rx.close();
+    }
+
+    /// The error of a stream whose limits have passed, if they have; ends the statement.
+    fn expiry(&mut self, cx: &mut Context<'_>) -> Option<SqlError> {
+        let error = if self.cancelled.as_mut().poll(cx).is_ready() {
+            SqlError::new(ErrorClass::Cancelled, "statement cancelled")
+        } else if self.deadline.as_mut().poll(cx).is_ready() {
+            SqlError::new(ErrorClass::Deadline, "statement ran past its deadline")
+        } else {
+            return None;
+        };
+        self.finish();
+        Some(error)
     }
 
     /// Resolves with the `Deadline` or `Cancelled` error once either happens while the stream is open,
-    /// and ends the statement (scans stopped, slot freed). The stream only notices them when it is
-    /// polled, so a caller that is blocked on its own output waits on this too. Never resolves for a
-    /// stream that has ended.
+    /// and ends the statement. The stream only notices them when it is polled, so a caller that is
+    /// blocked on its own output waits on this too. Never resolves for a stream that has ended.
     pub(crate) async fn expired(&mut self) -> SqlError {
         std::future::poll_fn(|cx| {
-            if self.inner.is_none() {
+            if self.ended {
                 return Poll::Pending;
             }
-            if self.cancelled.as_mut().poll(cx).is_ready() {
-                self.finish();
-                return Poll::Ready(SqlError::new(ErrorClass::Cancelled, "statement cancelled"));
+            match self.expiry(cx) {
+                Some(e) => Poll::Ready(e),
+                None => Poll::Pending,
             }
-            if self.deadline.as_mut().poll(cx).is_ready() {
-                self.finish();
-                return Poll::Ready(SqlError::new(
-                    ErrorClass::Deadline,
-                    "statement ran past its deadline",
-                ));
-            }
-            Poll::Pending
         })
         .await
     }
@@ -567,50 +800,34 @@ impl Stream for RowStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        if this.inner.is_none() {
+        if this.ended {
             return Poll::Ready(None);
         }
         // The limits are checked before the data, so a fast producer cannot starve them.
-        if this.cancelled.as_mut().poll(cx).is_ready() {
-            this.finish();
-            return Poll::Ready(Some(Err(SqlError::new(
-                ErrorClass::Cancelled,
-                "statement cancelled",
-            ))));
+        if let Some(e) = this.expiry(cx) {
+            return Poll::Ready(Some(Err(e)));
         }
-        if this.deadline.as_mut().poll(cx).is_ready() {
-            this.finish();
-            return Poll::Ready(Some(Err(SqlError::new(
-                ErrorClass::Deadline,
-                "statement ran past its deadline",
-            ))));
-        }
-        let inner = this.inner.as_mut().expect("checked above");
-        let polled = catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll_next(cx)));
-        let own = |p| datafusion::error::DataFusionError::External(Box::new(panicked(p)));
-        match polled.unwrap_or_else(|p| Poll::Ready(Some(Err(own(p))))) {
+        match this.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
+            Poll::Ready(Some(Msg::Batch(b))) => Poll::Ready(Some(Ok(b))),
+            Poll::Ready(Some(Msg::Done)) => {
                 this.finish();
                 Poll::Ready(None)
             }
-            Poll::Ready(Some(Err(e))) => {
+            Poll::Ready(Some(Msg::Error(e))) => {
                 this.finish();
-                Poll::Ready(Some(Err(e.into())))
+                Poll::Ready(Some(Err(e)))
             }
-            Poll::Ready(Some(Ok(batch))) => {
-                let shown = batch
-                    .project(&this.keep)
-                    .and_then(|b| {
-                        RecordBatch::try_new_with_options(
-                            this.schema.clone(),
-                            b.columns().to_vec(),
-                            &arrow_array::RecordBatchOptions::new()
-                                .with_row_count(Some(b.num_rows())),
-                        )
-                    })
-                    .map_err(|e| SqlError::new(ErrorClass::Internal, e.to_string()));
-                Poll::Ready(Some(shown))
+            // The driver ended without a word: the deadline passed in the driver a moment before the
+            // timer of this side did, or it failed.
+            Poll::Ready(None) => {
+                let late = tokio::time::Instant::now() >= this.deadline.deadline();
+                this.finish();
+                Poll::Ready(Some(Err(if late {
+                    SqlError::new(ErrorClass::Deadline, "statement ran past its deadline")
+                } else {
+                    SqlError::new(ErrorClass::Internal, "the statement failed unexpectedly")
+                })))
             }
         }
     }

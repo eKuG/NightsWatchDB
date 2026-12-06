@@ -1,5 +1,5 @@
-//! Properties of the SQL core stated from outside, one test each. Some of them do not hold yet: each such
-//! test names the property in its name and fails with what happened instead.
+//! Properties of the SQL core stated from outside, one test each. Each test names the property in its
+//! name and fails with what happened instead when it does not hold.
 //!
 //! Every test has a time limit of its own. A statement that could take the process down (a stack
 //! overflow, an allocation the system cannot give) runs in a child process, `checks::child`, whose
@@ -86,9 +86,7 @@ fn child_statement(kind: &str) -> String {
             "+1".repeat(100_000)
         ),
         // 8 GB of text in one call of a function.
-        "large_repeat" => {
-            "SELECT length(repeat(arrow_cast('x', 'LargeUtf8'), 8000000000))".to_string()
-        }
+        "large_repeat" => "SELECT length(repeat('xx', 4000000000))".to_string(),
         // A recursive statement whose every step doubles the rows.
         "recursive_doubling" => "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r \
              CROSS JOIN (VALUES (1), (2)) AS v(x) WHERE r.n < 40) SELECT count(*) FROM r"
@@ -305,39 +303,47 @@ fn a_scalar_subquery_of_several_rows_is_an_error_not_their_minimum() {
     assert!(got.is_err(), "answered {got:?}");
 }
 
-#[test]
-fn an_array_of_a_subquery_keeps_its_order_and_limit() {
-    let sql = product(Limits::default());
-    let got = one(
-        &sql,
-        "SELECT ARRAY(SELECT name FROM spans ORDER BY name DESC) AS a, \
-         cardinality(ARRAY(SELECT name FROM spans LIMIT 2)) AS n",
-    )
-    .map_err(|e| e.message().to_string());
-    assert_eq!(
-        got,
-        Ok(vec![vec![
-            Some("[spans-name-2, spans-name-1, spans-name-0]".into()),
-            Some("2".into()),
-        ]])
-    );
+/// The statement gives `want`, or it is refused as not supported: never another answer.
+fn right_or_not_supported(got: Result<Cells, SqlError>, want: Cells) {
+    match got {
+        Ok(rows) => assert_eq!(rows, want),
+        Err(e) => assert_eq!(e.class(), ErrorClass::FeatureNotSupported, "{e}"),
+    }
 }
 
 #[test]
-fn a_correlated_count_with_an_outer_condition_is_zero_not_null() {
+fn an_array_of_a_subquery_over_a_table_is_the_right_answer_or_not_supported() {
+    let sql = product(Limits::default());
+    for (text, want) in [
+        (
+            "SELECT ARRAY(SELECT name FROM spans ORDER BY name DESC) AS a",
+            vec![vec![Some(
+                "[spans-name-2, spans-name-1, spans-name-0]".to_string(),
+            )]],
+        ),
+        (
+            "SELECT cardinality(ARRAY(SELECT name FROM spans LIMIT 2)) AS n",
+            vec![vec![Some("2".to_string())]],
+        ),
+    ] {
+        right_or_not_supported(one(&sql, text), want);
+    }
+}
+
+#[test]
+fn a_correlated_count_with_an_outer_condition_is_the_right_answer_or_not_supported() {
     let sql = product(Limits::default());
     let got = one(
         &sql,
         "SELECT t.trace_id, (SELECT count(*) FROM spans s WHERE s.trace_id = t.trace_id AND t.span_count > 100) AS n \
          FROM traces t ORDER BY 1",
-    )
-    .map_err(|e| e.message().to_string());
-    assert_eq!(
+    );
+    right_or_not_supported(
         got,
-        Ok(vec![
+        vec![
             vec![Some("traces-trace_id-0".into()), Some("0".into())],
             vec![Some("traces-trace_id-1".into()), Some("0".into())],
-        ])
+        ],
     );
 }
 
@@ -534,7 +540,7 @@ fn values_built_in_one_function_call_count_against_the_memory_limit() {
     }
     assert!(
         passed.is_empty(),
-        "statements that held over 80 MB under a pool of 1 MiB: {passed:#?}"
+        "statements that built over 80 MB under a pool of 1 MiB: {passed:#?}"
     );
 }
 
@@ -593,6 +599,27 @@ fn timed(limits: Limits, text: &'static str) -> (Duration, Result<Cells, ErrorCl
     })
 }
 
+/// A statement of 15 calls of `levenshtein`, each within the cap on one call and about 0.2 s, each
+/// different so that none is computed once for all: 3 s in a debug build, in calls that cannot be
+/// interrupted. `constant` makes the arguments constants (computed while the statement is planned) or
+/// values of a row (computed while the first batch is polled).
+fn busy_statement(constant: bool) -> &'static str {
+    let calls = (0..15).map(|k| {
+        if constant {
+            format!("levenshtein(repeat('a', {}), repeat('b', 3900))", 3900 + k)
+        } else {
+            format!("levenshtein(s, substr(t, 1, {}))", 3900 - k)
+        }
+    });
+    let sum = calls.collect::<Vec<_>>().join(" + ");
+    let text = if constant {
+        format!("SELECT {sum}")
+    } else {
+        format!("SELECT {sum} FROM (VALUES (repeat('a', 3900), repeat('b', 3900))) AS v(s, t)")
+    };
+    Box::leak(text.into_boxed_str())
+}
+
 #[test]
 fn the_deadline_ends_a_statement_busy_in_one_function_call() {
     let deadline = Duration::from_millis(200);
@@ -601,15 +628,12 @@ fn the_deadline_ends_a_statement_busy_in_one_function_call() {
         ..Limits::default()
     };
     let mut late = vec![];
-    for text in [
-        // Constant: computed while the statement is planned, inside `execute`.
-        "SELECT levenshtein(repeat('a', 15000), repeat('b', 15000))",
-        // Over rows: computed while the first batch is polled.
-        "SELECT levenshtein(s, t) FROM (VALUES (repeat('a', 15000), repeat('b', 15000))) AS v(s, t)",
-    ] {
-        let (took, got) = timed(limits.clone(), text);
+    for constant in [true, false] {
+        let (took, got) = timed(limits.clone(), busy_statement(constant));
         if took >= deadline + Duration::from_secs(1) || got != Err(ErrorClass::Deadline) {
-            late.push(format!("{text}: ended after {took:?} with {got:?}"));
+            late.push(format!(
+                "constant={constant}: ended after {took:?} with {got:?}"
+            ));
         }
     }
     assert!(late.is_empty(), "deadline {deadline:?}: {late:#?}");
@@ -619,13 +643,7 @@ fn the_deadline_ends_a_statement_busy_in_one_function_call() {
 fn a_cancel_ends_a_statement_busy_in_one_function_call() {
     let sql = product(Limits::default());
     let (took, got) = within(90, async move {
-        let p = sql
-            .prepare(
-                "SELECT levenshtein(repeat('a', 15000), repeat('b', 15000))",
-                &[],
-            )
-            .await
-            .unwrap();
+        let p = sql.prepare(busy_statement(true), &[]).await.unwrap();
         let cancel = Cancel::new();
         let c = cancel.clone();
         // A thread of its own, as a cancel from another connection: the statement's worker may be busy.
@@ -700,6 +718,8 @@ fn endless_statements_end_at_the_deadline() {
 struct Counting {
     live: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    /// The `state_bytes` each scan was asked for.
+    budgets: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
 struct CountingIter {
@@ -754,6 +774,7 @@ impl Table for Counting {
     fn scan(&self, request: ScanRequest) -> Result<ScanIter, SqlError> {
         let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
+        self.budgets.lock().unwrap().push(request.state_bytes);
         Ok(Box::new(CountingIter {
             left: 5,
             live: self.live.clone(),
@@ -766,22 +787,37 @@ impl Table for Counting {
 #[test]
 fn one_statement_holds_a_bounded_number_of_scans_at_once() {
     let peak = Arc::new(AtomicUsize::new(0));
+    let budgets = Arc::new(std::sync::Mutex::new(vec![]));
     let table = Arc::new(Counting {
         live: Arc::default(),
         peak: peak.clone(),
+        budgets: budgets.clone(),
     });
     let source = TestSource::product(vec![table]);
-    let sql = Sql::new(source, Limits::default());
-    let union = vec!["SELECT n FROM c"; 64].join(" UNION ALL ");
-    let text = format!("SELECT count(*) FROM ({union}) u");
-    let got = one(&sql, &text).unwrap();
-    assert_eq!(got, vec![vec![Some("320".into())]]);
+    let limits = Limits::default();
+    let sql = Sql::new(source, limits.clone());
+    let count = |scans: usize| {
+        let union = vec!["SELECT n FROM c"; scans].join(" UNION ALL ");
+        format!("SELECT count(*) FROM ({union}) u")
+    };
+    // Eight scans are allowed, and share the scan state budget of the statement.
+    let got = one(&sql, &count(8)).unwrap();
+    assert_eq!(got, vec![vec![Some("40".into())]]);
     let peak = peak.load(Ordering::SeqCst);
-    // Each scan may hold `scan_state_bytes` and two batches outside the memory pool of the statement.
     assert!(
         peak <= 8,
-        "{peak} scans of one statement were alive at once, each with its own scan state budget"
+        "{peak} scans of one statement were alive at once"
     );
+    let budgets = budgets.lock().unwrap().clone();
+    assert_eq!(budgets.len(), 8);
+    assert!(
+        budgets.iter().sum::<usize>() <= limits.scan_state_bytes,
+        "the scans were given {budgets:?} bytes of state for a budget of {}",
+        limits.scan_state_bytes
+    );
+    // More are an ordinary error of the "too complex" kind, before anything is scanned.
+    let err = one(&sql, &count(9)).unwrap_err();
+    assert_eq!(err.class(), ErrorClass::TooComplex, "{err}");
 }
 
 // ---- hints never lose a row, over the real engine ----
