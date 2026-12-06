@@ -148,3 +148,69 @@ async fn cancel_request_stops_a_running_statement() {
     );
     assert!(t.elapsed() < Duration::from_secs(5));
 }
+
+#[derive(serde::Deserialize)]
+struct Item {
+    client: String,
+    proto: String,
+    params: Vec<String>,
+    sql: String,
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn corpus_over_the_wire() {
+    let items: Vec<Item> = serde_json::from_str(include_str!("corpus.json")).unwrap();
+    let addr = server().await;
+    let (mut s, _, _) = connect(addr).await;
+    let (mut ok, mut rows_total) = (0, 0);
+    for (i, it) in items.iter().enumerate() {
+        let mut out = vec![];
+        if it.proto == "simple" {
+            let mut q = it.sql.clone().into_bytes();
+            q.push(0);
+            out.extend(msg(b'Q', &q));
+        } else {
+            let mut parse = b"\0".to_vec();
+            parse.extend(it.sql.as_bytes());
+            parse.push(0);
+            parse.extend(0i16.to_be_bytes());
+            out.extend(msg(b'P', &parse));
+            let mut bind = b"\0\0".to_vec();
+            bind.extend(0i16.to_be_bytes());
+            bind.extend((it.params.len() as i16).to_be_bytes());
+            for p in &it.params {
+                bind.extend((p.len() as i32).to_be_bytes());
+                bind.extend(p.as_bytes());
+            }
+            bind.extend(0i16.to_be_bytes());
+            out.extend(msg(b'B', &bind));
+            out.extend(msg(b'D', b"P\0"));
+            out.extend(msg(b'E', &[0, 0, 0, 0, 0]));
+            out.extend(msg(b'S', &[]));
+        }
+        s.write_all(&out).await.unwrap();
+        let resp = until_ready(&mut s).await;
+        let rows = resp.iter().filter(|m| m.0 == b'D').count();
+        let err = resp
+            .iter()
+            .find(|m| m.0 == b'E')
+            .map(|m| String::from_utf8_lossy(&m.1).replace('\0', " | "));
+        rows_total += rows;
+        if err.is_none() {
+            ok += 1;
+        }
+        println!(
+            "WIREC|{i}|{}|{}|{rows} rows|{}",
+            it.client,
+            if err.is_none() { "ok" } else { "ERROR" },
+            err.unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
+        );
+    }
+    println!(
+        "WIREC_OK {ok} of {} statements answered without ErrorResponse, {rows_total} data rows",
+        items.len()
+    );
+}
