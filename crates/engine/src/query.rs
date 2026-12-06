@@ -1099,6 +1099,28 @@ impl Snapshot {
             .collect()
     }
 
+    /// How many text piece blocks the readers of the span parts and the log
+    /// parts in this snapshot have read and decompressed since they were
+    /// opened. A reader is shared by every snapshot that holds its part, so
+    /// the difference of two calls is what the reads between them loaded. A
+    /// read that returns no `attrs`, `events`, `links` or `body` loads none.
+    #[doc(hidden)]
+    pub fn payload_blocks_loaded(&self) -> u64 {
+        let spans: u64 = self
+            .vis
+            .parts
+            .iter()
+            .map(|p| p.reader.payload_blocks_loaded())
+            .sum();
+        let logs: u64 = self
+            .vis
+            .log_parts
+            .iter()
+            .map(|p| p.reader.payload_blocks_loaded())
+            .sum();
+        spans + logs
+    }
+
     /// For tests: the traces the split map holds, with the ids of the parts
     /// it says hold them, sorted by trace id.
     #[doc(hidden)]

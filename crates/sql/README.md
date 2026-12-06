@@ -4,7 +4,8 @@ Ad-hoc SQL over the stored data. A read-only SQL core on DataFusion 56 that
 sees storage only as tables returning Arrow batches, a catalog that makes
 PostgreSQL clients (psql, CloudBeaver, Grafana) work, and a first version of a
 PostgreSQL wire front end (`wire`, see Known gaps). It is the only crate that
-uses the SQL library; it does not depend on the storage engine.
+uses the SQL library. The core itself sees only `Source` and `Table`; the
+`tables` module implements them over the storage engine (see Tables).
 
 ```rust
 let sql = Sql::new(source, Limits::default());
@@ -192,6 +193,301 @@ How they are made to plan:
   for policies, publications, column collations and table options). They are
   tied to `psql` 17, matched on the statement with its white space collapsed,
   and any text that matches no key is left alone.
+
+## Tables
+
+`EngineSource::new(engine)` is the `Source` over the storage engine: the
+server passes a clone of the `Engine` handle it holds. Its `statement()` takes
+one engine snapshot and returns six tables bound to it, so a join or a
+sub-select over several tables sees one consistent state, whatever is
+ingested or flushed meanwhile. `spans`, `traces`, `logs`, `metric_series`,
+`metric_points` and `annotations` are the engine's six scans; their code is in
+`src/tables/`, one file for each table and `convert.rs` for the rules below.
+
+### Conversion rules
+
+One place applies them, to every table:
+
+- **Ids** (`trace_id`, `span_id`, `parent_span_id`, `series_id`) are text of
+  lower-case hex: 32 digits for a trace or a series, 16 for a span. NULL stays
+  NULL.
+- **Times.** Every stored `*_ns` time column stays a `bigint` of nanoseconds
+  since the epoch under its stored name, and gets a twin of type
+  `timestamptz` (nanosecond precision, UTC): `start_time` of `start_ns`,
+  `end_time` of `end_ns`, `time` of `time_ns` (logs, points and annotations),
+  `observed_time` of `observed_time_unix_nano`. The twin is NULL, not the
+  epoch, for a stored value that is not above 0. OTLP uses 0 for "unset", and
+  the epoch would put unset rows in 1970, where they would win every `min()`
+  and fall in every early range. A stored value below 0 is a time the sender
+  gave as an unsigned number above the largest `bigint` (the engine keeps the
+  same 64 bits): the `bigint` column shows it as the negative number it is
+  stored as, and the twin is NULL because the timestamp type cannot hold it.
+  The two columns of a pair are the same instant for every row that has one;
+  `time_ns` of a log is the sent time, or the observed time when none was sent.
+- **Text columns** the engine stores as dictionaries (service, scope names,
+  schema URLs, metric names and units, descriptions) are plain `text`.
+- **Values in the engine's own encodings** are `text` of JSON, written by the
+  renderer of `nwdb-otlp` that the HTTP API uses, so the text is what the API
+  prints for the same stored value: `attrs`, `metadata` as an object of the
+  attributes (keys in stored order, a key the sender repeated appears twice),
+  `body` as one JSON value (`null` text for an empty value, SQL NULL for no
+  body), `events` and `links` as arrays, `exemplars` as an array, `resource`
+  and `scope` as objects of the attributes. Bytes are base64 text; a value
+  that cannot be read is `{"$unparsed": "<base64>"}`. `resource` and `scope` are
+  dictionary columns in the engine: each distinct value of a batch is rendered
+  once, not once for each row.
+- **Unsigned integers** become the next signed type that holds them:
+  `smallint` for 8 bits, `bigint` for 32 and for 64 bits. A 64-bit value above
+  the largest `bigint` is an error of class `Internal` that names the column
+  (for example a histogram `count` of 2^63 or more); a statement that does not
+  ask for the column does not meet it.
+- **Lists of numbers** (histogram bounds and bucket counts, quantiles) stay
+  lists: `double precision[]` and `bigint[]`. An empty list is `[]`, not NULL.
+- **Column order:** ids first, then times, then the rest in the order of the
+  engine's schema.
+- **Errors.** An engine scan that was told to stop is `Cancelled`; state over
+  `scan_state_bytes` is `ResourceLimit`; anything else is `Internal` with the
+  engine's message.
+
+### What is read
+
+- **Time ranges are fast.** A comparison (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`)
+  of a constant with `start_ns` or `start_time` (`spans`, `traces`), or with
+  `time_ns` or `time` (`logs`, `metric_points`), becomes the range of the
+  scan, inclusive at both ends: the engine skips parts and row groups outside
+  it. The range is a hint, and SQL filters the rows again. The other time
+  columns (`end_ns`, `observed_time`, `start_ns` of a point) are not hints.
+- **`spans.trace_id = '<32 lower-case hex digits>'` is fast.** It is answered
+  through the trace index, one lookup that reads only that trace, and gives the
+  rows a scan gives for it. Any other text on the right (upper case, wrong
+  length, not hex) matches no row, as it does in a scan, and nothing is read.
+  The result of a lookup is held in memory, so it counts against
+  `scan_state_bytes`. No other column is a key.
+- **Everything else scans everything:** a filter on any other column
+  (`service_name = 'x'`, `LIKE`, a function of a column, `OR`, `IN`), every
+  filter on `metric_series`, and every filter on `annotations`. Annotations
+  have no time hint on purpose: a newer record replaces or deletes an older
+  one whatever its time, so skipping by time could bring a replaced annotation
+  back. `LIMIT` stops the scan early: a `LIMIT 10` on a large table reads a
+  few batches.
+- **Only the needed columns are read.** The engine is asked for the columns
+  the statement uses, each once (a twin and its nanosecond column share one),
+  and `SELECT count(*)` asks for none. The large text of `attrs`, `events`,
+  `links` and `body` is stored as shared pieces that are loaded only when one
+  of those columns (or a filter on it, `attr(attrs, 'k')`) is used; `name`,
+  `resource` and `scope` do not load any. A lookup by trace id reads whole
+  spans, pieces included.
+
+`EngineSource::stats()` returns the counters of the scans (rows and batches the
+engine returned, scans, trace lookups, JSON values rendered, scans still alive,
+scans that were stopped, and the engine columns last asked for by each table);
+the tests use them to show what a statement read.
+
+### Columns
+
+#### spans
+
+One row for each `(trace, span)`. A span stored twice (a sender that retried)
+is one row: the copy that arrived first, as in the trace view of the API.
+
+| column | type | source |
+|---|---|---|
+| `trace_id` | text | id of the trace |
+| `span_id` | text | id of the span |
+| `parent_span_id` | text | id of the parent, NULL for a root |
+| `start_ns` | bigint | start, nanoseconds (time hint) |
+| `start_time` | timestamptz | twin of `start_ns` (time hint) |
+| `end_ns` | bigint | end, nanoseconds; 0 if unset |
+| `end_time` | timestamptz | twin of `end_ns` |
+| `name` | text | span name |
+| `kind` | integer | OTLP span kind |
+| `status_code` | integer | OTLP status code |
+| `status_message` | text | status message |
+| `trace_state` | text | W3C trace state |
+| `flags` | bigint | span flags |
+| `service_name` | text | `service.name` of the resource |
+| `scope_name` | text | instrumentation scope name |
+| `scope_version` | text | instrumentation scope version |
+| `resource_schema_url` | text | schema URL of the resource |
+| `scope_schema_url` | text | schema URL of the scope |
+| `operation` | text | GenAI operation name |
+| `provider` | text | GenAI provider |
+| `request_model` | text | GenAI request model |
+| `response_model` | text | GenAI response model |
+| `input_tokens` | bigint | GenAI input tokens |
+| `output_tokens` | bigint | GenAI output tokens |
+| `conversation_id` | text | GenAI conversation |
+| `session_id` | text | session |
+| `user_id` | text | user |
+| `agent_name` | text | GenAI agent |
+| `tool_name` | text | GenAI tool |
+| `error_type` | text | error type |
+| `resource` | text | JSON: resource attributes |
+| `scope` | text | JSON: scope attributes |
+| `attrs` | text | JSON: span attributes |
+| `events` | text | JSON: array of events |
+| `links` | text | JSON: array of links |
+| `dropped_attributes_count` | bigint | attributes the sender dropped |
+| `dropped_events_count` | bigint | events the sender dropped |
+| `dropped_links_count` | bigint | links the sender dropped |
+| `arrival` | bigint | number of the log record the span arrived in |
+
+#### traces
+
+One summary row for each trace. It is the engine's summary of the trace, the
+one the trace list shows, so it counts every stored copy of a span until the
+parts are merged.
+
+| column | type | source |
+|---|---|---|
+| `trace_id` | text | id of the trace |
+| `start_ns` | bigint | earliest span start (time hint) |
+| `start_time` | timestamptz | twin of `start_ns` (time hint) |
+| `end_ns` | bigint | latest span end |
+| `end_time` | timestamptz | twin of `end_ns` |
+| `root_service` | text | service of the root span |
+| `root_name` | text | name of the root span |
+| `span_count` | bigint | number of spans, copies included |
+| `error` | boolean | true if any span failed |
+| `input_tokens` | bigint | sum over the spans, copies included |
+| `output_tokens` | bigint | sum over the spans, copies included |
+| `models` | text[] | sorted distinct request models |
+| `session_id` | text | smallest session id of the spans |
+| `user_id` | text | smallest user id of the spans |
+
+#### logs
+
+One row for each log record. Two equal records are two rows.
+
+| column | type | source |
+|---|---|---|
+| `trace_id` | text | trace of the record, NULL if none |
+| `span_id` | text | span of the record, NULL if none |
+| `time_ns` | bigint | the time it is filed under (time hint) |
+| `time` | timestamptz | twin of `time_ns` (time hint) |
+| `time_unix_nano` | bigint | the time the sender gave, 0 if none |
+| `observed_time_unix_nano` | bigint | the observed time, 0 if none |
+| `observed_time` | timestamptz | twin of `observed_time_unix_nano` |
+| `severity_number` | integer | OTLP severity number |
+| `severity_text` | text | severity text |
+| `body` | text | JSON: the body, NULL if none |
+| `attrs` | text | JSON: record attributes |
+| `dropped_attributes_count` | bigint | attributes the sender dropped |
+| `flags` | bigint | log record flags |
+| `event_name` | text | event name |
+| `service_name` | text | `service.name` of the resource |
+| `scope_name` | text | instrumentation scope name |
+| `scope_version` | text | instrumentation scope version |
+| `resource_schema_url` | text | schema URL of the resource |
+| `scope_schema_url` | text | schema URL of the scope |
+| `resource` | text | JSON: resource attributes |
+| `scope` | text | JSON: scope attributes |
+| `arrival` | bigint | number of the log record it arrived in |
+| `seq` | bigint | position in that log record |
+
+#### metric_series
+
+One row for each series (a metric stream and a `series_id`) that has a point.
+Join `metric_points` to it on `series_id`.
+
+| column | type | source |
+|---|---|---|
+| `series_id` | text | id of the series |
+| `name` | text | metric name |
+| `kind` | smallint | field number of the OTLP data type (gauge 5, sum 7, histogram 9, exponential histogram 10, summary 11) |
+| `temporality` | smallint | 0 for gauge and summary, 1 delta, 2 cumulative |
+| `monotonic` | boolean | monotonic sum |
+| `unit` | text | unit |
+| `description` | text | description |
+| `metadata` | text | JSON: metric metadata |
+| `service_name` | text | `service.name` of the resource |
+| `scope_name` | text | instrumentation scope name |
+| `scope_version` | text | instrumentation scope version |
+| `resource_schema_url` | text | schema URL of the resource |
+| `scope_schema_url` | text | schema URL of the scope |
+| `resource` | text | JSON: resource attributes |
+| `scope` | text | JSON: scope attributes |
+| `attrs` | text | JSON: attributes of the series |
+
+#### metric_points
+
+One row for each `(series, time)`. A point stored twice is one row, the copy
+that arrived first. Points flagged "no recorded value" are rows.
+
+| column | type | source |
+|---|---|---|
+| `series_id` | text | id of the series |
+| `time_ns` | bigint | time of the point (time hint) |
+| `time` | timestamptz | twin of `time_ns` (time hint) |
+| `start_ns` | bigint | start of the interval, 0 if none |
+| `start_time` | timestamptz | twin of `start_ns` |
+| `flags` | bigint | data point flags; the lowest bit (value 1) is "no recorded value" |
+| `int_value` | bigint | integer value |
+| `double_value` | double precision | double value |
+| `count` | bigint | histogram count |
+| `sum` | double precision | histogram sum |
+| `min` | double precision | histogram minimum |
+| `max` | double precision | histogram maximum |
+| `bounds` | double precision[] | explicit bucket bounds |
+| `bucket_counts` | bigint[] | explicit bucket counts |
+| `scale` | integer | exponential histogram scale |
+| `zero_count` | bigint | exponential histogram zero count |
+| `zero_threshold` | double precision | exponential histogram zero threshold |
+| `positive_offset` | integer | offset of the positive buckets |
+| `negative_offset` | integer | offset of the negative buckets |
+| `positive_counts` | bigint[] | positive bucket counts |
+| `negative_counts` | bigint[] | negative bucket counts |
+| `quantiles` | double precision[] | summary quantiles |
+| `quantile_values` | double precision[] | summary quantile values |
+| `exemplars` | text | JSON: array of exemplars |
+
+#### annotations
+
+One row for each annotation shown: of the records with one identity (trace,
+span or none, name, source) the newest, unless it is a delete.
+
+| column | type | source |
+|---|---|---|
+| `trace_id` | text | id of the trace |
+| `span_id` | text | id of the span, NULL for the trace as a whole |
+| `time_ns` | bigint | time given by the writer |
+| `time` | timestamptz | twin of `time_ns` |
+| `name` | text | annotation name |
+| `source` | text | who wrote it |
+| `value` | double precision | score, NULL if none |
+| `label` | text | label, NULL if none |
+| `comment` | text | comment, NULL if none |
+| `arrival` | bigint | number of the log record it arrived in |
+
+### How SQL answers can differ from the HTTP API
+
+- **Copies of a span.** `spans` shows one copy of a span that was stored
+  twice, the trace view's rule. `traces.span_count` and the token sums, and
+  the token totals of the API, count every copy until a merge: after a retry
+  that crossed a flush, `SELECT count(*) FROM spans` says 1 and
+  `SELECT span_count FROM traces` says 2 for the same trace.
+- **Metric ranges and missing values.** The API's metric queries use `(from,
+  to]` and skip points flagged "no recorded value"; SQL does neither unless the
+  statement says so. To count as the API does, write
+  `time_ns > :from AND time_ns <= :to AND flags % 2 = 0`.
+- **No default range.** The API lists the last hour when it is given no range.
+  SQL has none: `SELECT count(*) FROM logs` counts every record stored.
+- **Ids are lower case.** `trace_id = 'ABCD...'` matches nothing, because the
+  column holds lower-case text; write the id in lower case
+  (`lower('ABCD...')`).
+- **`attr()` does not fall back to the resource.** The API looks a key up in
+  the point attributes and then in the resource attributes. `attr(attrs,
+  'host')` on a series is NULL when only the resource has `host`; write
+  `coalesce(attr(attrs, 'host'), attr(resource, 'host'))`.
+- **Text search.** `body LIKE '%error%'` scans every row and matches inside
+  words (`terror`); the API's search uses the text index and matches whole
+  words. A `LIKE` on a large table is slow where the API's search is not.
+- **Unsigned times.** A time above the largest `bigint` is printed by the API as
+  the unsigned number it was sent as; SQL shows the negative `bigint` the
+  engine stores, and NULL in the twin.
+- **Empty scope.** The API leaves out scope attributes when there are none;
+  `scope` in SQL is `{}` for a scope with a name and no attributes, and NULL
+  only when the row has no scope.
 
 ## Known gaps
 

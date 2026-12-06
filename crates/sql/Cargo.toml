@@ -22,9 +22,14 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "tim
 futures = "=0.3.34"
 async-trait = "=0.1.92"
 serde_json = { workspace = true, features = ["raw_value"] }
+nwdb-core = { path = "../core" }
+nwdb-engine = { path = "../engine" }
+nwdb-otlp = { path = "../otlp" }
 
 [dev-dependencies]
 serde = { workspace = true }
+tempfile.workspace = true
+nwdb-wal = { path = "../wal" }
 
 [lints]
 workspace = true

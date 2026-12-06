@@ -9,4 +9,5 @@ mod functions;
 mod hints;
 mod readonly;
 mod support;
+mod tables;
 mod wire;

@@ -13,6 +13,7 @@ mod rewrite;
 mod scan;
 mod statement;
 mod table;
+mod tables;
 pub mod wire;
 
 pub use engine::{Cancel, Limits, Prepared, RowStream, STATEMENT_WAIT, Sql};
@@ -20,3 +21,4 @@ pub use error::{ErrorClass, SqlError};
 pub use functions::SERVER_VERSION;
 pub use statement::StatementKind;
 pub use table::{ScanIter, ScanRequest, Source, Table, TableHints, TimeColumn};
+pub use tables::{EngineSource, ReadCounts, ReadStats};

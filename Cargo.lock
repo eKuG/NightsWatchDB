@@ -2270,9 +2270,14 @@ dependencies = [
  "async-trait",
  "datafusion",
  "futures",
+ "nwdb-core",
+ "nwdb-engine",
+ "nwdb-otlp",
+ "nwdb-wal",
  "pgwire",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
