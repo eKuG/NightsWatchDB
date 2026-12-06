@@ -2270,6 +2270,7 @@ dependencies = [
  "datafusion",
  "futures",
  "pgwire",
+ "serde",
  "serde_json",
  "tokio",
 ]

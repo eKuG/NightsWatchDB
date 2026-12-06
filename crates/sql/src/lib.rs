@@ -1,6 +1,8 @@
 //! Spike: SQL over the stored data with DataFusion and a PostgreSQL wire front end.
 
 pub mod engine;
+pub mod pgcat;
+pub mod rewrite;
 pub mod scan;
 
 /// A trivial call so a binary that depends on this crate keeps DataFusion linked.

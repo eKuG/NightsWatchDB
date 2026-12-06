@@ -9,8 +9,8 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
-/// A fresh session for one statement: optional memory cap, no spilling, PostgreSQL dialect.
-pub fn new_session(mem_limit: Option<usize>) -> SessionContext {
+/// Runtime environment and configuration shared by every kind of session.
+pub fn base(mem_limit: Option<usize>) -> (SessionConfig, Arc<datafusion::execution::runtime_env::RuntimeEnv>) {
     let mut rt = RuntimeEnvBuilder::new()
         .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled));
     if let Some(limit) = mem_limit {
@@ -22,6 +22,12 @@ pub fn new_session(mem_limit: Option<usize>) -> SessionContext {
         .with_information_schema(true)
         .with_target_partitions(4)
         .set_str("datafusion.sql_parser.dialect", "postgresql");
+    (config, rt)
+}
+
+/// A fresh session for one statement: optional memory cap, no spilling, PostgreSQL dialect.
+pub fn new_session(mem_limit: Option<usize>) -> SessionContext {
+    let (config, rt) = base(mem_limit);
     SessionContext::new_with_config_rt(config, rt)
 }
 
@@ -79,3 +85,47 @@ pub async fn run(ctx: &SessionContext, sql: &str) -> Result<Vec<datafusion::arro
 
 /// Keeps `Arc` in the public surface of this module for callers that share a session.
 pub type SharedSession = Arc<SessionContext>;
+
+/// Where a statement failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// The SQL text did not parse (or no statement was present).
+    Parse,
+    /// The planner rejected it (unknown table, function, type, unsupported syntax).
+    Plan,
+    /// The read-only check refused it.
+    Refused,
+    /// It failed while running.
+    Exec,
+}
+
+/// An error tagged with the stage that produced it.
+#[derive(Debug)]
+pub struct StageError {
+    /// Stage of failure.
+    pub stage: Stage,
+    /// The underlying error.
+    pub err: datafusion::error::DataFusionError,
+}
+
+/// Parse, rewrite, plan, check, bind text parameters and run to completion, tagging the failing stage.
+pub async fn run_staged(
+    ctx: &SessionContext,
+    sql: &str,
+    params: &[Option<String>],
+) -> std::result::Result<Vec<datafusion::arrow::array::RecordBatch>, StageError> {
+    let e = |stage| move |err| StageError { stage, err };
+    let state = ctx.state();
+    let dialect = state.config().options().sql_parser.dialect;
+    let rewrite_on = std::env::var_os("NWDB_NO_REWRITE").is_none();
+    let text = if rewrite_on { crate::rewrite::text(sql) } else { sql.to_string() };
+    let mut stmt = state.sql_to_statement(&text, &dialect).map_err(e(Stage::Parse))?;
+    if rewrite_on {
+        crate::rewrite::statement(&mut stmt);
+    }
+    let plan = state.statement_to_plan(stmt).await.map_err(e(Stage::Plan))?;
+    sql_options().verify_plan(&plan).map_err(e(Stage::Refused))?;
+    let plan = if params.is_empty() { plan } else { bind_text_params(plan, params).map_err(e(Stage::Plan))? };
+    let stream = execute(ctx, plan).await.map_err(e(Stage::Exec))?;
+    collect(stream).await.map_err(e(Stage::Exec))
+}
