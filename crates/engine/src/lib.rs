@@ -27,6 +27,7 @@ mod maintenance;
 pub mod metric_math;
 mod metric_read;
 mod query;
+mod rivals;
 mod rows;
 mod scan;
 mod search;

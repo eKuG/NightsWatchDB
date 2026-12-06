@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nwdb_core::{Error, Result};
 
 mod logs;
+mod spans;
+
+#[cfg(test)]
+pub(crate) use spans::SpanScanStats;
 
 /// Limits of one scan.
 pub struct ScanLimits {
