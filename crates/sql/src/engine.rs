@@ -14,12 +14,18 @@ use datafusion::arrow::array::{ArrayRef, StringBuilder};
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
 use datafusion::common::utils::SingleRowListArrayBuilder;
+use datafusion::error::DataFusionError;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::{Cast, Expr, LogicalPlan, TryCast};
+use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr,
+    PlanProperties, RecordBatchStream, ReplaceChildrenOptions, execute_stream,
+};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as Df;
 use futures::{FutureExt, Stream, StreamExt};
@@ -369,6 +375,7 @@ impl Driver {
                 self.text.clone(),
                 self.types.clone(),
                 std::mem::take(&mut self.parameters),
+                Halt { stop: self.stop.clone(), deadline: self.deadline.into_std() },
             ) => b,
         };
         let (mut stream, schema, keep) = match built {
@@ -422,6 +429,7 @@ async fn build(
     text: Arc<str>,
     types: Vec<DataType>,
     parameters: Vec<Option<String>>,
+    halt: Halt,
 ) -> Result<(SendableRecordBatchStream, SchemaRef, Vec<usize>), SqlError> {
     let stmt = statement::parse(&text)?
         .statement
@@ -429,9 +437,161 @@ async fn build(
     let planned = shared.plan(stmt).await?;
     let plan = bind(planned.plan, &types, &parameters)?;
     let df = planned.ctx.execute_logical_plan(plan).await?;
-    let stream = df.execute_stream().await?;
+    let task = Arc::new(df.task_ctx());
+    // Once the plan is optimized, so that nothing is planned around the wrappers.
+    let physical = df
+        .create_physical_plan()
+        .await?
+        .transform_up(|p| Ok(Transformed::yes(halt.wrap(p))))?
+        .data;
+    let stream = execute_stream(physical, task)?;
     let (schema, keep) = present(stream.schema().as_ref());
     Ok((stream, schema, keep))
+}
+
+/// The stop signal and the deadline of a running statement, as its operators see them.
+#[derive(Clone)]
+struct Halt {
+    stop: Cancel,
+    deadline: Instant,
+}
+
+impl Halt {
+    fn wrap(&self, inner: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        Arc::new(Halting {
+            inner,
+            halt: self.clone(),
+        })
+    }
+
+    fn error(&self) -> Option<SqlError> {
+        if self.stop.0.flag.load(Ordering::SeqCst) {
+            Some(SqlError::new(ErrorClass::Cancelled, "statement cancelled"))
+        } else if Instant::now() >= self.deadline {
+            Some(SqlError::new(
+                ErrorClass::Deadline,
+                "statement ran past its deadline",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// An operator of the physical plan whose output stream looks at the statement's stop signal and
+/// deadline before each batch, so that an operator that pulls batches in a loop (a join feeding an
+/// aggregate without ever returning `Pending`) ends within one batch of work once the statement is told
+/// to stop. Every operator gets one once the plan is optimized; it shows, counts, describes and
+/// downcasts as the operator it wraps, so results, `EXPLAIN` and `EXPLAIN ANALYZE` are unchanged.
+struct Halting {
+    inner: Arc<dyn ExecutionPlan>,
+    halt: Halt,
+}
+
+impl std::fmt::Debug for Halting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+impl DisplayAs for Halting {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.inner.fmt_as(t, f)
+    }
+}
+
+impl ExecutionPlan for Halting {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
+        Some(self.inner.as_ref())
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.inner.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        self.inner.children()
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        options: ReplaceChildrenOptions,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(self
+            .halt
+            .wrap(self.inner.clone().replace_children(children, options)?))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn reset_state(self: Arc<Self>) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(self.halt.wrap(self.inner.clone().reset_state()?))
+    }
+
+    fn with_new_state(
+        &self,
+        state: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Option<Arc<dyn ExecutionPlan>> {
+        self.inner.with_new_state(state).map(|p| self.halt.wrap(p))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        Ok(Box::pin(Halted {
+            inner: self.inner.execute(partition, ctx)?,
+            halt: self.halt.clone(),
+        }))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.inner.metrics()
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
+}
+
+/// The output stream of a [`Halting`] operator.
+struct Halted {
+    inner: SendableRecordBatchStream,
+    halt: Halt,
+}
+
+impl Stream for Halted {
+    type Item = datafusion::common::Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(e) = self.halt.error() {
+            return Poll::Ready(Some(Err(DataFusionError::External(Box::new(e)))));
+        }
+        self.inner.poll_next_unpin(cx)
+    }
+}
+
+impl RecordBatchStream for Halted {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
 }
 
 /// A batch with the columns a client sees.

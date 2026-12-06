@@ -782,3 +782,182 @@ async fn a_counted_cross_join_gives_its_slot_back_after_the_deadline() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operators_that_loop_over_their_input_give_their_slot_back_after_the_deadline() {
+    limited(600, async {
+        let cross = "generate_series(1, 100000000) a cross join generate_series(1, 100000000) b";
+        let texts = [
+            format!("select count(*) from (select 1 from {cross} limit 1000000000000) t"),
+            format!("select max(r) from (select row_number() over () as r from {cross}) t"),
+            "select count(*), max(x) from (select generate_series as x from generate_series(1, 100000000)) a \
+             cross join generate_series(1, 100000000) b"
+                .to_string(),
+            "with recursive t(n) as (select 1 union all select t.n + 1 from t cross join \
+             generate_series(1, 100000000) g) select count(*) from t"
+                .to_string(),
+            "select count(*) from (select generate_series as x from generate_series(1, 2000000)) a join \
+             (select generate_series as y from generate_series(1, 100000000)) b on x + y < 0"
+                .to_string(),
+        ];
+        let mut held = vec![];
+        for t in &texts {
+            let h = slot_held_for(t, Duration::from_secs(60)).await;
+            eprintln!("{t}: slot back {h:?} after the stream ended");
+            if h.is_none_or(|h| h > Duration::from_secs(10)) {
+                held.push(format!("{t}: {h:?}"));
+            }
+        }
+        assert!(held.is_empty(), "{held:#?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_cross_join_gives_its_slot_back_with_its_answer_unchanged_otherwise() {
+    limited(120, async {
+        let sql = Sql::new(
+            TestSource::product(vec![]),
+            Limits {
+                max_statements: 1,
+                ..Limits::default()
+            },
+        );
+        let p = sql
+            .prepare(
+                "select count(*) from generate_series(1, 100000000) a \
+                 cross join generate_series(1, 100000000) b",
+                &[],
+            )
+            .await
+            .expect("planned");
+        let cancel = Cancel::new();
+        let mut rows = p.execute(&[], cancel.clone()).await.expect("started");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+        let e = rows.next().await;
+        assert!(
+            matches!(&e, Some(Err(e)) if e.class() == nwdb_sql::ErrorClass::Cancelled),
+            "{e:?}"
+        );
+        drop(rows);
+        let t = Instant::now();
+        let again = sql.prepare("select 1", &[]).await.expect("planned");
+        let mut got = None;
+        while t.elapsed() < Duration::from_secs(10) {
+            if let Ok(r) = again.execute(&[], Cancel::new()).await {
+                got = Some(r);
+                break;
+            }
+        }
+        assert!(got.is_some(), "the slot was not given back 10 s after the cancel");
+        // What the wrappers must not change: rows, order, and the plan shown.
+        let (sql, _) = crate::support::product_engine();
+        let rows = crate::support::rows(
+            &sql,
+            "select x, y from (select generate_series as x from generate_series(1, 3)) a cross join \
+             (select generate_series as y from generate_series(1, 2)) b order by 1 desc, 2",
+        )
+        .await;
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0], vec![Some("3".into()), Some("1".into())]);
+        let plan = crate::support::rows(&sql, "explain select count(*) from generate_series(1, 10)")
+            .await;
+        let text = format!("{plan:?}");
+        assert!(!text.contains("Halting"), "{text}");
+        let analyzed =
+            crate::support::rows(&sql, "explain analyze select count(*) from generate_series(1, 10)")
+                .await;
+        let text = format!("{analyzed:?}");
+        assert!(
+            text.contains("AggregateExec") && text.contains("output_rows") && !text.contains("Halting"),
+            "{text}"
+        );
+    })
+    .await;
+}
+
+// ---- measurements ----
+
+/// Runs `text` once and says how long `prepare` and the run took, and what came of it.
+async fn timed(sql: &Sql, what: &str, text: &str) {
+    let t = Instant::now();
+    let p = sql.prepare(text, &[]).await;
+    let planned = t.elapsed();
+    let r = match p {
+        Err(e) => Err(e),
+        Ok(p) => match p.execute(&[], Cancel::new()).await {
+            Err(e) => Err(e),
+            Ok(mut rows) => {
+                let mut n = Ok(0);
+                while let Some(b) = rows.next().await {
+                    match b {
+                        Ok(b) => n = n.map(|k| k + b.num_rows()),
+                        Err(e) => {
+                            n = Err(e);
+                            break;
+                        }
+                    }
+                }
+                n
+            }
+        },
+    };
+    let seen = match r {
+        Ok(n) => format!("{n} rows"),
+        Err(e) => format!("{:?} {}", e.class(), e.message()),
+    };
+    eprintln!(
+        "{what}: prepare {planned:?}, prepare and run {:?}: {seen}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it by name with --ignored --nocapture"]
+async fn what_the_bounds_cost() {
+    let (sql, _) = crate::support::product_engine();
+    for _ in 0..3 {
+        timed(
+            &sql,
+            "scan and aggregate of 30,000,000 rows",
+            "select count(*), sum(generate_series), max(generate_series) from generate_series(1, 30000000)",
+        )
+        .await;
+    }
+    timed(&sql, "CUBE of 12 columns, one row", &cube(12)).await;
+    let wide: Vec<String> = (1..=12)
+        .map(|i| format!("generate_series % {} as c{i}", i + 1))
+        .collect();
+    for rows in [10_000, 100_000] {
+        timed(
+            &sql,
+            &format!("CUBE of 12 columns, {rows} rows"),
+            &format!(
+                "select count(*) from (select {} from generate_series(1, {rows})) t group by cube({})",
+                wide.join(", "),
+                names(1, 12)
+            ),
+        )
+        .await;
+    }
+    timed(
+        &sql,
+        "4,096 grouping sets listed",
+        &grouped(&format!(
+            "grouping sets ({})",
+            (1..=4_096)
+                .map(|i| format!("(c{})", 1 + i % 13))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    )
+    .await;
+    timed(&sql, "480 window functions", &windows(480)).await;
+    timed(
+        &sql,
+        "EXPLAIN VERBOSE of 480 window functions",
+        &format!("explain verbose {}", windows(480)),
+    )
+    .await;
+}
