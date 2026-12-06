@@ -43,10 +43,9 @@ fn main() -> ExitCode {
 
 /// The PostgreSQL wire endpoint. It lives here and not in the library so that
 /// the library, and with it every test binary, does not link the SQL library.
-/// It has a runtime of its own: a statement plans on, and runs its table
-/// scans (blocking threads) on, the runtime that serves it, so a heavy query
-/// takes threads of this small pool and never one of the runtime that
-/// serves OTLP ingest and the HTTP API.
+/// Its sessions have a small runtime of their own, and a statement plans and
+/// runs on threads the SQL crate owns, so a heavy query never takes a thread
+/// of the runtime that serves OTLP ingest and the HTTP API.
 #[cfg(feature = "sql")]
 mod pg {
     use nwdb_sql::wire::{WireConfig, serve};
