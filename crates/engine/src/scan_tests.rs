@@ -130,9 +130,13 @@ fn a_span_scan_reads_no_piece_unless_attrs_events_or_links_is_asked_for() {
         ingest(&e, &spans).unwrap();
         e.flush().unwrap();
     }
+    // A part with no split trace, whose rows need no de-duplicating.
+    let alone: Vec<TSpan> = (50..60).map(|t| tspan(t, 1, 6_000 + t as i64)).collect();
+    ingest(&e, &alone).unwrap();
+    e.flush().unwrap();
     ingest(&e, &[tspan(1, 1, 7_000), tspan(9, 9, 7_001)]).unwrap();
     let snap = e.snapshot();
-    assert_eq!(snap.vis.parts.len(), 3);
+    assert_eq!(snap.vis.parts.len(), 4);
     assert!(!snap.split_traces().is_empty());
 
     let schema = span_schema();
@@ -142,8 +146,8 @@ fn a_span_scan_reads_no_piece_unless_attrs_events_or_links_is_asked_for() {
         .map(|f| f.name().as_str())
         .filter(|n| ![col::ATTRS, col::EVENTS, col::LINKS].contains(n))
         .collect();
-    // 120 distinct spans, the copy of one of them, and the new one.
-    let kept = 3 * 40 + 1 + 1;
+    // 120 distinct spans, the copy of one of them, ten alone, and the new one.
+    let kept = 3 * 40 + 1 + 10 + 1;
     let rows = |cols: &[&str]| -> usize {
         snap.clone()
             .scan_spans(i64::MIN, i64::MAX, cols, roomy())
@@ -303,5 +307,31 @@ fn a_full_winner_cache_is_emptied_and_the_trace_read_again() {
     };
     let s = run_scan(&snap, i64::MIN, i64::MAX, &ask, tight);
     assert!(s.rival_reads > with_room.rival_reads, "{s:?}");
+    e.shutdown().unwrap();
+}
+
+/// A split trace that does not fit the limit is refused before any of its
+/// holders is read.
+#[test]
+fn a_split_trace_that_does_not_fit_is_refused_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = six_parts(dir.path());
+    let snap = e.snapshot();
+    // The six parts and the row group of the first fit; the split trace does
+    // not (two rows in two holders).
+    let l = ScanLimits {
+        stop: Arc::new(AtomicBool::new(false)),
+        state_bytes: 6 * 16 + 8 + 8,
+    };
+    let mut it = snap
+        .clone()
+        .span_scan(i64::MIN, i64::MAX, &[col::NAME], l)
+        .unwrap();
+    let results: Vec<_> = it.by_ref().collect();
+    assert!(matches!(
+        results.last(),
+        Some(Err(nwdb_core::Error::InvalidArgument(_)))
+    ));
+    assert_eq!(it.stats().rival_reads, 0, "the trace was read first");
     e.shutdown().unwrap();
 }
