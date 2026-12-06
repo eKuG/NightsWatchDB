@@ -173,8 +173,8 @@ impl Kind {
             Scalar::F32 => DataType::Float32,
             Scalar::F64 => DataType::Float64,
             Scalar::Text => DataType::Utf8,
-            Scalar::Ts(true) => DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-            Scalar::Ts(false) => DataType::Timestamp(TimeUnit::Nanosecond, None),
+            Scalar::Ts(true) => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            Scalar::Ts(false) => DataType::Timestamp(TimeUnit::Microsecond, None),
         };
         match self {
             Kind::Plain(s) => Some(one(s)),

@@ -2279,6 +2279,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
 ]

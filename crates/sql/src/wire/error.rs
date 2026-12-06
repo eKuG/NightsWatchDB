@@ -44,6 +44,7 @@ pub(super) fn from_sql(e: SqlError) -> WireErr {
             ("53400", e.message())
         }
         ErrorClass::ResourceLimit => ("53200", e.message()),
+        ErrorClass::TooComplex => ("54001", e.message()),
         ErrorClass::Deadline => {
             return WireErr::new("57014", "canceling statement due to statement timeout");
         }

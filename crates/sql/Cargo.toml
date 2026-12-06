@@ -20,6 +20,7 @@ datafusion = { version = "=56.0.0", default-features = false, features = ["sql",
 bytes = { workspace = true }
 pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
 rand = { workspace = true }
+socket2 = { version = "=0.6.5", features = ["all"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 futures = "=0.3.34"
 async-trait = "=0.1.92"

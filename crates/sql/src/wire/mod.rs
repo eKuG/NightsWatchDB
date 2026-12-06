@@ -8,16 +8,19 @@ mod conn;
 mod error;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::{Cancel, Sql};
+
+use self::error::WireErr;
 
 /// Everything `serve` needs.
 #[derive(Clone)]
@@ -27,8 +30,15 @@ pub struct WireConfig {
     /// Sessions at once; one more is refused with error 53300. Default 64.
     pub max_connections: usize,
     /// The longest message a client may send, start-up packet included (a start-up packet is also
-    /// capped at 10,000 bytes, as in PostgreSQL). Default 16 MiB.
+    /// capped at 10,000 bytes, as in PostgreSQL). Default 4 MiB.
     pub max_message_bytes: usize,
+    /// The longest text of one Query or Parse message, checked before the text is looked at; a longer
+    /// one is refused with error 54000. Default 256 KiB.
+    pub max_statement_bytes: usize,
+    /// What the prepared statements and bound portals of all connections together may hold, in bytes
+    /// (statement text, parameter values and a fixed charge for each); when it is full, Parse and Bind are
+    /// refused with error 53200 until something is closed. Default 64 MiB.
+    pub max_stored_bytes: usize,
     /// How long a client has to finish the start-up (before the first ReadyForQuery). Default 10 s.
     pub startup_timeout: Duration,
     /// How long `serve` waits for connections to end after the stop signal, before it drops them.
@@ -42,7 +52,9 @@ impl WireConfig {
         Self {
             sql,
             max_connections: 64,
-            max_message_bytes: 16 << 20,
+            max_message_bytes: 4 << 20,
+            max_statement_bytes: 256 << 10,
+            max_stored_bytes: 64 << 20,
             startup_timeout: Duration::from_secs(10),
             drain: Duration::from_secs(5),
         }
@@ -72,14 +84,103 @@ impl Ctl {
     }
 }
 
+/// A server-wide budget of bytes, for what connections keep between messages.
+pub(super) struct Budget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+/// Bytes taken from a [`Budget`]; they go back when it is dropped.
+pub(super) struct Charge {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+
+impl Budget {
+    fn take(self: &Arc<Self>, bytes: usize) -> Result<Charge, WireErr> {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            if used.saturating_add(bytes) > self.limit {
+                return Err(WireErr::new(
+                    "53200",
+                    format!(
+                        "prepared statements and portals hold too much memory (at most {} bytes on this server): close some",
+                        self.limit
+                    ),
+                ));
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(Charge {
+                        budget: self.clone(),
+                        bytes,
+                    });
+                }
+                Err(now) => used = now,
+            }
+        }
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 struct Server {
     sql: Sql,
     max_message_bytes: usize,
+    max_statement_bytes: usize,
     startup_timeout: Duration,
     /// One permit per session.
     sessions: Arc<Semaphore>,
     /// Live sessions by process id: the secret key and the cancel handle.
     registry: Mutex<HashMap<i32, (i32, Arc<Ctl>)>>,
+    /// What prepared statements and portals hold, over all connections.
+    stored: Arc<Budget>,
+    /// Sockets that have not finished start-up, oldest first, each with the way to close it.
+    fresh: Mutex<BTreeMap<u64, oneshot::Sender<()>>>,
+    max_fresh: usize,
+    next_socket: AtomicU64,
+}
+
+impl Server {
+    /// A socket that has not started up yet holds no session. This caps how many such sockets exist, so
+    /// a flood of silent connections cannot grow without bound: the oldest one is closed to make room
+    /// for the new one, so a client that starts up is never the one turned away.
+    fn admit(&self, kill: oneshot::Sender<()>) -> u64 {
+        let id = self.next_socket.fetch_add(1, Ordering::Relaxed);
+        let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
+        fresh.insert(id, kill);
+        while fresh.len() > self.max_fresh {
+            if let Some((_, oldest)) = fresh.pop_first() {
+                let _ = oldest.send(());
+            }
+        }
+        id
+    }
+
+    /// The socket has started up or ended.
+    fn settled(&self, id: u64) {
+        self.fresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+}
+
+/// Turn TCP keepalive on, so that the system notices a peer that vanished without closing.
+fn keepalive(socket: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&ka);
 }
 
 /// Serve PostgreSQL clients on `listener` until `stop` resolves.
@@ -96,13 +197,18 @@ pub async fn serve(
     let server = Arc::new(Server {
         sql: config.sql.clone(),
         max_message_bytes: config.max_message_bytes,
+        max_statement_bytes: config.max_statement_bytes,
         startup_timeout: config.startup_timeout,
         sessions: Arc::new(Semaphore::new(config.max_connections)),
         registry: Mutex::new(HashMap::new()),
+        stored: Arc::new(Budget {
+            limit: config.max_stored_bytes,
+            used: AtomicUsize::new(0),
+        }),
+        fresh: Mutex::new(BTreeMap::new()),
+        max_fresh: config.max_connections * 2 + 16,
+        next_socket: AtomicU64::new(0),
     });
-    // A socket that has not started up yet holds no session. This caps how many such sockets exist,
-    // so a flood of silent connections cannot grow without bound; the surplus is closed at once.
-    let sockets = Arc::new(Semaphore::new(config.max_connections * 2 + 16));
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     tokio::pin!(stop);
@@ -112,11 +218,13 @@ pub async fn serve(
             Some(_) = tasks.join_next() => {}
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
-                    let Ok(permit) = sockets.clone().try_acquire_owned() else { continue };
+                    keepalive(&socket);
+                    let (kill_tx, kill_rx) = oneshot::channel();
+                    let id = server.admit(kill_tx);
                     let (server, stop) = (server.clone(), stop_rx.clone());
                     tasks.spawn(async move {
-                        conn::run(server, socket, stop).await;
-                        drop(permit);
+                        conn::run(server.clone(), socket, stop, id, kill_rx).await;
+                        server.settled(id);
                     });
                 }
                 // Out of file descriptors and the like: wait instead of spinning.
