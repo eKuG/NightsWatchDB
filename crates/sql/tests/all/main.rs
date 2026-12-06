@@ -5,6 +5,7 @@ mod bounded;
 mod catalog;
 mod checks;
 mod checks2;
+mod checks3;
 mod corpus;
 mod engine;
 mod exec;

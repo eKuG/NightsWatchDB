@@ -1,0 +1,559 @@
+//! What a peer can send that must not end the server process or hold it for ever, stated from outside,
+//! one property per test: its name states the property and its message says what was seen when it does
+//! not hold. Inputs that may end the process run against a server in a child process, and where memory
+//! is the question the child runs under an address-space limit, so that a statement that needs more
+//! than the machine has ends that child and not the machine. Every test has a time limit.
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use nwdb_sql::{Cancel, Limits, Sql};
+
+use crate::checks2::{Raw, code_of, message_of, tags};
+use crate::support::TestSource;
+use crate::wire::checks::CHILD;
+use crate::wire::client::*;
+use crate::wire::fixtures::*;
+
+/// The address space of a child server whose memory is the question: 4 GiB, about the whole of the
+/// README's worst case at the defaults.
+const LIMIT_KIB: u64 = 4 << 20;
+
+/// A server in a child process, optionally under an address-space limit (`ulimit -v`, in KiB).
+struct Child3 {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl Child3 {
+    fn start(limit_kib: Option<u64>) -> Self {
+        let exe = std::env::current_exe().expect("the test binary");
+        let args = [
+            "--exact",
+            "wire::checks::server_in_a_child_process",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ];
+        let mut cmd = match limit_kib {
+            None => Command::new(&exe),
+            Some(kib) => {
+                let mut c = Command::new("sh");
+                c.arg("-c")
+                    .arg(format!("ulimit -v {kib} && exec \"$0\" \"$@\""))
+                    .arg(&exe);
+                c
+            }
+        };
+        let mut child = cmd
+            .args(args)
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the child process");
+        let out = child.stdout.take().expect("its output");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Some((_, a)) = line.split_once("listening on ") {
+                    let _ = tx.send(a.trim().to_string());
+                }
+            }
+        });
+        let addr = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the child server did not start")
+            .parse()
+            .expect("an address");
+        Self { child, addr }
+    }
+
+    fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+}
+
+impl Drop for Child3 {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What became of each input.
+struct Outcome {
+    /// The inputs that ended the process, with how and when.
+    ended: Vec<String>,
+    /// The answers to the others: tags, SQLSTATE and message.
+    answers: Vec<String>,
+}
+
+/// Sends each `(what, bytes)` on a fresh session of a child server, closes the session once the reply
+/// is in (so what it holds is dropped too), and sorts the inputs by whether they ended the process (it
+/// is started again after each that did).
+async fn outcome(limit_kib: Option<u64>, inputs: Vec<(String, Vec<u8>)>) -> Outcome {
+    let mut server = Child3::start(limit_kib);
+    let mut out = Outcome {
+        ended: vec![],
+        answers: vec![],
+    };
+    for (what, bytes) in inputs {
+        let mut c = Raw::open(server.addr).await;
+        let t = Instant::now();
+        c.send(&bytes).await;
+        let msgs = c.reply(Duration::from_secs(90)).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if let Some(status) = server.ended() {
+            out.ended
+                .push(format!("{what}: {status} after {:?}", t.elapsed()));
+            server = Child3::start(limit_kib);
+            continue;
+        }
+        let answer = match &msgs {
+            None => format!("{what}: no answer within 90 s"),
+            Some(m) => {
+                let t = tags(m);
+                let t = if t.len() > 12 { &t[..12] } else { &t };
+                format!("{what}: {t} {:?} {}", code_of(m), message_of(m))
+            }
+        };
+        eprintln!("{answer} in {:?}", t.elapsed());
+        out.answers.push(answer);
+    }
+    out
+}
+
+/// An array type of `base` nested `n` levels: `int[][]...[]`. Each `[]` is two tokens, so the token
+/// bound lets a text nest it up to about 10,000 levels.
+fn nested_type(base: &str, n: usize) -> String {
+    format!("{base}{}", "[]".repeat(n))
+}
+
+fn query(what: String, sql: String) -> (String, Vec<u8>) {
+    (format!("{what} ({} bytes)", sql.len()), q(&sql))
+}
+
+/// `n` one-row columns `c1` to `cn`.
+fn columns(n: usize) -> String {
+    (1..=n)
+        .map(|i| format!("1 as c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn names(from: usize, to: usize) -> String {
+    (from..=to)
+        .map(|i| format!("c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn cube(n: usize) -> String {
+    format!(
+        "select count(*) from (select {}) t group by cube({})",
+        columns(n),
+        names(1, n)
+    )
+}
+
+// ---- nested array types ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_of_an_array_type_nested_two_thousand_levels_does_not_end_the_server_process() {
+    limited(300, async {
+        let inputs = vec![
+            query(
+                "a NULL cast to int nested 2,000 levels".into(),
+                format!("select null::{}", nested_type("int", 2_000)),
+            ),
+            query(
+                "a text cast to text nested 3,000 levels".into(),
+                format!("select 'x'::{}", nested_type("text", 3_000)),
+            ),
+        ];
+        let seen = outcome(None, inputs).await;
+        assert!(
+            seen.ended.is_empty(),
+            "a statement of 4 to 6 KB whose one result column has an array type nested a few \
+             thousand levels must be answered or refused with the server process alive; the \
+             nesting is not measured as a level (the parser builds it in a loop), and the \
+             connection's task, on a runtime thread of 2 MiB of stack, recurses once per level to \
+             format the column; these ended the process, every session with it: {:#?}",
+            seen.ended
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_to_an_array_type_nested_five_thousand_levels_does_not_end_the_server_process() {
+    limited(300, async {
+        let deep = nested_type("int", 5_000);
+        let inputs = vec![
+            query(
+                "IS NULL of a NULL cast to int nested 5,000 levels".into(),
+                format!("select (null::{deep}) is null"),
+            ),
+            query(
+                "EXPLAIN of the same".into(),
+                format!("explain select (null::{deep}) is null"),
+            ),
+            (
+                "a bound parameter '{}' cast to int nested 5,000 levels".into(),
+                [
+                    parse("", &format!("select $1::{deep} is null"), &[]),
+                    bind("", "", &[], &[Some(b"{}")], &[]),
+                    execute("", 0),
+                    sync(),
+                ]
+                .concat(),
+            ),
+        ];
+        let seen = outcome(None, inputs).await;
+        assert!(
+            seen.ended.is_empty(),
+            "a statement of 10 KB with a cast to an array type nested 5,000 levels, whose result \
+             is one boolean, must be answered or refused with the server process alive; neither \
+             the levels of the tree nor the plan's budget count the levels of a type, and the \
+             statement's driver (64 MiB of stack) recurses over them; these ended the process: \
+             {:#?}",
+            seen.ended
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn array_types_nested_within_what_the_stacks_take_are_answered() {
+    limited(300, async {
+        let deep = nested_type("int", 9_000);
+        let inputs = vec![
+            query(
+                "a NULL cast to int nested 1,000 levels".into(),
+                format!("select null::{}", nested_type("int", 1_000)),
+            ),
+            query(
+                "IS NULL of a NULL cast to int nested 3,000 levels".into(),
+                format!("select (null::{}) is null", nested_type("int", 3_000)),
+            ),
+            (
+                "Parse and Describe of a parameter cast to int nested 9,000 levels, then a \
+                 disconnect"
+                    .into(),
+                [
+                    parse("s", &format!("select $1::{deep}"), &[]),
+                    describe(b'S', "s"),
+                    sync(),
+                ]
+                .concat(),
+            ),
+        ];
+        let seen = outcome(None, inputs).await;
+        assert!(seen.ended.is_empty(), "{:#?}", seen.ended);
+        assert_eq!(seen.answers.len(), 3, "{:#?}", seen.answers);
+    })
+    .await;
+}
+
+// ---- CUBE ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cube_of_thirty_columns_does_not_end_the_server_process() {
+    limited(300, async {
+        let seen = outcome(
+            Some(LIMIT_KIB),
+            vec![query("GROUP BY CUBE of 30 columns".into(), cube(30))],
+        )
+        .await;
+        assert!(
+            seen.ended.is_empty(),
+            "a statement of 476 bytes with GROUP BY CUBE(c1, ..., c30) must be refused or \
+             answered with the server process alive; the physical planner lists every one of the \
+             2^30 grouping sets as a vector (about 60 GiB), outside the memory pool, and no bound \
+             counts them; under {} GiB of address space this ended the process: {:#?}",
+            LIMIT_KIB >> 20,
+            seen.ended
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_beside_a_cube_of_thirty_columns_does_not_end_the_server_process() {
+    limited(300, async {
+        let sql = format!(
+            "select count(*) from (select {}) t group by c31, cube({})",
+            columns(31),
+            names(1, 30)
+        );
+        let seen = outcome(
+            Some(LIMIT_KIB),
+            vec![query("GROUP BY c31, CUBE of 30 columns".into(), sql)],
+        )
+        .await;
+        assert!(
+            seen.ended.is_empty(),
+            "a statement of 491 bytes with GROUP BY c31, CUBE(c1, ..., c30) must be refused or \
+             answered with the server process alive; planning it on a planning thread lists the \
+             2^30 subsets of the cube (a vector of 24 GiB) before the library checks their \
+             number against its own limit of 4,096; under {} GiB of address space this ended \
+             the process: {:#?}",
+            LIMIT_KIB >> 20,
+            seen.ended
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cube_of_twenty_columns_fails_with_its_memory_limit() {
+    limited(300, async {
+        let seen = outcome(
+            Some(LIMIT_KIB),
+            vec![query("GROUP BY CUBE of 20 columns".into(), cube(20))],
+        )
+        .await;
+        assert!(seen.ended.is_empty(), "{:#?}", seen.ended);
+        assert!(
+            seen.answers.iter().any(|a| a.contains("53200")),
+            "{:#?}",
+            seen.answers
+        );
+    })
+    .await;
+}
+
+// ---- plans deeper than their text ----
+
+/// `n` window functions, each ordered by its own expression: the planner stacks one window node (and
+/// the physical planner a sort and a window operator) for each, from a flat select list.
+fn windows(n: usize) -> String {
+    let items: Vec<String> = (0..n)
+        .map(|i| format!("row_number() over (order by c1 + {i}) as w{i}"))
+        .collect();
+    format!("select {} from (select 1 as c1) t", items.join(", "))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stack_of_window_functions_at_the_weight_bound_does_not_end_the_server_process() {
+    limited(300, async {
+        let inputs = vec![
+            query("480 window functions".into(), windows(480)),
+            query(
+                "EXPLAIN VERBOSE of 480 window functions".into(),
+                format!("explain verbose {}", windows(480)),
+            ),
+        ];
+        let seen = outcome(None, inputs).await;
+        assert!(seen.ended.is_empty(), "{:#?}", seen.ended);
+        assert_eq!(seen.answers.len(), 2, "{:#?}", seen.answers);
+    })
+    .await;
+}
+
+// ---- values grown by concatenation ----
+
+/// The address space of a child that stands for a machine of 8 GB.
+const MACHINE_KIB: u64 = 7 << 20;
+
+/// The peak resident memory of a process, in MB, from `/proc`.
+fn peak_mb(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb >> 10)
+}
+
+/// A text of 16 MB doubled up: `16 MB * 16 * k`.
+fn grown(k: usize) -> String {
+    let sixteen = vec!["v"; 16].join(" || ");
+    let k = vec!["v"; k].join(" || ");
+    format!(
+        "with a as (select repeat('x', 16000000) as v), b as (select {sixteen} as v from a), \
+         c as (select {k} as v from b) select length(v) from c"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_text_grown_by_concatenation_to_its_largest_is_answered_alone() {
+    limited(300, async {
+        let mut server = Child3::start(None);
+        let mut c = Raw::open(server.addr).await;
+        c.send(&q(&grown(7))).await;
+        let msgs = c.reply(Duration::from_secs(120)).await;
+        let peak = peak_mb(server.child.id());
+        assert!(server.ended().is_none(), "the process ended");
+        eprintln!(
+            "a text of 1,792 MB: {:?} {:?}, peak of the process {peak} MB",
+            msgs.as_ref().map(|m| tags(m)),
+            msgs.as_ref().map(|m| message_of(m)),
+        );
+        assert!(msgs.is_some_and(|m| tags(&m).contains('D')));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_sessions_growing_texts_by_concatenation_do_not_end_the_server_process() {
+    limited(300, async {
+        let mut server = Child3::start(Some(MACHINE_KIB));
+        let text = grown(7);
+        let mut sessions = vec![];
+        for _ in 0..4 {
+            let mut c = Raw::open(server.addr).await;
+            c.send(&q(&text)).await;
+            sessions.push(c);
+        }
+        let t = Instant::now();
+        let replies = futures::future::join_all(
+            sessions
+                .iter_mut()
+                .map(|c| c.reply(Duration::from_secs(120))),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ended = server.ended();
+        let answers: Vec<String> = replies
+            .iter()
+            .map(|r| match r {
+                None => "no answer".into(),
+                Some(m) => format!("{} {:?}", tags(m), code_of(m)),
+            })
+            .collect();
+        assert!(
+            ended.is_none(),
+            "four sessions, each running one statement of {} bytes at the default limits, must be \
+             answered or refused with the server process alive; each statement grows a text by \
+             `||` to 1,792 MB (under the library's 2 GiB limit), which with the copies made on the \
+             way peaks at about 3.5 GB for the process (one_text_grown_by_concatenation_to_its_\
+             largest_is_answered_alone), outside the memory pool, so four need about 14 GB; under \
+             {} GiB of address space the process ended ({ended:?}) after {:?}; answers {answers:?}",
+            text.len(),
+            MACHINE_KIB >> 20,
+            t.elapsed()
+        );
+    })
+    .await;
+}
+
+// ---- drivers that never end by themselves ----
+
+/// Runs `text` on an engine with one slot and a deadline of 3 s to its end and drops it; a second
+/// statement must get the slot 10 s after the deadline.
+async fn slot_comes_back(text: &str) -> Result<(), String> {
+    let sql = Sql::new(
+        TestSource::product(vec![]),
+        Limits {
+            deadline: Duration::from_secs(3),
+            max_statements: 1,
+            ..Limits::default()
+        },
+    );
+    let t = Instant::now();
+    let p = sql.prepare(text, &[]).await.map_err(|e| e.to_string())?;
+    match p.execute(&[], Cancel::new()).await {
+        Err(e) => eprintln!("{text}: {:?} {}", e.class(), e.message()),
+        Ok(mut rows) => {
+            while let Some(r) = rows.next().await {
+                if let Err(e) = r {
+                    eprintln!("{text}: {:?} after {:?}", e.class(), t.elapsed());
+                    break;
+                }
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let again = sql
+        .prepare("select 1", &[])
+        .await
+        .map_err(|e| e.to_string())?;
+    match again.execute(&[], Cancel::new()).await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!(
+            "{text}: 13 s after its deadline the slot is still held: {}",
+            e.message()
+        )),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_that_never_end_by_themselves_give_their_slot_back_after_the_deadline() {
+    limited(600, async {
+        let texts = [
+            "with recursive t(n) as (select 1 union all select n + 1 from t) select count(*) from t",
+            "with recursive t(n) as (select 1 union all select n from t) select count(*) from t",
+            "select count(*) from generate_series(1, 9223372036854775806)",
+            "select count(*) from (select unnest(range(2000000)) x) a, (select unnest(range(2000000)) y) b",
+            "select max(v) from (select row_number() over (order by generate_series) v from generate_series(1, 9223372036854775806)) t",
+        ];
+        let mut held = vec![];
+        for t in texts {
+            if let Err(e) = slot_comes_back(t).await {
+                held.push(e);
+            }
+        }
+        assert!(held.is_empty(), "{held:#?}");
+    })
+    .await;
+}
+
+/// How long after the stream of `text` ends (deadline 3 s, one slot) a second statement waits for the
+/// slot, tried every 4 s up to `max`; `None` if it never got it.
+async fn slot_held_for(text: &str, max: Duration) -> Option<Duration> {
+    let sql = Sql::new(
+        TestSource::product(vec![]),
+        Limits {
+            deadline: Duration::from_secs(3),
+            max_statements: 1,
+            ..Limits::default()
+        },
+    );
+    let p = sql.prepare(text, &[]).await.expect("planned");
+    if let Ok(mut rows) = p.execute(&[], Cancel::new()).await {
+        while let Some(r) = rows.next().await {
+            if let Err(e) = r {
+                eprintln!("{text}: {:?}", e.class());
+                break;
+            }
+        }
+    }
+    let ended = Instant::now();
+    let again = sql.prepare("select 1", &[]).await.expect("planned");
+    while ended.elapsed() < max {
+        if again.execute(&[], Cancel::new()).await.is_ok() {
+            return Some(ended.elapsed());
+        }
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counted_cross_join_gives_its_slot_back_after_the_deadline() {
+    limited(300, async {
+        let text = "select count(*) from generate_series(1, 100000000) a \
+                    cross join generate_series(1, 100000000) b";
+        let held = slot_held_for(text, Duration::from_secs(120)).await;
+        assert!(
+            held.is_some(),
+            "a statement of 100 bytes with a deadline of 3 s must give its slot back soon after \
+             the deadline; `count(*)` of a cross join reads no column, so the join's build side \
+             (10^8 rows of no column) costs nothing in the memory pool, and the join then emits \
+             one batch for each row of it without ever returning Pending: the aggregate above \
+             takes them all in one poll, so the driver never looks at its stop signal again (the \
+             whole statement is about 10^12 batches); 120 s after the deadline the only slot was \
+             still held"
+        );
+    })
+    .await;
+}
