@@ -1,459 +1,75 @@
 # nwdb-sql
 
-Ad-hoc SQL over the stored data. A read-only SQL core on DataFusion 56 that
-sees storage only as tables returning Arrow batches, a catalog that makes
-PostgreSQL clients (psql, CloudBeaver, Grafana) work, and a PostgreSQL wire
-front end (`wire`, see Wire protocol) that serves the core over TCP. It is the
-only crate that uses the SQL library. The core itself sees only `Source` and
-`Table`; the `tables` module implements them over the storage engine (see
-Tables).
+Ad-hoc SQL over the stored data, read-only. The crate has three parts: a SQL
+core on DataFusion 56 that sees storage only as tables returning Arrow
+batches; a catalog that makes PostgreSQL clients (psql, CloudBeaver, Grafana)
+work; and a PostgreSQL wire front end (`wire`) that serves the core over TCP.
+The `tables` module implements the six tables over the storage engine. It is
+the only crate that uses the SQL library, and the server library does not link
+it: the server binary composes it, behind the Cargo feature `sql` (on by
+default).
 
-```rust
-let sql = Sql::new(source, Limits::default());
-let prepared = sql.prepare("SELECT service_name, count(*) FROM spans GROUP BY 1", &[]).await?;
-prepared.schema();                                  // result columns, before running
-let mut rows = prepared.execute(&[], Cancel::new()).await?;
-while let Some(batch) = rows.next().await { /* RecordBatch or SqlError */ }
+## What this is, and how to try it
+
+Start the server and connect with any PostgreSQL client. The endpoint is on
+`127.0.0.1:4322` by default (`--pg-addr`, or `NWDB_PG_ADDR`; an empty value
+turns it off). Any user and database name are accepted, and no password is
+asked for:
+
+```sh
+psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
 ```
 
-## The table interface
+Six tables: `spans`, `traces`, `logs`, `metric_series`, `metric_points`,
+`annotations`. In `psql`, `\dt` lists them and `\d spans` shows the columns.
+DBeaver and CloudBeaver show the table tree and run statements, and Grafana's
+PostgreSQL data source works. For example:
 
-A storage table implements `Table`; a `Source` hands the tables of one
-statement to the engine. Neither names a type of the SQL library.
+```sql
+select trace_id, root_service, root_name, span_count, start_time
+from traces order by start_time desc limit 20;
 
-- `Source::statement()` is called once per statement execution, so every table
-  of the statement reads one consistent state (take the snapshot there). It
-  runs on the statement's path: keep it quick. `prepare` calls it once to plan
-  and drops the tables; `execute` calls it again, so a prepared statement
-  holds no snapshot between runs.
-- `Table::name()` is lower case and unique, `schema()` is the SQL-facing
-  schema: unique column names, plain Arrow types (no dictionaries, no
-  unsigned integers), every timestamp column in UTC. A statement over a source
-  that breaks one of these fails with an internal error before anything runs.
-- `Table::scan(ScanRequest)` is blocking and runs on a thread of its own. The
-  iterator it returns yields batches that have exactly the requested columns
-  in the requested order (anything else is an internal error). It must return
-  once `request.stop` is set. Rows come in no particular order, and may be a
-  superset of what the hints ask for. A `ScanRequest` with no columns asks
-  only for the number of rows: the batches must carry it.
-- `Table::hints()` names the columns a hint may refer to: `time` lists columns
-  that carry the same instant of a row (an integer column of nanoseconds, or
-  another unit, and a timestamp column of it), `keys` lists text columns.
+select service_name, count(*) as spans, avg(end_ns - start_ns) / 1e6 as mean_ms
+from spans group by service_name order by spans desc;
 
-### Hints
+select name, start_time from spans
+where attr(attrs, 'gen_ai.request.model') = 'gpt-4o'
+order by start_time desc limit 10;
+```
 
-The engine reports every pushed-down filter to the SQL library as Inexact: it
-filters again whatever the table returns, so no result depends on a table
-honouring a hint. The request carries two hints, both derived from the
-filters of the scan:
+What to know before pointing it at anything:
 
-- `time`: an inclusive range of nanoseconds, from comparisons (`=`, `<`, `<=`,
-  `>`, `>=`, `BETWEEN`, constant on either side) of a declared time column
-  with an integer or timestamp constant, or a text constant the SQL library
-  turns into one (Grafana sends `time BETWEEN '<rfc3339>' AND '<rfc3339>'`).
-  Several comparisons intersect. A strict bound becomes inclusive (`< x` asks
-  up to and including `x`): a hint is wider than the filter by at most the
-  bound itself, never narrower.
-- `equals`: `(column, text)` for `key_column = 'constant'`.
+- **No authentication and no TLS.** Anyone who can reach the address can read
+  everything stored and can load the server with statements. It binds to
+  loopback by default. Use it only for clients you trust, on a network you
+  trust.
+- **Read-only.** No statement can write, create, copy or read a file (see
+  Read-only).
+- **Every statement is bounded**: memory, time, number running at once,
+  structure, and the size of what one function call can build (see Limits,
+  Statement text and depth, Bounded functions, Connection limits). A bound
+  that is passed ends that statement with an error. Some things are not
+  bounded, so one statement can still take a lot of memory or keep a slot
+  for minutes (see What this does not bound, under Bounded functions, and Known
+  gaps).
+- **Answers can differ from the HTTP API** in a few places, for example in how
+  retried spans are counted (see How SQL answers can differ from the HTTP API).
+- **Limits and gaps** are in Limits and Known gaps below.
 
-Anything else gives no hint: `OR`, `NOT`, `<>`, `IN`, functions and casts of
-the column, a comparison between two columns, a column that is not declared.
-A table that ignores hints is correct and only slower.
+## Contents
 
-### Execution
-
-Each scan runs on a blocking thread of the statement's driver (see Where
-statements run) and hands its batches over through a channel of two batches,
-so the memory in flight per scan is two batches plus the one being built. Each
-scan is one partition and the session has one target partition, so the
-operators of a statement run on one thread, its driver. When the reader is
-gone (stream dropped, deadline, cancel) the driver drops the scans' streams at
-its next poll, which sets each scan's `stop` flag; the scan thread ends at its
-next batch or send. A table in the middle of a long read should check the
-flag. A statement holds at most 8 scans of storage tables at once (see
-Limits).
-
-## Engine API
-
-`Sql::new(source, limits)`, cheap to clone. `prepare(sql, parameter_hints)`
-parses and plans without running and gives a `Prepared`: `kind()`, `schema()`
-(result columns named as PostgreSQL names them, empty for control
-statements), `parameter_types()` (the planner's type for each `$n`; a hint
-only fills a placeholder the planner cannot type; text if neither knows).
-`execute(parameters, cancel)` takes text parameters (`None` is NULL), converts
-them to the planned types and returns a `RowStream` of `RecordBatch`. Every
-execution parses and plans again in a fresh session of its own (about 30
-microseconds of planning in a release build), so nothing leaks from one
-statement to the next, and a `Prepared` keeps only the text of the statement,
-its result columns and its parameter types, not the syntax tree (which costs
-about 260 times the text).
-
-### Statement text and depth
-
-Everything that touches the text of a statement or its syntax tree runs on
-threads the engine owns, not on the caller's runtime. `prepare` and the
-cutting of a text into statements run as jobs on the planning threads: a job
-runs on a thread with a stack of 256 MiB (only the part a job reaches is ever
-touched), whatever stack the caller's runtime has, and at most 4 jobs run at
-once over all clones of one `Sql`. A job that cannot start within
-`STATEMENT_WAIT` fails with `ResourceLimit` ("too many statements are being
-planned"). The caller only waits for the result: a caller that stops waiting
-(a cancel, a disconnect) leaves the job to finish on its thread, which drops
-what it produced. `execute` does not use these threads: it parses, rewrites,
-plans, optimizes, builds the physical plan, runs it and drops all of it on
-the statement's driver (see Where statements run), whose stack is 64 MiB.
-What a `Prepared`, an error and a wire message hold is flat (text, a schema,
-types, strings), so nothing that recurses is cloned, displayed or dropped on
-the caller's runtime or on a connection's task: `Describe` and `Bind` read
-the stored schema and types.
-
-Parsing, our rewrite, cloning, displaying and dropping the tree, planning,
-optimizing and running the plan all recurse once per level of nesting, and
-planning and optimizing take time that grows with the statement once every
-reference to a CTE is expanded (a CTE read twice is in the plan twice). A
-statement over a bound below fails with `TooComplex` (54001). It is measured
-three times:
-
-- On its tokens, before it is parsed, with no recursion: the tokens that can
-  open a level (operators, keywords, brackets: anything but names, literals
-  and separators) number at most 20,000, which bounds how deep the parser's
-  tree can be, and so how deep dropping it recurses; `UNION`, `INTERSECT` and
-  `EXCEPT` appear at most 100 times; `EXPLAIN` at most twice (the parser
-  recurses once for each, with no limit of its own).
-- On its tree, after it is parsed and before anything else walks it, as the
-  plan will have it, every reference to a CTE expanded:
-  - it nests at most 512 levels: a query, an expression (a chain of `a + b +
-    c` nests one level per operator), a table of a FROM clause (a
-    parenthesised join one more per join) and the set operations of a query
-    open one level each, and a reference to a CTE adds the levels of the CTE;
-  - it has at most 64 relations: a table, a table function, a sub-select
-    anywhere (FROM, the select list, WHERE, HAVING, ORDER BY, IN, EXISTS, the
-    arms of a set operation) and a CTE definition count one each, and a
-    reference to a CTE counts one plus the relations of the CTE;
-  - it weighs at most 600,000: each node of an expression, query or table
-    counts once for each level it is nested in (a chain of `n` operators
-    weighs about `n * n`), and a reference to a CTE adds the weight of the
-    CTE. What the optimizer works on more than once counts that many times:
-    the operand of `BETWEEN` twice (it becomes `x >= a AND x <= b`), the
-    operand of an IN list of up to 3 items once per item (it becomes
-    `x = a OR ...`), and what is inside a sub-select in an expression twice
-    for each such sub-select around it (measured: each level of nesting
-    takes 1.8 to 1.9 times the time of the one inside it);
-  - a select list has at most 64 wildcards (`*`, `t.*`): the planner expands
-    each to every column it names before it refuses a repeated column.
-
-  This is one walk of the tree. A CTE is measured once, when its body has
-  been walked, and its cost is added at each reference with saturating
-  arithmetic, so a chain of 40 CTEs that each read the one before twice
-  (2^40 reads) is measured in one walk of its text. The walk recurses once
-  per level of the tree and stops at the first level over 512, so it
-  recurses at most that deep whatever the tree is; what it does not count as
-  a level is bounded by the parser (types, brackets) or by the tokens (a
-  chain of set operations).
-- On its logical plan, after it is planned and before it is optimized: at
-  most 70,000 nodes (plan nodes and the nodes of their expressions,
-  sub-queries included, a part used twice counted twice; an IN list of
-  65,536 items fits), at most 1,000 levels and a weight of at most 600,000
-  (as above). This sees what the planner adds that the text does not show.
-  The count stops at the first limit passed, so it costs at most the
-  limits, and recurses through the library's guarded recursion, which grows
-  the stack on the heap.
-
-Besides these:
-
-- the statement reads at most 8 storage tables at once (each read is a scan with
-  a thread and a state of its own): counted in the plan, subqueries and
-  repeated uses of a table included, catalog tables (in memory) not;
-- a parameter number is at most 65,535 (checked before anything is sized by
-  it).
-
-The parser has a recursion limit of its own (50 levels of brackets, function
-calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
-too, and in a few places it backtracks over it and reports a syntax error.
-
-How the numbers were measured: `shapes::how_large_each_shape_grows` (an
-ignored test) sends each shape through the wire protocol to a server in a
-child process with these bounds lifted, in a debug build (planning threads
-of 256 MiB, drivers of 64 MiB), doubling its size until it is refused, ends
-the process, or its `Parse` or its `Bind` and `Execute` take over 20 s. No
-shape ended the process at any size it reached: time binds, not the stack.
-
-| shape | largest that ran | `Parse`, then `Bind` and `Execute` | next size | bound now |
-|---|---|---|---|---|
-| chain of `+` over a column | 2,048 | 1.2 s, 12.4 s | over 20 s | 512 levels (512: 0.1 s, 0.8 s) |
-| chain of `\|\|` | 2,048 | 1.9 s, 5.4 s | over 20 s | 512 levels |
-| AND, OR of comparisons in WHERE | 4,096 | 0.2 s, 9.0 s; 0.2 s, 12.8 s | over 20 s | 512 levels (512: 0.2 s in all) |
-| JOIN ... ON, comma join, parenthesised join | 1,024; 2,048; 2,048 | 1.2 s, 6.0 s; 1.6 s, 8.6 s; 3.4 s, 10.5 s | over 20 s | 64 relations (64: under 0.1 s) |
-| JOIN ... ON of catalog tables | 256 | 2.4 s, 6.4 s | over 20 s | 64 relations (64: 0.2 s, 0.4 s) |
-| chain of CTEs | 1,024 | 5.7 s, 6.1 s | over 20 s | 64 relations |
-| CTEs that each read the one before twice | 8 | 11 ms, 127 ms | over 20 s | 64 relations (4 CTEs) |
-| IN, EXISTS sub-selects side by side | 4,096 | 0.5 s, 6.8 s; 0.7 s, 6.1 s | over 20 s | 64 relations |
-| scalar sub-selects side by side | 1,024 | 0.1 s, 0.4 s | 54011 (columns) | 64 relations |
-| sub-selects nested in the select list, IN, EXISTS | 16 | 5.1 s; 3.7 s; 2.0 s | the parser's limit | weight, about 13 levels |
-| UNION, UNION ALL, INTERSECT, EXCEPT | 2,048 | 5 to 7 s, 11 to 13 s | over 20 s | 100 (under 0.2 s) |
-| nested functions, CASE, derived tables, parenthesised joins | 16 to 32 | under 0.1 s | the parser's limit | the parser's limit |
-| CASE branches, VALUES rows, IN list at the statement limit | 10,530; 34,151; 45,533 | under 0.5 s, about 1 s | the statement limit | the statement limit |
-| `concat` arguments | 131,050 (the statement limit) | 1.7 s, 3.5 s | the statement limit | 70,000 plan nodes |
-
-So the bounds are a quarter or less of the largest sizes that ran: 512
-levels against chains of 2,048, 64 relations against joins of 1,024 and
-more, 100 set operations against 2,048. Within them the slowest statements
-found take about 2 s in a debug build: a `concat` of 70,000 arguments (0.9 s
-on a planning thread, 1.9 s on its driver), and chains of `+` that weigh
-600,000 together (about 2 s on the driver). The longest a planning job runs
-is a statement at the statement limit that its plan budget refuses once it
-is planned: 1.7 s for that `concat` of 131,050 arguments. A release build is
-several times faster.
-
-`StatementKind` says who answers a statement:
-
-| kind | statements | who answers |
-|---|---|---|
-| `Query` | queries, `EXPLAIN`, `SHOW name` | `execute` (`SHOW` reads the fixed settings; `SHOW ALL` is not supported) |
-| `Empty` | empty or comment-only text | the caller (an empty response) |
-| `Set` | `SET`, `RESET`, `DISCARD` of a client setting | the caller acknowledges; nothing changes |
-| `Begin`, `Commit`, `Rollback` | transaction statements | the caller acknowledges |
-
-`execute` on anything but a `Query` is an internal error. `SET` and `RESET`
-of a name under `datafusion` (the library's own options) are refused, not
-acknowledged, however the name is written: quoted in one piece
-(`"datafusion.execution.batch_size"`) or in parts, in any case. Text with more than one statement is not supported; the caller
-splits it.
-
-### Where statements run
-
-- **Callers' runtime.** `execute` only waits for its driver and receives from
-  it. No SQL computation runs on the caller's runtime: not parsing, planning,
-  constant folding, the operators nor a function call.
-- **Drivers.** Each running statement has a driver: a thread of this crate with
-  a stack of 64 MiB and a current-thread runtime of its own, started by
-  `execute` once it holds a slot. There are at most `max_statements` of them.
-  The driver parses, measures, rewrites and plans the statement, counts its
-  plan, converts the parameters into it, optimizes it, builds the physical
-  plan, and polls the result stream, racing every poll against the statement's
-  stop signal and its deadline. It sends batches through a channel of two
-  batches. Scans run on blocking threads of the driver's runtime.
-- **The caller's stream.** `RowStream` receives from that channel and watches
-  the deadline and the `Cancel` with timers of the caller's runtime. When
-  either fires it answers `Deadline` or `Cancelled` at once, whatever the
-  driver is doing, and tells the driver to stop. A cancel or a deadline that
-  comes while `execute` still waits for the plan gives a stream whose first
-  poll is that error. Dropping the stream tells the driver to stop.
-- **The slot.** The driver holds the statement's slot, and the slot is released
-  only when the driver has really ended (after its scans have ended). A driver
-  between two polls ends at once when told to stop. A driver inside one call
-  of a function, or one planning step, cannot be interrupted: it finishes the
-  call first, and keeps its slot, its thread and its CPU until then. That is
-  the bound on threads and CPU: at most `max_statements` drivers exist, so
-  the process holds a fixed number of them however many statements are
-  abandoned, and a new statement waits for a slot (and fails after
-  `STATEMENT_WAIT`) while they finish. How long one call can run is bounded by
-  the limits on functions below.
-- **A panic** on a driver ends the statement with `Internal` and releases its
-  slot.
-
-### Bounded functions
-
-The library counts neither the values that one call of a function builds nor
-the time a call takes, and cannot stop a call that has begun. The session
-therefore registers wrappers, under the same names, for the functions whose
-result size is set by the value of an argument or whose time is not linear. A
-wrapper computes from the arguments how big a value the call would build, or
-how much work it would do, and refuses the call with `ResourceLimit` before
-anything is allocated:
-
-| what | functions | limit |
-|---|---|---|
-| value size | `repeat`, `lpad`, `rpad` (counted in characters, so up to 4 times as many bytes), `array_repeat`, `array_resize`, the list forms of `range` and `generate_series` (integers only; over dates and timestamps they are available as table functions only), `replace`, `regexp_replace` (a bound from the lengths, not the matches), `array_to_string`, `concat_ws`, `array_replace`, `array_replace_n`, `array_replace_all`, and their aliases (`list_*`, `array_join`) | one call builds at most the smaller of 16 MiB and `memory_bytes` |
-| work | `levenshtein`, `btrim`, `ltrim`, `rtrim`, `trim` with a set of characters | the product of the lengths in bytes of the two arguments, summed over the rows of the call, is at most 16,000,000 (about 0.2 s in a debug build) |
-| not registered | `arrow_cast`, `arrow_try_cast`, `cast_to_type`, `try_cast_to_type` | they reach large strings, lists and views, which the tables never produce |
-
-Every other scalar function is linear in its arguments (checked on texts of
-8 MB and lists of a million elements: the slowest took under a second in a
-debug build), and its result is no larger than a fixed multiple of them. A test compares the
-registry of the session with its list of classified functions, so a library
-upgrade that adds a function fails it until the function is classified.
-
-What this does not bound:
-
-- A value can still grow by repeated concatenation (`||`, `concat`,
-  `array_concat`, `array_union`, nested calls of the functions above), each
-  step at most doubling it, up to the string array limit of the library (2 GiB
-  for text). Such a value is built outside the memory pool.
-- Matching a regular expression (`regexp_*`, `~`, `LIKE`) takes time
-  proportional to the text and to the compiled size of the pattern, and a
-  pattern with nested counted repetitions (`((a{1,30}){1,30}){1,30}`) can keep
-  one call busy for minutes. The caller is answered at the deadline, but the
-  driver keeps its slot until the call returns.
-- Functions that are linear can still take up to a second or two on values
-  near the 16 MiB cap.
-
-### Limits
-
-| limit | default | what happens |
-|---|---|---|
-| `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels, the channel to the caller and buffers an operator does not register are not counted. Values built by one call of a function are not counted either, but the functions that build them are capped (see Bounded functions). |
-| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not. At the deadline the caller's stream ends with a `Deadline` error at once and tells the driver to stop; the driver stops at its next poll, and a call already running finishes first and keeps the slot (see Where statements run). |
-| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held by the statement's driver until the driver has ended, not until the caller is done with the stream. `prepare` takes no slot; it uses one of the 4 planning threads (see Statement text and depth). |
-| `scan_state_bytes` | 64 MiB per statement | divided evenly between the scans of the statement (one scan gets all of it, eight get 8 MiB each) and handed to each table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
-| scans | 8 per statement | a statement that reads more than 8 storage tables at once (a table read twice is two scans) fails with `TooComplex` before anything is read. Catalog tables are in memory and do not count. |
-
-`Cancel` is a handle the caller keeps: `cancel()` makes the stream answer
-`Cancelled` at once, also while rows are flowing, and tells the driver to
-stop; the driver stops at its next poll (a call already running finishes
-first). Dropping the stream tells the driver to stop without an error.
-
-### Errors
-
-`SqlError` has a message (first line is the summary) and an `ErrorClass`:
-`Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
-`UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
-`ResourceLimit`, `TooComplex` (tokens, nesting, relations, weight, wildcards,
-the plan's size, scans or parameter number over the bounds above),
-`Deadline`, `Cancelled`, `DataException`, `Internal`. A parameter value that
-does not convert to its type is a `DataException`.
-`DataException` is a value that cannot be computed (division by zero, a cast
-that fails, a value out of range, an argument a function cannot take): an
-error of that statement with those data. `Internal` is a bug, a failure of
-the storage, or a failure of the library that fits no other class. A panic
-while a statement is prepared or run ends that statement with `Internal`; its
-slot is released and the engine answers the next statement. The class comes
-from the SQL library's error variants. Only a missing table or function has no variant
-and is recognised by the fixed start of its message (`error.rs`). A table's own
-`SqlError` passes through the library unchanged. The wire front end maps the
-classes to SQLSTATE.
-
-The message is plain text. A parser error is `syntax error: expected an SQL
-statement, found: selec at line 1, column 1` (the library prints it as the
-debug form of its error type). A memory pool that a sort, a join or an
-aggregate spent is one sentence, `the statement needed more memory for a sort
-than its memory limit allows: add a LIMIT or a WHERE, or select fewer
-columns`, class `ResourceLimit`; the size of the limit is in it only when the
-library's own message names the pool, which it does not for a sort.
-
-## Read-only
-
-A statement can only read the tables of the source and the catalog. It is
-enforced in layers, and the plain `SessionContext::sql` of the library (which
-accepts `CREATE TABLE`) is never called:
-
-1. The parsed statement is sorted before planning: `INSERT`, `UPDATE`,
-   `DELETE`, `MERGE`, `TRUNCATE`, `CREATE ...`, `ALTER`, `DROP`, `COPY`,
-   `CREATE EXTERNAL TABLE`, `SET datafusion.*` are `ReadOnly` (`COPY` in
-   either direction, `\copy` of `psql` included, is refused before parsing,
-   because the parser would report it as a syntax error); more than one
-   statement is `FeatureNotSupported`; a table name that is a string
-   literal or contains `/`, and table functions that read files (`read_*`,
-   `*parquet*`, `*_cache`) are `FeatureNotSupported`.
-2. Every plan is checked with the library's `SQLOptions` (no DDL, no DML, no
-   COPY, no statements) before it is run, also inside `EXPLAIN` and
-   `EXPLAIN ANALYZE`; a violation is `ReadOnly`.
-3. The session has no disk manager and does not enable URL tables, and the
-   file formats the library compiles in are unreachable from SQL.
-
-The tests refuse each of: the DDL and DML forms, `COPY` to a path, `CREATE
-EXTERNAL TABLE` over files, `SET` of engine options, file paths and URLs as
-table names, the file-reading table functions, `EXPLAIN ANALYZE` of a
-forbidden statement and several statements in one text. They also check that
-nothing was scanned and no file was written. The generators `generate_series`
-and `range` stay available: as table functions they stream, and an endless one
-is stopped by the deadline; as functions that return a list they are capped
-(see Bounded functions).
-
-## Catalog and clients
-
-Every statement gets a catalog generated from the tables of its
-`Source::statement()`: database `nwdb`, schema `public`, `pg_catalog` (39
-relations: namespace, class, attribute, type, database, settings, index,
-constraint and the rest the clients join), `information_schema` (`tables`,
-`columns`, `schemata`) and the functions clients call (`format_type`,
-`pg_get_expr`, `quote_ident`, `current_setting`, `version`, `pg_typeof`,
-`attr` and so on).
-Types are PostgreSQL's: `information_schema.columns.data_type` and
-`format_type` say `bigint`, `text`, `timestamp with time zone`. The rows of
-`pg_type` are the rows of PostgreSQL 17.12 (taken from a real server, one table
-in `functions.rs`) in the columns clients read: category, input, output,
-receive and send functions, array type, alignment, storage, collation. A client
-chooses number, date and array handling from them: DBeaver and CloudBeaver show
-the six tables' columns as text, numeric, date-time and boolean, show
-timestamps with their zone and read `text[]`, `bigint[]` and `double
-precision[]` as arrays. `pg_attribute` has the length, by-value, alignment,
-storage and dimensions of its column's type. A table's oid
-is 16385 plus its position in the source's list, a column's `attnum` is its
-position plus one: stable while the source lists its tables in the same order.
-The session time zone is UTC and timestamp columns carry the zone `UTC`, so
-they print with an explicit offset.
-
-Most `pg_catalog` tables are empty by design: this database has no triggers,
-rules, policies, aggregates, tablespaces, event triggers, subscriptions,
-extensions, foreign data wrappers or servers, conversions, languages, operator
-classes or families, and no shared descriptions or role memberships. They
-exist, with the column names and kinds of PostgreSQL 17 (`catalog/columns.rs`),
-so that the folder of a database tool that reads one opens empty instead of
-failing; so do `pg_proc` (no functions are listed), `pg_extension` and
-`pg_roles` (one role, `nwdb`). `pg_policies` and `pg_available_extensions`,
-which are views in PostgreSQL, are empty tables. The functions those folders
-call exist and answer honestly: the sizes (`pg_total_relation_size`,
-`pg_table_size`, `pg_indexes_size`, `pg_database_size`) are 0, the definitions
-(`pg_get_ruledef`, `pg_get_triggerdef`, `pg_get_viewdef`, `pg_get_indexdef`,
-`pg_get_functiondef`), `pg_tablespace_location` and `shobj_description` are
-NULL, `pg_typeof` names the type the endpoint sends (`bigint` for an integer
-literal, which PostgreSQL calls `integer`), and every type is visible.
-
-`SERVER_VERSION` (17.12) is the one constant for the version the server
-reports (`server_version`, `version()`, `server_version_num`); the wire
-front end must send the same value at startup. `psql` chooses its catalog
-queries by it.
-
-Output is named like PostgreSQL: `?column?` for an unnamed constant or
-operator, the function name for a function call (`count` for `count(*)`).
-Helper columns a rewrite needs (an `ORDER BY` subquery moved into the select
-list) are never shown; the unique suffix that keeps a duplicate name apart for
-the library is not shown either, so `SELECT name, name` has two columns named
-`name`.
-
-### What the recorded statements are
-
-`tests/corpus.json` holds 80 statements as three clients sent them to a real
-PostgreSQL 17.12 or to this endpoint, with their parameters: psql 17.12 (29:
-connect, `\l`, `\dn`, `\dt`, `\d`, `\d+`, `\dv`, `\df`, `\bind`, and later
-`\dT`, `\du`, `\dx`, `\dn+`, `pg_typeof`), CloudBeaver 26.3 over the
-PostgreSQL JDBC driver (44: connect, the table tree, columns, the data view,
-and later the folders of the database and of a table: data types, functions,
-aggregates, event triggers, subscriptions, extensions, tablespaces, foreign
-data wrappers and servers, roles, operator classes and families, encodings,
-languages, available extensions, triggers, rules, policies, sizes)
-and Grafana OSS with its PostgreSQL data source (7: health check, version,
-table and column lists, time series and table queries). The tests run all of
-them and check the content: the six tables, the columns of `spans` with names,
-order, types and nullability, what Grafana needs to list tables and columns,
-the CloudBeaver tree. A client other than these three, or another version of
-them, may send statements outside the corpus that fail until a rule is added.
-
-How they are made to plan:
-
-- `rewrite.rs` rewrites the parsed statement: schema-qualified function and
-  type names, `OPERATOR(pg_catalog.~)`, `COLLATE`, `ARRAY(subquery)`, scalar
-  functions used as tables, `ORDER BY` subqueries, duplicate output names,
-  `'name'::regclass` (the oid of the table; an unknown name is an
-  `UndefinedTable` error), correlated scalar subqueries. A rewrite that can
-  change what a statement means (`COLLATE` dropped, `ARRAY(subquery)`, a
-  scalar subquery made one row, a condition hoisted out of a subquery, an
-  `ORDER BY` subquery moved into the select list) runs only when every table
-  the statement reads is a catalog table (`pg_catalog.*`, `information_schema.*`,
-  decided on the parsed statement, sub-selects, CTEs and joins included). A
-  statement that reads a storage table or no table gets only the rewrites that
-  keep its meaning; what the library cannot plan of it is the library's own
-  error. Of the catalog statements, `ARRAY(subquery)` is rewritten only
-  without `LIMIT` and its element order is not kept, and a correlated
-  `count` is not hoisted.
-- `canned.rs` replaces the seven `psql` statements the library cannot plan
-  (items 6, 7, 9, 13, 14, 15 and 17 of the corpus: the `\d` and `\d+` queries
-  for policies, publications, column collations and table options). They are
-  tied to `psql` 17 and matched on the tokens of the statement (words in any
-  case, white space ignored), so a key inside a string literal or a comment
-  matches nothing. Text that matches no key is returned byte for byte; a match
-  changes only the text of the key.
+- [Tables](#tables): conversion rules, what is read, the columns of each table,
+  how answers differ from the HTTP API
+- [Catalog and clients](#catalog-and-clients): what `psql`, DBeaver and Grafana
+  see, and the recorded statements
+- [Read-only](#read-only)
+- [Wire protocol](#wire-protocol): supported messages, connection limits,
+  memory, transactions
+- [Engine API](#engine-api): the Rust API, statement text and depth, where
+  statements run, bounded functions, limits, errors
+- [The table interface](#the-table-interface): what a storage table
+  implements, hints, execution
+- [Known gaps](#known-gaps)
 
 ## Tables
 
@@ -750,6 +366,132 @@ span or none, name, source) the newest, unless it is a delete.
   `scope` in SQL is `{}` for a scope with a name and no attributes, and NULL
   only when the row has no scope.
 
+## Catalog and clients
+
+Every statement gets a catalog generated from the tables of its
+`Source::statement()`: database `nwdb`, schema `public`, `pg_catalog` (39
+relations: namespace, class, attribute, type, database, settings, index,
+constraint and the rest the clients join), `information_schema` (`tables`,
+`columns`, `schemata`) and the functions clients call (`format_type`,
+`pg_get_expr`, `quote_ident`, `current_setting`, `version`, `pg_typeof`,
+`attr` and so on).
+Types are PostgreSQL's: `information_schema.columns.data_type` and
+`format_type` say `bigint`, `text`, `timestamp with time zone` (for an array
+column `data_type` says `text[]`, where PostgreSQL says `ARRAY`; `udt_name` is
+`_text` as in PostgreSQL). The rows of
+`pg_type` are the rows of PostgreSQL 17.12 (taken from a real server, one table
+in `functions.rs`) in the columns clients read: category, input, output,
+receive and send functions, array type, alignment, storage, collation. A client
+chooses number, date and array handling from them: DBeaver and CloudBeaver show
+the six tables' columns as text, numeric, date-time and boolean, show
+timestamps with their zone and read `text[]`, `bigint[]` and `double
+precision[]` as arrays. `pg_attribute` has the length, by-value, alignment,
+storage and dimensions of its column's type. A table's oid
+is 16385 plus its position in the source's list, a column's `attnum` is its
+position plus one: stable while the source lists its tables in the same order.
+The session time zone is UTC and timestamp columns carry the zone `UTC`, so
+they print with an explicit offset.
+
+Most `pg_catalog` tables are empty by design: this database has no triggers,
+rules, policies, aggregates, tablespaces, event triggers, subscriptions,
+extensions, foreign data wrappers or servers, conversions, languages, operator
+classes or families, and no shared descriptions or role memberships. They
+exist, with the column names and kinds of PostgreSQL 17 (`catalog/columns.rs`),
+so that the folder of a database tool that reads one opens empty instead of
+failing; so do `pg_proc` (no functions are listed), `pg_extension` and
+`pg_roles` (one role, `nwdb`). `pg_policies` and `pg_available_extensions`,
+which are views in PostgreSQL, are empty tables. The functions those folders
+call exist and answer honestly: the sizes (`pg_total_relation_size`,
+`pg_table_size`, `pg_indexes_size`, `pg_database_size`) are 0, the definitions
+(`pg_get_ruledef`, `pg_get_triggerdef`, `pg_get_viewdef`, `pg_get_indexdef`,
+`pg_get_functiondef`), `pg_tablespace_location` and `shobj_description` are
+NULL, `pg_typeof` names the type the endpoint sends (`bigint` for an integer
+literal, which PostgreSQL calls `integer`), and every type is visible.
+
+`SERVER_VERSION` (17.12) is the one constant for the version the server
+reports (`server_version`, `version()`, `server_version_num`); the wire
+front end must send the same value at startup. `psql` chooses its catalog
+queries by it.
+
+Output is named like PostgreSQL: `?column?` for an unnamed constant or
+operator, the function name for a function call (`count` for `count(*)`).
+Helper columns a rewrite needs (an `ORDER BY` subquery moved into the select
+list) are never shown; the unique suffix that keeps a duplicate name apart for
+the library is not shown either, so `SELECT name, name` has two columns named
+`name`.
+
+### What the recorded statements are
+
+`tests/corpus.json` holds 80 statements as three clients sent them to a real
+PostgreSQL 17.12 or to this endpoint, with their parameters: psql 17.12 (29:
+connect, `\l`, `\dn`, `\dt`, `\d`, `\d+`, `\dv`, `\df`, `\bind`, and later
+`\dT`, `\du`, `\dx`, `\dn+`, `pg_typeof`), CloudBeaver 26.3 over the
+PostgreSQL JDBC driver (44: connect, the table tree, columns, the data view,
+and later the folders of the database and of a table: data types, functions,
+aggregates, event triggers, subscriptions, extensions, tablespaces, foreign
+data wrappers and servers, roles, operator classes and families, encodings,
+languages, available extensions, triggers, rules, policies, sizes)
+and Grafana OSS with its PostgreSQL data source (7: health check, version,
+table and column lists, time series and table queries). The tests run all of
+them and check the content: the six tables, the columns of `spans` with names,
+order, types and nullability, what Grafana needs to list tables and columns,
+the CloudBeaver tree. A client other than these three, or another version of
+them, may send statements outside the corpus that fail until a rule is added.
+
+How they are made to plan:
+
+- `rewrite.rs` rewrites the parsed statement: schema-qualified function and
+  type names, `OPERATOR(pg_catalog.~)`, `COLLATE`, `ARRAY(subquery)`, scalar
+  functions used as tables, `ORDER BY` subqueries, duplicate output names,
+  `'name'::regclass` (the oid of the table; an unknown name is an
+  `UndefinedTable` error), correlated scalar subqueries. A rewrite that can
+  change what a statement means (`COLLATE` dropped, `ARRAY(subquery)`, a
+  scalar subquery made one row, a condition hoisted out of a subquery, an
+  `ORDER BY` subquery moved into the select list) runs only when every table
+  the statement reads is a catalog table (`pg_catalog.*`, `information_schema.*`,
+  decided on the parsed statement, sub-selects, CTEs and joins included). A
+  statement that reads a storage table or no table gets only the rewrites that
+  keep its meaning; what the library cannot plan of it is the library's own
+  error. Of the catalog statements, `ARRAY(subquery)` is rewritten only
+  without `LIMIT` and its element order is not kept, and a correlated
+  `count` is not hoisted.
+- `canned.rs` replaces the seven `psql` statements the library cannot plan
+  (items 6, 7, 9, 13, 14, 15 and 17 of the corpus: the `\d` and `\d+` queries
+  for policies, publications, column collations and table options). They are
+  tied to `psql` 17 and matched on the tokens of the statement (words in any
+  case, white space ignored), so a key inside a string literal or a comment
+  matches nothing. Text that matches no key is returned byte for byte; a match
+  changes only the text of the key.
+
+## Read-only
+
+A statement can only read the tables of the source and the catalog. It is
+enforced in layers, and the plain `SessionContext::sql` of the library (which
+accepts `CREATE TABLE`) is never called:
+
+1. The parsed statement is sorted before planning: `INSERT`, `UPDATE`,
+   `DELETE`, `MERGE`, `TRUNCATE`, `CREATE ...`, `ALTER`, `DROP`, `COPY`,
+   `CREATE EXTERNAL TABLE`, `SET datafusion.*` are `ReadOnly` (`COPY` in
+   either direction, `\copy` of `psql` included, is refused before parsing,
+   because the parser would report it as a syntax error); more than one
+   statement is `FeatureNotSupported`; a table name that is a string
+   literal or contains `/`, and table functions that read files (`read_*`,
+   `*parquet*`, `*_cache`) are `FeatureNotSupported`.
+2. Every plan is checked with the library's `SQLOptions` (no DDL, no DML, no
+   COPY, no statements) before it is run, also inside `EXPLAIN` and
+   `EXPLAIN ANALYZE`; a violation is `ReadOnly`.
+3. The session has no disk manager and does not enable URL tables, and the
+   file formats the library compiles in are unreachable from SQL.
+
+The tests refuse each of: the DDL and DML forms, `COPY` to a path, `CREATE
+EXTERNAL TABLE` over files, `SET` of engine options, file paths and URLs as
+table names, the file-reading table functions, `EXPLAIN ANALYZE` of a
+forbidden statement and several statements in one text. They also check that
+nothing was scanned and no file was written. The generators `generate_series`
+and `range` stay available: as table functions they stream, and an endless one
+is stopped by the deadline; as functions that return a list they are capped
+(see Bounded functions).
+
 ## Wire protocol
 
 `wire::serve(listener, WireConfig, stop)` accepts PostgreSQL protocol 3.0
@@ -817,7 +559,7 @@ cannot hold one); a text parameter with a NUL or invalid UTF-8 is 22021 at
 `Bind`, and the text of a `Query` or `Parse` that is not UTF-8 is 22021 when
 the message is read. An array parameter has one dimension.
 
-### Limits
+### Connection limits
 
 | Limit | Default | At the limit |
 |---|---|---|
@@ -929,6 +671,333 @@ TLS (`sslmode=require` is refused by the client after the `N`), passwords and
 SCRAM, `COPY`, writes of any kind, `LISTEN` and `NOTIFY`, and multi-dimensional
 array parameters.
 
+## Engine API
+
+This part is for code that embeds the SQL core. It is also where the limits
+that every statement meets are defined.
+
+```rust
+let sql = Sql::new(source, Limits::default());
+let prepared = sql.prepare("SELECT service_name, count(*) FROM spans GROUP BY 1", &[]).await?;
+prepared.schema();                                  // result columns, before running
+let mut rows = prepared.execute(&[], Cancel::new()).await?;
+while let Some(batch) = rows.next().await { /* RecordBatch or SqlError */ }
+```
+
+`Sql::new(source, limits)`, cheap to clone. `prepare(sql, parameter_hints)`
+parses and plans without running and gives a `Prepared`: `kind()`, `schema()`
+(result columns named as PostgreSQL names them, empty for control
+statements), `parameter_types()` (the planner's type for each `$n`; a hint
+only fills a placeholder the planner cannot type; text if neither knows).
+`execute(parameters, cancel)` takes text parameters (`None` is NULL), converts
+them to the planned types and returns a `RowStream` of `RecordBatch`. Every
+execution parses and plans again in a fresh session of its own (about 30
+microseconds of planning in a release build), so nothing leaks from one
+statement to the next, and a `Prepared` keeps only the text of the statement,
+its result columns and its parameter types, not the syntax tree (which costs
+about 260 times the text).
+
+### Statement text and depth
+
+Everything that touches the text of a statement or its syntax tree runs on
+threads the engine owns, not on the caller's runtime. `prepare` and the
+cutting of a text into statements run as jobs on the planning threads: a job
+runs on a thread with a stack of 256 MiB (only the part a job reaches is ever
+touched), whatever stack the caller's runtime has, and at most 4 jobs run at
+once over all clones of one `Sql`. A job that cannot start within
+`STATEMENT_WAIT` fails with `ResourceLimit` ("too many statements are being
+planned"). The caller only waits for the result: a caller that stops waiting
+(a cancel, a disconnect) leaves the job to finish on its thread, which drops
+what it produced. `execute` does not use these threads: it parses, rewrites,
+plans, optimizes, builds the physical plan, runs it and drops all of it on
+the statement's driver (see Where statements run), whose stack is 64 MiB.
+What a `Prepared`, an error and a wire message hold is flat (text, a schema,
+types, strings), so nothing that recurses is cloned, displayed or dropped on
+the caller's runtime or on a connection's task: `Describe` and `Bind` read
+the stored schema and types.
+
+Parsing, our rewrite, cloning, displaying and dropping the tree, planning,
+optimizing and running the plan all recurse once per level of nesting, and
+planning and optimizing take time that grows with the statement once every
+reference to a CTE is expanded (a CTE read twice is in the plan twice). A
+statement over a bound below fails with `TooComplex` (54001). It is measured
+three times:
+
+- On its tokens, before it is parsed, with no recursion: the tokens that can
+  open a level (operators, keywords, brackets: anything but names, literals
+  and separators) number at most 20,000, which bounds how deep the parser's
+  tree can be, and so how deep dropping it recurses; `UNION`, `INTERSECT` and
+  `EXCEPT` appear at most 100 times; `EXPLAIN` at most twice (the parser
+  recurses once for each, with no limit of its own).
+- On its tree, after it is parsed and before anything else walks it, as the
+  plan will have it, every reference to a CTE expanded:
+  - it nests at most 512 levels: a query, an expression (a chain of `a + b +
+    c` nests one level per operator), a table of a FROM clause (a
+    parenthesised join one more per join) and the set operations of a query
+    open one level each, and a reference to a CTE adds the levels of the CTE;
+  - it has at most 64 relations: a table, a table function, a sub-select
+    anywhere (FROM, the select list, WHERE, HAVING, ORDER BY, IN, EXISTS, the
+    arms of a set operation) and a CTE definition count one each, and a
+    reference to a CTE counts one plus the relations of the CTE;
+  - it weighs at most 600,000: each node of an expression, query or table
+    counts once for each level it is nested in (a chain of `n` operators
+    weighs about `n * n`), and a reference to a CTE adds the weight of the
+    CTE. What the optimizer works on more than once counts that many times:
+    the operand of `BETWEEN` twice (it becomes `x >= a AND x <= b`), the
+    operand of an IN list of up to 3 items once per item (it becomes
+    `x = a OR ...`), and what is inside a sub-select in an expression twice
+    for each such sub-select around it (measured: each level of nesting
+    takes 1.8 to 1.9 times the time of the one inside it);
+  - a select list has at most 64 wildcards (`*`, `t.*`): the planner expands
+    each to every column it names before it refuses a repeated column.
+
+  This is one walk of the tree. A CTE is measured once, when its body has
+  been walked, and its cost is added at each reference with saturating
+  arithmetic, so a chain of 40 CTEs that each read the one before twice
+  (2^40 reads) is measured in one walk of its text. The walk recurses once
+  per level of the tree and stops at the first level over 512, so it
+  recurses at most that deep whatever the tree is; what it does not count as
+  a level is bounded by the parser (types, brackets) or by the tokens (a
+  chain of set operations).
+- On its logical plan, after it is planned and before it is optimized: at
+  most 70,000 nodes (plan nodes and the nodes of their expressions,
+  sub-queries included, a part used twice counted twice; an IN list of
+  65,536 items fits), at most 1,000 levels and a weight of at most 600,000
+  (as above). This sees what the planner adds that the text does not show.
+  The count stops at the first limit passed, so it costs at most the
+  limits, and recurses through the library's guarded recursion, which grows
+  the stack on the heap.
+
+Besides these:
+
+- the statement reads at most 8 storage tables at once (each read is a scan with
+  a thread and a state of its own): counted in the plan, subqueries and
+  repeated uses of a table included, catalog tables (in memory) not;
+- a parameter number is at most 65,535 (checked before anything is sized by
+  it).
+
+The parser has a recursion limit of its own (50 levels of brackets, function
+calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
+too, and in a few places it backtracks over it and reports a syntax error.
+
+How the numbers were measured: `shapes::how_large_each_shape_grows` (an
+ignored test) sends each shape through the wire protocol to a server in a
+child process with these bounds lifted, in a debug build (planning threads
+of 256 MiB, drivers of 64 MiB), doubling its size until it is refused, ends
+the process, or its `Parse` or its `Bind` and `Execute` take over 20 s. No
+shape ended the process at any size it reached: time binds, not the stack.
+
+| shape | largest that ran | `Parse`, then `Bind` and `Execute` | next size | bound now |
+|---|---|---|---|---|
+| chain of `+` over a column | 2,048 | 1.2 s, 12.4 s | over 20 s | 512 levels (512: 0.1 s, 0.8 s) |
+| chain of `\|\|` | 2,048 | 1.9 s, 5.4 s | over 20 s | 512 levels |
+| AND, OR of comparisons in WHERE | 4,096 | 0.2 s, 9.0 s; 0.2 s, 12.8 s | over 20 s | 512 levels (512: 0.2 s in all) |
+| JOIN ... ON, comma join, parenthesised join | 1,024; 2,048; 2,048 | 1.2 s, 6.0 s; 1.6 s, 8.6 s; 3.4 s, 10.5 s | over 20 s | 64 relations (64: under 0.1 s) |
+| JOIN ... ON of catalog tables | 256 | 2.4 s, 6.4 s | over 20 s | 64 relations (64: 0.2 s, 0.4 s) |
+| chain of CTEs | 1,024 | 5.7 s, 6.1 s | over 20 s | 64 relations |
+| CTEs that each read the one before twice | 8 | 11 ms, 127 ms | over 20 s | 64 relations (4 CTEs) |
+| IN, EXISTS sub-selects side by side | 4,096 | 0.5 s, 6.8 s; 0.7 s, 6.1 s | over 20 s | 64 relations |
+| scalar sub-selects side by side | 1,024 | 0.1 s, 0.4 s | 54011 (columns) | 64 relations |
+| sub-selects nested in the select list, IN, EXISTS | 16 | 5.1 s; 3.7 s; 2.0 s | the parser's limit | weight, about 13 levels |
+| UNION, UNION ALL, INTERSECT, EXCEPT | 2,048 | 5 to 7 s, 11 to 13 s | over 20 s | 100 (under 0.2 s) |
+| nested functions, CASE, derived tables, parenthesised joins | 16 to 32 | under 0.1 s | the parser's limit | the parser's limit |
+| CASE branches, VALUES rows, IN list at the statement limit | 10,530; 34,151; 45,533 | under 0.5 s, about 1 s | the statement limit | the statement limit |
+| `concat` arguments | 131,050 (the statement limit) | 1.7 s, 3.5 s | the statement limit | 70,000 plan nodes |
+
+So the bounds are a quarter or less of the largest sizes that ran: 512
+levels against chains of 2,048, 64 relations against joins of 1,024 and
+more, 100 set operations against 2,048. Within them the slowest statements
+found take about 2 s in a debug build: a `concat` of 70,000 arguments (0.9 s
+on a planning thread, 1.9 s on its driver), and chains of `+` that weigh
+600,000 together (about 2 s on the driver). The longest a planning job runs
+is a statement at the statement limit that its plan budget refuses once it
+is planned: 1.7 s for that `concat` of 131,050 arguments. A release build is
+several times faster.
+
+`StatementKind` says who answers a statement:
+
+| kind | statements | who answers |
+|---|---|---|
+| `Query` | queries, `EXPLAIN`, `SHOW name` | `execute` (`SHOW` reads the fixed settings; `SHOW ALL` is not supported) |
+| `Empty` | empty or comment-only text | the caller (an empty response) |
+| `Set` | `SET`, `RESET`, `DISCARD` of a client setting | the caller acknowledges; nothing changes |
+| `Begin`, `Commit`, `Rollback` | transaction statements | the caller acknowledges |
+
+`execute` on anything but a `Query` is an internal error. `SET` and `RESET`
+of a name under `datafusion` (the library's own options) are refused, not
+acknowledged, however the name is written: quoted in one piece
+(`"datafusion.execution.batch_size"`) or in parts, in any case. Text with more than one statement is not supported; the caller
+splits it.
+
+### Where statements run
+
+- **Callers' runtime.** `execute` only waits for its driver and receives from
+  it. No SQL computation runs on the caller's runtime: not parsing, planning,
+  constant folding, the operators nor a function call.
+- **Drivers.** Each running statement has a driver: a thread of this crate with
+  a stack of 64 MiB and a current-thread runtime of its own, started by
+  `execute` once it holds a slot. There are at most `max_statements` of them.
+  The driver parses, measures, rewrites and plans the statement, counts its
+  plan, converts the parameters into it, optimizes it, builds the physical
+  plan, and polls the result stream, racing every poll against the statement's
+  stop signal and its deadline. It sends batches through a channel of two
+  batches. Scans run on blocking threads of the driver's runtime.
+- **The caller's stream.** `RowStream` receives from that channel and watches
+  the deadline and the `Cancel` with timers of the caller's runtime. When
+  either fires it answers `Deadline` or `Cancelled` at once, whatever the
+  driver is doing, and tells the driver to stop. A cancel or a deadline that
+  comes while `execute` still waits for the plan gives a stream whose first
+  poll is that error. Dropping the stream tells the driver to stop.
+- **The slot.** The driver holds the statement's slot, and the slot is released
+  only when the driver has really ended (after its scans have ended). A driver
+  between two polls ends at once when told to stop. A driver inside one call
+  of a function, or one planning step, cannot be interrupted: it finishes the
+  call first, and keeps its slot, its thread and its CPU until then. That is
+  the bound on threads and CPU: at most `max_statements` drivers exist, so
+  the process holds a fixed number of them however many statements are
+  abandoned, and a new statement waits for a slot (and fails after
+  `STATEMENT_WAIT`) while they finish. How long one call can run is bounded by
+  the limits on functions below.
+- **A panic** on a driver ends the statement with `Internal` and releases its
+  slot.
+
+### Bounded functions
+
+The library counts neither the values that one call of a function builds nor
+the time a call takes, and cannot stop a call that has begun. The session
+therefore registers wrappers, under the same names, for the functions whose
+result size is set by the value of an argument or whose time is not linear. A
+wrapper computes from the arguments how big a value the call would build, or
+how much work it would do, and refuses the call with `ResourceLimit` before
+anything is allocated:
+
+| what | functions | limit |
+|---|---|---|
+| value size | `repeat`, `lpad`, `rpad` (counted in characters, so up to 4 times as many bytes), `array_repeat`, `array_resize`, the list forms of `range` and `generate_series` (integers only; over dates and timestamps they are available as table functions only), `replace`, `regexp_replace` (a bound from the lengths, not the matches), `array_to_string`, `concat_ws`, `array_replace`, `array_replace_n`, `array_replace_all`, and their aliases (`list_*`, `array_join`) | one call builds at most the smaller of 16 MiB and `memory_bytes` |
+| work | `levenshtein`, `btrim`, `ltrim`, `rtrim`, `trim` with a set of characters | the product of the lengths in bytes of the two arguments, summed over the rows of the call, is at most 16,000,000 (about 0.2 s in a debug build) |
+| not registered | `arrow_cast`, `arrow_try_cast`, `cast_to_type`, `try_cast_to_type` | they reach large strings, lists and views, which the tables never produce |
+
+Every other scalar function is linear in its arguments (checked on texts of
+8 MB and lists of a million elements: the slowest took under a second in a
+debug build), and its result is no larger than a fixed multiple of them. A test compares the
+registry of the session with its list of classified functions, so a library
+upgrade that adds a function fails it until the function is classified.
+
+What this does not bound:
+
+- A value can still grow by repeated concatenation (`||`, `concat`,
+  `array_concat`, `array_union`, nested calls of the functions above), each
+  step at most doubling it, up to the string array limit of the library (2 GiB
+  for text). Such a value is built outside the memory pool.
+- Matching a regular expression (`regexp_*`, `~`, `LIKE`) takes time
+  proportional to the text and to the compiled size of the pattern, and a
+  pattern with nested counted repetitions (`((a{1,30}){1,30}){1,30}`) can keep
+  one call busy for minutes. The caller is answered at the deadline, but the
+  driver keeps its slot until the call returns.
+- Functions that are linear can still take up to a second or two on values
+  near the 16 MiB cap.
+
+### Limits
+
+| limit | default | what happens |
+|---|---|---|
+| `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels, the channel to the caller and buffers an operator does not register are not counted. Values built by one call of a function are not counted either, but the functions that build them are capped (see Bounded functions). |
+| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not. At the deadline the caller's stream ends with a `Deadline` error at once and tells the driver to stop; the driver stops at its next poll, and a call already running finishes first and keeps the slot (see Where statements run). |
+| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held by the statement's driver until the driver has ended, not until the caller is done with the stream. `prepare` takes no slot; it uses one of the 4 planning threads (see Statement text and depth). |
+| `scan_state_bytes` | 64 MiB per statement | divided evenly between the scans of the statement (one scan gets all of it, eight get 8 MiB each) and handed to each table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
+| scans | 8 per statement | a statement that reads more than 8 storage tables at once (a table read twice is two scans) fails with `TooComplex` before anything is read. Catalog tables are in memory and do not count. |
+
+`Cancel` is a handle the caller keeps: `cancel()` makes the stream answer
+`Cancelled` at once, also while rows are flowing, and tells the driver to
+stop; the driver stops at its next poll (a call already running finishes
+first). Dropping the stream tells the driver to stop without an error.
+
+### Errors
+
+`SqlError` has a message (first line is the summary) and an `ErrorClass`:
+`Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
+`UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
+`ResourceLimit`, `TooComplex` (tokens, nesting, relations, weight, wildcards,
+the plan's size, scans or parameter number over the bounds above),
+`Deadline`, `Cancelled`, `DataException`, `Internal`. A parameter value that
+does not convert to its type is a `DataException`.
+`DataException` is a value that cannot be computed (division by zero, a cast
+that fails, a value out of range, an argument a function cannot take): an
+error of that statement with those data. `Internal` is a bug, a failure of
+the storage, or a failure of the library that fits no other class. A panic
+while a statement is prepared or run ends that statement with `Internal`; its
+slot is released and the engine answers the next statement. The class comes
+from the SQL library's error variants. Only a missing table or function has no variant
+and is recognised by the fixed start of its message (`error.rs`). A table's own
+`SqlError` passes through the library unchanged. The wire front end maps the
+classes to SQLSTATE.
+
+The message is plain text. A parser error is `syntax error: expected an SQL
+statement, found: selec at line 1, column 1` (the library prints it as the
+debug form of its error type). A memory pool that a sort, a join or an
+aggregate spent is one sentence, `the statement needed more memory for a sort
+than its memory limit allows: add a LIMIT or a WHERE, or select fewer
+columns`, class `ResourceLimit`; the size of the limit is in it only when the
+library's own message names the pool, which it does not for a sort.
+
+## The table interface
+
+This part is for code that adds a table. A storage table implements `Table`; a
+`Source` hands the tables of one statement to the engine. Neither names a type
+of the SQL library.
+
+- `Source::statement()` is called once per statement execution, so every table
+  of the statement reads one consistent state (take the snapshot there). It
+  runs on the statement's path: keep it quick. `prepare` calls it once to plan
+  and drops the tables; `execute` calls it again, so a prepared statement
+  holds no snapshot between runs.
+- `Table::name()` is lower case and unique, `schema()` is the SQL-facing
+  schema: unique column names, plain Arrow types (no dictionaries, no
+  unsigned integers), every timestamp column in UTC. A statement over a source
+  that breaks one of these fails with an internal error before anything runs.
+- `Table::scan(ScanRequest)` is blocking and runs on a thread of its own. The
+  iterator it returns yields batches that have exactly the requested columns
+  in the requested order (anything else is an internal error). It must return
+  once `request.stop` is set. Rows come in no particular order, and may be a
+  superset of what the hints ask for. A `ScanRequest` with no columns asks
+  only for the number of rows: the batches must carry it.
+- `Table::hints()` names the columns a hint may refer to: `time` lists columns
+  that carry the same instant of a row (an integer column of nanoseconds, or
+  another unit, and a timestamp column of it), `keys` lists text columns.
+
+### Hints
+
+The engine reports every pushed-down filter to the SQL library as Inexact: it
+filters again whatever the table returns, so no result depends on a table
+honouring a hint. The request carries two hints, both derived from the
+filters of the scan:
+
+- `time`: an inclusive range of nanoseconds, from comparisons (`=`, `<`, `<=`,
+  `>`, `>=`, `BETWEEN`, constant on either side) of a declared time column
+  with an integer or timestamp constant, or a text constant the SQL library
+  turns into one (Grafana sends `time BETWEEN '<rfc3339>' AND '<rfc3339>'`).
+  Several comparisons intersect. A strict bound becomes inclusive (`< x` asks
+  up to and including `x`): a hint is wider than the filter by at most the
+  bound itself, never narrower.
+- `equals`: `(column, text)` for `key_column = 'constant'`.
+
+Anything else gives no hint: `OR`, `NOT`, `<>`, `IN`, functions and casts of
+the column, a comparison between two columns, a column that is not declared.
+A table that ignores hints is correct and only slower.
+
+### Execution
+
+Each scan runs on a blocking thread of the statement's driver (see Where
+statements run) and hands its batches over through a channel of two batches,
+so the memory in flight per scan is two batches plus the one being built. Each
+scan is one partition and the session has one target partition, so the
+operators of a statement run on one thread, its driver. When the reader is
+gone (stream dropped, deadline, cancel) the driver drops the scans' streams at
+its next poll, which sets each scan's `stop` flag; the scan thread ends at its
+next batch or send. A table in the middle of a long read should check the
+flag. A statement holds at most 8 scans of storage tables at once (see
+Limits).
+
 ## Known gaps
 
 - The memory pool does not count everything (see Limits and Bounded
@@ -988,6 +1057,3 @@ array parameters.
   resolve), `\dRp` (`pubowner`), `\dF` (text search tables). `\d`, `\d+`,
   `\dt`, `\dn+`, `\dT`, `\du`, `\dx`, `\l`, `\db`, `\df`, `\dg`, `\dew`,
   `\des`, `\dRs`, `\da` and `\dA` work.
-- `information_schema.columns.data_type` of an array column says `text[]`
-  (PostgreSQL says `ARRAY` and puts `_text` in `udt_name`, which is also
-  given here).
