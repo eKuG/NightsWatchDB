@@ -4,8 +4,8 @@ use datafusion::sql::parser::{DFParser, ResetStatement, Statement as Df};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Set, Statement as Sql, TableFactor, Visit,
-    Visitor, visit_relations,
+    Expr, Ident, ObjectName, ObjectNamePart, Query, Set, SetExpr, Statement as Sql, Visit, Visitor,
+    visit_relations,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -41,7 +41,7 @@ pub(crate) struct Parsed {
 /// operators count one level each. Later stages (planning, running the plan, dropping it) recurse once
 /// per level on stacks this crate does not choose; see the README for how the number was measured.
 pub(crate) const MAX_DEPTH: usize = 100;
-/// Tables one statement may name: each is a level of joins in the plan, and running a join nests the
+/// Tables one FROM clause may name: each is a level of joins in the plan, and running a join nests the
 /// streams of its inputs, which costs far more stack per level than an expression does.
 pub(crate) const MAX_TABLES: usize = 25;
 /// Tokens that can open a level (anything but names, literals and separators) one text may have. This
@@ -104,7 +104,16 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
 /// deep however deep the tree is.
 struct Depth {
     now: usize,
-    tables: usize,
+}
+
+/// The most tables one SELECT of a query body names in its FROM clause. A UNION of many SELECTs is not a
+/// chain: it runs as one operator over all of them.
+fn joined(body: &SetExpr) -> usize {
+    match body {
+        SetExpr::Select(s) => s.from.iter().map(|t| 1 + t.joins.len()).sum(),
+        SetExpr::SetOperation { left, right, .. } => joined(left).max(joined(right)),
+        _ => 0,
+    }
 }
 
 impl Depth {
@@ -130,7 +139,11 @@ impl Visitor for Depth {
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        // The tables of one FROM clause (comma or JOIN) become a chain of joins in the plan.
+        if joined(&q.body) > MAX_TABLES {
+            return ControlFlow::Break(());
+        }
         self.open()
     }
 
@@ -138,25 +151,15 @@ impl Visitor for Depth {
         self.now -= 1;
         ControlFlow::Continue(())
     }
-
-    // Every table of a FROM list becomes a level of joins in the plan.
-    fn pre_visit_table_factor(&mut self, _: &TableFactor) -> ControlFlow<()> {
-        self.tables += 1;
-        if self.tables > MAX_TABLES {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    }
 }
 
 fn check_tree(stmt: &Df) -> Result<(), SqlError> {
     match stmt {
         Df::Statement(s) => {
-            let mut depth = Depth { now: 0, tables: 0 };
+            let mut depth = Depth { now: 0 };
             if s.visit(&mut depth).is_break() {
                 return Err(too_complex(format!(
-                    "nested more than {MAX_DEPTH} levels, or more than {MAX_TABLES} tables"
+                    "nested more than {MAX_DEPTH} levels, or a FROM clause with more than {MAX_TABLES} tables"
                 )));
             }
             Ok(())

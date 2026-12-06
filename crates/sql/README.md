@@ -111,7 +111,8 @@ touches the tree, and a statement over a bound fails with `TooComplex`:
 - expressions and sub-selects nest at most 100 levels (a chain of `a + b + c`
   nests one level per operator); the measure stops at the first level over
   the limit, so it recurses at most that deep;
-- a statement names at most 25 tables (each is a level of joins in the plan);
+- a FROM clause names at most 25 tables (each is a level of joins in the plan; a
+  `UNION` of many selects is not a chain, and is bounded by the count above);
 - a parameter number is at most 65,535 (checked before anything is sized by
   it).
 
@@ -633,7 +634,7 @@ the message is read. An array parameter has one dimension.
 | `max_stored_bytes` | 64 MiB for the whole server | prepared statements and bound portals of all connections are charged to one budget: a statement its text plus 2 KiB plus 128 bytes per result column and parameter, a portal 2 KiB plus 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
 | result columns | 1,664 per statement | a statement with more fails at `Parse` with 54011 (the count in a RowDescription is 16 bits) |
 | parameters | 65,535 per statement | a statement that uses a parameter number over it fails at `Parse` with 54001 |
-| nesting, tables | 100 levels, 25 tables | 54001 (see Statement text and depth) |
+| nesting, tables | 100 levels, 25 tables in one FROM clause | 54001 (see Statement text and depth) |
 | `startup_timeout` | 10 s | a client that has not finished start-up is closed |
 | `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
 | statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |
