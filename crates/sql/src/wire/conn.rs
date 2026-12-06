@@ -1,7 +1,8 @@
 //! One client connection: start-up, the simple and extended query protocols, streaming of results.
 //!
 //! Memory held per connection: the read buffer (at most one incoming message, which is at most
-//! `max_message_bytes`, and it grows only as the bytes arrive), the output buffer (flushed once it
+//! `max_message_bytes`, plus the start of the next; it grows only as the bytes arrive and is given
+//! back after a large message), the output buffer (flushed once it
 //! holds `FLUSH_AT` bytes, so at most that plus one row), and one `RecordBatch` of the result being
 //! encoded. Nothing else of a result is held: the next batch is only pulled after the previous one is
 //! on the socket.
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{FutureExt, StreamExt};
 use pgwire::messages::data::{FieldDescription, NoData, ParameterDescription, RowDescription};
 use pgwire::messages::extendedquery::{
@@ -31,13 +32,13 @@ use pgwire::messages::{DecodeContext, PgWireBackendMessage as B, PgWireFrontendM
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 
 use super::error::{WireErr, from_sql, scrub};
 use super::types::{self, Col, Kind};
-use super::{Ctl, Server};
-use crate::statement::{self, Segment};
-use crate::{Cancel, Prepared, RowStream, SERVER_VERSION, SqlError, StatementKind};
+use super::{Charge, Ctl, Server};
+use crate::statement::Segment;
+use crate::{Cancel, ErrorClass, Prepared, RowStream, SERVER_VERSION, SqlError, StatementKind};
 
 /// Output is written to the socket once it holds this many bytes.
 const FLUSH_AT: usize = 32 * 1024;
@@ -47,6 +48,16 @@ const STARTUP_MAX: usize = 10_000;
 pub(super) const MAX_STATEMENTS: usize = 256;
 /// Named portals per connection (the unnamed one is extra).
 pub(super) const MAX_PORTALS: usize = 128;
+/// Columns a result may have (PostgreSQL's limit; the count of a RowDescription is 16 bits).
+const MAX_COLUMNS: usize = 1664;
+/// What a stored statement or portal costs besides its text and values, charged to the budget.
+const STORED_FIXED: usize = 2048;
+/// What each result column and parameter of a stored statement costs, charged to the budget.
+const STORED_PER_ITEM: usize = 128;
+/// What the read buffer may hold beyond the longest message: the start of the next one.
+const READ_SLACK: usize = 8192;
+/// A read buffer with more spare capacity than this is replaced once it is mostly empty.
+const READ_KEEP: usize = 64 * 1024;
 
 /// Why a connection ends.
 #[derive(Debug)]
@@ -116,6 +127,8 @@ struct Stmt {
     tag: Tag,
     /// The first word of the statement, upper case.
     first: String,
+    /// What the statement is charged while it is stored (none for a statement that runs once).
+    _charge: Option<Charge>,
 }
 
 struct Running {
@@ -138,6 +151,7 @@ struct Portal {
     binary: Vec<bool>,
     state: PState,
     cancel: Cancel,
+    _charge: Charge,
 }
 
 /// A session in the registry; leaving it removes the entry and frees the connection slot.
@@ -164,8 +178,6 @@ struct Conn {
     stop: watch::Receiver<bool>,
     buf: BytesMut,
     out: BytesMut,
-    /// The socket held bytes while a statement ran, so it cannot be probed for a disconnect.
-    pipelined: bool,
     ctx: DecodeContext,
     ctl: Arc<Ctl>,
     _registration: Option<Registration>,
@@ -178,7 +190,20 @@ struct Conn {
     skip: bool,
 }
 
-pub(super) async fn run(server: Arc<Server>, socket: TcpStream, stop: watch::Receiver<bool>) {
+/// What the next message is: one to handle, or one that was read whole and refused before it was decoded
+/// (so that the connection stays in step with the client).
+enum Incoming {
+    Message(F),
+    Refused(u8, WireErr),
+}
+
+pub(super) async fn run(
+    server: Arc<Server>,
+    socket: TcpStream,
+    stop: watch::Receiver<bool>,
+    id: u64,
+    mut kill: oneshot::Receiver<()>,
+) {
     let _ = socket.set_nodelay(true);
     let (rd, wr) = socket.into_split();
     let mut ctx = DecodeContext::default();
@@ -191,7 +216,6 @@ pub(super) async fn run(server: Arc<Server>, socket: TcpStream, stop: watch::Rec
         stop,
         buf: BytesMut::new(),
         out: BytesMut::new(),
-        pipelined: false,
         ctx,
         ctl: Arc::new(Ctl::default()),
         _registration: None,
@@ -201,7 +225,13 @@ pub(super) async fn run(server: Arc<Server>, socket: TcpStream, stop: watch::Rec
         tx: Tx::Idle,
         skip: false,
     };
-    match tokio::time::timeout(server.startup_timeout, conn.handshake()).await {
+    let started = tokio::select! {
+        // Closed to make room for a newer socket.
+        true = async { (&mut kill).await.is_ok() } => return,
+        r = tokio::time::timeout(server.startup_timeout, conn.handshake()) => r,
+    };
+    server.settled(id);
+    match started {
         Ok(Ok(true)) => {}
         // A cancel request, or a client that did not finish start-up.
         Ok(Ok(false)) | Err(_) => return,
@@ -217,17 +247,45 @@ async fn stop_requested(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
-/// Resolves when the client has closed or reset the connection. Bytes the client has sent are left
-/// unread; once there are any, the socket cannot tell more and this never resolves.
-async fn peer_gone(rd: &mut OwnedReadHalf, pipelined: &mut bool) {
-    if !*pipelined {
-        let mut one = [0u8; 1];
-        match rd.peek(&mut one).await {
+/// Resolves when the client has closed or reset the connection. What the client sends in the meantime
+/// is read into the input buffer, which the session reads from next, so the socket can tell a close
+/// from more input; once the buffer holds all it may, nothing more is read and this never resolves.
+async fn peer_gone(rd: &mut OwnedReadHalf, buf: &mut BytesMut, limit: usize) {
+    loop {
+        if buf.len() >= limit {
+            std::future::pending::<()>().await;
+        }
+        make_room(buf, limit);
+        match rd.read_buf(buf).await {
             Ok(0) | Err(_) => return,
-            Ok(_) => *pipelined = true,
+            Ok(_) => {}
         }
     }
-    std::future::pending::<()>().await
+}
+
+/// Make sure `buf` has room to read into, growing it by doubling but never past `limit`. The new
+/// capacity is exact (a reallocation of the vector), so the buffer never holds more than `limit`.
+fn make_room(buf: &mut BytesMut, limit: usize) {
+    if buf.capacity() - buf.len() >= 4096 || buf.capacity() >= limit {
+        return;
+    }
+    let want = (buf.capacity() * 2).clamp(8192, limit);
+    if buf.is_empty() {
+        *buf = BytesMut::with_capacity(want);
+        return;
+    }
+    let mut v: Vec<u8> = std::mem::take(buf).into();
+    v.reserve_exact(want - v.len());
+    *buf = BytesMut::from(Bytes::from(v));
+}
+
+/// Give back the capacity of a buffer that held a large message and is mostly empty now.
+fn shrink(buf: &mut BytesMut) {
+    if buf.capacity() > READ_KEEP && buf.capacity() > 4 * (buf.len() + 8192) {
+        let mut fresh = BytesMut::with_capacity(buf.len() + 8192);
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
+    }
 }
 
 /// Resolves when the suspended portal's statement reaches its deadline.
@@ -278,12 +336,32 @@ impl Conn {
         }
     }
 
+    /// Write the output buffer. A client that does not read blocks the write; while it does, the server
+    /// stopping ends it, and a suspended portal of this connection still loses its statement (and its
+    /// slot) at its deadline.
     async fn flush(&mut self) -> Result<(), Ended> {
-        if !self.out.is_empty() {
-            self.wr.write_all(&self.out).await.map_err(|_| Ended::Io)?;
-            self.out.clear();
+        while !self.out.is_empty() {
+            tokio::select! {
+                biased;
+                w = self.wr.write_buf(&mut self.out) => {
+                    w.map_err(|_| Ended::Io)?;
+                }
+                _ = stop_requested(&mut self.stop) => return Err(Ended::Shutdown),
+                e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
+                    self.expire_suspended(e);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// The deadline of the suspended portal has passed: its statement ends and its slot is free.
+    fn expire_suspended(&mut self, e: SqlError) {
+        if let Some(name) = self.suspended.take()
+            && let Some(p) = self.portals.get_mut(&name)
+        {
+            p.state = PState::Failed(from_sql(e));
+        }
     }
 
     async fn ready(&mut self) -> Result<(), Ended> {
@@ -331,12 +409,18 @@ impl Conn {
     // ---- input ----
 
     async fn fill(&mut self) -> Result<(), Ended> {
-        self.buf.reserve(8192);
+        let limit = self.read_limit();
+        make_room(&mut self.buf, limit);
         match self.rd.read_buf(&mut self.buf).await {
             Ok(0) => Err(Ended::Eof),
             Ok(_) => Ok(()),
             Err(_) => Err(Ended::Io),
         }
+    }
+
+    /// The most the input buffer may hold: the longest message and the start of the next.
+    fn read_limit(&self) -> usize {
+        self.server.max_message_bytes + 1 + READ_SLACK
     }
 
     /// One untagged start-up phase packet, without its length.
@@ -362,9 +446,9 @@ impl Conn {
     }
 
     /// The next frontend message. The length is checked against the limit before anything is
-    /// reserved for the body; while waiting, a stop request and the deadline of a suspended portal are
-    /// watched too.
-    async fn next_message(&mut self) -> Result<F, Ended> {
+    /// reserved for the body; the text of a Query or Parse is checked (length, UTF-8) before it is
+    /// decoded; while waiting, a stop request and the deadline of a suspended portal are watched too.
+    async fn next_message(&mut self) -> Result<Incoming, Ended> {
         loop {
             if self.buf.len() >= 5 {
                 let len = i32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
@@ -382,14 +466,23 @@ impl Conn {
                     )));
                 }
                 if self.buf.len() > len as usize {
-                    return match F::decode(&mut self.buf, &self.ctx) {
-                        Ok(Some(m)) => Ok(m),
+                    if let Some(e) = self.refuse_text(len as usize) {
+                        let tag = self.buf[0];
+                        self.buf.advance(len as usize + 1);
+                        shrink(&mut self.buf);
+                        return Ok(Incoming::Refused(tag, e));
+                    }
+                    let decoded = F::decode(&mut self.buf, &self.ctx);
+                    shrink(&mut self.buf);
+                    return match decoded {
+                        Ok(Some(m)) => Ok(Incoming::Message(m)),
                         Ok(None) => continue,
                         Err(e) => Err(Ended::Fatal(WireErr::new("08P01", scrub(&e.to_string())))),
                     };
                 }
             }
-            self.buf.reserve(8192);
+            let limit = self.read_limit();
+            make_room(&mut self.buf, limit);
             tokio::select! {
                 r = self.rd.read_buf(&mut self.buf) => match r {
                     Ok(0) => return Err(Ended::Eof),
@@ -398,14 +491,45 @@ impl Conn {
                 },
                 _ = stop_requested(&mut self.stop) => return Err(Ended::Shutdown),
                 e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
-                    if let Some(name) = self.suspended.take()
-                        && let Some(p) = self.portals.get_mut(&name)
-                    {
-                        p.state = PState::Failed(from_sql(e));
-                    }
+                    self.expire_suspended(e);
                 }
             }
         }
+    }
+
+    /// Why the text of the complete Query or Parse message at the head of the buffer (of length `len`
+    /// after its tag) cannot be used, if it cannot.
+    fn refuse_text(&self, len: usize) -> Option<WireErr> {
+        let body = &self.buf[5..=len];
+        let text = match self.buf[0] {
+            b'Q' => body,
+            // The statement name comes first.
+            b'P' => body
+                .iter()
+                .position(|b| *b == 0)
+                .map_or(&[][..], |i| &body[i + 1..]),
+            _ => return None,
+        };
+        let text = &text[..text.iter().position(|b| *b == 0).unwrap_or(text.len())];
+        let max = self.server.max_statement_bytes;
+        if text.len() > max {
+            return Some(WireErr::new(
+                "54000",
+                format!(
+                    "statement text of {} bytes exceeds the limit of {max} bytes",
+                    text.len()
+                ),
+            ));
+        }
+        std::str::from_utf8(text).err().map(|e| {
+            WireErr::new(
+                "22021",
+                format!(
+                    "invalid byte sequence for encoding \"UTF8\" at byte {}",
+                    e.valid_up_to()
+                ),
+            )
+        })
     }
 
     /// Run `fut` unless the client goes away, the server stops or the statement is cancelled.
@@ -414,9 +538,10 @@ impl Conn {
         cancel: &Cancel,
         fut: impl Future<Output = T>,
     ) -> Result<T, Stop> {
+        let limit = self.read_limit();
         tokio::select! {
             biased;
-            _ = peer_gone(&mut self.rd, &mut self.pipelined) => Err(Ended::Gone.into()),
+            _ = peer_gone(&mut self.rd, &mut self.buf, limit) => Err(Ended::Gone.into()),
             _ = stop_requested(&mut self.stop) => {
                 cancel.cancel();
                 Err(Ended::Shutdown.into())
@@ -429,7 +554,6 @@ impl Conn {
     fn begin(&mut self) -> Cancel {
         let cancel = Cancel::new();
         self.ctl.set(Some(cancel.clone()));
-        self.pipelined = false;
         cancel
     }
 
@@ -558,11 +682,12 @@ impl Conn {
 
     async fn session(&mut self) -> Ended {
         loop {
-            let m = match self.next_message().await {
-                Ok(m) => m,
+            let r = match self.next_message().await {
+                Ok(Incoming::Message(m)) => self.handle(m).await,
+                Ok(Incoming::Refused(tag, e)) => self.refused(tag, e).await,
                 Err(why) => return why,
             };
-            if let Err(why) = self.handle(m).await {
+            if let Err(why) = r {
                 return why;
             }
             if self.out.len() >= FLUSH_AT
@@ -570,6 +695,20 @@ impl Conn {
             {
                 return why;
             }
+        }
+    }
+
+    /// A Query or Parse whose text was refused before decoding: what an error in that message does.
+    async fn refused(&mut self, tag: u8, e: WireErr) -> Result<(), Ended> {
+        if self.skip {
+            return Ok(());
+        }
+        self.error(&e);
+        if tag == b'Q' {
+            self.ready().await
+        } else {
+            self.skip = true;
+            Ok(())
         }
     }
 
@@ -632,7 +771,11 @@ impl Conn {
     }
 
     async fn simple_statements(&mut self, text: &str, cancel: &Cancel) -> Result<(), Stop> {
-        let segments = statement::split(text).map_err(sql_stop)?;
+        let sql = self.server.sql.clone();
+        let segments = self
+            .watched(cancel, sql.split(text))
+            .await?
+            .map_err(sql_stop)?;
         if segments.is_empty() {
             self.put(B::EmptyQueryResponse(EmptyQueryResponse::new()));
             return Ok(());
@@ -696,20 +839,21 @@ impl Conn {
         let kinds: Vec<Option<Kind>> = declared.iter().map(|o| Kind::from_oid(*o)).collect();
         let hints: Vec<Option<DataType>> = kinds.iter().map(|k| k.and_then(Kind::hint)).collect();
         let sql = self.server.sql.clone();
-        let text = segment.text;
-        // Planning takes the table snapshot, which is plain blocking code: it runs on a task of its own so
-        // a cancel, a disconnect or a stop is seen while it runs, and its result is dropped.
-        let mut planning = tokio::spawn(async move { sql.prepare(&text, &hints).await });
-        let planned = self.watched(cancel, &mut planning).await;
-        let prepared = match planned {
-            Ok(joined) => joined
-                .map_err(|_| WireErr::new("XX000", "planning failed"))?
-                .map_err(sql_stop)?,
-            Err(stop) => {
-                planning.abort();
-                return Err(stop);
-            }
-        };
+        // Planning runs on a thread of the engine; a cancel, a disconnect or a stop ends the wait for it.
+        let prepared = self
+            .watched(cancel, sql.prepare(&segment.text, &hints))
+            .await?
+            .map_err(sql_stop)?;
+        if prepared.schema().fields().len() > MAX_COLUMNS {
+            return Err(WireErr::new(
+                "54011",
+                format!(
+                    "the result has {} columns, at most {MAX_COLUMNS} are allowed",
+                    prepared.schema().fields().len()
+                ),
+            )
+            .into());
+        }
         let types = prepared.parameter_types();
         if declared.len() > types.len() {
             return Err(WireErr::new(
@@ -776,6 +920,7 @@ impl Conn {
             param_kinds,
             tag,
             first,
+            _charge: None,
         })
     }
 
@@ -834,7 +979,11 @@ impl Conn {
             }
         }
         let cancel = self.begin();
-        let mut segments = statement::split(&p.query).map_err(sql_stop)?;
+        let sql = self.server.sql.clone();
+        let mut segments = self
+            .watched(&cancel, sql.split(&p.query))
+            .await?
+            .map_err(sql_stop)?;
         let stmt = match segments.len() {
             0 => Stmt {
                 prepared: None,
@@ -843,10 +992,19 @@ impl Conn {
                 param_kinds: vec![],
                 tag: Tag::Empty,
                 first: String::new(),
+                _charge: None,
             },
             1 => {
                 let segment = segments.remove(0);
-                self.make_stmt(segment, &p.type_oids, &cancel).await?
+                let text_len = segment.text.len();
+                let mut stmt = self.make_stmt(segment, &p.type_oids, &cancel).await?;
+                let items = stmt.cols.len() + stmt.param_oids.len();
+                stmt._charge = Some(
+                    self.server
+                        .stored
+                        .take(STORED_FIXED + text_len + STORED_PER_ITEM * items)?,
+                );
+                stmt
             }
             _ => {
                 return Err(WireErr::new(
@@ -909,6 +1067,12 @@ impl Conn {
             });
         }
         let binary = formats_for(&b.result_column_format_codes, &stmt.cols)?;
+        let held = STORED_FIXED
+            + params
+                .iter()
+                .map(|p| STORED_PER_ITEM + p.as_ref().map_or(0, String::len))
+                .sum::<usize>();
+        let charge = self.server.stored.take(held)?;
         if pname.is_empty() {
             if self.suspended.as_deref() == Some("") {
                 self.suspended = None;
@@ -923,6 +1087,7 @@ impl Conn {
                 binary,
                 state: PState::Fresh,
                 cancel: Cancel::new(),
+                _charge: charge,
             },
         );
         self.put(B::BindComplete(BindComplete::new()));
@@ -1030,7 +1195,6 @@ impl Conn {
                     .into());
                 }
                 self.ctl.set(Some(cancel.clone()));
-                self.pipelined = false;
                 let Some(prepared) = &stmt.prepared else {
                     return Err(WireErr::new("XX000", "statement has nothing to run").into());
                 };
@@ -1042,7 +1206,6 @@ impl Conn {
             }
             PState::Suspended(run) => {
                 self.ctl.set(Some(cancel.clone()));
-                self.pipelined = false;
                 run
             }
             PState::Done => {
@@ -1101,11 +1264,12 @@ impl Conn {
                     if ready.is_none() && !self.out.is_empty() {
                         self.flush_rows(&mut run.rows, cancel).await?;
                     }
+                    let limit = self.read_limit();
                     let next = match ready {
                         Some(n) => n,
                         None => tokio::select! {
                         biased;
-                        _ = peer_gone(&mut self.rd, &mut self.pipelined) => {
+                        _ = peer_gone(&mut self.rd, &mut self.buf, limit) => {
                             return Err(Ended::Gone.into());
                         }
                         _ = stop_requested(&mut self.stop) => {
@@ -1154,21 +1318,37 @@ impl Conn {
     }
 
     /// Write the output buffer while the statement's limits keep acting: a client that does not read
-    /// blocks the write, and then only the deadline (or a cancel) ends it, by closing the connection.
-    /// Closing, not an error message: part of a message may already be on the wire.
+    /// blocks the write. The deadline ends it by closing the connection (part of a message may already be
+    /// on the wire). A cancel ends the statement but not the write: what is in the buffer is whole
+    /// messages, so it is written out (within the deadline), and then the statement ends with 57014 at a
+    /// message boundary and the session goes on.
     async fn flush_rows(&mut self, rows: &mut RowStream, cancel: &Cancel) -> Result<(), Stop> {
-        tokio::select! {
-            biased;
-            w = self.wr.write_all(&self.out) => {
-                w.map_err(|_| Ended::Gone)?;
-                self.out.clear();
-                Ok(())
+        let deadline = rows.deadline_at();
+        let mut ended = None;
+        while !self.out.is_empty() {
+            tokio::select! {
+                biased;
+                w = self.wr.write_buf(&mut self.out) => {
+                    w.map_err(|_| Ended::Gone)?;
+                }
+                e = rows.expired(), if ended.is_none() => {
+                    if e.class() != ErrorClass::Cancelled {
+                        return Err(Ended::Aborted.into());
+                    }
+                    ended = Some(e);
+                }
+                _ = tokio::time::sleep_until(deadline), if ended.is_some() => {
+                    return Err(Ended::Aborted.into());
+                }
+                _ = stop_requested(&mut self.stop) => {
+                    cancel.cancel();
+                    return Err(Ended::Shutdown.into());
+                }
             }
-            _ = rows.expired() => Err(Ended::Aborted.into()),
-            _ = stop_requested(&mut self.stop) => {
-                cancel.cancel();
-                Err(Ended::Shutdown.into())
-            }
+        }
+        match ended {
+            Some(e) => Err(sql_stop(e)),
+            None => Ok(()),
         }
     }
 }

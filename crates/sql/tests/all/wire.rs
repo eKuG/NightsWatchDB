@@ -4,6 +4,7 @@
 
 mod alloc;
 mod cancel;
+mod checks;
 mod client;
 mod corpus_wire;
 mod extended;

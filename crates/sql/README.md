@@ -78,8 +78,56 @@ statements), `parameter_types()` (the planner's type for each `$n`; a hint
 only fills a placeholder the planner cannot type; text if neither knows).
 `execute(parameters, cancel)` takes text parameters (`None` is NULL), converts
 them to the planned types and returns a `RowStream` of `RecordBatch`. Every
-execution plans in a fresh session of its own (about 30 microseconds in a
-release build), so nothing leaks from one statement to the next.
+execution parses and plans again in a fresh session of its own (about 30
+microseconds of planning in a release build), so nothing leaks from one
+statement to the next, and a `Prepared` keeps only the text of the statement,
+its result columns and its parameter types, not the syntax tree (which costs
+about 260 times the text).
+
+### Statement text and depth
+
+Everything that touches the text of a statement or its syntax tree runs on
+threads the engine owns, not on the caller's runtime: cutting a text into
+statements, tokenizing, parsing, rewriting, planning, building the stream and
+dropping all of these (and `Source::statement`, which is blocking). Such a
+job runs on a thread with a stack of 256 MiB (only the part a job reaches is
+ever touched), whatever stack the caller's runtime has, and at most 4 jobs run
+at once over all clones of one `Sql`. A job that cannot start within
+`STATEMENT_WAIT` fails with `ResourceLimit` ("too many statements are being
+planned"). The caller only waits for the result: a caller that stops waiting
+(a cancel, a disconnect) leaves the job to finish on its thread, which drops
+what it produced.
+
+Parsing, our rewrite, cloning, displaying and dropping the tree, planning and
+running the plan all recurse once per level of nesting, and running and
+dropping the plan do it on the caller's worker threads, whose stack this crate
+does not choose. So the nesting is bounded before anything but the checks
+touches the tree, and a statement over a bound fails with `TooComplex`:
+
+- the tokens that can open a level (operators, keywords, brackets: anything
+  but names, literals and separators) number at most 20,000; this is flat (no
+  recursion), and bounds the depth the next check can meet;
+- `UNION`, `INTERSECT` and `EXCEPT` appear at most 100 times;
+- expressions and sub-selects nest at most 50 levels (a chain of `a + b + c`
+  nests one level per operator); the measure stops at the first level over
+  the limit, so it recurses at most that deep;
+- a FROM clause names at most 12 tables (each is a level of joins in the plan; a
+  `UNION` of many selects is not a chain, and is bounded by the count above);
+- a parameter number is at most 65,535 (checked before anything is sized by
+  it).
+
+The parser has a recursion limit of its own (50 levels of brackets, function
+calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
+too, and in a few places it backtracks over it and reports a syntax error.
+
+How the numbers were measured (debug build, a runtime worker with the 2 MiB
+stack that is the default; the largest input that ran, and the smallest that
+overflowed): a chain of `n+n+...` or `s||s||...` over a column ran at 200
+operators in the select list and overflowed at 300 (in `WHERE` it ran at 400
+and overflowed at 600); tables in one `FROM` list or one join chain ran at 50
+and overflowed at 100 (the nested streams of a join cost far more per level
+than an expression). The limits are a quarter of the smallest sizes that ran:
+50 levels and 12 tables.
 
 `StatementKind` says who answers a statement:
 
@@ -102,7 +150,7 @@ splits it.
 |---|---|---|
 | `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels and buffers an operator does not register are not counted. |
 | `deadline` | 60 s | counted from the start of `execute`, rows flowing or not; the stream ends with a `Deadline` error and the scans are stopped. |
-| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held until the stream ends or is dropped. `prepare` takes no slot. |
+| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held until the stream ends or is dropped. `prepare` takes no slot; it and the start of `execute` use one of the 4 planning threads (see Statement text and depth). |
 | `scan_state_bytes` | 64 MiB per scan | handed to the table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
 
 `Cancel` is a handle the caller keeps: `cancel()` ends the stream with a
@@ -114,7 +162,8 @@ has the same effect on the scans without an error.
 `SqlError` has a message (first line is the summary) and an `ErrorClass`:
 `Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
 `UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
-`ResourceLimit`, `Deadline`, `Cancelled`, `DataException`, `Internal`.
+`ResourceLimit`, `TooComplex` (nesting, table count or parameter number over
+the bounds above), `Deadline`, `Cancelled`, `DataException`, `Internal`.
 `DataException` is a value that cannot be computed (division by zero, a cast
 that fails, a value out of range, an argument a function cannot take): an
 error of that statement with those data. `Internal` is a bug, a failure of
@@ -529,8 +578,9 @@ this crate's. No type of the SQL library is in the public API.
   `standard_conforming_strings` on, `server_encoding` UTF8 and
   `application_name` as the client sent it, then a process id and a secret key
   from a random source.
-- Simple protocol: the text is split into statements by the SQL parser (a `;`
-  in a literal, a name or a comment does not split). They run in order and an
+- Simple protocol: the text (UTF-8 only: other bytes are refused with 22021,
+  as is the text of a `Parse`) is split into statements by the SQL parser (a
+  `;` in a literal, a name or a comment does not split). They run in order and an
   error stops the rest. Empty or comment-only text gives
   `EmptyQueryResponse`. `SET`, `RESET`, `DISCARD`, `BEGIN`, `START
   TRANSACTION`, `COMMIT`, `END`, `ROLLBACK` and `ABORT` are answered with
@@ -542,13 +592,23 @@ this crate's. No type of the SQL library is in the public API.
   with a row limit (`PortalSuspended`, and `Execute` again continues), `Close`,
   `Flush`, `Sync`. After an error everything is skipped until `Sync`.
 - `CancelRequest` on a new connection, with the process id and key of the
-  session. It ends the statement of that session in any phase (planning,
-  waiting for a slot, streaming) with SQLSTATE 57014. A wrong pid or key does
-  nothing, and gets no reply. A cancel with no statement running does nothing.
-  A client that disconnects while a statement runs stops it: the scans see
-  their stop flag.
+  session. It ends the statement of that session in any phase (cutting the
+  text, planning, waiting for a slot, streaming, and while the server waits to
+  write to a client that reads slowly) with SQLSTATE 57014, and the session
+  goes on. In the last phase the rows already encoded are written out first
+  (within the statement's deadline), so the error follows whole messages. A
+  wrong pid or key does nothing, and gets no reply. A cancel with no statement
+  running does nothing. A client that disconnects while a statement runs
+  stops it: the scans see their stop flag. The server keeps reading while a
+  statement runs (into the input buffer, which holds at most the message limit
+  and a few KiB), so the close is seen also when the client sent more bytes
+  before it, a `Terminate` for one. A client that has sent more than that
+  buffer holds and then closes is not seen until the statement asks for more
+  input.
 - Types, in text and in binary: `bool`, `int2`, `int4`, `int8`, `float4`,
-  `float8`, `text` and `varchar`, `timestamptz` (microseconds), `oid`,
+  `float8`, `text` and `varchar`, `timestamptz` and `timestamp` (microseconds;
+  a parameter declared with either type carries 0001-01-01 to 9999-12-31 in
+  text and in binary), `oid`,
   `int8[]`, `float8[]`, `text[]`. The Arrow Null type is sent as `text` with
   NULL in every row. Any other type is sent as text, in text format only; a
   binary result format for it is refused at `Bind` with 0A000, as is a binary
@@ -562,14 +622,20 @@ wrapped or clipped). Floats print as the shortest text that reads back, in
 scientific form below 1e-4 and from 1e15, with `NaN`, `Infinity` and
 `-Infinity`. A text value that holds a NUL byte is error 22021 (PostgreSQL text
 cannot hold one); a text parameter with a NUL or invalid UTF-8 is 22021 at
-`Bind`. An array parameter has one dimension.
+`Bind`, and the text of a `Query` or `Parse` that is not UTF-8 is 22021 when
+the message is read. An array parameter has one dimension.
 
 ### Limits
 
 | Limit | Default | At the limit |
 |---|---|---|
-| `max_connections` | 64 sessions | the next connection gets FATAL 53300 and is closed |
-| `max_message_bytes` | 16 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
+| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them are open, and when a newer one arrives the oldest of them is closed (without a message), so a flood of silent sockets cannot turn a client that starts up away |
+| `max_message_bytes` | 4 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
+| `max_statement_bytes` | 256 KiB | the text of a `Query` or `Parse` message over it is refused with 54000 (the session goes on; after a `Parse` the messages up to `Sync` are skipped), before the text is decoded, tokenized or copied |
+| `max_stored_bytes` | 64 MiB for the whole server | prepared statements and bound portals of all connections are charged to one budget: a statement its text plus 2 KiB plus 128 bytes per result column and parameter, a portal 2 KiB plus 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
+| result columns | 1,664 per statement | a statement with more fails at `Parse` with 54011 (the count in a RowDescription is 16 bits) |
+| parameters | 65,535 per statement | a statement that uses a parameter number over it fails at `Parse` with 54001 |
+| nesting, tables | 50 levels, 12 tables in one FROM clause | 54001 (see Statement text and depth) |
 | `startup_timeout` | 10 s | a client that has not finished start-up is closed |
 | `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
 | statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |
@@ -582,23 +648,57 @@ cancel 57014 with its own message, errors in computing a value 22000,
 internal errors XX000. Messages are the
 first line of the engine's message with anything that looks like a file path
 replaced. Non-protocol bytes (an HTTP request, for one) close the connection.
-End of input from the client, also a half-close, is a disconnect.
+End of input from the client, also a half-close, is a disconnect. TCP
+keepalive is on for every accepted socket (first probe after 60 s of silence,
+then every 10 s), so the system ends a connection whose peer vanished without
+closing. There is no idle timeout: a session whose peer is alive and silent
+stays until the peer closes or the server stops.
 
-### Memory per connection
+### Memory
 
 Results are not collected. A connection holds: the message being read (at most
-`max_message_bytes`, grown as its bytes arrive, so a large declared length
-reserves nothing); output of at most 32 KiB plus one row, which is written to
-the socket before more rows are taken; one batch of the result being encoded;
-and its statements and portals (bounded above, a portal holds its parameters
-and a handle). The scans behind a statement keep what the engine documents
-(two batches each, plus the one being built). So a result of any size streams
-in a fixed amount of memory, as fast as the client reads. A client that stops
-reading blocks the socket write, so the server takes no more rows; the
-statement's deadline still runs, and when it passes the slot is freed and the
-connection is closed without a message (part of a message may be on the
-wire). Rows already encoded are sent when no further batch is ready, so a slow
-table's first rows arrive without waiting for a full buffer.
+`max_message_bytes`, plus up to 8 KiB of the next message; the buffer grows by
+doubling only as bytes arrive and never past that, so a large declared length
+reserves nothing, and its capacity is given back once a large message is
+consumed); output of at most 32 KiB plus one row, which is written to the
+socket before more rows are taken; one batch of the result being encoded; and
+its statements and portals (charged to the server-wide budget below). The scans
+behind a statement keep what the engine documents (two batches each, plus the
+one being built). So a result of any size streams in a fixed amount of memory,
+as fast as the client reads.
+
+A client that stops reading blocks the socket write, so the server takes no
+more rows. While the write is blocked the statement's deadline still runs:
+when it passes, the slot is freed and the connection is closed without a
+message (part of a message may be on the wire). The deadline of a suspended
+portal is watched during every write of the connection too: when it passes
+the portal's statement ends and its slot is free, whether or not the client
+ever reads again (a later `Execute` of it fails with 57014). A cancel while the
+write is blocked ends the statement and keeps the session (see CancelRequest).
+Rows already encoded are sent when no further batch is ready, so a slow table's
+first rows arrive without waiting for a full buffer.
+
+Parsing is the other cost. The text of a statement is read into a message
+(at most `max_statement_bytes`), copied once or twice (the decoded text, the
+text given to a planning thread), then tokenized, parsed, rewritten and
+planned on one of the 4 planning threads. Measured at the peak, for the
+densest text there is (a token per byte, `v in (1,1,1,...)`), 262,122 bytes
+cost 68 MB over the process (260 bytes per byte of text); text with longer
+tokens costs less per byte. A stored statement keeps its text once (4
+statements of 131,098 bytes held 900,465 bytes, 1.7 times their text, the
+connection's read buffer included) and no tree.
+
+Worst case at the defaults, in bytes:
+
+    connections            max_connections * (max_message_bytes + 8 KiB + 32 KiB + one batch)
+                           = 64 * about 4.1 MiB                         = about 262 MiB
+    parsing and planning   4 threads * 260 * max_statement_bytes
+                           = 4 * 260 * 256 KiB                          = about 260 MiB
+    stored statements      max_stored_bytes                             = 64 MiB
+    running statements     max_statements * memory_bytes (the engine's) = 2 GiB
+
+The first two lines are the cost of the front end, and move with the limits
+they name.
 
 ### Transactions
 

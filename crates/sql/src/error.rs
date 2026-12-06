@@ -5,6 +5,7 @@ use std::fmt;
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::SchemaError;
 use datafusion::error::DataFusionError;
+use datafusion::sql::sqlparser::parser::ParserError;
 
 /// What kind of failure an error is; the caller maps it to its own codes (a SQLSTATE for the wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub enum ErrorClass {
     ReadOnly,
     /// A limit was hit: memory, scan state, or too many concurrent statements.
     ResourceLimit,
+    /// The statement is nested too deeply or has too many parts or parameters to be processed safely.
+    TooComplex,
     /// The statement ran past its deadline.
     Deadline,
     /// The caller cancelled the statement.
@@ -101,7 +104,10 @@ fn find_own(e: &DataFusionError) -> Option<&SqlError> {
 fn classify(e: &DataFusionError) -> ErrorClass {
     use ErrorClass::*;
     match e {
-        DataFusionError::SQL(..) => Syntax,
+        DataFusionError::SQL(inner, _) => match inner.as_ref() {
+            ParserError::RecursionLimitExceeded => TooComplex,
+            _ => Syntax,
+        },
         DataFusionError::NotImplemented(_) => FeatureNotSupported,
         DataFusionError::ResourcesExhausted(_) => ResourceLimit,
         DataFusionError::Execution(_) => DataException,

@@ -14,6 +14,7 @@ mod scan;
 mod statement;
 mod table;
 mod tables;
+mod threads;
 pub mod wire;
 
 pub use engine::{Cancel, Limits, Prepared, RowStream, STATEMENT_WAIT, Sql};

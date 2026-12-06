@@ -4,9 +4,12 @@ use datafusion::sql::parser::{DFParser, ResetStatement, Statement as Df};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Ident, ObjectName, ObjectNamePart, Set, Statement as Sql, visit_relations,
+    Expr, Ident, ObjectName, ObjectNamePart, Query, Set, SetExpr, Statement as Sql, Visit, Visitor,
+    visit_relations,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::{ErrorClass, SqlError, canned, rewrite};
 
@@ -34,9 +37,147 @@ pub(crate) struct Parsed {
     pub statement: Option<Df>,
 }
 
+/// Levels of nesting a statement may have: expressions, sub-selects, and the operands of a chain of
+/// operators count one level each. Later stages (planning, running the plan, dropping it) recurse once
+/// per level on stacks this crate does not choose; see the README for how the number was measured.
+pub(crate) const MAX_DEPTH: usize = 50;
+/// Tables one FROM clause may name: each is a level of joins in the plan, and running a join nests the
+/// streams of its inputs, which costs far more stack per level than an expression does.
+pub(crate) const MAX_TABLES: usize = 12;
+/// Tokens that can open a level (anything but names, literals and separators) one text may have. This
+/// is what keeps the depth measure itself within the stack of the thread that runs it: no tree is deeper
+/// than this.
+pub(crate) const MAX_STRUCTURE: usize = 20_000;
+
+fn too_complex(what: String) -> SqlError {
+    SqlError::new(
+        ErrorClass::TooComplex,
+        format!("statement is too complex: {what}"),
+    )
+}
+
+/// The cheap, flat bound: counts tokens and recurses over nothing. A text that does not tokenize is left
+/// to the parser, which reports it.
+fn check_tokens(sql: &str) -> Result<(), SqlError> {
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
+        return Ok(());
+    };
+    let (mut structure, mut sets) = (0usize, 0usize);
+    for t in &tokens {
+        match t {
+            Token::Whitespace(_)
+            | Token::EOF
+            | Token::Comma
+            | Token::Period
+            | Token::SemiColon
+            | Token::Number(..)
+            | Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::Placeholder(_) => {}
+            Token::Word(w) if w.keyword == Keyword::NoKeyword => {}
+            Token::Word(w) => {
+                structure += 1;
+                if matches!(
+                    w.keyword,
+                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT
+                ) {
+                    sets += 1;
+                }
+            }
+            _ => structure += 1,
+        }
+    }
+    if structure > MAX_STRUCTURE {
+        return Err(too_complex(format!(
+            "it has more than {MAX_STRUCTURE} operators, keywords and brackets"
+        )));
+    }
+    if sets > MAX_DEPTH {
+        return Err(too_complex(format!(
+            "it combines more than {MAX_DEPTH} queries with UNION, INTERSECT or EXCEPT"
+        )));
+    }
+    Ok(())
+}
+
+/// Nesting of the parsed statement. Stops at the first level over the limit, so it recurses at most that
+/// deep however deep the tree is.
+struct Depth {
+    now: usize,
+}
+
+/// The most tables one SELECT of a query body names in its FROM clause. A UNION of many SELECTs is not a
+/// chain: it runs as one operator over all of them.
+fn joined(body: &SetExpr) -> usize {
+    match body {
+        SetExpr::Select(s) => s.from.iter().map(|t| 1 + t.joins.len()).sum(),
+        SetExpr::SetOperation { left, right, .. } => joined(left).max(joined(right)),
+        _ => 0,
+    }
+}
+
+impl Depth {
+    fn open(&mut self) -> ControlFlow<()> {
+        self.now += 1;
+        if self.now > MAX_DEPTH {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+}
+
+impl Visitor for Depth {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+        self.open()
+    }
+
+    fn post_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+        self.now -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+        // The tables of one FROM clause (comma or JOIN) become a chain of joins in the plan.
+        if joined(&q.body) > MAX_TABLES {
+            return ControlFlow::Break(());
+        }
+        self.open()
+    }
+
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.now -= 1;
+        ControlFlow::Continue(())
+    }
+}
+
+fn check_tree(stmt: &Df) -> Result<(), SqlError> {
+    match stmt {
+        Df::Statement(s) => {
+            let mut depth = Depth { now: 0 };
+            if s.visit(&mut depth).is_break() {
+                return Err(too_complex(format!(
+                    "nested more than {MAX_DEPTH} levels, or a FROM clause with more than {MAX_TABLES} tables"
+                )));
+            }
+            Ok(())
+        }
+        Df::Explain(e) => check_tree(&e.statement),
+        _ => Ok(()),
+    }
+}
+
+/// Parse one text. Runs on a thread of [`crate::threads`]; the checks come before anything that
+/// recurses over the tree.
 pub(crate) fn parse(sql: &str) -> Result<Parsed, SqlError> {
+    check_tokens(sql)?;
     let text = canned::apply(sql);
     let mut all = DFParser::parse_sql_with_dialect(&text, &PostgreSqlDialect {})?;
+    for stmt in &all {
+        check_tree(stmt)?;
+    }
     let control = |kind| {
         Ok(Parsed {
             kind,
@@ -201,7 +342,6 @@ pub(crate) struct Segment {
 /// Cut a text into its statements at the `;` tokens of the SQL lexer, so a `;` in a literal, a quoted
 /// name or a comment does not split. Segments with nothing but white space and comments are dropped.
 pub(crate) fn split(sql: &str) -> Result<Vec<Segment>, SqlError> {
-    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
     let dialect = PostgreSqlDialect {};
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()

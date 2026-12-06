@@ -17,7 +17,9 @@ fn the_defaults_are_the_documented_ones() {
     );
     let c = nwdb_sql::wire::WireConfig::new(sql);
     assert_eq!(c.max_connections, 64);
-    assert_eq!(c.max_message_bytes, 16 << 20);
+    assert_eq!(c.max_message_bytes, 4 << 20);
+    assert_eq!(c.max_statement_bytes, 256 << 10);
+    assert_eq!(c.max_stored_bytes, 64 << 20);
     assert_eq!(c.startup_timeout, Duration::from_secs(10));
     assert_eq!(c.drain, Duration::from_secs(5));
 }
