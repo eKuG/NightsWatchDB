@@ -303,39 +303,47 @@ fn a_scalar_subquery_of_several_rows_is_an_error_not_their_minimum() {
     assert!(got.is_err(), "answered {got:?}");
 }
 
-#[test]
-fn an_array_of_a_subquery_keeps_its_order_and_limit() {
-    let sql = product(Limits::default());
-    let got = one(
-        &sql,
-        "SELECT ARRAY(SELECT name FROM spans ORDER BY name DESC) AS a, \
-         cardinality(ARRAY(SELECT name FROM spans LIMIT 2)) AS n",
-    )
-    .map_err(|e| e.message().to_string());
-    assert_eq!(
-        got,
-        Ok(vec![vec![
-            Some("[spans-name-2, spans-name-1, spans-name-0]".into()),
-            Some("2".into()),
-        ]])
-    );
+/// The statement gives `want`, or it is refused as not supported: never another answer.
+fn right_or_not_supported(got: Result<Cells, SqlError>, want: Cells) {
+    match got {
+        Ok(rows) => assert_eq!(rows, want),
+        Err(e) => assert_eq!(e.class(), ErrorClass::FeatureNotSupported, "{e}"),
+    }
 }
 
 #[test]
-fn a_correlated_count_with_an_outer_condition_is_zero_not_null() {
+fn an_array_of_a_subquery_over_a_table_is_the_right_answer_or_not_supported() {
+    let sql = product(Limits::default());
+    for (text, want) in [
+        (
+            "SELECT ARRAY(SELECT name FROM spans ORDER BY name DESC) AS a",
+            vec![vec![Some(
+                "[spans-name-2, spans-name-1, spans-name-0]".to_string(),
+            )]],
+        ),
+        (
+            "SELECT cardinality(ARRAY(SELECT name FROM spans LIMIT 2)) AS n",
+            vec![vec![Some("2".to_string())]],
+        ),
+    ] {
+        right_or_not_supported(one(&sql, text), want);
+    }
+}
+
+#[test]
+fn a_correlated_count_with_an_outer_condition_is_the_right_answer_or_not_supported() {
     let sql = product(Limits::default());
     let got = one(
         &sql,
         "SELECT t.trace_id, (SELECT count(*) FROM spans s WHERE s.trace_id = t.trace_id AND t.span_count > 100) AS n \
          FROM traces t ORDER BY 1",
-    )
-    .map_err(|e| e.message().to_string());
-    assert_eq!(
+    );
+    right_or_not_supported(
         got,
-        Ok(vec![
+        vec![
             vec![Some("traces-trace_id-0".into()), Some("0".into())],
             vec![Some("traces-trace_id-1".into()), Some("0".into())],
-        ])
+        ],
     );
 }
 

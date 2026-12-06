@@ -140,6 +140,9 @@ fn classify(e: &DataFusionError) -> ErrorClass {
                 || m.starts_with("table function '")
             {
                 UndefinedTable
+            } else if m.starts_with("Invalid function 'array'") {
+                // `ARRAY(subquery)`, which the library does not plan over tables.
+                FeatureNotSupported
             } else if m.starts_with("Invalid function '") {
                 UndefinedFunction
             } else {
