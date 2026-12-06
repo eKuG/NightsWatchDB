@@ -67,3 +67,40 @@ fn the_tables_of_a_statement_see_one_state_while_another_thread_ingests_and_flus
     // The data did change while the statements ran.
     assert!(seen > 20, "only {seen} traces were ingested");
 }
+
+/// Rows a scan of every column of `table` returns.
+fn rows_of(tables: &[Arc<dyn nwdb_sql::Table>], table: &str) -> usize {
+    let t = tables.iter().find(|t| t.name() == table).unwrap();
+    let columns: Vec<usize> = (0..t.schema().fields().len()).collect();
+    t.scan(nwdb_sql::ScanRequest {
+        columns,
+        time: None,
+        equals: vec![],
+        stop: Arc::new(AtomicBool::new(false)),
+        state_bytes: 1 << 26,
+    })
+    .unwrap()
+    .map(|b| b.unwrap().num_rows())
+    .sum()
+}
+
+#[test]
+fn the_tables_of_a_statement_keep_the_state_of_the_statement_when_they_are_scanned_later() {
+    use nwdb_sql::{EngineSource, Source};
+
+    let w = World::open();
+    ingest_spans(&w.engine, &[Sp::new(1, 1, 100), Sp::new(1, 2, 110)]);
+    ingest_logs(&w.engine, &[Lg::new(5)]);
+    let source = EngineSource::new(w.engine.clone());
+    let before = source.statement().unwrap();
+    // Data arrives after the statement began: the scans of that statement must not see it.
+    ingest_spans(&w.engine, &[Sp::new(2, 1, 200)]);
+    ingest_logs(&w.engine, &[Lg::new(6)]);
+    assert_eq!(rows_of(&before, "spans"), 2);
+    assert_eq!(rows_of(&before, "traces"), 1);
+    assert_eq!(rows_of(&before, "logs"), 1);
+    let after = source.statement().unwrap();
+    assert_eq!(rows_of(&after, "spans"), 3);
+    assert_eq!(rows_of(&after, "traces"), 2);
+    assert_eq!(rows_of(&after, "logs"), 2);
+}
