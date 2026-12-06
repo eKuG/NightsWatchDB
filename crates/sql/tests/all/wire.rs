@@ -2,13 +2,13 @@
 //! Every async test runs under its own time limit, so a property that stops holding fails the test
 //! instead of hanging it.
 
-mod alloc;
+pub(crate) mod alloc;
 mod cancel;
-mod checks;
-mod client;
+pub(crate) mod checks;
+pub(crate) mod client;
 mod corpus_wire;
 mod extended;
-mod fixtures;
+pub(crate) mod fixtures;
 mod shutdown;
 mod simple;
 mod startup;

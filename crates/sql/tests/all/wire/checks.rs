@@ -21,7 +21,7 @@ use super::fixtures::*;
 // ---- helpers ----
 
 /// The tests that measure the memory of the whole process run one at a time.
-async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
     static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     TURN.get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
@@ -82,13 +82,13 @@ impl Drop for ServerRuntime {
 const CHILD: &str = "NWDB_WIRE_CHECKS_CHILD";
 
 /// A server in a process of its own, for inputs that might end the process.
-struct ChildServer {
+pub(crate) struct ChildServer {
     child: Child,
-    addr: SocketAddr,
+    pub(crate) addr: SocketAddr,
 }
 
 impl ChildServer {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let mut child = Command::new(std::env::current_exe().expect("the test binary"))
             .args([
                 "--exact",
@@ -122,7 +122,7 @@ impl ChildServer {
     }
 
     /// How the process ended, if it has.
-    fn ended(&mut self) -> Option<ExitStatus> {
+    pub(crate) fn ended(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
     }
 }
