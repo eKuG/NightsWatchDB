@@ -391,8 +391,9 @@ impl LogPartReader {
     }
 
     /// About how many bytes row `row` takes as stored: the average of its row
-    /// group. The merge sizes its runs with it before it has read anything.
-    pub(crate) fn estimated_row_bytes(&self, row: u64) -> u64 {
+    /// group. The merge and the engine's scan size their reads with it before
+    /// they have read anything.
+    pub fn estimated_row_bytes(&self, row: u64) -> u64 {
         self.logs.estimated_row_bytes(row)
     }
 

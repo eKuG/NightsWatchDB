@@ -112,7 +112,7 @@ const ORIGIN_KEY_BYTES: u64 = 28;
 /// after it. A row of a part is measured by
 /// [`LogPartReader::value_bytes`](nwdb_segment::LogPartReader::value_bytes),
 /// which measures each row alone, so that it comes to the same.
-fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
+pub(crate) fn value_bytes(c: &LogColumns<'_>, row: usize) -> u64 {
     let r = c.record(row);
     let o = c.origin(row);
     let strings = [

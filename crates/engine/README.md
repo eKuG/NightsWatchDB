@@ -1448,6 +1448,44 @@ does not block, and is not blocked by, ingest or flush.
     Never a part's or the buffer's text. A test measures the peak with a
     counting allocator over parts of 256 KiB bodies and finds it the same for
     20 and for 200 records stored.
+- `scan_logs(self, from_ns, to_ns, columns, ScanLimits)` (in `src/scan/`):
+  every visible log record, as batches of the columns asked for, for a caller
+  that wants rows and not answers (the first user is ad-hoc SQL, which reads
+  through it). It takes the snapshot by value and returns an iterator of
+  `Result<RecordBatch>` that owns it, is `Send + 'static`, does synchronous
+  file IO (drive it from a blocking thread) and needs no async runtime.
+  - *Visibility.* Each record of the snapshot is returned exactly once,
+    from a part, the frozen buffer or the active buffer, whatever a flush, a
+    merge or a retention pass does meanwhile. Logs have no identity, so
+    nothing is de-duplicated: two equal records are two rows.
+  - *Range.* `from_ns..=to_ns`, both ends inclusive, is a hint on `time_ns`.
+    Every visible record in it is returned; records outside it may be
+    returned too, so the caller filters again. A part whose time bounds are
+    outside it is not read, and neither is a row group whose `time_ns`
+    statistics are (a group with no statistics is read). Buffered records are
+    returned whole. `i64::MIN..=i64::MAX` is everything; `from_ns > to_ns` is
+    nothing.
+  - *Columns.* Names of `log_schema`, in the order wanted, each once
+    (`InvalidArgument` for an unknown or repeated name). The batches have
+    exactly these columns with the schema's types. An empty list gives
+    batches with no column and the right row count. `body` and `attrs` are
+    rebuilt from their pieces if and only if they are asked for: a scan that
+    asks for neither reads no piece block (a test counts them).
+  - *Order and size.* No order is promised. A batch holds at most the
+    engine's `batch_limits.max_rows` rows. Its bytes of values are bounded
+    by `batch_limits.max_bytes` for buffered records (measured as a page
+    measures them) and by the part reader's 32 MiB for records of parts; one
+    record over the bound is a batch alone. Besides the batch it is producing
+    the scan holds the read-ahead of one chunk of rows of one part (rows
+    enough for about 32 MiB at the group's average stored row size).
+  - *Limits.* `ScanLimits.stop` is checked before every batch and before
+    every read, so a long skip over parts or groups ends at once. A stopped
+    scan returns `Error::Unavailable` once and then ends: the error a stopped
+    merge returns, and the only `Unavailable` a scan makes, so a caller can
+    tell it from a failure. `ScanLimits.state_bytes` bounds what the scan
+    holds besides batches: the list of row groups of the part being read (16
+    bytes each) and the cuts of one buffered batch (16 bytes each); over it
+    is `InvalidArgument`, never growth. After any error the iterator ends.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in

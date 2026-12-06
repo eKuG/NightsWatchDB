@@ -28,6 +28,7 @@ pub mod metric_math;
 mod metric_read;
 mod query;
 mod rows;
+mod scan;
 mod search;
 mod split;
 
@@ -39,6 +40,8 @@ mod log_regression_tests;
 mod log_tests;
 #[cfg(test)]
 mod replace_tests;
+#[cfg(test)]
+mod scan_tests;
 #[cfg(test)]
 mod search_tests;
 
@@ -55,6 +58,7 @@ pub use nwdb_segment::{Annotation, StreamEntry};
 pub use query::{
     AggQuery, AnnotationFilter, AnnotationStats, ListQuery, ListStats, Snapshot, TokenAgg,
 };
+pub use scan::ScanLimits;
 pub use search::{SearchHit, SearchQuery, SearchResults, SearchStats};
 
 /// Limits of a search. `max_confirm_bytes` is one budget for all the parts of
