@@ -12,8 +12,11 @@ store.
 > list and search logs, and query metrics (last, min, max, avg, sum, count,
 > increase, rate and quantile over time buckets, grouped by up to three
 > attributes) with their exemplars. Repeated text is stored once, parts are
-> merged in the background and retention removes old data. It is not ready for
-> production: there is no authentication or TLS, no SQL and no PromQL. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
+> merged in the background and retention removes old data. A second listener
+> speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and Grafana
+> can run SQL over all of it. It is not ready for production: there is no
+> authentication or TLS on any listener, and no PromQL (metrics are queried
+> through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
 ## Why another database
 
@@ -34,6 +37,8 @@ NightsWatchDB is built around that shape:
 - **Its own text index, over distinct messages** instead of over spans, so the
   index is small and a phrase is checked once however many spans repeat it.
 - **OTLP and OTel-Arrow at the door**, with its own receivers.
+- **SQL from any PostgreSQL client.** A read-only endpoint over the wire
+  protocol, with the stored data as six tables.
 - **One process and nothing beside it.** No coordinator, queue or second
   database to operate.
 
@@ -69,7 +74,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 
 | Path | What it is |
 |---|---|
-| `crates/` | The database: storage crates, the engine, OTLP decoding, the server |
+| `crates/` | The database: storage crates, the engine, OTLP decoding, SQL, the server |
 | `scripts/` | Test, end-to-end and benchmark scripts |
 | `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
@@ -186,9 +191,10 @@ changing: 1.50 ms at checkpoint 6, 1.73 at 7, 1.59 at 8 and 1.71 to 1.82 in
 two runs now, and the cause is still not found.
 For metrics: there is no label index, so a filter or a `by` reads every series
 of the stream in the time range, and a query reads the whole 2-hour window of
-each part it touches. There is no PromQL, Prometheus API or remote write, and
-`rate` does not extrapolate, so it is not Prometheus `rate()`. Summary points
-are stored and listed but cannot be queried. A metrics request larger than
+each part it touches. There is no PromQL, Prometheus API or remote write (metrics are
+queried through SQL), and `rate` does not extrapolate, so it is not Prometheus
+`rate()`. Summary points are stored and listed, and cannot be queried over
+HTTP; SQL reads them. A metrics request larger than
 about 5.95 MiB decompressed is refused at the default memory pool, because
 decoding costs up to 42 times the request. Open files grow with live parts (3
 for a metric part, 8 for a log part, 9 for a span part), so the server raises
@@ -205,7 +211,7 @@ larger of one step and 10 minutes for the previous point.
 docker build -t nightswatchdb .
 docker run -d --name nwdb \
   -v nwdb-data:/var/lib/nightswatchdb \
-  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 \
+  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   nightswatchdb
 ```
 
@@ -236,6 +242,52 @@ authentication yet. The API answers requests addressed to an IP address or to
 `localhost`; to reach it by another name, list the name in
 `--api-allowed-hosts`. Configuration, the API and the limits are described in
 the [server README](crates/server/README.md).
+
+## SQL
+
+The server listens for PostgreSQL clients on `127.0.0.1:4322` (`--pg-addr`;
+an empty value turns it off). Any user and database name are accepted:
+
+```sh
+psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
+```
+
+Six tables hold the data:
+
+| Table | One row for |
+|---|---|
+| `spans` | a span (a span sent twice is one row) |
+| `traces` | a trace: its summary, as the trace list shows it |
+| `logs` | a log record |
+| `metric_series` | a metric series: name, kind, unit, resource, attributes |
+| `metric_points` | a metric point, joined to its series on `series_id` |
+| `annotations` | an annotation (a score, a label or a comment on a trace or span) |
+
+```sql
+-- the newest traces
+select trace_id, root_service, root_name, span_count, start_time
+from traces order by start_time desc limit 20;
+
+-- spans and their mean length by service
+select service_name, count(*) as spans, avg(end_ns - start_ns) / 1e6 as mean_ms
+from spans group by service_name order by spans desc;
+
+-- spans of one model, by an attribute
+select name, start_time from spans
+where attr(attrs, 'gen_ai.request.model') = 'gpt-4o'
+order by start_time desc limit 10;
+```
+
+DBeaver and CloudBeaver show the table tree and run statements, and Grafana's
+PostgreSQL data source works. A filter on time, and `trace_id = '...'` on
+spans, are passed to the storage, which reads only what they need; any other
+filter reads every row of the table.
+
+**There is no authentication and no TLS on this endpoint.** It is on loopback
+by default. Anyone who can reach the address can read everything stored and can
+load the server with statements. The endpoint is read-only: nothing can be
+written through it. Limits, differences from the HTTP API and known gaps are in
+[the SQL README](crates/sql/README.md).
 
 ## Building and testing
 
