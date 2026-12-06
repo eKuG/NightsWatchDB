@@ -356,6 +356,69 @@ async fn a_cancelled_statement_does_not_keep_a_planning_thread() {
     .await;
 }
 
+/// Parse, then Bind and Execute of the unnamed statement: how long each half took.
+async fn parse_then_run(c: &mut Raw, text: &str) -> (Duration, Duration, Option<String>) {
+    let t = Instant::now();
+    c.send(&[parse("", text, &[]), sync()].concat()).await;
+    let parsed = c.reply(Duration::from_secs(120)).await.unwrap_or_default();
+    let p = t.elapsed();
+    let t = Instant::now();
+    c.send(&[bind("", "", &[], &[], &[]), execute("", 0), sync()].concat())
+        .await;
+    let ran = c.reply(Duration::from_secs(120)).await.unwrap_or_default();
+    (p, t.elapsed(), code_of(&parsed).or(code_of(&ran)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_being_optimized_do_not_stall_a_small_one_on_other_connections() {
+    limited(300, async {
+        let server = ChildServer::start();
+        let addr = server.addr;
+        let text = doubling(14);
+        let mut c = Raw::open(addr).await;
+        let (parse_alone, run_alone, code) = parse_then_run(&mut c, &text).await;
+        eprintln!("alone: parse {parse_alone:?}, bind and execute {run_alone:?}, {code:?}");
+        // Three sessions (one planning thread stays free) hold the statement parsed, then run it at
+        // the same time.
+        let mut heavy = vec![];
+        for _ in 0..3 {
+            let mut c = Raw::open(addr).await;
+            c.send(&[parse("", &text, &[]), sync()].concat()).await;
+            c.reply(Duration::from_secs(120)).await;
+            heavy.push(c);
+        }
+        let mut small = Raw::open(addr).await;
+        for c in &mut heavy {
+            c.send(&[bind("", "", &[], &[], &[]), execute("", 0), sync()].concat())
+                .await;
+        }
+        let started = Instant::now();
+        let mut worst = Duration::ZERO;
+        while started.elapsed() < run_alone {
+            let t = Instant::now();
+            small.send(&q("select 1 as v")).await;
+            let msgs = small
+                .reply(Duration::from_secs(120))
+                .await
+                .unwrap_or_default();
+            assert!(code_of(&msgs).is_none(), "{:?}", message_of(&msgs));
+            worst = worst.max(t.elapsed());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!("select 1 while three ran: worst {worst:?}");
+        assert!(
+            worst < Duration::from_secs(1),
+            "`select 1` took up to {worst:?} while three other sessions ran a statement of {} bytes \
+             that they had already parsed (Bind and Execute alone take {run_alone:?}, Parse \
+             {parse_alone:?}); the statement is optimized and physically planned on the server's \
+             runtime threads, which it holds without yielding",
+            text.len()
+        );
+        drop(heavy);
+    })
+    .await;
+}
+
 // ---- what stored statements and portals hold ----
 
 #[tokio::test(flavor = "multi_thread")]
