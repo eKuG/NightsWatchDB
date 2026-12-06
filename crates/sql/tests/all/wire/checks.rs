@@ -21,7 +21,7 @@ use super::fixtures::*;
 // ---- helpers ----
 
 /// The tests that measure the memory of the whole process run one at a time.
-async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
+pub(crate) async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
     static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     TURN.get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()

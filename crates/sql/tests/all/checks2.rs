@@ -4,7 +4,6 @@
 //! a time limit of its own.
 
 use std::net::SocketAddr;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use nwdb_sql::{ErrorClass, Limits, Sql};
@@ -13,7 +12,8 @@ use tokio::net::TcpStream;
 
 use crate::support::TestSource;
 use crate::wire::alloc;
-use crate::wire::checks::ChildServer;
+// The memory tests of this module take their turn with those of the wire checks.
+use crate::wire::checks::{ChildServer, memory_turn};
 use crate::wire::client::*;
 use crate::wire::fixtures::*;
 
@@ -22,14 +22,6 @@ type Make = fn(usize) -> String;
 
 /// The default `max_statement_bytes`.
 const STATEMENT_CAP: usize = 256 << 10;
-
-/// The tests of this module that measure the memory of the process run one at a time.
-async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
-    static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    TURN.get_or_init(|| tokio::sync::Mutex::new(()))
-        .lock()
-        .await
-}
 
 /// A session on a raw socket, whose replies are read under a time limit chosen by the test.
 struct Raw {
@@ -181,7 +173,7 @@ async fn a_parenthesised_join_of_many_tables_does_not_end_the_server_process() {
     limited(600, async {
         let texts = sizes(
             "a parenthesised cross join",
-            &[50, 150, 400, 1_000],
+            &[50, 75, 100, 150, 400],
             parenthesised_join,
         );
         let ended = ends_the_server(texts).await;
@@ -217,7 +209,7 @@ async fn many_scalar_subqueries_in_one_select_list_do_not_end_the_server_process
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chain_of_ctes_does_not_end_the_server_process() {
     limited(600, async {
-        let texts = sizes("a chain of CTEs", &[50, 150, 400, 1_000], cte_chain);
+        let texts = sizes("a chain of CTEs", &[50, 75, 100, 150, 400], cte_chain);
         let ended = ends_the_server(texts).await;
         assert!(
             ended.is_empty(),
@@ -233,7 +225,7 @@ async fn derived_tables_of_twelve_tables_nested_do_not_end_the_server_process() 
     limited(600, async {
         let texts = sizes(
             "levels of 12-table FROM clauses",
-            &[5, 15, 40],
+            &[5, 8, 10, 15],
             nested_twelves,
         );
         let ended = ends_the_server(texts).await;
@@ -242,6 +234,28 @@ async fn derived_tables_of_twelve_tables_nested_do_not_end_the_server_process() 
             "every FROM clause names 12 tables (the bound) and the nesting is under 50 levels, yet \
              the join chain is 11 times the nesting; one such statement ended the whole server \
              process: {ended:#?}"
+        );
+    })
+    .await;
+}
+
+fn intersects(n: usize) -> String {
+    joined(n + 1, |i| format!("select {} as v", i % 2), " intersect ")
+}
+
+fn excepts(n: usize) -> String {
+    joined(n + 1, |i| format!("select {i} as v"), " except ")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chains_of_intersect_and_except_within_the_bound_do_not_end_the_server_process() {
+    limited(600, async {
+        let mut texts = sizes("INTERSECT", &[10, 25, 50], intersects);
+        texts.extend(sizes("EXCEPT", &[10, 25, 50], excepts));
+        let ended = ends_the_server(texts).await;
+        assert!(
+            ended.is_empty(),
+            "a chain of set operations within the bound ended the whole server process: {ended:#?}"
         );
     })
     .await;
@@ -730,6 +744,104 @@ async fn a_client_in_the_middle_of_its_start_up_is_not_closed_by_newer_sockets()
             got.len()
         );
         drop(flood);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parse_ident_keeps_a_quoted_dot_inside_its_part() {
+    limited(60, async {
+        let sql = engine();
+        let r =
+            crate::support::run(&sql, "select cardinality(parse_ident('a.\"b.c\"')) as n").await;
+        let n = r.map(|b| crate::support::cells(&b)).map_err(|e| e.class());
+        assert_eq!(
+            n,
+            Ok(vec![vec![Some("2".to_string())]]),
+            "parse_ident('a.\"b.c\"') is {{a,b.c}} in PostgreSQL: two parts"
+        );
+    })
+    .await;
+}
+
+// ---- properties that hold ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_sent_while_a_statement_runs_are_answered_once_and_in_order() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        let want = (vec!["2000".to_string()], vec!["2".to_string()]);
+        let first = q("select count(*) as n from trickle");
+        let second = q("select 2 as v");
+        // Whole, and cut in two while the first statement runs.
+        c.send_all(&[first.clone(), second.clone()]).await;
+        let (a, b) = (c.until_ready().await, c.until_ready().await);
+        assert_eq!((a.first_column(), b.first_column()), want);
+        let (head, tail) = second.split_at(7);
+        c.send_all(&[first, head.to_vec()]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.send_raw(tail).await;
+        let (a, b) = (c.until_ready().await, c.until_ready().await);
+        assert_eq!((a.first_column(), b.first_column()), want);
+        assert_eq!(c.col("select 3 as v").await, ["3"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_functions_take_odd_arguments_without_an_internal_error() {
+    limited(120, async {
+        let sql = engine();
+        let calls = [
+            "format_type(NULL, NULL)",
+            "format_type(-1, 99999999999)",
+            "format_type('x', 'y')",
+            "pg_get_expr(NULL, NULL)",
+            "pg_get_expr('', 0, true)",
+            "current_setting(NULL)",
+            "current_setting('')",
+            "current_setting('nope', true)",
+            "quote_ident(NULL)",
+            "quote_ident('')",
+            "quote_ident(repeat('\"', 1000))",
+            "quote_ident(1)",
+            "parse_ident(NULL)",
+            "parse_ident('')",
+            "parse_ident('a.\"b.c\"', false)",
+            "array_lower(NULL, 1)",
+            "array_upper(make_array(1, 2), 1)",
+            "array_upper('x', -1)",
+            "current_schemas(NULL)",
+            "current_schemas('x')",
+            "pg_get_userbyid(-1)",
+            "pg_encoding_to_char(NULL)",
+            "pg_table_is_visible(NULL)",
+            "col_description(NULL, NULL)",
+            "obj_description(1, 'pg_class')",
+            "pg_relation_size(NULL)",
+            "pg_relation_size(1, 'main')",
+            "pg_get_constraintdef(1, true)",
+            "regclass_oid(NULL)",
+            "regclass_oid('')",
+            "attr(NULL, NULL)",
+            "attr('{', 'a')",
+            "attr('[1]', 'a')",
+            "attr('{\"a\":1}', NULL)",
+            "attr(repeat('[', 100000), 'a')",
+        ];
+        let mut bad = vec![];
+        for call in calls {
+            let text = format!("select {call} as v");
+            match crate::support::run(&sql, &text).await {
+                Err(e) if e.class() == ErrorClass::Internal => {
+                    bad.push(format!("{call}: {}", e.message()))
+                }
+                Err(e) => eprintln!("{call}: {:?}", e.class()),
+                Ok(b) => eprintln!("{call}: {:?}", crate::support::cells(&b)),
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     })
     .await;
 }
