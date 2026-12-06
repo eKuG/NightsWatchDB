@@ -88,6 +88,49 @@ const SERIES_COLUMNS: [&str; 11] = [
     col::ATTRS,
 ];
 
+/// [`SERIES_COLUMNS`] and then `description` and `metadata`, which a scan of
+/// series reads and the reads of a stream do not.
+pub(crate) const SERIES_DETAIL_COLUMNS: [&str; 13] = [
+    col::SERIES_ID,
+    col::FIRST_POINT,
+    col::POINTS,
+    col::SERVICE_NAME,
+    col::SCOPE_NAME,
+    col::SCOPE_VERSION,
+    col::RESOURCE_SCHEMA_URL,
+    col::SCOPE_SCHEMA_URL,
+    col::RESOURCE,
+    col::SCOPE,
+    col::ATTRS,
+    col::DESCRIPTION,
+    col::METADATA,
+];
+
+/// Every column of `points.parquet`, in the order of the schema.
+const POINT_COLUMNS: [&str; 21] = [
+    col::TIME_NS,
+    col::START_NS,
+    col::FLAGS,
+    col::INT_VALUE,
+    col::DOUBLE_VALUE,
+    col::COUNT,
+    col::SUM,
+    col::MIN,
+    col::MAX,
+    col::BOUNDS,
+    col::BUCKET_COUNTS,
+    col::SCALE,
+    col::ZERO_COUNT,
+    col::ZERO_THRESHOLD,
+    col::POSITIVE_OFFSET,
+    col::NEGATIVE_OFFSET,
+    col::POSITIVE_COUNTS,
+    col::NEGATIVE_COUNTS,
+    col::QUANTILES,
+    col::QUANTILE_VALUES,
+    col::EXEMPLARS,
+];
+
 /// The point columns a query takes, in this order: the first 5 for numbers,
 /// the first 8 for explicit histograms, all for exponential histograms.
 const VALUE_COLUMNS: [&str; 15] = [
@@ -349,9 +392,9 @@ pub struct ExemplarPage {
 }
 
 /// The identity of a stream, in stream order.
-type Identity = (String, u8, u8, bool, String);
+pub(crate) type Identity = (String, u8, u8, bool, String);
 
-fn identity_of(e: &StreamEntry) -> Identity {
+pub(crate) fn identity_of(e: &StreamEntry) -> Identity {
     (
         e.name.clone(),
         e.kind,
@@ -361,7 +404,7 @@ fn identity_of(e: &StreamEntry) -> Identity {
     )
 }
 
-fn is_stream(r: &MetricRecord<'_>, id: &Identity) -> bool {
+pub(crate) fn is_stream(r: &MetricRecord<'_>, id: &Identity) -> bool {
     r.name == id.0
         && r.kind == id.1
         && r.temporality == id.2
@@ -370,7 +413,7 @@ fn is_stream(r: &MetricRecord<'_>, id: &Identity) -> bool {
 }
 
 /// Whether the window `[start, start + ns)` holds a time in `(lo, hi]`.
-fn window_meets(start: i64, ns: i64, lo: i64, hi: i64) -> bool {
+pub(crate) fn window_meets(start: i64, ns: i64, lo: i64, hi: i64) -> bool {
     let start = i128::from(start);
     start <= i128::from(hi) && start + i128::from(ns) - 1 > i128::from(lo)
 }
@@ -400,7 +443,7 @@ fn keep_names<V>(found: &mut BTreeMap<Identity, V>, limit: usize) {
 }
 
 /// Whether `[min, max]` meets `(lo, hi]`.
-fn meets(min: i64, max: i64, lo: i64, hi: i64) -> bool {
+pub(crate) fn meets(min: i64, max: i64, lo: i64, hi: i64) -> bool {
     min <= hi && max > lo
 }
 
@@ -524,12 +567,12 @@ impl Resolved {
 
 /// Where a buffered point of the stream is and what it sorts by: 40 bytes.
 #[derive(Clone, Copy)]
-struct BufKey {
-    window: i64,
-    series: [u8; 16],
-    time_ns: i64,
-    batch: u32,
-    row: u32,
+pub(crate) struct BufKey {
+    pub(crate) window: i64,
+    pub(crate) series: [u8; 16],
+    pub(crate) time_ns: i64,
+    pub(crate) batch: u32,
+    pub(crate) row: u32,
 }
 
 const _: () = assert!(size_of::<BufKey>() == 40);
@@ -555,11 +598,13 @@ fn buffered(buf: &[MetricColumns<'_>], id: &Identity, lo: i64, hi: i64, f: &mut 
 
 /// Which point columns a read takes.
 #[derive(Clone, Copy)]
-enum Proj {
+pub(crate) enum Proj {
     /// The first n of [`VALUE_COLUMNS`].
     Values(usize),
     /// [`EXEMPLAR_COLUMNS`].
     Exemplars,
+    /// Every column of the points table, in the order of its schema.
+    All,
 }
 
 impl Proj {
@@ -571,10 +616,11 @@ impl Proj {
         })
     }
 
-    fn columns(self) -> &'static [&'static str] {
+    pub(crate) fn columns(self) -> &'static [&'static str] {
         match self {
             Proj::Values(n) => &VALUE_COLUMNS[..n],
             Proj::Exemplars => &EXEMPLAR_COLUMNS,
+            Proj::All => &POINT_COLUMNS,
         }
     }
 }
@@ -658,6 +704,28 @@ fn part_record(b: &RecordBatch, row: usize, proj: Proj) -> Result<MetricRecord<'
             p.flags = prim::<UInt32Type>(b, 1)?.value(row);
             p.exemplars = binary_at(b, 2, row)?;
         }
+        Proj::All => {
+            p.start_ns = prim::<Int64Type>(b, 1)?.value(row);
+            p.flags = prim::<UInt32Type>(b, 2)?.value(row);
+            p.int_value = opt(prim::<Int64Type>(b, 3)?, row);
+            p.double_value = opt(prim::<Float64Type>(b, 4)?, row);
+            p.count = opt(prim::<UInt64Type>(b, 5)?, row);
+            p.sum = opt(prim::<Float64Type>(b, 6)?, row);
+            p.min = opt(prim::<Float64Type>(b, 7)?, row);
+            p.max = opt(prim::<Float64Type>(b, 8)?, row);
+            p.bounds = list_at::<Float64Type>(b, 9, row)?;
+            p.bucket_counts = list_at::<UInt64Type>(b, 10, row)?;
+            p.scale = opt(prim::<Int32Type>(b, 11)?, row);
+            p.zero_count = opt(prim::<UInt64Type>(b, 12)?, row);
+            p.zero_threshold = opt(prim::<Float64Type>(b, 13)?, row);
+            p.positive_offset = opt(prim::<Int32Type>(b, 14)?, row);
+            p.negative_offset = opt(prim::<Int32Type>(b, 15)?, row);
+            p.positive_counts = list_at::<UInt64Type>(b, 16, row)?;
+            p.negative_counts = list_at::<UInt64Type>(b, 17, row)?;
+            p.quantiles = list_at::<Float64Type>(b, 18, row)?;
+            p.quantile_values = list_at::<Float64Type>(b, 19, row)?;
+            p.exemplars = binary_at(b, 20, row)?;
+        }
         Proj::Values(n) => {
             p.start_ns = prim::<Int64Type>(b, 1)?.value(row);
             p.flags = prim::<UInt32Type>(b, 2)?.value(row);
@@ -701,8 +769,8 @@ fn fit(b: RecordBatch) -> RecordBatch {
 /// The series rows of one stream in one part, read a chunk at a time and
 /// checked as they are read, and the points of the stream, read from the row
 /// a series needs on.
-struct PartInput<'a> {
-    part: &'a LiveMetricPart,
+pub(crate) struct PartInput {
+    part: Arc<LiveMetricPart>,
     entry: StreamEntry,
     rows: Vec<RecordBatch>,
     batch: usize,
@@ -719,10 +787,12 @@ struct PartInput<'a> {
     /// The number of parts of the merge: each reads this share of
     /// [`SERIES_CHUNK`] and [`POINT_CHUNK`] at a time, at least one row.
     share: u64,
+    /// Whether the series rows are read with `description` and `metadata`.
+    details: bool,
 }
 
-impl<'a> PartInput<'a> {
-    fn new(part: &'a LiveMetricPart, entry: StreamEntry) -> Self {
+impl PartInput {
+    pub(crate) fn new(part: Arc<LiveMetricPart>, entry: StreamEntry) -> Self {
         let next_point = entry.first_point;
         Self {
             part,
@@ -737,7 +807,23 @@ impl<'a> PartInput<'a> {
             points_from: 0,
             points_to: 0,
             share: 1,
+            details: false,
         }
+    }
+
+    /// Reads `description` and `metadata` of the series rows as well.
+    pub(crate) fn with_details(mut self) -> Self {
+        self.details = true;
+        self
+    }
+
+    /// The bytes of the chunks of series rows and points this input holds.
+    fn held_bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .chain(&self.points)
+            .map(RecordBatch::get_array_memory_size)
+            .sum()
     }
 
     fn corrupt(&self, what: impl Display) -> Error {
@@ -788,10 +874,15 @@ impl<'a> PartInput<'a> {
         let count = (SERIES_CHUNK / self.share)
             .max(1)
             .min(self.entry.series - self.loaded);
+        let columns: &[&str] = if self.details {
+            &SERIES_DETAIL_COLUMNS
+        } else {
+            &SERIES_COLUMNS
+        };
         let rows = self.part.reader.series_rows(
             self.entry.first_series + self.loaded,
             count,
-            Some(&SERIES_COLUMNS),
+            Some(columns),
         )?;
         let end = self.entry.first_point + self.entry.points;
         let mut n = 0u64;
@@ -833,6 +924,13 @@ impl<'a> PartInput<'a> {
             prim::<UInt64Type>(b, 1)?.value(row),
             prim::<UInt64Type>(b, 2)?.value(row),
         ))
+    }
+
+    /// `description` and `metadata` of the series at the cursor; the input
+    /// must have been made `with_details`.
+    fn details(&self) -> Result<(Option<&str>, Option<&[u8]>)> {
+        let (b, row) = self.current();
+        Ok((dict_str(b, 11, row)?, binary_at(b, 12, row)?))
     }
 
     fn view(&self, id: [u8; 16]) -> Result<SeriesView<'_>> {
@@ -882,8 +980,8 @@ impl<'a> PartInput<'a> {
 
 /// A merge by series id over parts' series rows and buffered points, in
 /// snapshot order: parts by part id, then the buffer.
-struct Merge<'a> {
-    parts: Vec<PartInput<'a>>,
+pub(crate) struct Merge<'a> {
+    parts: Vec<PartInput>,
     buf: &'a [MetricColumns<'a>],
     /// The buffered points, sorted by series, time, batch and row.
     keys: &'a [BufKey],
@@ -897,8 +995,8 @@ struct Merge<'a> {
 }
 
 impl<'a> Merge<'a> {
-    fn new(
-        mut parts: Vec<PartInput<'a>>,
+    pub(crate) fn new(
+        mut parts: Vec<PartInput>,
         buf: &'a [MetricColumns<'a>],
         keys: &'a [BufKey],
         proj: Proj,
@@ -920,7 +1018,7 @@ impl<'a> Merge<'a> {
 
     /// The smallest series id at the heads of the inputs, and which inputs
     /// hold it; `None` when every input is used up.
-    fn next_series(&mut self) -> Result<Option<[u8; 16]>> {
+    pub(crate) fn next_series(&mut self) -> Result<Option<[u8; 16]>> {
         let mut min: Option<[u8; 16]> = None;
         for p in &mut self.parts {
             if let Some(id) = p.head()?
@@ -951,7 +1049,7 @@ impl<'a> Merge<'a> {
     }
 
     /// The series at the heads, as the first input that holds it has it.
-    fn view(&self, id: [u8; 16]) -> Result<SeriesView<'_>> {
+    pub(crate) fn view(&self, id: [u8; 16]) -> Result<SeriesView<'_>> {
         if let Some(&i) = self.holders.first() {
             return self.parts[i].view(id);
         }
@@ -964,8 +1062,41 @@ impl<'a> Merge<'a> {
         })
     }
 
+    /// `description` and `metadata` of the series at the heads, as the first
+    /// input that holds it has them; the part inputs must be `with_details`.
+    pub(crate) fn details(&self) -> Result<(Option<&str>, Option<&[u8]>)> {
+        if let Some(&i) = self.holders.first() {
+            return self.parts[i].details();
+        }
+        let k = self.keys[self.at];
+        let r = self.buf[k.batch as usize].record(k.row as usize);
+        Ok((r.description, r.metadata))
+    }
+
+    /// Takes the inputs back, and where the merge is, so that a scan which
+    /// cannot hold borrows of its own snapshot can build the merge again.
+    pub(crate) fn suspend(self) -> (Vec<PartInput>, Cursor) {
+        let cursor = Cursor {
+            at: self.at,
+            holders: self.holders,
+            buf_end: self.buf_end,
+        };
+        (self.parts, cursor)
+    }
+
+    /// The merge of [`suspend`](Self::suspend) over the same inputs and keys.
+    pub(crate) fn resume(mut self, cursor: Cursor) -> Self {
+        (self.at, self.holders, self.buf_end) = (cursor.at, cursor.holders, cursor.buf_end);
+        self
+    }
+
+    /// The bytes of the chunks the part inputs hold.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.parts.iter().map(PartInput::held_bytes).sum()
+    }
+
     /// Moves past the series at the heads without reading its points.
-    fn skip(&mut self) {
+    pub(crate) fn skip(&mut self) {
         for &i in &self.holders {
             self.parts[i].row += 1;
         }
@@ -982,6 +1113,90 @@ impl<'a> Merge<'a> {
         }
     }
 
+    /// Starts a walk of the series at the heads: each source is its part
+    /// (none for the buffer), its next row and its end, in snapshot order.
+    pub(crate) fn walk_start(&self, lo_inclusive: bool) -> Result<WalkState> {
+        let mut srcs: Vec<(Option<usize>, u64, u64)> = Vec::with_capacity(self.holders.len() + 1);
+        for &i in &self.holders {
+            let (first, n) = self.parts[i].point_range()?;
+            srcs.push((Some(i), first, first + n));
+        }
+        if self.buf_end > self.at {
+            srcs.push((None, self.at as u64, self.buf_end as u64));
+        }
+        Ok(WalkState {
+            srcs,
+            last: None,
+            read: 0,
+            advance: None,
+            lo_inclusive,
+        })
+    }
+
+    /// One step of a walk, in time order. Of the points with one time the
+    /// first in snapshot order is the one that is kept. A step ends at a
+    /// point with a time in `(lo, hi]` (`[lo, hi]` for a walk that is
+    /// `lo_inclusive`), at one before it, which is `Skipped`, or at the end
+    /// of the walk, `Done`: the series has no point left or the next is after
+    /// `hi`, which is not read further. The copies of a point are passed at
+    /// the next step.
+    pub(crate) fn walk_step(&mut self, st: &mut WalkState, lo: i64, hi: i64) -> Result<Step> {
+        if let Some((t, counted)) = st.advance.take() {
+            for src in &mut st.srcs {
+                while src.1 < src.2 && self.time_at(src.0, src.1)? == t {
+                    src.1 += 1;
+                    if counted {
+                        st.read += 1;
+                    }
+                }
+            }
+            st.last = Some(t);
+        }
+        let mut best: Option<(i64, usize)> = None;
+        for (s, &(part, pos, end)) in st.srcs.iter().enumerate() {
+            if pos >= end {
+                continue;
+            }
+            let t = self.time_at(part, pos)?;
+            if st.last.is_some_and(|l| t <= l) {
+                let i = part.expect("buffered times are sorted");
+                return Err(self.parts[i].corrupt("the times of a series do not increase"));
+            }
+            if best.is_none_or(|(b, _)| t < b) {
+                best = Some((t, s));
+            }
+        }
+        let Some((t, s)) = best else {
+            return Ok(Step::Done);
+        };
+        if t > hi {
+            return Ok(Step::Done);
+        }
+        let inside = t > lo || (st.lo_inclusive && t == lo);
+        st.advance = Some((t, inside));
+        Ok(if inside {
+            Step::Point(st.srcs[s].0, st.srcs[s].1)
+        } else {
+            Step::Skipped
+        })
+    }
+
+    /// The point at row `pos` of part `part` (position in the keys for the
+    /// buffer), as a step returned it.
+    pub(crate) fn record_at(&mut self, part: Option<usize>, pos: u64) -> Result<MetricRecord<'_>> {
+        match part {
+            Some(i) => {
+                let proj = self.proj;
+                let (b, row) = self.parts[i].point(pos, proj)?;
+                part_record(b, row, proj)
+            }
+            None => {
+                let k = self.keys[pos as usize];
+                Ok(self.buf[k.batch as usize].record(k.row as usize))
+            }
+        }
+    }
+
     /// Walks the points of the series at the heads in time order. Of the
     /// points with one time the first in snapshot order is kept, and `f` is
     /// called with each kept point whose time is in `(lo, hi]` until it
@@ -994,68 +1209,52 @@ impl<'a> Merge<'a> {
         hi: i64,
         f: &mut dyn FnMut(&MetricRecord<'_>) -> Result<bool>,
     ) -> Result<(u64, bool)> {
-        // Each source: its part (none for the buffer), its next row and its
-        // end, in snapshot order.
-        let mut srcs: Vec<(Option<usize>, u64, u64)> = Vec::with_capacity(self.holders.len() + 1);
-        for &i in &self.holders {
-            let (first, n) = self.parts[i].point_range()?;
-            srcs.push((Some(i), first, first + n));
-        }
-        if self.buf_end > self.at {
-            srcs.push((None, self.at as u64, self.buf_end as u64));
-        }
-        let mut read = 0u64;
-        let mut last: Option<i64> = None;
+        let mut st = self.walk_start(false)?;
         loop {
-            let mut best: Option<(i64, usize)> = None;
-            for (s, &(part, pos, end)) in srcs.iter().enumerate() {
-                if pos >= end {
-                    continue;
-                }
-                let t = self.time_at(part, pos)?;
-                if last.is_some_and(|l| t <= l) {
-                    let i = part.expect("buffered times are sorted");
-                    return Err(self.parts[i].corrupt("the times of a series do not increase"));
-                }
-                if best.is_none_or(|(b, _)| t < b) {
-                    best = Some((t, s));
-                }
-            }
-            let Some((t, s)) = best else {
-                break;
-            };
-            if t > hi {
-                break;
-            }
-            if t > lo {
-                let keep = match srcs[s] {
-                    (Some(i), pos, _) => {
-                        let proj = self.proj;
-                        let (b, row) = self.parts[i].point(pos, proj)?;
-                        f(&part_record(b, row, proj)?)?
-                    }
-                    (None, pos, _) => {
-                        let k = self.keys[pos as usize];
-                        f(&self.buf[k.batch as usize].record(k.row as usize))?
-                    }
-                };
-                if !keep {
-                    return Ok((read, false));
-                }
-            }
-            for src in &mut srcs {
-                while src.1 < src.2 && self.time_at(src.0, src.1)? == t {
-                    src.1 += 1;
-                    if t > lo {
-                        read += 1;
+            match self.walk_step(&mut st, lo, hi)? {
+                Step::Done => break,
+                Step::Skipped => {}
+                Step::Point(part, pos) => {
+                    if !f(&self.record_at(part, pos)?)? {
+                        return Ok((st.read, false));
                     }
                 }
             }
-            last = Some(t);
         }
         self.skip();
-        Ok((read, true))
+        Ok((st.read, true))
     }
+}
+
+/// Where a merge is between calls.
+#[derive(Default)]
+pub(crate) struct Cursor {
+    at: usize,
+    holders: Vec<usize>,
+    buf_end: usize,
+}
+
+/// A walk of one series that can stop after any point and go on later.
+pub(crate) struct WalkState {
+    /// Each source: its part (none for the buffer), its next row and its end.
+    srcs: Vec<(Option<usize>, u64, u64)>,
+    last: Option<i64>,
+    /// The point rows with a time in range passed so far, copies included.
+    read: u64,
+    /// The time of the point of the last step, whose copies are still to be
+    /// passed, and whether it was in range.
+    advance: Option<(i64, bool)>,
+    lo_inclusive: bool,
+}
+
+/// What a step of a walk found.
+pub(crate) enum Step {
+    /// No point is left in range.
+    Done,
+    /// A point before the range, passed.
+    Skipped,
+    /// A point in range: its part (none for the buffer) and row.
+    Point(Option<usize>, u64),
 }
 
 /// The carried state of a series: its group and its chains.
@@ -1073,7 +1272,7 @@ const GROUP_SLOT_BYTES: usize = size_of::<Option<GroupCells>>() + size_of::<u64>
 
 impl Snapshot {
     /// The columns of the buffered metric batches, frozen then active.
-    fn metric_buffer(&self) -> Result<Vec<MetricColumns<'_>>> {
+    pub(crate) fn metric_buffer(&self) -> Result<Vec<MetricColumns<'_>>> {
         self.vis
             .metric_frozen
             .iter()
@@ -1236,10 +1435,10 @@ impl Snapshot {
     }
 
     /// The part inputs of a read of the whole range, with every record.
-    fn part_inputs(&self, r: &Resolved) -> Vec<PartInput<'_>> {
+    fn part_inputs(&self, r: &Resolved) -> Vec<PartInput> {
         r.records
             .iter()
-            .map(|(i, e)| PartInput::new(&self.vis.metric_parts[*i], e.clone()))
+            .map(|(i, e)| PartInput::new(Arc::clone(&self.vis.metric_parts[*i]), e.clone()))
             .collect()
     }
 
@@ -1420,10 +1619,10 @@ impl Snapshot {
         let mut key_at = 0;
         for &(start, _) in &clusters {
             let key_end = key_at + keys[key_at..].partition_point(|k| k.window == start);
-            let inputs: Vec<PartInput<'_>> = records
+            let inputs: Vec<PartInput> = records
                 .iter()
                 .filter(|(i, _)| cluster_of(parts[*i].meta.window_start_ns) == start)
-                .map(|(i, e)| PartInput::new(&parts[*i], e.clone()))
+                .map(|(i, e)| PartInput::new(Arc::clone(&parts[*i]), e.clone()))
                 .collect();
             let mut merge = Merge::new(inputs, &buf, &keys[key_at..key_end], Proj::for_kind(kind));
             key_at = key_end;

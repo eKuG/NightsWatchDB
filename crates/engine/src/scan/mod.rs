@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nwdb_core::{Error, Result};
 
 mod logs;
+mod metrics;
 
 /// Limits of one scan.
 pub struct ScanLimits {
