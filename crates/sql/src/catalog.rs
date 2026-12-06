@@ -855,6 +855,9 @@ pub(crate) fn install(ctx: &SessionContext, tables: &[Arc<dyn Table>], state_byt
     }
     ctx.register_udtf("pg_get_keywords", Arc::new(Keywords));
     let infos = infos(tables);
+    ctx.register_udf(functions::regclass_udf(
+        infos.iter().map(|i| (i.name.clone(), i.oid)).collect(),
+    ));
     let pg = Arc::new(MemorySchemaProvider::new());
     for (n, t) in catalog_tables(&infos) {
         pg.register_table(n.to_string(), t).expect("register");

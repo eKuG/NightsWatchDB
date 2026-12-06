@@ -1075,13 +1075,7 @@ async fn a_huge_parameter_number_is_an_error_and_the_server_process_lives() {
     limited(120, async {
         let mut server = ChildServer::start();
         let addr = server.addr;
-        for n in [
-            "65536",
-            "70000",
-            "1000000000",
-            "2147483647",
-            "4294967295",
-        ] {
+        for n in ["65536", "70000", "1000000000", "2147483647", "4294967295"] {
             let sql = format!("select ${n} as v");
             let mut c = Client::connect(addr).await;
             c.send_all(&[parse("", &sql, &[]), describe(b'S', ""), sync()])

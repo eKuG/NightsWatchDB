@@ -1,6 +1,7 @@
 //! The engine of the crate: limits, a fresh session per statement, prepare and a streaming execute.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,19 +111,21 @@ impl Sql {
             .shared
             .threads
             .run(move |handle| -> Result<_, SqlError> {
-                let parsed = statement::parse(&job_text)?;
-                let mut schema = Arc::new(Schema::empty());
-                let mut types = vec![];
-                if let Some(stmt) = parsed.statement {
-                    let planned = handle.block_on(shared.plan(stmt))?;
-                    types = parameter_types_of(&planned.plan, &hints)?;
-                    // A placeholder has no type in the plan: the columns computed from one are typed
-                    // once the placeholders carry the types they are bound with.
-                    let typed = bind(planned.plan.clone(), &types, &vec![None; types.len()])
-                        .unwrap_or(planned.plan);
-                    schema = present(typed.schema().as_arrow()).0;
-                }
-                Ok((parsed.kind, schema, types))
+                guarded_job(|| {
+                    let parsed = statement::parse(&job_text)?;
+                    let mut schema = Arc::new(Schema::empty());
+                    let mut types = vec![];
+                    if let Some(stmt) = parsed.statement {
+                        let planned = handle.block_on(shared.plan(stmt))?;
+                        types = parameter_types_of(&planned.plan, &hints)?;
+                        // A placeholder has no type in the plan: the columns computed from one are typed
+                        // once the placeholders carry the types they are bound with.
+                        let typed = bind(planned.plan.clone(), &types, &vec![None; types.len()])
+                            .unwrap_or(planned.plan);
+                        schema = present(typed.schema().as_arrow()).0;
+                    }
+                    Ok((parsed.kind, schema, types))
+                })
             })
             .await??;
         Ok(Prepared {
@@ -219,19 +222,21 @@ impl Prepared {
             .shared
             .threads
             .run(move |handle| -> Result<_, SqlError> {
-                let stmt = statement::parse(&text)?
-                    .statement
-                    .ok_or_else(|| SqlError::new(ErrorClass::Internal, "statement has no query"))?;
-                let planned = handle.block_on(shared.plan(stmt))?;
-                let plan = bind(planned.plan, &types, &parameters)?;
-                Ok(handle.block_on(async {
-                    planned
-                        .ctx
-                        .execute_logical_plan(plan)
-                        .await?
-                        .execute_stream()
-                        .await
-                })?)
+                guarded_job(|| {
+                    let stmt = statement::parse(&text)?.statement.ok_or_else(|| {
+                        SqlError::new(ErrorClass::Internal, "statement has no query")
+                    })?;
+                    let planned = handle.block_on(shared.plan(stmt))?;
+                    let plan = bind(planned.plan, &types, &parameters)?;
+                    Ok(handle.block_on(async {
+                        planned
+                            .ctx
+                            .execute_logical_plan(plan)
+                            .await?
+                            .execute_stream()
+                            .await
+                    })?)
+                })
             })
             .await??;
         let (schema, keep) = present(stream.schema().as_ref());
@@ -244,6 +249,24 @@ impl Prepared {
             permit: Some(permit),
         })
     }
+}
+
+/// A panic while a statement is prepared or run ends that statement with an `Internal` error; the
+/// process, the slots and the engine are unharmed.
+fn guarded_job<T>(f: impl FnOnce() -> Result<T, SqlError>) -> Result<T, SqlError> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(panicked(p)))
+}
+
+fn panicked(payload: Box<dyn std::any::Any + Send>) -> SqlError {
+    let what = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    SqlError::new(
+        ErrorClass::Internal,
+        format!("the statement failed unexpectedly\n{what}"),
+    )
 }
 
 struct Planned {
@@ -556,7 +579,9 @@ impl Stream for RowStream {
             ))));
         }
         let inner = this.inner.as_mut().expect("checked above");
-        match inner.as_mut().poll_next(cx) {
+        let polled = catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll_next(cx)));
+        let own = |p| datafusion::error::DataFusionError::External(Box::new(panicked(p)));
+        match polled.unwrap_or_else(|p| Poll::Ready(Some(Err(own(p))))) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => {
                 this.finish();

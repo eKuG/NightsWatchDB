@@ -169,8 +169,8 @@ fn check_tree(stmt: &Df) -> Result<(), SqlError> {
 /// Parse one text. Runs on a thread of [`crate::threads`]; the checks come before anything that
 /// recurses over the tree.
 pub(crate) fn parse(sql: &str) -> Result<Parsed, SqlError> {
+    check_tokens(sql)?;
     let text = canned::apply(sql);
-    check_tokens(&text)?;
     let mut all = DFParser::parse_sql_with_dialect(&text, &PostgreSqlDialect {})?;
     for stmt in &all {
         check_tree(stmt)?;
@@ -202,6 +202,12 @@ pub(crate) fn parse(sql: &str) -> Result<Parsed, SqlError> {
             Sql::Commit { .. } => return control(StatementKind::Commit),
             Sql::Rollback { .. } => return control(StatementKind::Rollback),
             Sql::ShowVariable { variable } => shown = Some(show(variable)?),
+            Sql::ExplainTable { .. } | Sql::ShowTables { .. } | Sql::ShowColumns { .. } => {
+                return Err(SqlError::new(
+                    ErrorClass::FeatureNotSupported,
+                    "DESCRIBE and SHOW TABLES are not supported: read information_schema or pg_catalog",
+                ));
+            }
             Sql::Insert { .. }
             | Sql::Update { .. }
             | Sql::Delete { .. }
@@ -242,9 +248,11 @@ pub(crate) fn parse(sql: &str) -> Result<Parsed, SqlError> {
     })
 }
 
-/// The library's own options live under `datafusion.`; no client may reach them.
+/// The library's own options live under `datafusion.`; no client may reach them. The name may be quoted,
+/// in one piece (`"datafusion.execution.batch_size"`) or in parts, in any case.
 fn is_engine_option(name: &ObjectName) -> bool {
-    matches!(name.0.first(), Some(ObjectNamePart::Identifier(i)) if i.value.eq_ignore_ascii_case("datafusion"))
+    matches!(name.0.first(), Some(ObjectNamePart::Identifier(i))
+        if i.value.split('.').next().is_some_and(|w| w.trim().eq_ignore_ascii_case("datafusion")))
 }
 
 fn read_only() -> SqlError {

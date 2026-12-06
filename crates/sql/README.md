@@ -136,9 +136,10 @@ a quarter of the sizes that ran: 100 levels and 25 tables.
 | `Set` | `SET`, `RESET`, `DISCARD` of a client setting | the caller acknowledges; nothing changes |
 | `Begin`, `Commit`, `Rollback` | transaction statements | the caller acknowledges |
 
-`execute` on anything but a `Query` is an internal error. `SET datafusion.*`
-and `RESET datafusion.*` (the library's own options) are refused, not
-acknowledged. Text with more than one statement is not supported; the caller
+`execute` on anything but a `Query` is an internal error. `SET` and `RESET`
+of a name under `datafusion` (the library's own options) are refused, not
+acknowledged, however the name is written: quoted in one piece
+(`"datafusion.execution.batch_size"`) or in parts, in any case. Text with more than one statement is not supported; the caller
 splits it.
 
 ### Limits
@@ -160,8 +161,14 @@ has the same effect on the scans without an error.
 `Syntax` (also other invalid statements: types, arguments), `UndefinedTable`,
 `UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
 `ResourceLimit`, `TooComplex` (nesting, table count or parameter number over
-the bounds above), `Deadline`, `Cancelled`, `Internal`. The class comes from the
-SQL library's error variants. Only a missing table or function has no variant
+the bounds above), `Deadline`, `Cancelled`, `DataException`, `Internal`.
+`DataException` is a value that cannot be computed (division by zero, a cast
+that fails, a value out of range, an argument a function cannot take): an
+error of that statement with those data. `Internal` is a bug, a failure of
+the storage, or a failure of the library that fits no other class. A panic
+while a statement is prepared or run ends that statement with `Internal`; its
+slot is released and the engine answers the next statement. The class comes
+from the SQL library's error variants. Only a missing table or function has no variant
 and is recognised by the fixed start of its message (`error.rs`). A table's own
 `SqlError` passes through the library unchanged. The wire front end maps the
 classes to SQLSTATE.
@@ -215,7 +222,9 @@ queries by it.
 Output is named like PostgreSQL: `?column?` for an unnamed constant or
 operator, the function name for a function call (`count` for `count(*)`).
 Helper columns a rewrite needs (an `ORDER BY` subquery moved into the select
-list) and the unique suffix of a duplicate name are never shown.
+list) are never shown; the unique suffix that keeps a duplicate name apart for
+the library is not shown either, so `SELECT name, name` has two columns named
+`name`.
 
 ### What the recorded statements are
 
@@ -235,12 +244,25 @@ How they are made to plan:
 - `rewrite.rs` rewrites the parsed statement: schema-qualified function and
   type names, `OPERATOR(pg_catalog.~)`, `COLLATE`, `ARRAY(subquery)`, scalar
   functions used as tables, `ORDER BY` subqueries, duplicate output names,
-  `'pg_class'::regclass`, correlated scalar subqueries.
+  `'name'::regclass` (the oid of the table; an unknown name is an
+  `UndefinedTable` error), correlated scalar subqueries. A rewrite that can
+  change what a statement means (`COLLATE` dropped, `ARRAY(subquery)`, a
+  scalar subquery made one row, a condition hoisted out of a subquery, an
+  `ORDER BY` subquery moved into the select list) runs only when every table
+  the statement reads is a catalog table (`pg_catalog.*`, `information_schema.*`,
+  decided on the parsed statement, sub-selects, CTEs and joins included). A
+  statement that reads a storage table or no table gets only the rewrites that
+  keep its meaning; what the library cannot plan of it is the library's own
+  error. Of the catalog statements, `ARRAY(subquery)` is rewritten only
+  without `LIMIT` and its element order is not kept, and a correlated
+  `count` is not hoisted.
 - `canned.rs` replaces the seven `psql` statements the library cannot plan
   (items 6, 7, 9, 13, 14, 15 and 17 of the corpus: the `\d` and `\d+` queries
   for policies, publications, column collations and table options). They are
-  tied to `psql` 17, matched on the statement with its white space collapsed,
-  and any text that matches no key is left alone.
+  tied to `psql` 17 and matched on the tokens of the statement (words in any
+  case, white space ignored), so a key inside a string literal or a comment
+  matches nothing. Text that matches no key is returned byte for byte; a match
+  changes only the text of the key.
 
 ## Tables
 
@@ -620,7 +642,8 @@ the message is read. An array parameter has one dimension.
 
 The engine's limits apply as they do to any caller: memory 53200, statement
 slots 53400, deadline 57014 with PostgreSQL's statement-timeout message,
-cancel 57014 with its own message, internal errors XX000. Messages are the
+cancel 57014 with its own message, errors in computing a value 22000,
+internal errors XX000. Messages are the
 first line of the engine's message with anything that looks like a file path
 replaced. Non-protocol bytes (an HTTP request, for one) close the connection.
 End of input from the client, also a half-close, is a disconnect. TCP
@@ -699,7 +722,7 @@ array parameters.
   deadline are what bound the rest.
 - One partition per scan and one partition per statement: a heavy aggregate
   uses one core.
-- `SHOW ALL`, `SHOW TABLES` and `DESCRIBE` are not supported; `SET` has no
+- `SHOW ALL`, `SHOW TABLES`, `SHOW COLUMNS` and `DESCRIBE` are refused (`FeatureNotSupported`); `SET` has no
   effect; there are no indexes, constraints, policies or comments in the
   catalog.
 - `attr` returns a JSON `null` value as the text `null`, and gives NULL for a
