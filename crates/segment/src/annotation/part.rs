@@ -9,6 +9,7 @@ use super::{
 use crate::blocks::{BlockWriter, Blocks, i64_at, u32_at, u64_at};
 use crate::writer::{create_dir_all_synced, parent_of, sync_after_rename, sync_dir};
 use nwdb_core::{Error, PartKind, PartMeta, Result, TraceId, part_dir_name};
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -333,17 +334,30 @@ impl AnnotationReader {
     /// The records in identity order: all of them, or those of one trace. A
     /// lookup reads only the blocks that can hold the trace.
     pub fn cursor(&self, trace: Option<TraceId>) -> AnnotationCursor<'_> {
-        let (start, end) = self.blocks.range(trace.map(|t| t.0));
-        AnnotationCursor {
-            reader: self,
-            trace,
-            next_block: start,
-            end_block: end,
-            comp: Vec::new(),
-            raw: Vec::new(),
-            pos: 0,
-            prev: None,
-            done: false,
+        AnnotationCursor::new(Held::Borrowed(self), trace)
+    }
+
+    /// Like [`cursor`](Self::cursor), but the cursor owns what holds the
+    /// reader, so it borrows nothing and can be kept as long as it is needed.
+    pub fn cursor_held(
+        holder: impl Borrow<AnnotationReader> + Send + Sync + 'static,
+        trace: Option<TraceId>,
+    ) -> AnnotationCursor<'static> {
+        AnnotationCursor::new(Held::Owned(Box::new(holder)), trace)
+    }
+}
+
+/// The reader a cursor reads: borrowed, or kept alive by its holder.
+enum Held<'a> {
+    Borrowed(&'a AnnotationReader),
+    Owned(Box<dyn Borrow<AnnotationReader> + Send + Sync>),
+}
+
+impl Held<'_> {
+    fn get(&self) -> &AnnotationReader {
+        match self {
+            Held::Borrowed(r) => r,
+            Held::Owned(h) => (**h).borrow(),
         }
     }
 }
@@ -351,7 +365,7 @@ impl AnnotationReader {
 /// Reads records in identity order; holds one compressed and one
 /// decompressed block.
 pub struct AnnotationCursor<'a> {
-    reader: &'a AnnotationReader,
+    reader: Held<'a>,
     trace: Option<TraceId>,
     next_block: usize,
     end_block: usize,
@@ -360,6 +374,23 @@ pub struct AnnotationCursor<'a> {
     pos: usize,
     prev: Option<Annotation>,
     done: bool,
+}
+
+impl<'a> AnnotationCursor<'a> {
+    fn new(reader: Held<'a>, trace: Option<TraceId>) -> Self {
+        let (next_block, end_block) = reader.get().blocks.range(trace.map(|t| t.0));
+        Self {
+            reader,
+            trace,
+            next_block,
+            end_block,
+            comp: Vec::new(),
+            raw: Vec::new(),
+            pos: 0,
+            prev: None,
+            done: false,
+        }
+    }
 }
 
 impl AnnotationCursor<'_> {
@@ -378,7 +409,10 @@ impl AnnotationCursor<'_> {
     }
 
     fn load(&mut self, i: usize) -> Result<()> {
-        self.reader.blocks.load(i, &mut self.comp, &mut self.raw)?;
+        self.reader
+            .get()
+            .blocks
+            .load(i, &mut self.comp, &mut self.raw)?;
         self.pos = 0;
         Ok(())
     }
@@ -396,7 +430,9 @@ impl AnnotationCursor<'_> {
             let mut cur = Cursor(&self.raw[self.pos..]);
             let a = decode_record(&mut cur, true)?;
             self.pos = self.raw.len() - cur.0.len();
-            if block_start && a.trace_id.0 != self.reader.blocks.first_key(self.next_block - 1) {
+            if block_start
+                && a.trace_id.0 != self.reader.get().blocks.first_key(self.next_block - 1)
+            {
                 return Err(bad(format!(
                     "block {} does not start with the trace id its table entry names",
                     self.next_block - 1

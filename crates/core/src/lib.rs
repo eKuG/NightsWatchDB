@@ -17,6 +17,7 @@
 //!   builder ([`LogBatchBuilder`]), which shares the origin dictionaries with
 //!   the span builder, its reader ([`LogColumns`]) and the way to tell the
 //!   tables apart ([`table_of`]).
+//! - The Arrow schema of an annotation row ([`annotation_schema`]).
 //! - The definition of the metric tables ([`metric_schema`], the buffer, and
 //!   [`series_schema`] and [`points_schema`], the two tables of a metric
 //!   part), the buffer's builder ([`MetricBatchBuilder`]) and reader
@@ -78,7 +79,7 @@ pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
 pub use record::SpanRecord;
-pub use schema::{Table, col, log_schema, span_schema, table_of};
+pub use schema::{Table, annotation_schema, col, log_schema, span_schema, table_of};
 pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};

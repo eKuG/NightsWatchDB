@@ -162,6 +162,10 @@ pub mod col {
         EXEMPLARS = "exemplars",
         FIRST_POINT = "first_point",
         POINTS = "points",
+        SOURCE = "source",
+        VALUE = "value",
+        LABEL = "label",
+        COMMENT = "comment",
     }
 }
 
@@ -302,6 +306,32 @@ fn build() -> SchemaRef {
 pub fn log_schema() -> SchemaRef {
     static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
     SCHEMA.get_or_init(build_log).clone()
+}
+
+/// The Arrow schema of an annotation row, as a scan of annotations returns
+/// it: one row per annotation shown. `span_id` is null for an annotation on a
+/// trace as a whole, `value`, `label` and `comment` are null when the
+/// annotation has none, and `arrival` is the number of the log record the
+/// annotation arrived in. A delete is never a row.
+pub fn annotation_schema() -> SchemaRef {
+    static SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            use DataType::*;
+            let f = |name: &str, ty: DataType, nullable: bool| Field::new(name, ty, nullable);
+            Arc::new(Schema::new(vec![
+                f(col::TRACE_ID, FixedSizeBinary(16), false),
+                f(col::SPAN_ID, FixedSizeBinary(8), true),
+                f(col::NAME, Utf8, false),
+                f(col::SOURCE, Utf8, false),
+                f(col::TIME_NS, Int64, false),
+                f(col::VALUE, Float64, true),
+                f(col::LABEL, Utf8, true),
+                f(col::COMMENT, Utf8, true),
+                f(col::ARRIVAL, UInt64, false),
+            ]))
+        })
+        .clone()
 }
 
 fn build_log() -> SchemaRef {

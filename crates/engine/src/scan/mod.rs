@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nwdb_core::{Error, Result};
 
+mod annotations;
 mod logs;
 
 /// Limits of one scan.
