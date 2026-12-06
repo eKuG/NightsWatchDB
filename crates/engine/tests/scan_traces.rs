@@ -403,6 +403,47 @@ fn a_range_never_loses_a_trace_whose_merged_start_is_inside_it() {
     e.shutdown().unwrap();
 }
 
+/// What the range certainly rules out is not returned: a trace whose merged
+/// start is outside it, though one of its partials is inside, and traces of
+/// parts the range does not touch. (The contract allows more rows; this pins
+/// that the range is used where it is safe.)
+#[test]
+fn a_range_is_used_where_it_is_certainly_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    for w in 0..10i64 {
+        put(&e, &[t(w as u128 + 1, 1, w * 1_000 + 10)]);
+        e.flush().unwrap();
+    }
+    // Three traces in one row group: a range inside it returns the one.
+    put(&e, &[t(11, 1, 500), t(12, 1, 600), t(13, 1, 700)]);
+    e.flush().unwrap();
+    // Trace 1 also has a partial in window 5000, and trace 2 one in the
+    // buffer: their merged starts stay 10 and 1,010.
+    put(&e, &[t(1, 2, 5_100)]);
+    e.flush().unwrap();
+    put(&e, &[t(2, 2, 7_100)]);
+    let snap = e.snapshot();
+    let ids = |from: i64, to: i64| -> Vec<u128> {
+        let mut v: Vec<u128> = scanned(&snap, from, to)
+            .iter()
+            .map(|s| u128::from_be_bytes(s.trace_id.0))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(ids(3_000, 3_999), [4]);
+    assert_eq!(ids(20_000, 30_000), Vec::<u128>::new());
+    assert_eq!(ids(-30_000, -20_000), Vec::<u128>::new());
+    // The partial of trace 1 at 5,100 and of trace 2 at 7,100 are inside, and
+    // the traces start earlier.
+    assert_eq!(ids(5_000, 5_999), [6]);
+    assert_eq!(ids(7_000, 7_999), [8]);
+    assert_eq!(ids(10, 10), [1]);
+    assert_eq!(ids(600, 650), [12]);
+    e.shutdown().unwrap();
+}
+
 fn names(b: &RecordBatch) -> Vec<String> {
     b.schema()
         .fields()
