@@ -78,7 +78,68 @@ impl From<DataFusionError> for SqlError {
         if let Some(own) = find_own(&e) {
             return own.clone();
         }
-        SqlError::new(classify(&e), e.to_string())
+        SqlError::new(classify(&e), message(&e))
+    }
+}
+
+/// The text a client sees. The library prints a parser error in its debug form
+/// (`ParserError("Expected: ...")`) and a spent memory pool as a list of consumers; both become sentences.
+fn message(e: &DataFusionError) -> String {
+    if pool_exhausted(e) {
+        let m = e.to_string();
+        let what = if m.contains("Sort") {
+            "a sort"
+        } else if m.contains("Join") {
+            "a join"
+        } else if m.contains("Agg") || m.contains("Group") {
+            "an aggregate"
+        } else {
+            "this statement"
+        };
+        // Only some of the library's messages name the size of the pool.
+        let limit = m
+            .split_once("pool_size: ")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map_or(String::new(), |(size, _)| format!(" of {size}"));
+        return format!(
+            "the statement needed more memory for {what} than its memory limit{limit} allows: \
+             add a LIMIT or a WHERE, or select fewer columns"
+        );
+    }
+    match e {
+        DataFusionError::SQL(inner, _) => match inner.as_ref() {
+            ParserError::ParserError(m) | ParserError::TokenizerError(m) => {
+                format!("syntax error: {}", lower_position(m))
+            }
+            ParserError::RecursionLimitExceeded => "statement is nested too deeply".into(),
+        },
+        DataFusionError::Diagnostic(_, inner) => message(inner),
+        DataFusionError::Shared(inner) => message(inner),
+        _ => e.to_string(),
+    }
+}
+
+/// Whether the library's memory pool refused an allocation, however deep it wrapped the error.
+fn pool_exhausted(e: &DataFusionError) -> bool {
+    match e {
+        DataFusionError::ResourcesExhausted(_) => true,
+        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+            pool_exhausted(inner)
+        }
+        DataFusionError::Shared(inner) => pool_exhausted(inner),
+        _ => false,
+    }
+}
+
+/// `Expected: x, found: y at Line: 1, Column: 2` as `expected x, found: y at line 1, column 2`.
+fn lower_position(m: &str) -> String {
+    let m = match m.strip_prefix("Expected: ") {
+        Some(rest) => format!("expected {rest}"),
+        None => m.to_string(),
+    };
+    match m.rsplit_once(" at Line: ") {
+        Some((head, pos)) => format!("{head} at line {}", pos.replace("Column: ", "column ")),
+        None => m,
     }
 }
 

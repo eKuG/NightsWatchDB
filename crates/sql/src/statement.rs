@@ -100,6 +100,22 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// `COPY` in either direction (also what psql's `\copy` sends) is refused before parsing, because the
+/// parser reports it as a syntax error.
+fn refuse_copy(sql: &str) -> Result<(), SqlError> {
+    let first = Tokenizer::new(&PostgreSqlDialect {}, sql)
+        .tokenize()
+        .ok()
+        .and_then(|t| t.into_iter().find(|t| !matches!(t, Token::Whitespace(_))));
+    match first {
+        Some(Token::Word(w)) if w.keyword == Keyword::COPY => Err(SqlError::new(
+            ErrorClass::ReadOnly,
+            "COPY is refused: the session is read-only and answers queries only; run a SELECT and export its result in the client",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Nesting of the parsed statement. Stops at the first level over the limit, so it recurses at most that
 /// deep however deep the tree is.
 struct Depth {
@@ -173,6 +189,7 @@ fn check_tree(stmt: &Df) -> Result<(), SqlError> {
 /// recurses over the tree.
 pub(crate) fn parse(sql: &str) -> Result<Parsed, SqlError> {
     check_tokens(sql)?;
+    refuse_copy(sql)?;
     let text = canned::apply(sql);
     let mut all = DFParser::parse_sql_with_dialect(&text, &PostgreSqlDialect {})?;
     for stmt in &all {
