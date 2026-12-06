@@ -570,3 +570,93 @@ pub async fn error_class(sql: &Sql, text: &str) -> nwdb_sql::ErrorClass {
         Err(e) => e.class(),
     }
 }
+
+/// What a `ProbeTable` does after its first batch.
+#[derive(Clone, Copy)]
+pub enum Probe {
+    /// Waits for the stop flag without producing anything.
+    WaitsForStop,
+    /// Keeps producing and never looks at the stop flag.
+    IgnoresStop,
+}
+
+/// A table that gives one batch and then waits or keeps going, to see how the adapter ends a scan.
+/// A scan that is never told ends by itself after four seconds, so a broken adapter fails a test
+/// instead of leaving a thread behind.
+pub struct ProbeTable {
+    pub name: &'static str,
+    pub mode: Probe,
+    pub ended: Arc<AtomicBool>,
+}
+
+struct ProbeIter {
+    mode: Probe,
+    first: bool,
+    started: std::time::Instant,
+    stop: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+}
+
+fn probe_batch() -> Option<Result<RecordBatch, SqlError>> {
+    Some(Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from_iter_values(0..10))],
+    )
+    .unwrap()))
+}
+
+impl Iterator for ProbeIter {
+    type Item = Result<RecordBatch, SqlError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if std::mem::take(&mut self.first) {
+            return probe_batch();
+        }
+        let over = |t: &std::time::Instant| t.elapsed() > Duration::from_secs(4);
+        match self.mode {
+            Probe::WaitsForStop => {
+                while !self.stop.load(Ordering::Relaxed) && !over(&self.started) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None
+            }
+            Probe::IgnoresStop => {
+                if over(&self.started) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                probe_batch()
+            }
+        }
+    }
+}
+
+impl Drop for ProbeIter {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Table for ProbeTable {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn schema(&self) -> SchemaRef {
+        FixedTable::schema_of(&[("n", DataType::Int64, false)])
+    }
+
+    fn hints(&self) -> TableHints {
+        TableHints::default()
+    }
+
+    fn scan(&self, request: ScanRequest) -> Result<ScanIter, SqlError> {
+        Ok(Box::new(ProbeIter {
+            mode: self.mode,
+            first: true,
+            started: std::time::Instant::now(),
+            stop: request.stop,
+            ended: self.ended.clone(),
+        }))
+    }
+}

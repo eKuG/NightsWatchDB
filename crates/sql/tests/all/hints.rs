@@ -219,9 +219,12 @@ async fn a_table_returning_the_wrong_columns_is_an_internal_error() {
         Default::default(),
     );
     let sql = engine(source, Default::default());
-    assert_eq!(
-        error_class(&sql, "SELECT n FROM bad").await,
-        ErrorClass::Internal
+    let e = run(&sql, "SELECT n FROM bad").await.unwrap_err();
+    assert_eq!(e.class(), ErrorClass::Internal);
+    assert!(
+        e.message().contains("other than the requested"),
+        "{}",
+        e.message()
     );
 }
 
