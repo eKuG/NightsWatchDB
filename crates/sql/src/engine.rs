@@ -22,8 +22,9 @@ use tokio::time::Sleep;
 
 use crate::catalog::{self, PgTypes};
 use crate::rewrite::HIDDEN;
-use crate::statement::{self, StatementKind};
+use crate::statement::{self, Segment, StatementKind};
 use crate::table::{Source, Table};
+use crate::threads::Threads;
 use crate::{ErrorClass, SqlError};
 
 /// How long a statement over the concurrency cap waits for a free slot before it fails.
@@ -54,10 +55,14 @@ impl Default for Limits {
     }
 }
 
+/// Parameters a statement may have: the count of a Bind message is 16 bits.
+pub(crate) const MAX_PARAMETERS: usize = 65_535;
+
 struct Shared {
     source: Arc<dyn Source>,
     limits: Limits,
     slots: Arc<Semaphore>,
+    threads: Threads,
 }
 
 /// The SQL engine over one [`Source`]. Cheap to clone; clones share the concurrency cap.
@@ -72,49 +77,72 @@ impl Sql {
         Self {
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(limits.max_statements)),
+                threads: Threads::new(),
                 source,
                 limits,
             }),
         }
     }
 
+    /// Cut a text into its statements. Runs on the planning threads (see the README), so the caller's
+    /// runtime does not spend its threads or its stack on the text.
+    pub(crate) async fn split(&self, sql: &str) -> Result<Vec<Segment>, SqlError> {
+        let sql = sql.to_string();
+        self.shared
+            .threads
+            .run(move |_| statement::split(&sql))
+            .await?
+    }
+
     /// Parse and plan `sql` without running it. `parameter_types` are hints for `$n` placeholders whose type
-    /// the planner cannot infer from the statement; an inferred type wins over a hint.
+    /// the planner cannot infer from the statement; an inferred type wins over a hint. The text is parsed
+    /// and planned on a thread of the engine, with a stack of its own; only the text is kept.
     pub async fn prepare(
         &self,
         sql: &str,
         parameter_types: &[Option<DataType>],
     ) -> Result<Prepared, SqlError> {
-        let parsed = statement::parse(sql)?;
-        let mut prepared = Prepared {
+        let text: Arc<str> = sql.into();
+        let shared = self.shared.clone();
+        let hints = parameter_types.to_vec();
+        let job_text = text.clone();
+        let (kind, schema, parameter_types) = self
+            .shared
+            .threads
+            .run(move |handle| -> Result<_, SqlError> {
+                let parsed = statement::parse(&job_text)?;
+                let mut schema = Arc::new(Schema::empty());
+                let mut types = vec![];
+                if let Some(stmt) = parsed.statement {
+                    let planned = handle.block_on(shared.plan(stmt))?;
+                    types = parameter_types_of(&planned.plan, &hints)?;
+                    // A placeholder has no type in the plan: the columns computed from one are typed
+                    // once the placeholders carry the types they are bound with.
+                    let typed = bind(planned.plan.clone(), &types, &vec![None; types.len()])
+                        .unwrap_or(planned.plan);
+                    schema = present(typed.schema().as_arrow()).0;
+                }
+                Ok((parsed.kind, schema, types))
+            })
+            .await??;
+        Ok(Prepared {
             shared: self.shared.clone(),
-            kind: parsed.kind,
-            statement: parsed.statement,
-            schema: Arc::new(Schema::empty()),
-            parameter_types: vec![],
-        };
-        if let Some(stmt) = &prepared.statement {
-            let planned = self.shared.plan(stmt).await?;
-            prepared.parameter_types = parameter_types_of(&planned.plan, parameter_types)?;
-            // A placeholder has no type in the plan: the columns computed from one are typed once the
-            // placeholders carry the types they are bound with.
-            let typed = bind(
-                planned.plan.clone(),
-                &prepared.parameter_types,
-                &vec![None; prepared.parameter_types.len()],
-            )
-            .unwrap_or(planned.plan);
-            prepared.schema = present(typed.schema().as_arrow()).0;
-        }
-        Ok(prepared)
+            kind,
+            text,
+            schema,
+            parameter_types,
+        })
     }
 }
 
 /// A planned statement.
+///
+/// It keeps the text, not the syntax tree (which costs a multiple of the text): every run parses and plans
+/// again.
 pub struct Prepared {
     shared: Arc<Shared>,
     kind: StatementKind,
-    statement: Option<Df>,
+    text: Arc<str>,
     schema: SchemaRef,
     parameter_types: Vec<DataType>,
 }
@@ -152,12 +180,12 @@ impl Prepared {
         parameters: &[Option<String>],
         cancel: Cancel,
     ) -> Result<RowStream, SqlError> {
-        let Some(stmt) = &self.statement else {
+        if self.kind != StatementKind::Query {
             return Err(SqlError::new(
                 ErrorClass::Internal,
                 "a control statement is answered by the caller, not executed",
             ));
-        };
+        }
         if parameters.len() != self.parameter_types.len() {
             return Err(SqlError::new(
                 ErrorClass::Syntax,
@@ -183,14 +211,29 @@ impl Prepared {
                     )
                 })?
                 .map_err(|_| SqlError::new(ErrorClass::Internal, "statement slots closed"))?;
-        let planned = self.shared.plan(stmt).await?;
-        let plan = bind(planned.plan, &self.parameter_types, parameters)?;
-        let stream = planned
-            .ctx
-            .execute_logical_plan(plan)
-            .await?
-            .execute_stream()
-            .await?;
+        let shared = self.shared.clone();
+        let text = self.text.clone();
+        let types = self.parameter_types.clone();
+        let parameters = parameters.to_vec();
+        let stream = self
+            .shared
+            .threads
+            .run(move |handle| -> Result<_, SqlError> {
+                let stmt = statement::parse(&text)?
+                    .statement
+                    .ok_or_else(|| SqlError::new(ErrorClass::Internal, "statement has no query"))?;
+                let planned = handle.block_on(shared.plan(stmt))?;
+                let plan = bind(planned.plan, &types, &parameters)?;
+                Ok(handle.block_on(async {
+                    planned
+                        .ctx
+                        .execute_logical_plan(plan)
+                        .await?
+                        .execute_stream()
+                        .await
+                })?)
+            })
+            .await??;
         let (schema, keep) = present(stream.schema().as_ref());
         Ok(RowStream {
             schema,
@@ -210,12 +253,12 @@ struct Planned {
 
 impl Shared {
     /// A fresh session over the tables of one `Source::statement()` call, and the checked plan.
-    async fn plan(&self, stmt: &Df) -> Result<Planned, SqlError> {
+    async fn plan(&self, stmt: Df) -> Result<Planned, SqlError> {
         let tables = self.source.statement()?;
         validate(&tables)?;
         let ctx = session(&self.limits)?;
         catalog::install(&ctx, &tables, self.limits.scan_state_bytes);
-        let plan = ctx.state().statement_to_plan(stmt.clone()).await?;
+        let plan = ctx.state().statement_to_plan(stmt).await?;
         // Every statement goes through this check: DDL, DML, COPY and engine statements are refused.
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -287,6 +330,14 @@ fn parameter_types_of(
         .filter_map(|k| k.strip_prefix('$')?.parse::<usize>().ok())
         .max()
         .unwrap_or(0);
+    if count > MAX_PARAMETERS {
+        return Err(SqlError::new(
+            ErrorClass::TooComplex,
+            format!(
+                "statement is too complex: it uses parameter ${count}, at most {MAX_PARAMETERS} parameters are allowed"
+            ),
+        ));
+    }
     Ok((1..=count)
         .map(|i| {
             found
@@ -443,6 +494,11 @@ impl RowStream {
     /// The result columns, as `Prepared::schema`.
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// When the statement's deadline passes.
+    pub(crate) fn deadline_at(&self) -> tokio::time::Instant {
+        self.deadline.deadline()
     }
 
     fn finish(&mut self) {
