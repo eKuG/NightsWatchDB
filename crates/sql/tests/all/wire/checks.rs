@@ -69,7 +69,7 @@ impl Drop for ServerRuntime {
     }
 }
 
-const CHILD: &str = "NWDB_WIRE_CHECKS_CHILD";
+pub(crate) const CHILD: &str = "NWDB_WIRE_CHECKS_CHILD";
 
 /// A server in a process of its own, for inputs that might end the process.
 pub(crate) struct ChildServer {
