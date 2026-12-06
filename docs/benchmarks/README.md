@@ -1033,7 +1033,7 @@ returned 10,000,039.
 | 3 | `select * from spans where trace_id = '<id>'` (a trace of 66 spans) | 66 | 1.910 | 2.493 | open a trace: 0.597, 0.690 ms |
 | 4 | `select service_name, count(*), avg(end_ns - start_ns) from spans group by service_name` (all 10,000,039 spans) | 12 | 99.055 | 112.650 | |
 | 5 | the same, with `start_time` in one hour (2026-01-01 12:00 to 13:00 UTC; 427,730 spans) | 12 | 9.119 | 12.182 | |
-| 6 | `select count(*) from spans where <that hour> and attr(attrs, 'gen_ai.provider.name') = 'anthropic'` | 1 (74,118) | 326.948 | 332.476 | |
+| 6 | `select count(*) from spans where <that hour> and attr(attrs, 'gen_ai.provider.name') = '<one provider>'` | 1 (74,118) | 326.948 | 332.476 | |
 | 7 | `select date_bin('1 minute', p.time, timestamp '1970-01-01') as t, avg(coalesce(p.double_value, p.int_value)) from metric_points p join metric_series s on s.series_id = p.series_id where s.name = 'system.network.io' group by t order by t` (120 series, 172,800 points, the whole 24 hours) | 1,440 | 566.814 | 580.390 | |
 | 8 | `select * from spans limit 200` | 200 | 7.529 | 8.415 | |
 
