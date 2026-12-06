@@ -782,6 +782,87 @@ async fn timestamp_parameters_at_both_ends_of_the_range_come_back_unchanged() {
     .await;
 }
 
+/// The statements whose time text is outside the nanosecond range, with the parameters they take.
+const OUT_OF_RANGE: [(&str, &[&str]); 3] = [
+    ("select '9999-12-31'::timestamptz", &[]),
+    (
+        "select count(*) from spans where start_time < '9999-12-31'::timestamptz",
+        &[],
+    ),
+    (
+        "select count(*) from spans where start_time < $1::timestamptz",
+        &["9999-12-31"],
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_text_outside_the_nanosecond_range_is_22008_in_a_plain_sentence() {
+    limited(60, async {
+        let sql = engine();
+        for (text, params) in OUT_OF_RANGE {
+            let params: Vec<Option<String>> = params.iter().map(|p| Some(p.to_string())).collect();
+            let e = crate::support::run_with(&sql, text, &params)
+                .await
+                .expect_err(text);
+            let m = e.message();
+            assert_eq!(e.class(), ErrorClass::DatetimeOverflow, "{text}: {m}");
+            assert!(
+                m.contains("1677") && m.contains("2262") && !m.contains("Optimizer rule"),
+                "{text}: {m}"
+            );
+            // The session is usable afterwards.
+            let ok = crate::support::scalar(&sql, "select 1").await;
+            assert_eq!(ok.as_deref(), Some("1"), "{text}");
+        }
+        let edge = crate::support::scalar(&sql, "select '2262-04-11'::timestamptz").await;
+        assert!(edge.is_some(), "the last day of the range is refused");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constant_that_fails_to_fold_shows_its_cause_and_not_the_optimizer_rule() {
+    limited(60, async {
+        let sql = engine();
+        for text in ["select 'infinity'::timestamptz", "select 'abc'::int"] {
+            let e = crate::support::run(&sql, text).await.expect_err(text);
+            assert!(!e.message().contains("Optimizer rule"), "{text}: {e}");
+            assert!(
+                e.message().contains("Cast error") || e.message().contains("Parser error"),
+                "{text}: {e}"
+            );
+        }
+        let e = crate::support::run(&sql, "select 'abc'::int")
+            .await
+            .unwrap_err();
+        assert_eq!(e.class(), ErrorClass::DataException, "{e}");
+        assert!(e.message().contains("'abc'"), "{e}");
+        let ok = crate::support::scalar(&sql, "select 1").await;
+        assert_eq!(ok.as_deref(), Some("1"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_text_outside_the_nanosecond_range_is_22008_on_the_wire() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        let r = c.simple("select '9999-12-31'::timestamptz").await;
+        let errs = r.errors();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].0, "22008", "{errs:?}");
+        assert!(!errs[0].1.contains("Optimizer rule"), "{errs:?}");
+        let r = c.simple("select 1").await;
+        assert!(
+            r.errors().is_empty(),
+            "the session is unusable: {:?}",
+            r.errors()
+        );
+    })
+    .await;
+}
+
 // ---- sockets that have not started up ----
 
 #[tokio::test(flavor = "multi_thread")]

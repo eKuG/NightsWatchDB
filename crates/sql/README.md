@@ -542,7 +542,9 @@ this crate's. No type of the SQL library is in the public API.
   text and in binary; compared with a time column of the tables, which holds
   nanoseconds, a value before 1677-09-21 or after 2262-04-11 becomes the
   earliest or the latest nanosecond, before or after every stored time, and
-  a value that is not a timestamp is a data error, 22000), `oid`,
+  a value that is not a timestamp is a data error, 22000; a timestamp text
+  in a literal or a cast, such as `'9999-12-31'::timestamptz`, outside
+  1677-09-21 to 2262-04-11 is refused with 22008 and is not saturated), `oid`,
   `int8[]`, `float8[]`, `text[]`. The Arrow Null type is sent as `text` with
   NULL in every row. Any other type is sent as text, in text format only; a
   binary result format for it is refused at `Bind` with 0A000, as is a binary
@@ -580,7 +582,8 @@ the message is read. An array parameter has one dimension.
 
 The engine's limits apply as they do to any caller: memory 53200, statement
 slots 53400, deadline 57014 with PostgreSQL's statement-timeout message,
-cancel 57014 with its own message, errors in computing a value 22000,
+cancel 57014 with its own message, errors in computing a value 22000, a time
+outside the nanosecond range 22008 (`DatetimeOverflow`),
 internal errors XX000. Messages are the
 first line of the engine's message with anything that looks like a file path
 replaced. Non-protocol bytes (an HTTP request, for one) close the connection.
@@ -919,7 +922,7 @@ first). Dropping the stream tells the driver to stop without an error.
 `UndefinedColumn`, `UndefinedFunction`, `FeatureNotSupported`, `ReadOnly`,
 `ResourceLimit`, `TooComplex` (tokens, nesting, relations, weight, wildcards,
 the plan's size, scans or parameter number over the bounds above),
-`Deadline`, `Cancelled`, `DataException`, `Internal`. A parameter value that
+`Deadline`, `Cancelled`, `DataException`, `DatetimeOverflow`, `Internal`. A parameter value that
 does not convert to its type is a `DataException`.
 `DataException` is a value that cannot be computed (division by zero, a cast
 that fails, a value out of range, an argument a function cannot take): an

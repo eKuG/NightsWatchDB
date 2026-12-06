@@ -41,6 +41,7 @@ pub(super) fn from_sql(e: SqlError) -> WireErr {
         ErrorClass::FeatureNotSupported => ("0A000", e.message()),
         ErrorClass::ReadOnly => ("25006", e.message()),
         ErrorClass::DataException => ("22000", e.message()),
+        ErrorClass::DatetimeOverflow => ("22008", e.message()),
         ErrorClass::ResourceLimit if e.message().starts_with("too many statements") => {
             ("53400", e.message())
         }

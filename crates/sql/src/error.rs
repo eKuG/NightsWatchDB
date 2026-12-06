@@ -33,6 +33,9 @@ pub enum ErrorClass {
     /// A value could not be computed: division by zero, a cast that fails, a value out of range, an
     /// argument a function cannot take. An error of this statement with these data, not of the server.
     DataException,
+    /// A time outside the range this engine holds (nanoseconds, 1677-09-21 to 2262-04-11), in a cast or a
+    /// literal.
+    DatetimeOverflow,
     /// A bug, a failure of the storage, or a failure of the SQL library that is none of the classes above.
     Internal,
 }
@@ -106,7 +109,13 @@ fn message(e: &DataFusionError) -> String {
              add a LIMIT or a WHERE, or select fewer columns"
         );
     }
+    if time_overflow(e) {
+        return "the time is out of range: times here are nanoseconds from 1677-09-21 to 2262-04-11".into();
+    }
     match e {
+        // The library names the optimizer rule that was running when a constant failed to fold; the
+        // client needs the cause.
+        DataFusionError::Context(c, inner) if c.starts_with("Optimizer rule '") => message(inner),
         DataFusionError::SQL(inner, _) => match inner.as_ref() {
             ParserError::ParserError(m) | ParserError::TokenizerError(m) => {
                 format!("syntax error: {}", lower_position(m))
@@ -127,6 +136,23 @@ fn pool_exhausted(e: &DataFusionError) -> bool {
             pool_exhausted(inner)
         }
         DataFusionError::Shared(inner) => pool_exhausted(inner),
+        _ => false,
+    }
+}
+
+/// Whether a cast of a timestamp text overflowed the nanosecond range, however deep the library wrapped
+/// it. The library has no typed variant for it: it is an Arrow cast error with a fixed message shape
+/// (`Overflow converting <time> to Nanosecond. ...`), so this is the narrowest fragment that names it.
+fn time_overflow(e: &DataFusionError) -> bool {
+    match e {
+        DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => {
+            time_overflow(inner)
+        }
+        DataFusionError::Shared(inner) => time_overflow(inner),
+        DataFusionError::ArrowError(inner, _) => matches!(
+            inner.as_ref(),
+            ArrowError::CastError(m) if m.starts_with("Overflow converting ") && m.contains(" to Nanosecond")
+        ),
         _ => false,
     }
 }
@@ -181,6 +207,7 @@ fn classify(e: &DataFusionError) -> ErrorClass {
         }
         DataFusionError::Shared(inner) => classify(inner),
         DataFusionError::Collection(all) => all.first().map_or(Internal, classify),
+        _ if time_overflow(e) => DatetimeOverflow,
         DataFusionError::ArrowError(inner, _) => match inner.as_ref() {
             ArrowError::ExternalError(x) => x
                 .downcast_ref::<DataFusionError>()
