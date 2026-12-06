@@ -5,11 +5,12 @@
 //! Every test runs alone and on a thread of its own under a time bound, so a
 //! hang is a failure.
 //!
-//! Not all of them hold yet. These fail today: the trace scan refused under
-//! its state limit once its cache is full (two tests), its heap growth before
-//! it refuses a large buffer, its stop while it groups the buffered spans, its
-//! cost for split traces looked up in an unrelated order, and a series' fields
-//! after the parts of one of its windows are merged.
+//! Among them: the trace scan is never refused because of its cache (two
+//! tests), does not grow the heap past its state limit before it refuses a
+//! large buffer, sees a stop while it groups the buffered spans, costs about a
+//! pass for split traces looked up in an unrelated order, and a series keeps
+//! its fields when the parts of one of its windows are merged or a buffer of an
+//! earlier window is flushed.
 
 mod common;
 
@@ -951,6 +952,56 @@ fn a_series_keeps_its_fields_when_the_parts_of_a_window_are_merged() {
             after, before,
             "the series' description after the merge, then before it"
         );
+        e.shutdown().unwrap();
+    });
+}
+
+type Described = BTreeMap<[u8; 16], Option<String>>;
+
+/// A series takes its fields from the earliest window that holds it, so a
+/// flush that turns a buffered point of an earlier window into a part does
+/// not change the row: a part of window 2 exists, the buffer holds a point of
+/// window 1 with another description, and the description is the same before
+/// the flush, at every stage of it and after it.
+#[test]
+fn a_series_keeps_its_fields_when_a_buffer_of_an_earlier_window_is_flushed() {
+    bounded(300, || {
+        let dir = tempfile::tempdir().unwrap();
+        let seen: Arc<Mutex<Vec<(nwdb_engine::Stage, Described)>>> = Arc::default();
+        let engine: Arc<Mutex<Option<Engine>>> = Arc::default();
+        let (e2, s2) = (engine.clone(), seen.clone());
+        let mut o = opts(dir.path());
+        o.stage_hook = Some(Arc::new(move |stage| {
+            let e = e2.lock().unwrap().clone();
+            if let Some(e) = e {
+                s2.lock()
+                    .unwrap()
+                    .push((stage, descriptions(&e.snapshot())));
+            }
+            Ok(())
+        }));
+        let e = open(o);
+        *engine.lock().unwrap() = Some(e.clone());
+        let with = |t: i64, d: &str| TMetric {
+            description: Some(d.into()),
+            ..TMetric::gauge("g", "x", t, t)
+        };
+        ingest_metrics(&e, &[with(2 * W + 10, "second")], 0).unwrap();
+        e.flush().unwrap();
+        ingest_metrics(&e, &[with(W + 10, "first")], 0).unwrap();
+        let before = descriptions(&e.snapshot());
+        assert_eq!(before.len(), 1);
+        assert_eq!(before.values().next().unwrap().as_deref(), Some("first"));
+        seen.lock().unwrap().clear();
+        e.flush().unwrap();
+        let after = descriptions(&e.snapshot());
+        assert_eq!(after, before, "after the flush");
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        for (stage, d) in &seen {
+            assert_eq!(*d, before, "at {stage:?}");
+        }
+        *engine.lock().unwrap() = None;
         e.shutdown().unwrap();
     });
 }

@@ -240,8 +240,20 @@ range, then the frozen buffer, then the active buffer.
 
 **Snapshot order.** Parts by part id, then the frozen buffer, then the active
 buffer, each buffer batch by batch and row by row (arrival order). Of points
-with equal `(series_id, time_ns)` the first in snapshot order is kept; a listed
-series takes its fields from the first input that holds it. A flush gives its
+with equal `(series_id, time_ns)` the first in snapshot order is kept. A series
+the series scan lists takes its fields from the earliest window that holds it;
+inside that window from the first input in snapshot order (parts by id, then
+the frozen buffer, then the active buffer), and inside a buffer from its
+earliest point; so they do not depend on part ids across windows, nor on
+whether the data sits in a buffer or a part. A flush writes one part for each
+window of its buffer, from the earliest point of each series in that window,
+and a merge keeps the first input's fields, and both put the data where the
+rule already looks for it (the part's window, after the parts of that window
+that were live), so a flush or a merge does not change a row; a merge that
+runs while a flush publishes cannot reorder the parts of a window (it is
+dropped and chosen again, see the merge's gate). Only retention can change a
+row: when the earliest window that holds a series expires, the row has the
+fields of the next one. A flush gives its
 parts higher ids than every live part and keeps the first copy in arrival order,
 so the copy a read keeps does not change when points move from the buffer into
 parts. A merge takes the newest parts of a window, keeps the earliest input's
@@ -1521,13 +1533,14 @@ does not block, and is not blocked by, ingest or flush.
     other than `time_ns` and `series_id` is asked for; then all of them are.
   - *Series.* One row per series, that is per stream (name, kind,
     temporality, monotonic flag, unit) and `series_id`, however many parts and
-    buffers hold it, with the fields of the first input that holds it (parts
-    by part id, then the frozen buffer, then the active buffer; in the buffers
-    the earliest point, by time and then arrival, of the first buffer that
-    holds it: each buffer is one input, the frozen one before the active one,
-    as the "Snapshot order" rule says, so a series keeps its fields when a
-    flush ends or parts are merged). `description` and `metadata` are not part of
-    the identity and may differ between parts; the first part's are returned.
+    buffers hold it, with the fields of the earliest window that holds it; in
+    that window those of the first input (parts by part id, then the frozen
+    buffer, then the active buffer; in a buffer the earliest point, by time and
+    then arrival), as the "Snapshot order" rule says, so a series keeps its
+    fields when a flush ends or parts are merged, and part ids of different
+    windows do not matter. Retention that removes the earliest window can
+    change the row. `description` and `metadata` are not part of the identity
+    and may differ between parts; those of the first input are returned.
     Columns: those of `series_schema` that describe a series; `first_point`
     and `points` are positions inside one part, mean nothing once parts are
     merged, and are refused as unknown. There is no time range: a series has
@@ -1643,8 +1656,15 @@ does not block, and is not blocked by, ingest or flush.
     per part. The row of another holder is found without decoding its row
     group: the scan reads only the `start_ns` and `trace_id` columns of the
     group the trace's index start points to (24 bytes a row), finds the row by
-    binary search and reads it with the other rows of its block of 8 (blocks counted from the
-    group's first row).
+    binary search and reads it with the other rows of its block: a run of
+    rows of a data page (up to 4,096 rows at a multiple of the block's size
+    from the group's first row), as large as fits an eighth of `state_bytes`
+    at the size a summary was last measured, and 8 rows at least, so a limit
+    of a few MiB gets whole pages and a tiny one small blocks. A read decodes
+    a page of every column whatever the rows asked for, so with the block of a
+    page a page is decoded about once however the lookups are ordered. A
+    block is kept as the summaries it holds and charged at their size in
+    memory.
     The keys of a group and the blocks read are kept for the next lookups
     (least recently used dropped first); the keys of a group that would take
     more than a quarter of `state_bytes` are not kept, and that group is
@@ -1662,16 +1682,27 @@ does not block, and is not blocked by, ingest or flush.
     are dropped to stay within the limit),
     and the partial summaries of the split trace being merged. All of it is
     charged to `ScanLimits.state_bytes`; over it is `InvalidArgument`, never
-    growth. The buffers' summaries are charged as each is built, so a buffer
+    growth. Every charge goes through one function that first drops cached
+    keys and blocks, least recently used first, until the total fits, and
+    refuses only when what cannot be dropped (the buffers' summaries, the group
+    being read, what is held for the trace in hand) is itself over the limit:
+    the cache is never the reason for a refusal. Before the buffered rows are
+    grouped, an upper bound of what grouping them holds (176 bytes a row: the
+    rows and the traces, each twice, while they are sorted) is charged, and so
+    is that and the map of the summaries before the map is allocated, so a
+    buffer that does not fit is refused before the memory is taken. The
+    summaries are charged as each is built, so a buffer
     that does not fit fails the scan as soon as it passes the limit, not after
     it is all built; a block that alone passes the limit is `InvalidArgument`.
     Reading a row decodes one data page of each column, up to 1 MiB for the
     widest, which is not charged: it is freed as soon as the row is read.
     `ScanLimits.stop` is checked before every batch, every
     row of a part's summaries, every read of a partial and every buffered
-    trace summarised when the scan starts (and between the grouping of the
-    buffered rows and the summaries), so a trace with many holders or a large
-    buffer still stops promptly; a stopped scan returns `Error::Unavailable`
+    trace summarised when the scan starts, and while the buffered rows are
+    grouped: between the sorts and inside them (the sorts are made of runs of
+    8,192 values sorted one at a time and merged with a check every 8,192
+    values, and give the sort's order), so a trace with many holders or a
+    large buffer still stops promptly; a stopped scan returns `Error::Unavailable`
     once and ends.
 - `scan_spans(self, from_ns, to_ns, columns, ScanLimits)` (in
   `src/scan/spans.rs`): the same for spans, with the shape, the limits and the
