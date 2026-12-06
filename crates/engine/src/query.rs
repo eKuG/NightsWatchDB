@@ -724,7 +724,7 @@ impl Snapshot {
     }
 
     /// Partial summaries of the traces in the buffers, one per trace.
-    fn buffer_summaries(&self) -> Result<HashMap<TraceId, TraceSummary>> {
+    pub(crate) fn buffer_summaries(&self) -> Result<HashMap<TraceId, TraceSummary>> {
         let batches: Vec<&Arc<RecordBatch>> = self.buffer().collect();
         let cols = batches
             .iter()
@@ -745,7 +745,7 @@ impl Snapshot {
     }
 
     /// The summary row a part holds for one trace, if it holds the trace.
-    fn part_summary(
+    pub(crate) fn part_summary(
         reader: &PartReader,
         id: TraceId,
         stats: &mut ListStats,

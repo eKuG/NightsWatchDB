@@ -1486,6 +1486,102 @@ does not block, and is not blocked by, ingest or flush.
     holds besides batches: the list of row groups of the part being read (16
     bytes each) and the cuts of one buffered batch (16 bytes each); over it
     is `InvalidArgument`, never growth. After any error the iterator ends.
+- `scan_annotations(self, columns, ScanLimits)` (in `src/scan/annotations.rs`):
+  every annotation the snapshot shows, as batches of the columns asked for.
+  Same shape as `scan_logs`: it owns the snapshot, is `Send + 'static` and
+  does synchronous file IO.
+  - *Visibility.* The rows are the winners `annotations(trace, usize::MAX)`
+    returns for every trace, field for field: of the records of one identity
+    (trace, span or none, name, source) the largest `arrival` wins, whether it
+    is in an annotation part, the frozen buffer or the active buffer, and a
+    winning delete leaves no row. Deletes are never returned. The scan reads
+    every annotation part and the buffers once, where `annotations` reads only
+    the parts of the windows that hold the trace; the two agree because a
+    record is stored only in a window that holds its trace and the parts of a
+    window leave with its spans (see Retention).
+  - *No range.* There is no time range, and no part is skipped by its time
+    bounds. A part's bounds hold the `time_ns` of its records, but a record
+    is replaced or deleted by a newer one whatever its `time_ns`, and records
+    of one identity can be in parts of different windows (an annotation goes
+    to the window that ends last among those that hold its trace): the newer
+    record can sit in a part whose bounds are outside any range that holds
+    the older one, and skipping that part would show the older record again.
+    The caller filters on `time_ns`.
+  - *Columns.* Names of `annotation_schema` (`nwdb_core`): `trace_id`
+    FixedSizeBinary(16), `span_id` FixedSizeBinary(8) nullable (null for an
+    annotation on the trace), `name` and `source` Utf8, `time_ns` Int64,
+    `value` Float64 nullable, `label` and `comment` Utf8 nullable, `arrival`
+    UInt64. Same rules as `scan_logs`: the order wanted, each once
+    (`InvalidArgument` otherwise), an empty list gives batches with no column
+    and the right row count.
+  - *Order and size.* Rows come in identity order (trace id, span id with none
+    first, name, source). A batch holds at most `batch_limits.max_rows` rows
+    and at most `batch_limits.max_bytes` bytes of `name`, `source`, `label`
+    and `comment`; an annotation is under 5 KiB, so one over the bound is a
+    batch alone.
+  - *How.* One merge by identity over a cursor of every annotation part
+    (`AnnotationReader::cursor_held`, a cursor that keeps its part alive, so
+    the iterator borrows nothing) and the buffered records sorted by identity
+    (references, 8 bytes each); per identity the largest `arrival` wins, the
+    earlier input on a tie, as `Latest` decides. The records of one identity
+    in the buffers are reduced to the newest before the merge.
+  - *Memory and limits.* Besides the batch it is producing the scan holds one
+    block of each annotation part (counted as 128 KiB per part: a block is at
+    most 32 KiB decompressed and 64 KiB compressed) and 8 bytes per buffered
+    annotation, charged to `ScanLimits.state_bytes` when the scan starts; over
+    it is `InvalidArgument` and nothing is returned. `ScanLimits.stop` is
+    checked before every batch and every record read, so a long run of deletes
+    still stops; a stopped scan returns `Error::Unavailable` once and ends.
+- `scan_traces(self, from_ns, to_ns, columns, ScanLimits)` (in
+  `src/scan/traces.rs`): one summary row per trace visible in the snapshot,
+  as batches of the columns asked for.
+  - *Visibility: the listing's rule.* A row equals field for field the
+    summary `list_traces` returns for the trace (no filters, a range that
+    holds it): the merge (`TraceSummary::merge`) of the partial summaries of
+    every part that holds the trace (the split map) and of the buffers. So
+    `span_count` and the token sums count every copy of a span that was stored
+    twice (a sender's retry across a flush) until the parts that hold the
+    copies are merged, once after; unlike the spans scan and `get_trace`,
+    which show one copy. This is the documented behaviour of the listing, and
+    the scan reproduces it.
+  - *Range.* `from_ns..=to_ns`, both ends inclusive, is a hint on the
+    `start_ns` of the merged summary: every trace whose merged start is in it
+    is returned, others may be, and a returned row is always the whole
+    trace's summary, never a partial one. It is used only where it is safe:
+    row groups whose `start_ns` statistics are outside it are not read, a
+    part whose earliest start is above it is not opened, and a trace whose
+    merged start is outside it, which is known from the in-memory trace
+    indexes (each holder's `start_ns`) and the buffers' partials before any
+    summary row is read for it, is skipped. A part's partial that starts in
+    the range does not decide: a trace whose other holder starts earlier has a
+    merged start outside, and a trace with a partial outside the range and
+    another inside is judged by the smaller.
+  - *Columns.* Names of `summary_schema`, with the rules of `scan_logs`.
+  - *One holder emits each trace, with no set of seen traces.* A trace that is
+    in the buffers is emitted from the buffers: their partial is merged with
+    the partial of each part that holds it (the split map, or the first part
+    whose index has it, as `list_traces` finds them), each read as one summary
+    row. A trace that is not in the buffers is emitted by the one part that
+    holds it, or, if split, by the holder with the earliest `start_ns` in its
+    in-memory index (the lowest position on a tie): every part reads its
+    summary rows, and a row of a split trace is skipped by every holder but
+    that one, which reads one summary row of each other holder and merges the
+    partials in part order. The choice costs no IO. A row group is read once
+    per part; a split trace costs one summary row group read per extra holder
+    (`part_summary`) and one index search per holder.
+  - *Order and size.* No order. A batch holds at most `batch_limits.max_rows`
+    rows and at most `batch_limits.max_bytes` bytes of `root_service`,
+    `root_name`, `models`, `session_id` and `user_id` values; a summary over
+    the bound is a batch alone.
+  - *Memory and limits.* Besides the batch it is producing the scan holds the
+    summaries of the buffers' traces and their ids (bounded by the buffer; they
+    are built when the scan starts, before they can be counted), one summary
+    row group of the part being read (counted at its size in memory), and the
+    partial summaries of the split trace being merged. All of it is charged to
+    `ScanLimits.state_bytes`; over it is `InvalidArgument`, never growth.
+    `ScanLimits.stop` is checked before every batch, every row of a part's
+    summaries and every read of a partial, so a trace with many holders still
+    stops; a stopped scan returns `Error::Unavailable` once and ends.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
