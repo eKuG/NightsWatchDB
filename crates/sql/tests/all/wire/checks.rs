@@ -1007,7 +1007,7 @@ async fn statements_nested_too_deeply_are_errors_and_the_server_process_lives() 
         let addr = server.addr;
         let cap = 256 << 10;
         let mut seen = vec![];
-        for n in [150, 1_000, 5_000, 20_000, 100_000] {
+        for n in [600, 1_000, 5_000, 20_000, 100_000] {
             for (name, sql) in deep_shapes(n) {
                 if sql.len() > cap - 100 {
                     continue;
@@ -1057,8 +1057,9 @@ async fn statements_nested_too_deeply_are_errors_and_the_server_process_lives() 
         }
         // Chains and nesting the engine can run still run.
         for sql in [
-            repeated("select ", "1", "+", 40),
-            repeated("select 1 where ", "true", " and ", 40),
+            repeated("select ", "1", "+", 450),
+            repeated("select ", "'a'", "||", 450),
+            repeated("select 1 where ", "true", " and ", 450),
             format!("select {}1{}", "(".repeat(20), ")".repeat(20)),
             format!("select {}1{}", "(select ".repeat(10), ")".repeat(10)),
         ] {

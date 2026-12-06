@@ -11,6 +11,7 @@ mod exec;
 mod functions;
 mod hints;
 mod readonly;
+mod shapes;
 mod support;
 mod tables;
 mod wire;

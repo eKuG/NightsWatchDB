@@ -24,13 +24,13 @@ type Make = fn(usize) -> String;
 const STATEMENT_CAP: usize = 256 << 10;
 
 /// A session on a raw socket, whose replies are read under a time limit chosen by the test.
-struct Raw {
+pub(crate) struct Raw {
     s: TcpStream,
     got: Vec<u8>,
 }
 
 impl Raw {
-    async fn open(addr: SocketAddr) -> Raw {
+    pub(crate) async fn open(addr: SocketAddr) -> Raw {
         let mut s = TcpStream::connect(addr).await.expect("connect");
         s.write_all(&startup_packet(&[("user", "u")]))
             .await
@@ -44,12 +44,12 @@ impl Raw {
         raw
     }
 
-    async fn send(&mut self, bytes: &[u8]) {
+    pub(crate) async fn send(&mut self, bytes: &[u8]) {
         self.s.write_all(bytes).await.expect("send");
     }
 
     /// The messages up to ReadyForQuery or the end of the stream; `None` if `limit` passes first.
-    async fn reply(&mut self, limit: Duration) -> Option<Vec<Msg>> {
+    pub(crate) async fn reply(&mut self, limit: Duration) -> Option<Vec<Msg>> {
         let end = tokio::time::Instant::now() + limit;
         let mut msgs = vec![];
         let mut chunk = vec![0u8; 64 * 1024];
@@ -77,20 +77,20 @@ impl Raw {
     }
 }
 
-fn code_of(msgs: &[Msg]) -> Option<String> {
+pub(crate) fn code_of(msgs: &[Msg]) -> Option<String> {
     msgs.iter()
         .find(|m| m.tag == b'E')
         .map(|m| problem_of(&m.body).1)
 }
 
-fn message_of(msgs: &[Msg]) -> String {
+pub(crate) fn message_of(msgs: &[Msg]) -> String {
     msgs.iter()
         .find(|m| m.tag == b'E')
         .map(|m| problem_of(&m.body).2)
         .unwrap_or_default()
 }
 
-fn tags(msgs: &[Msg]) -> String {
+pub(crate) fn tags(msgs: &[Msg]) -> String {
     msgs.iter().map(|m| m.tag as char).collect()
 }
 

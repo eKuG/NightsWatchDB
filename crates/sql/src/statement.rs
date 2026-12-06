@@ -4,8 +4,8 @@ use datafusion::sql::parser::{DFParser, ResetStatement, Statement as Df};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    Expr, Ident, ObjectName, ObjectNamePart, Query, Set, SetExpr, Statement as Sql, Visit, Visitor,
-    visit_relations,
+    Expr, Ident, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr,
+    Statement as Sql, TableFactor, Visit, Visitor, visit_relations,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -37,17 +37,30 @@ pub(crate) struct Parsed {
     pub statement: Option<Df>,
 }
 
-/// Levels of nesting a statement may have: expressions, sub-selects, and the operands of a chain of
-/// operators count one level each. Later stages (planning, running the plan, dropping it) recurse once
-/// per level on stacks this crate does not choose; see the README for how the number was measured.
-pub(crate) const MAX_DEPTH: usize = 50;
-/// Tables one FROM clause may name: each is a level of joins in the plan, and running a join nests the
-/// streams of its inputs, which costs far more stack per level than an expression does.
-pub(crate) const MAX_TABLES: usize = 12;
-/// Tokens that can open a level (anything but names, literals and separators) one text may have. This
-/// is what keeps the depth measure itself within the stack of the thread that runs it: no tree is deeper
-/// than this.
+/// Levels of nesting a statement may have once its CTE references are expanded: a query, an expression
+/// (a chain of `a + b + c` nests one level per operator), a set operation and a table factor (a
+/// parenthesised join one more for each of its joins) open one level each, and a reference to a CTE
+/// adds the levels of the CTE. See the README for how the number was measured.
+pub(crate) const MAX_DEPTH: usize = 512;
+/// Relations a statement may have once its CTE references are expanded: a table, a table function, a
+/// sub-select anywhere (FROM, select list, WHERE, HAVING, ORDER BY, IN, EXISTS, set operations) and a
+/// CTE definition count one each, and a reference to a CTE counts one plus what the CTE has. Each can
+/// become a join of the plan, and the joins of a plan nest. It also bounds the wildcards (`*`, `t.*`)
+/// of one select list: the planner expands each to every column it names before it refuses two that
+/// repeat a column.
+pub(crate) const MAX_TABLES: usize = 64;
+/// The nodes of the expressions, queries and table factors, each counted once for each level it is
+/// nested in (a chain of `n` operators weighs about `n * n`), CTE references expanded: planning and
+/// optimizing take time that grows with it.
+pub(crate) const MAX_WEIGHT: usize = 600_000;
+/// `UNION`, `INTERSECT` and `EXCEPT` one text may have.
+pub(crate) const MAX_SET_OPERATIONS: usize = 100;
+/// Tokens that can open a level (anything but names, literals and separators) one text may have. The
+/// parser's own recursion limit does not see a chain of operators, so this is what bounds the depth of
+/// the tree it builds, and so how deep dropping that tree recurses.
 pub(crate) const MAX_STRUCTURE: usize = 20_000;
+/// `EXPLAIN`s one text may have: the parser recurses once for each, without a limit of its own.
+const MAX_EXPLAIN: usize = 2;
 
 fn too_complex(what: String) -> SqlError {
     SqlError::new(
@@ -62,7 +75,7 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
         return Ok(());
     };
-    let (mut structure, mut sets) = (0usize, 0usize);
+    let (mut structure, mut sets, mut explains) = (0usize, 0usize, 0usize);
     for t in &tokens {
         match t {
             Token::Whitespace(_)
@@ -77,11 +90,10 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
             Token::Word(w) if w.keyword == Keyword::NoKeyword => {}
             Token::Word(w) => {
                 structure += 1;
-                if matches!(
-                    w.keyword,
-                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT
-                ) {
-                    sets += 1;
+                match w.keyword {
+                    Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT => sets += 1,
+                    Keyword::EXPLAIN => explains += 1,
+                    _ => {}
                 }
             }
             _ => structure += 1,
@@ -92,80 +104,298 @@ fn check_tokens(sql: &str) -> Result<(), SqlError> {
             "it has more than {MAX_STRUCTURE} operators, keywords and brackets"
         )));
     }
-    if sets > MAX_DEPTH {
+    if sets > MAX_SET_OPERATIONS {
         return Err(too_complex(format!(
-            "it combines more than {MAX_DEPTH} queries with UNION, INTERSECT or EXCEPT"
+            "it combines more than {MAX_SET_OPERATIONS} queries with UNION, INTERSECT or EXCEPT"
+        )));
+    }
+    if explains > MAX_EXPLAIN {
+        return Err(too_complex(format!(
+            "it has more than {MAX_EXPLAIN} EXPLAIN"
         )));
     }
     Ok(())
 }
 
-/// Nesting of the parsed statement. Stops at the first level over the limit, so it recurses at most that
-/// deep however deep the tree is.
-struct Depth {
+/// What a query costs once expanded: its relations, the levels it nests below where it stands, and its
+/// weight.
+#[derive(Clone, Copy)]
+struct Cost {
+    tables: usize,
+    depth: usize,
+    weight: usize,
+}
+
+/// A query being measured.
+struct Frame {
+    /// The level the query stands at.
+    base: usize,
+    /// Levels the query opened (itself and its set operations).
+    opened: usize,
+    /// Relations inside it so far, CTE references expanded.
+    tables: usize,
+    /// The deepest level inside it so far, CTE references expanded.
+    deepest: usize,
+    /// The weight of the statement when the query began.
+    weight: usize,
+    /// Entries of the CTE scope when the query began: its own CTEs go when it ends.
+    scope: usize,
+    /// The bodies of its CTEs not measured yet, the first one last: where each is, and its name.
+    pending: Vec<(*const Query, String)>,
+}
+
+/// The statement as the plan will have it, every CTE reference expanded, measured without expanding
+/// anything: a CTE is measured once, when its body has been walked, and its cost is added at each
+/// reference, so a chain of CTEs that each read the one before twice measures 2^n in one walk of its
+/// text. The walk visits each node of the tree once and stops at the first level over [`MAX_DEPTH`], so
+/// it recurses at most that deep.
+struct Expanded {
     now: usize,
+    weight: usize,
+    /// How many times the optimizer may work on the current node: it writes `x BETWEEN a AND b` as
+    /// `x >= a AND x <= b` and `x IN (a, b)` as `x = a OR x = b`, so each copies `x`, and it optimizes a
+    /// sub-select in an expression again for each one around it (measured: 1.8 to 1.9 times the time
+    /// for each level), so each such level counts twice.
+    copies: usize,
+    /// The operand the next expression would be, if it is one that is copied, and how many times.
+    next: Option<(*const Expr, usize)>,
+    /// Copied operands being walked, with the copies before each.
+    marks: Vec<(*const Expr, usize)>,
+    frames: Vec<Frame>,
+    /// CTEs in scope, the latest last: lower-case name and cost.
+    ctes: Vec<(String, Cost)>,
+    /// Levels opened by each table factor being walked.
+    factors: Vec<usize>,
 }
 
-/// The most tables one SELECT of a query body names in its FROM clause. A UNION of many SELECTs is not a
-/// chain: it runs as one operator over all of them.
-fn joined(body: &SetExpr) -> usize {
-    match body {
-        SetExpr::Select(s) => s.from.iter().map(|t| 1 + t.joins.len()).sum(),
-        SetExpr::SetOperation { left, right, .. } => joined(left).max(joined(right)),
-        _ => 0,
+impl Expanded {
+    fn open(&mut self, levels: usize) -> ControlFlow<String> {
+        self.now += levels;
+        self.weight = self
+            .weight
+            .saturating_add(self.now.saturating_mul(self.copies));
+        if let Some(f) = self.frames.last_mut() {
+            f.deepest = f.deepest.max(self.now);
+        }
+        self.over()
     }
-}
 
-impl Depth {
-    fn open(&mut self) -> ControlFlow<()> {
-        self.now += 1;
-        if self.now > MAX_DEPTH {
-            ControlFlow::Break(())
+    /// `tables` relations at the current level, whose plans nest `depth` levels below it.
+    fn add(&mut self, tables: usize, depth: usize) -> ControlFlow<String> {
+        if let Some(f) = self.frames.last_mut() {
+            f.tables = f.tables.saturating_add(tables);
+            f.deepest = f.deepest.max(self.now.saturating_add(depth));
+        }
+        self.over()
+    }
+
+    fn over(&self) -> ControlFlow<String> {
+        let (tables, deepest) = self
+            .frames
+            .last()
+            .map_or((0, self.now), |f| (f.tables, f.deepest.max(self.now)));
+        if deepest > MAX_DEPTH {
+            ControlFlow::Break(format!(
+                "it nests more than {MAX_DEPTH} levels (CTE references expanded)"
+            ))
+        } else if tables > MAX_TABLES {
+            ControlFlow::Break(format!(
+                "it reads more than {MAX_TABLES} tables, sub-selects and CTEs (CTE references expanded)"
+            ))
+        } else if self.weight > MAX_WEIGHT {
+            ControlFlow::Break(format!(
+                "its expressions weigh more than {MAX_WEIGHT} (each counted once for each level it is nested in)"
+            ))
         } else {
             ControlFlow::Continue(())
         }
     }
+
+    fn cte(&self, name: &ObjectName) -> Option<Cost> {
+        let [ObjectNamePart::Identifier(i)] = name.0.as_slice() else {
+            return None;
+        };
+        let name = i.value.to_lowercase();
+        self.ctes
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| *c)
+    }
 }
 
-impl Visitor for Depth {
-    type Break = ();
+impl Visitor for Expanded {
+    type Break = String;
 
-    fn pre_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
-        self.open()
+    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<String> {
+        // The set operations of the body, without recursion: a chain of them is as deep as it is long.
+        let mut levels = 1;
+        let mut todo = vec![q.body.as_ref()];
+        while let Some(body) = todo.pop() {
+            if let SetExpr::SetOperation { left, right, .. } = body {
+                levels += 1;
+                todo.push(left);
+                todo.push(right);
+            }
+        }
+        let ctes = q.with.as_ref().map_or(&[][..], |w| &w.cte_tables[..]);
+        self.frames.push(Frame {
+            base: self.now,
+            opened: levels,
+            tables: 0,
+            deepest: self.now,
+            weight: self.weight,
+            scope: self.ctes.len(),
+            pending: ctes
+                .iter()
+                .rev()
+                .map(|c| (&*c.query as *const Query, c.alias.name.value.to_lowercase()))
+                .collect(),
+        });
+        self.open(levels)?;
+        self.add(ctes.len(), 0)
     }
 
-    fn post_visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
-        self.now -= 1;
+    fn post_visit_query(&mut self, q: &Query) -> ControlFlow<String> {
+        let Some(f) = self.frames.pop() else {
+            return ControlFlow::Continue(());
+        };
+        self.now -= f.opened;
+        self.ctes.truncate(f.scope);
+        let cost = Cost {
+            tables: f.tables,
+            depth: f.deepest - f.base,
+            weight: self.weight - f.weight,
+        };
+        let Some(parent) = self.frames.last_mut() else {
+            return ControlFlow::Continue(());
+        };
+        if parent
+            .pending
+            .last()
+            .is_some_and(|(body, _)| std::ptr::eq(*body, q))
+        {
+            // The body of a CTE: it costs what it costs at each reference.
+            let (_, name) = parent.pending.pop().expect("a pending CTE");
+            self.ctes.push((name, cost));
+            return ControlFlow::Continue(());
+        }
+        // A sub-select or a derived table: a relation of the query it is in.
+        parent.tables = parent.tables.saturating_add(cost.tables).saturating_add(1);
+        parent.deepest = parent.deepest.max(f.deepest);
+        self.over()
+    }
+
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<String> {
+        let levels = match t {
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => 1 + table_with_joins.joins.len(),
+            _ => 1,
+        };
+        self.factors.push(levels);
+        self.open(levels)?;
+        match t {
+            TableFactor::Table {
+                name, args: None, ..
+            } => match self.cte(name) {
+                Some(c) => {
+                    self.weight = self
+                        .weight
+                        .saturating_add(c.weight.saturating_mul(self.copies));
+                    self.add(c.tables.saturating_add(1), c.depth)
+                }
+                None => self.add(1, 0),
+            },
+            // What these hold is counted as it is walked.
+            TableFactor::NestedJoin { .. } | TableFactor::Derived { .. } => {
+                ControlFlow::Continue(())
+            }
+            _ => self.add(1, 0),
+        }
+    }
+
+    fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<String> {
+        let wildcards = s
+            .projection
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                )
+            })
+            .count();
+        if wildcards > MAX_TABLES {
+            return ControlFlow::Break(format!(
+                "its select list has more than {MAX_TABLES} wildcards"
+            ));
+        }
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-        // The tables of one FROM clause (comma or JOIN) become a chain of joins in the plan.
-        if joined(&q.body) > MAX_TABLES {
-            return ControlFlow::Break(());
-        }
-        self.open()
+    fn post_visit_table_factor(&mut self, _: &TableFactor) -> ControlFlow<String> {
+        self.now -= self.factors.pop().unwrap_or(0);
+        ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+        if let Some((operand, k)) = self.next.take()
+            && std::ptr::eq(operand, e)
+        {
+            self.marks.push((operand, self.copies));
+            self.copies = self.copies.saturating_mul(k);
+        }
+        if matches!(
+            e,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        ) {
+            self.marks.push((e, self.copies));
+            self.copies = self.copies.saturating_mul(2);
+        }
+        self.next = match e {
+            Expr::Between { expr, .. } => Some((&**expr as *const Expr, 2)),
+            Expr::InList { expr, list, .. } if list.len() <= 3 => {
+                Some((&**expr as *const Expr, list.len().max(1)))
+            }
+            _ => None,
+        };
+        self.open(1)
+    }
+
+    fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<String> {
+        while let Some(&(marked, copies)) = self.marks.last()
+            && std::ptr::eq(marked, e)
+        {
+            self.marks.pop();
+            self.copies = copies;
+        }
         self.now -= 1;
         ControlFlow::Continue(())
     }
 }
 
 fn check_tree(stmt: &Df) -> Result<(), SqlError> {
-    match stmt {
-        Df::Statement(s) => {
-            let mut depth = Depth { now: 0 };
-            if s.visit(&mut depth).is_break() {
-                return Err(too_complex(format!(
-                    "nested more than {MAX_DEPTH} levels, or a FROM clause with more than {MAX_TABLES} tables"
-                )));
-            }
-            Ok(())
-        }
-        Df::Explain(e) => check_tree(&e.statement),
-        _ => Ok(()),
+    let mut stmt = stmt;
+    while let Df::Explain(e) = stmt {
+        stmt = &e.statement;
+    }
+    let Df::Statement(s) = stmt else {
+        return Ok(());
+    };
+    let mut walk = Expanded {
+        now: 0,
+        weight: 0,
+        copies: 1,
+        next: None,
+        marks: vec![],
+        frames: vec![],
+        ctes: vec![],
+        factors: vec![],
+    };
+    match s.visit(&mut walk) {
+        ControlFlow::Break(why) => Err(too_complex(why)),
+        ControlFlow::Continue(()) => Ok(()),
     }
 }
 
