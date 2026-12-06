@@ -218,16 +218,17 @@ fn ingest(e: &Engine, rows: &mut Vec<TMetric>, new: Vec<TMetric>, per_batch: usi
 
 /// Points of every kind in `windows` windows: `n` series each, at a few times.
 fn spread(windows: i64, series: usize, salt: i64) -> Vec<TMetric> {
+    spread_at(windows, series, salt, 0)
+}
+
+/// [`spread`] with every time `shift` later: other points, unless `shift` is 0.
+fn spread_at(windows: i64, series: usize, salt: i64, shift: i64) -> Vec<TMetric> {
     let mut out = Vec::new();
     for w in 0..windows {
         for s in 0..series {
             for (j, off) in [5i64, 17, 90_000].iter().enumerate() {
-                out.push(pt(
-                    s + w as usize,
-                    s,
-                    w * W + off,
-                    salt + (s * 10 + j) as i64,
-                ));
+                let t = w * W + off + shift;
+                out.push(pt(s + w as usize, s, t, salt + (s * 10 + j) as i64));
             }
         }
     }
@@ -305,7 +306,7 @@ fn the_frozen_buffer_the_active_buffer_and_parts_are_each_seen_once() {
     ingest(&e, &mut rows, spread(2, 6, 0), 5);
     e.flush().unwrap();
     *engine.lock().unwrap() = Some(e.clone());
-    ingest(&e, &mut rows, spread(2, 6, 100), 5);
+    ingest(&e, &mut rows, spread_at(2, 6, 100, 3), 5);
     e.flush().unwrap();
     rows.extend(extra.iter().cloned());
     *engine.lock().unwrap() = None;

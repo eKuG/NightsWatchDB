@@ -151,3 +151,50 @@ fn the_point_projection_of_a_part_read_is_the_points_schema() {
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     assert_eq!(crate::metric_read::Proj::All.columns(), names.as_slice());
 }
+
+/// A stop that arrives while one call of `next` is walking points before the
+/// range, none of which makes a batch, ends that call at once, not at the end
+/// of the walk. The stop is set once the walk has begun to read the part; a
+/// call that finished before the stop was set is tried again.
+#[test]
+fn a_stop_ends_a_walk_that_produces_no_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let rows: Vec<TMetric> = (1..=50_000)
+        .map(|i| TMetric::gauge("g", "a", i, i))
+        .collect();
+    ingest_metrics(&e, &rows, 0).unwrap();
+    e.flush().unwrap();
+    let snap = e.snapshot();
+    for _ in 0..8 {
+        let stop = Arc::new(AtomicBool::new(false));
+        let limits = ScanLimits {
+            stop: stop.clone(),
+            state_bytes: 1 << 20,
+        };
+        let read = |s: &Snapshot| point_rows_read(s).iter().map(|r| r.1).sum::<u64>();
+        let before = read(&snap);
+        let mut it = snap
+            .clone()
+            .scan_metric_points(50_000, 50_000, &[], limits)
+            .unwrap();
+        let watch = snap.clone();
+        let watcher = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            while read(&watch) == before && begun.elapsed().as_secs() < 20 {
+                std::thread::yield_now();
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let first = it.next();
+        watcher.join().unwrap();
+        // The call ended before the walk had read the whole part.
+        if matches!(first, Some(Err(nwdb_core::Error::Unavailable(_))))
+            && read(&snap) - before < 50_000
+        {
+            e.shutdown().unwrap();
+            return;
+        }
+    }
+    panic!("a stop set during a walk was not seen by the call that was walking");
+}
