@@ -201,9 +201,9 @@ anything is allocated:
 | work | `levenshtein`, `btrim`, `ltrim`, `rtrim`, `trim` with a set of characters | the product of the lengths in bytes of the two arguments, summed over the rows of the call, is at most 16,000,000 (about 0.2 s in a debug build) |
 | not registered | `arrow_cast`, `arrow_try_cast`, `cast_to_type`, `try_cast_to_type` | they reach large strings, lists and views, which the tables never produce |
 
-Every other scalar function is linear in its arguments (checked on arguments
-of 8 to 16 MiB: the slowest took under a second in a debug build), and its
-result is no larger than a fixed multiple of them. A test compares the
+Every other scalar function is linear in its arguments (checked on texts of
+8 MB and lists of a million elements: the slowest took under a second in a
+debug build), and its result is no larger than a fixed multiple of them. A test compares the
 registry of the session with its list of classified functions, so a library
 upgrade that adds a function fails it until the function is classified.
 
