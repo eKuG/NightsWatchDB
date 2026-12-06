@@ -119,9 +119,9 @@ fn classify(e: &DataFusionError) -> ErrorClass {
         // The library has no typed variant for a missing table or function: it is a planning error with
         // a fixed message shape, so these two are the only places a message is looked at.
         DataFusionError::Plan(m) => {
-            if m.starts_with("table '") && m.contains("' not found") {
-                UndefinedTable
-            } else if m.starts_with("table function '") {
+            if (m.starts_with("table '") && m.contains("' not found"))
+                || m.starts_with("table function '")
+            {
                 UndefinedTable
             } else if m.starts_with("Invalid function '") {
                 UndefinedFunction

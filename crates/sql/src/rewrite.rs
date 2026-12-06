@@ -248,10 +248,9 @@ impl VisitorMut for Pg {
                 if is_regclass(data_type)
                     && let Expr::Value(v) = &**expr
                     && let Some(name) = v.value.clone().into_string()
+                    && let Some(lit) = parse_expr(&regclass_oid(&name).to_string())
                 {
-                    if let Some(lit) = parse_expr(&regclass_oid(&name).to_string()) {
-                        **expr = lit;
-                    }
+                    **expr = lit;
                 }
                 norm_type(data_type)
             }

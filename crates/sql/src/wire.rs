@@ -96,7 +96,8 @@ fn fields_of(schema: &Schema) -> Vec<FieldInfo> {
 }
 
 fn cell(a: &dyn Array, f: &ArrayFormatter, i: usize, opts: &FormatOptions) -> Option<String> {
-    if a.is_null(i) {
+    // A NULL literal has the Null type, whose array has no validity buffer.
+    if a.is_null(i) || a.data_type() == &DataType::Null {
         return None;
     }
     match a.data_type() {

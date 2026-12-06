@@ -520,7 +520,10 @@ pub fn cells(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
                 b.columns()
                     .iter()
                     .zip(&formatters)
-                    .map(|(c, f)| (!c.is_null(i)).then(|| f.value(i).to_string()))
+                    .map(|(c, f)| {
+                        (!c.is_null(i) && c.data_type() != &DataType::Null)
+                            .then(|| f.value(i).to_string())
+                    })
                     .collect(),
             );
         }

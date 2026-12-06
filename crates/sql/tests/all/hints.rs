@@ -108,7 +108,7 @@ async fn timestamp_column_with_text_and_timestamp_constants() {
         .await
         .unwrap();
     assert_eq!(lo, secs(1));
-    assert!(hi >= 1_700_000_008_999_999_999 && hi <= 1_700_000_009_000_000_000);
+    assert!((1_700_000_008_999_999_999..=1_700_000_009_000_000_000).contains(&hi));
 }
 
 #[tokio::test]

@@ -401,3 +401,51 @@ async fn grafana_queries_with_the_time_filter() {
         Some("2023-11-14 22:13:20.000000+00:00")
     );
 }
+
+/// Seven recorded `psql` statements (`\d` and `\d+`) cannot be planned as sent and are answered by the
+/// canned replacements: they must keep their column names and have no rows (there are no policies,
+/// publications or collations).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_canned_psql_replacements_keep_the_shape_psql_reads() {
+    for i in [7, 15] {
+        let o = item(i).await;
+        assert_eq!(
+            o.names,
+            [
+                "polname",
+                "polpermissive",
+                "roles",
+                "qual",
+                "check_expr",
+                "cmd"
+            ],
+            "item {i}"
+        );
+        assert!(o.rows.is_empty(), "item {i}");
+    }
+    for i in [9, 17] {
+        let o = item(i).await;
+        assert_eq!(o.names, ["pubname", "a", "b"], "item {i}");
+        assert!(o.rows.is_empty(), "item {i}");
+    }
+    for i in [6, 14] {
+        let o = item(i).await;
+        assert_eq!(o.rows.len(), 16);
+        assert!(
+            o.col("attcollation").iter().all(|c| c.is_none()),
+            "item {i}"
+        );
+    }
+    assert_eq!(item(13).await.rows.len(), 1);
+    // Matched on the statement with its white space collapsed.
+    let (sql, _) = product_engine();
+    let mut it = items().swap_remove(9);
+    it.sql = it.sql.replace(' ', "   ").replace('\n', "\r\n");
+    assert_eq!(run_item(&sql, &it).await.names, ["pubname", "a", "b"]);
+    // Any other text is left alone, white space in a literal included.
+    assert_eq!(scalar(&sql, "SELECT 'a   b  c'").await.unwrap(), "a   b  c");
+    assert_eq!(
+        scalar(&sql, "SELECT 'SELECT pubname'").await.unwrap(),
+        "SELECT pubname"
+    );
+}

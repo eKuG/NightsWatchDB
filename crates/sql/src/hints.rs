@@ -53,10 +53,11 @@ fn visit(e: &Expr, schema: &Schema, hints: &TableHints, out: &mut Extracted) {
                     _ => return,
                 };
                 intersect(out, range);
-            } else if op == Operator::Eq && hints.keys.contains(&col) {
-                if let Some(s) = text(&lit) {
-                    out.equals.push((col, s));
-                }
+            } else if op == Operator::Eq
+                && hints.keys.contains(&col)
+                && let Some(s) = text(&lit)
+            {
+                out.equals.push((col, s));
             }
         }
         Expr::Between(Between {

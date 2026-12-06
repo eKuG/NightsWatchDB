@@ -314,7 +314,7 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
                 let with_sys = a
                     .first()
                     .and_then(|x| x.as_boolean_opt())
-                    .is_some_and(|b| b.len() > 0 && b.value(0));
+                    .is_some_and(|b| !b.is_empty() && b.value(0));
                 let v = if with_sys {
                     vec!["pg_catalog".to_string(), "public".to_string()]
                 } else {
