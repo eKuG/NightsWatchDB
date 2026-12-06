@@ -1282,7 +1282,8 @@ nothing spills. The error says what to do.
 What a client that can reach the port can still do. It can read every row and
 every value, because there is no authentication. It can run statements that
 together take a few gigabytes (the worst case at the defaults is about 3.6 GiB
-for running statements, parsing and buffers), and a value built by repeated
+for the running statements alone, besides connections, planning and prepared
+statements), and a value built by repeated
 concatenation can reach 2 GiB outside the memory pool. A regular expression with
 nested counted repetition can keep one statement running for minutes: the caller
 is answered at the deadline, but the statement keeps its slot, its thread and

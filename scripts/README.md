@@ -114,6 +114,13 @@ falls to one copy once all is flushed and merged), while the counts and
 increases, which read each series and time once, must still be those of one
 copy.
 
+SQL: after the load and after the clean stop, `psql` 17 (the image
+`postgres:17-alpine`, pulled at the start) connects to the server's PostgreSQL
+port, lists the tables with `\dt` (the names must be exactly the six tables),
+counts `spans` (the count must equal what the generator sent) and
+selects three rows (a 16-digit span id and a 32-digit trace id each). This runs
+before the same seed is sent a second time.
+
 It prints `PASS` or `FAIL` and removes its containers, network and volume on
 exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 `E2E_TRACES` sets the number of traces (default 3000).
