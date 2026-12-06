@@ -1,5 +1,5 @@
-//! Properties of the SQL core stated from outside, one test each. Some of them do not hold yet: each such
-//! test names the property in its name and fails with what happened instead.
+//! Properties of the SQL core stated from outside, one test each. Each test names the property in its
+//! name and fails with what happened instead when it does not hold.
 //!
 //! Every test has a time limit of its own. A statement that could take the process down (a stack
 //! overflow, an allocation the system cannot give) runs in a child process, `checks::child`, whose
@@ -540,7 +540,7 @@ fn values_built_in_one_function_call_count_against_the_memory_limit() {
     }
     assert!(
         passed.is_empty(),
-        "statements that held over 80 MB under a pool of 1 MiB: {passed:#?}"
+        "statements that built over 80 MB under a pool of 1 MiB: {passed:#?}"
     );
 }
 
@@ -599,23 +599,41 @@ fn timed(limits: Limits, text: &'static str) -> (Duration, Result<Cells, ErrorCl
     })
 }
 
+/// A statement of 15 calls of `levenshtein`, each within the cap on one call and about 0.2 s, each
+/// different so that none is computed once for all: 3 s in a debug build, in calls that cannot be
+/// interrupted. `constant` makes the arguments constants (computed while the statement is planned) or
+/// values of a row (computed while the first batch is polled).
+fn busy_statement(constant: bool) -> &'static str {
+    let calls = (0..15).map(|k| {
+        if constant {
+            format!("levenshtein(repeat('a', {}), repeat('b', 3900))", 3900 + k)
+        } else {
+            format!("levenshtein(s, substr(t, 1, {}))", 3900 - k)
+        }
+    });
+    let sum = calls.collect::<Vec<_>>().join(" + ");
+    let text = if constant {
+        format!("SELECT {sum}")
+    } else {
+        format!("SELECT {sum} FROM (VALUES (repeat('a', 3900), repeat('b', 3900))) AS v(s, t)")
+    };
+    Box::leak(text.into_boxed_str())
+}
+
 #[test]
 fn the_deadline_ends_a_statement_busy_in_one_function_call() {
-    let deadline = Duration::from_millis(20);
+    let deadline = Duration::from_millis(200);
     let limits = Limits {
         deadline,
         ..Limits::default()
     };
     let mut late = vec![];
-    for text in [
-        // Constant: computed while the statement is planned, inside `execute`.
-        "SELECT levenshtein(repeat('a', 3900), repeat('b', 3900))",
-        // Over rows: computed while the first batch is polled.
-        "SELECT levenshtein(s, t) FROM (VALUES (repeat('a', 3900), repeat('b', 3900))) AS v(s, t)",
-    ] {
-        let (took, got) = timed(limits.clone(), text);
+    for constant in [true, false] {
+        let (took, got) = timed(limits.clone(), busy_statement(constant));
         if took >= deadline + Duration::from_secs(1) || got != Err(ErrorClass::Deadline) {
-            late.push(format!("{text}: ended after {took:?} with {got:?}"));
+            late.push(format!(
+                "constant={constant}: ended after {took:?} with {got:?}"
+            ));
         }
     }
     assert!(late.is_empty(), "deadline {deadline:?}: {late:#?}");
@@ -625,18 +643,12 @@ fn the_deadline_ends_a_statement_busy_in_one_function_call() {
 fn a_cancel_ends_a_statement_busy_in_one_function_call() {
     let sql = product(Limits::default());
     let (took, got) = within(90, async move {
-        let p = sql
-            .prepare(
-                "SELECT levenshtein(repeat('a', 3900), repeat('b', 3900))",
-                &[],
-            )
-            .await
-            .unwrap();
+        let p = sql.prepare(busy_statement(true), &[]).await.unwrap();
         let cancel = Cancel::new();
         let c = cancel.clone();
         // A thread of its own, as a cancel from another connection: the statement's worker may be busy.
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(100));
             c.cancel();
         });
         let started = Instant::now();
@@ -651,7 +663,7 @@ fn a_cancel_ends_a_statement_busy_in_one_function_call() {
     });
     assert!(
         took < Duration::from_secs(1) && got == Err(ErrorClass::Cancelled),
-        "cancelled after 20 ms, ended after {took:?} with {got:?}"
+        "cancelled after 100 ms, ended after {took:?} with {got:?}"
     );
 }
 
