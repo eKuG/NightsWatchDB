@@ -592,6 +592,7 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                     ("oid", I(10)),
                     ("rolname", S("nwdb")),
                     ("rolsuper", B(false)),
+                    ("rolinherit", B(true)),
                     ("rolcanlogin", B(true)),
                     ("rolconnlimit", I(-1)),
                 ]],

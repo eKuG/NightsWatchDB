@@ -616,6 +616,9 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
         stub("pg_table_is_visible", DataType::Boolean, &[1], |_, n| {
             Ok(Arc::new(BooleanArray::from(vec![true; n])))
         }),
+        stub("pg_type_is_visible", DataType::Boolean, &[1], |_, n| {
+            Ok(Arc::new(BooleanArray::from(vec![true; n])))
+        }),
         stub("pg_function_is_visible", DataType::Boolean, &[1], |_, n| {
             Ok(Arc::new(BooleanArray::from(vec![true; n])))
         }),

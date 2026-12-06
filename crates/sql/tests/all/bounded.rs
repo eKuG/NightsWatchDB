@@ -47,7 +47,7 @@ const UNCHANGED: &[&str] = &[
     "pg_get_triggerdef", "pg_get_userbyid", "pg_get_viewdef", "pg_indexes_size",
     "pg_relation_is_publishable", "pg_relation_size", "pg_stat_get_numscans",
     "pg_table_is_visible", "pg_table_size", "pg_tablespace_location", "pg_total_relation_size",
-    "pg_typeof", "pi", "position", "pow",
+    "pg_type_is_visible", "pg_typeof", "pi", "position", "pow",
     "power", "quote_ident", "radians", "rand", "random", "regclass_oid", "regexp_count",
     "regexp_instr", "regexp_like", "regexp_match", "reverse", "right", "round", "row",
     "session_user", "shobj_description", "signum", "sin", "sinh", "split_part", "sqrt", "starts_with", "string_to_array",
