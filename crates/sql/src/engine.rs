@@ -4,13 +4,15 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
+use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
@@ -23,6 +25,7 @@ use tokio::time::Sleep;
 
 use crate::catalog::{self, PgTypes};
 use crate::rewrite::HIDDEN;
+use crate::scan::Provider;
 use crate::statement::{self, Segment, StatementKind};
 use crate::table::{Source, Table};
 use crate::threads::Threads;
@@ -41,7 +44,8 @@ pub struct Limits {
     pub deadline: Duration,
     /// Statements running at once; one more waits [`STATEMENT_WAIT`] and then fails. Default 8.
     pub max_statements: usize,
-    /// State a single table scan may hold, handed to the table in `ScanRequest::state_bytes`. Default 64 MiB.
+    /// State the table scans of one statement may hold together, divided evenly between its scans and
+    /// handed to each table in `ScanRequest::state_bytes`. Default 64 MiB.
     pub scan_state_bytes: usize,
 }
 
@@ -468,8 +472,15 @@ impl Shared {
         let tables = self.source.statement()?;
         validate(&tables)?;
         let ctx = session(&self.limits)?;
-        catalog::install(&ctx, &tables, self.limits.scan_state_bytes);
+        let budget = Arc::new(AtomicUsize::new(self.limits.scan_state_bytes));
+        catalog::install(&ctx, &tables, budget.clone());
         let plan = ctx.state().statement_to_plan(stmt).await?;
+        // The scan state budget of the statement is divided between its scans, which all exist at once.
+        let scans = storage_scans(&plan)?;
+        budget.store(
+            self.limits.scan_state_bytes / scans.max(1),
+            Ordering::Relaxed,
+        );
         // Every statement goes through this check: DDL, DML, COPY and engine statements are refused.
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -480,6 +491,35 @@ impl Shared {
             .map_err(|e| SqlError::new(ErrorClass::ReadOnly, e.to_string()))?;
         Ok(Planned { ctx, plan })
     }
+}
+
+/// Scans of storage tables one statement may hold at once; each has a thread and its own state.
+pub(crate) const MAX_SCANS: usize = 8;
+
+/// The number of scans of storage tables in the plan (subqueries included; catalog tables are in memory
+/// and do not count). More than [`MAX_SCANS`] is an error.
+fn storage_scans(plan: &LogicalPlan) -> Result<usize, SqlError> {
+    let mut scans = 0;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = source_as_provider(&scan.source)
+        {
+            let any: &dyn std::any::Any = provider.as_ref();
+            if any.is::<Provider>() {
+                scans += 1;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if scans > MAX_SCANS {
+        return Err(SqlError::new(
+            ErrorClass::TooComplex,
+            format!(
+                "statement is too complex: it reads {scans} storage tables at once, at most {MAX_SCANS} are allowed"
+            ),
+        ));
+    }
+    Ok(scans)
 }
 
 /// A fresh session: PostgreSQL dialect, UTC, one partition, a memory pool of its own and no spilling.

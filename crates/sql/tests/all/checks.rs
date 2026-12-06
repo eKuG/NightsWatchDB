@@ -700,6 +700,8 @@ fn endless_statements_end_at_the_deadline() {
 struct Counting {
     live: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    /// The `state_bytes` each scan was asked for.
+    budgets: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
 struct CountingIter {
@@ -754,6 +756,7 @@ impl Table for Counting {
     fn scan(&self, request: ScanRequest) -> Result<ScanIter, SqlError> {
         let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
+        self.budgets.lock().unwrap().push(request.state_bytes);
         Ok(Box::new(CountingIter {
             left: 5,
             live: self.live.clone(),
@@ -766,22 +769,37 @@ impl Table for Counting {
 #[test]
 fn one_statement_holds_a_bounded_number_of_scans_at_once() {
     let peak = Arc::new(AtomicUsize::new(0));
+    let budgets = Arc::new(std::sync::Mutex::new(vec![]));
     let table = Arc::new(Counting {
         live: Arc::default(),
         peak: peak.clone(),
+        budgets: budgets.clone(),
     });
     let source = TestSource::product(vec![table]);
-    let sql = Sql::new(source, Limits::default());
-    let union = vec!["SELECT n FROM c"; 64].join(" UNION ALL ");
-    let text = format!("SELECT count(*) FROM ({union}) u");
-    let got = one(&sql, &text).unwrap();
-    assert_eq!(got, vec![vec![Some("320".into())]]);
+    let limits = Limits::default();
+    let sql = Sql::new(source, limits.clone());
+    let count = |scans: usize| {
+        let union = vec!["SELECT n FROM c"; scans].join(" UNION ALL ");
+        format!("SELECT count(*) FROM ({union}) u")
+    };
+    // Eight scans are allowed, and share the scan state budget of the statement.
+    let got = one(&sql, &count(8)).unwrap();
+    assert_eq!(got, vec![vec![Some("40".into())]]);
     let peak = peak.load(Ordering::SeqCst);
-    // Each scan may hold `scan_state_bytes` and two batches outside the memory pool of the statement.
     assert!(
         peak <= 8,
-        "{peak} scans of one statement were alive at once, each with its own scan state budget"
+        "{peak} scans of one statement were alive at once"
     );
+    let budgets = budgets.lock().unwrap().clone();
+    assert_eq!(budgets.len(), 8);
+    assert!(
+        budgets.iter().sum::<usize>() <= limits.scan_state_bytes,
+        "the scans were given {budgets:?} bytes of state for a budget of {}",
+        limits.scan_state_bytes
+    );
+    // More are an ordinary error of the "too complex" kind, before anything is scanned.
+    let err = one(&sql, &count(9)).unwrap_err();
+    assert_eq!(err.class(), ErrorClass::TooComplex, "{err}");
 }
 
 // ---- hints never lose a row, over the real engine ----

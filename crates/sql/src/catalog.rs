@@ -2,6 +2,7 @@
 //! one statement, with PostgreSQL type names.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -849,7 +850,11 @@ fn information_schema(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvide
 }
 
 /// Register the tables of one statement, the catalogs and the catalog functions on a fresh session.
-pub(crate) fn install(ctx: &SessionContext, tables: &[Arc<dyn Table>], state_bytes: usize) {
+pub(crate) fn install(
+    ctx: &SessionContext,
+    tables: &[Arc<dyn Table>],
+    state_bytes: Arc<AtomicUsize>,
+) {
     for u in functions::udfs() {
         ctx.register_udf(u);
     }
@@ -871,7 +876,7 @@ pub(crate) fn install(ctx: &SessionContext, tables: &[Arc<dyn Table>], state_byt
         public
             .register_table(
                 t.name().to_string(),
-                Arc::new(Provider::new(t.clone(), state_bytes)),
+                Arc::new(Provider::new(t.clone(), state_bytes.clone())),
             )
             .expect("register");
     }

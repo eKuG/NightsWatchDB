@@ -4,7 +4,7 @@
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use arrow_schema::SchemaRef;
@@ -38,11 +38,13 @@ pub(crate) struct Provider {
     table: Arc<dyn Table>,
     schema: SchemaRef,
     hints: TableHints,
-    state_bytes: usize,
+    /// The scan state budget of each scan of the statement; the engine sets it once it has counted the
+    /// scans, before any is planned.
+    state_bytes: Arc<AtomicUsize>,
 }
 
 impl Provider {
-    pub(crate) fn new(table: Arc<dyn Table>, state_bytes: usize) -> Self {
+    pub(crate) fn new(table: Arc<dyn Table>, state_bytes: Arc<AtomicUsize>) -> Self {
         Self {
             schema: table.schema(),
             hints: table.hints(),
@@ -92,7 +94,7 @@ impl TableProvider for Provider {
             columns,
             time: found.time,
             equals: found.equals,
-            state_bytes: self.state_bytes,
+            state_bytes: self.state_bytes.load(Ordering::Relaxed),
             props,
         }))
     }
