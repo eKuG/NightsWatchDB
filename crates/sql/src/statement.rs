@@ -181,3 +181,65 @@ fn reads_files(name: &ObjectName) -> bool {
     });
     path || function
 }
+
+/// One statement of a text, cut out of it unchanged.
+pub(crate) struct Segment {
+    /// The statement text without its `;`.
+    pub text: String,
+    /// The first two words, upper case: they pick the command tag of a control statement.
+    pub words: Vec<String>,
+}
+
+/// Cut a text into its statements at the `;` tokens of the SQL lexer, so a `;` in a literal, a quoted
+/// name or a comment does not split. Segments with nothing but white space and comments are dropped.
+pub(crate) fn split(sql: &str) -> Result<Vec<Segment>, SqlError> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| SqlError::new(ErrorClass::Syntax, e.to_string()))?;
+    let mut lines = vec![0usize];
+    lines.extend(sql.match_indices('\n').map(|(i, _)| i + 1));
+    // Byte offset of a 1-based line and column (a column counts characters).
+    let offset = |line: u64, column: u64| -> usize {
+        let start = lines[(line as usize - 1).min(lines.len() - 1)];
+        sql[start..]
+            .char_indices()
+            .nth(column as usize - 1)
+            .map_or(sql.len(), |(i, _)| start + i)
+    };
+    let mut out = vec![];
+    let mut from = 0;
+    let mut words: Vec<String> = vec![];
+    let mut blank = true;
+    let mut cut = |from: usize, to: usize, words: &mut Vec<String>, blank: &mut bool| {
+        if !*blank {
+            out.push(Segment {
+                text: sql[from..to].trim().to_string(),
+                words: std::mem::take(words),
+            });
+        }
+        words.clear();
+        *blank = true;
+    };
+    for t in &tokens {
+        match &t.token {
+            Token::SemiColon => {
+                let at = offset(t.span.start.line, t.span.start.column);
+                cut(from, at, &mut words, &mut blank);
+                from = (at + 1).min(sql.len());
+            }
+            Token::Whitespace(_) | Token::EOF => {}
+            other => {
+                blank = false;
+                if words.len() < 2
+                    && let Token::Word(w) = other
+                {
+                    words.push(w.value.to_uppercase());
+                }
+            }
+        }
+    }
+    cut(from, sql.len(), &mut words, &mut blank);
+    Ok(out)
+}

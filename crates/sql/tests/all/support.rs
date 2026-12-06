@@ -244,6 +244,11 @@ impl Iterator for GenIter {
 
 impl Drop for GenIter {
     fn drop(&mut self) {
+        // A scan blocked on a full channel never calls `next` again: it learns of the stop by the
+        // channel closing, and the flag is what the engine set before that.
+        if self.stop.load(Ordering::SeqCst) {
+            self.stats.stopped.store(true, Ordering::SeqCst);
+        }
         self.stats.ended.store(true, Ordering::SeqCst);
     }
 }

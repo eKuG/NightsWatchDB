@@ -96,7 +96,15 @@ impl Sql {
         if let Some(stmt) = &prepared.statement {
             let planned = self.shared.plan(stmt).await?;
             prepared.parameter_types = parameter_types_of(&planned.plan, parameter_types)?;
-            prepared.schema = present(planned.plan.schema().as_arrow()).0;
+            // A placeholder has no type in the plan: the columns computed from one are typed once the
+            // placeholders carry the types they are bound with.
+            let typed = bind(
+                planned.plan.clone(),
+                &prepared.parameter_types,
+                &vec![None; prepared.parameter_types.len()],
+            )
+            .unwrap_or(planned.plan);
+            prepared.schema = present(typed.schema().as_arrow()).0;
         }
         Ok(prepared)
     }
@@ -309,10 +317,65 @@ fn bind(
         };
         values.push(match p {
             None => ScalarValue::try_from(dt).map_err(bad)?,
-            Some(s) => ScalarValue::try_from_string(s.clone(), dt).map_err(bad)?,
+            Some(s) => match dt {
+                DataType::List(item) => list_value(s, item.data_type()).map_err(bad)?,
+                _ => ScalarValue::try_from_string(s.clone(), dt).map_err(bad)?,
+            },
         });
     }
     Ok(plan.with_param_values(values)?)
+}
+
+/// A one-dimensional array in PostgreSQL's text form, `{a,"b c",NULL}`, as a list of `item` values.
+fn list_value(
+    text: &str,
+    item: &DataType,
+) -> Result<ScalarValue, datafusion::error::DataFusionError> {
+    let bad =
+        || datafusion::error::DataFusionError::Plan(format!("malformed array literal: {text}"));
+    let inner = text
+        .trim()
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or_else(bad)?;
+    // (element text, whether it was quoted)
+    let mut elements: Vec<(String, bool)> = vec![];
+    let (mut cur, mut quoted, mut in_quotes, mut any) = (String::new(), false, false, false);
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        any = true;
+        match c {
+            '\\' => cur.push(chars.next().ok_or_else(bad)?),
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
+            }
+            ',' if !in_quotes => {
+                elements.push((std::mem::take(&mut cur), quoted));
+                quoted = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(bad());
+    }
+    if any {
+        elements.push((cur, quoted));
+    }
+    let mut values = Vec::with_capacity(elements.len());
+    for (e, quoted) in elements {
+        values.push(if !quoted && e.trim().eq_ignore_ascii_case("null") {
+            ScalarValue::try_from(item)?
+        } else if quoted {
+            ScalarValue::try_from_string(e, item)?
+        } else {
+            ScalarValue::try_from_string(e.trim().to_string(), item)?
+        });
+    }
+    Ok(ScalarValue::List(ScalarValue::new_list_nullable(
+        &values, item,
+    )))
 }
 
 /// The schema a client sees and the columns that stay: the text of a name before [`HIDDEN`] is shown, a
@@ -356,7 +419,7 @@ impl Cancel {
         self.0.notify.notify_waiters();
     }
 
-    async fn cancelled(self) {
+    pub(crate) async fn cancelled(self) {
         // A Notified created before the flag is read cannot miss notify_waiters.
         let notified = self.0.notify.notified();
         if !self.0.flag.load(Ordering::SeqCst) {
@@ -385,6 +448,31 @@ impl RowStream {
     fn finish(&mut self) {
         self.inner = None;
         self.permit = None;
+    }
+
+    /// Resolves with the `Deadline` or `Cancelled` error once either happens while the stream is open,
+    /// and ends the statement (scans stopped, slot freed). The stream only notices them when it is
+    /// polled, so a caller that is blocked on its own output waits on this too. Never resolves for a
+    /// stream that has ended.
+    pub(crate) async fn expired(&mut self) -> SqlError {
+        std::future::poll_fn(|cx| {
+            if self.inner.is_none() {
+                return Poll::Pending;
+            }
+            if self.cancelled.as_mut().poll(cx).is_ready() {
+                self.finish();
+                return Poll::Ready(SqlError::new(ErrorClass::Cancelled, "statement cancelled"));
+            }
+            if self.deadline.as_mut().poll(cx).is_ready() {
+                self.finish();
+                return Poll::Ready(SqlError::new(
+                    ErrorClass::Deadline,
+                    "statement ran past its deadline",
+                ));
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
