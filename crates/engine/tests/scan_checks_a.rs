@@ -189,9 +189,9 @@ fn a_span_batch_from_the_buffer_holds_at_most_max_rows() {
     });
 }
 
-/// The engine accepts a row limit of 0 (nothing validates it), the span scan
-/// treats it as 1 and the trace scan puts each summary alone in a batch; the
-/// log scan must not fail on it either.
+/// The engine accepts a row limit of 0 (nothing validates it); the span scan
+/// treats it as 1, the trace scan puts each summary alone in a batch, and the
+/// log scan returns every record too.
 #[test]
 fn a_log_scan_of_a_part_returns_every_record_with_a_row_limit_of_zero() {
     bounded(120, || {
@@ -227,13 +227,12 @@ fn a_log_scan_of_a_part_returns_every_record_with_a_row_limit_of_zero() {
 
 // ---------------------------------------------------------------- memory ---
 
-/// The log scan says that besides the batch it is producing it holds "the
-/// read-ahead of one chunk of rows of one part (rows enough for about 32 MiB
-/// at the group's average stored row size)". The stored row holds a short
-/// reference to its pieces, not the body, so the chunk is sized as if the
-/// bodies were nearly empty, and the rows read ahead are rebuilt whole.
-/// 2,400 records of 64 KiB (150 MiB of bodies) in one part: the first batch
-/// must not cost much more than a batch and a read-ahead of 32 MiB each.
+/// The log scan holds, besides the batch it is producing, a read-ahead of one
+/// chunk of rows sized to the byte bound at the size of the rows as rebuilt.
+/// The stored row holds a short reference to its pieces, not the body, so the
+/// size of the stored row says little of what is held. 2,400 records of 64 KiB
+/// (150 MiB of bodies) in one part: the first batch costs about a batch and a
+/// read-ahead of 32 MiB each, not the row group.
 #[test]
 fn a_log_scan_of_a_part_holds_about_the_byte_bound_not_the_whole_row_group() {
     bounded(300, || {
@@ -397,7 +396,9 @@ where
 
 /// A stop raised while the trace scan summarises a large buffer (300,000
 /// buffered traces) ends the scan at once, as the span scan's stop does while
-/// it indexes a buffer.
+/// it indexes a buffer. The scan's first batch takes long enough without a
+/// stop (the setup asserts it); the call that is stopped returns within a
+/// third of that.
 #[test]
 fn a_stop_ends_a_trace_scan_promptly_while_the_buffer_is_summarised() {
     bounded(600, || {
@@ -416,7 +417,7 @@ fn a_stop_ends_a_trace_scan_promptly_while_the_buffer_is_summarised() {
                 .unwrap()
         });
         assert!(
-            late < Duration::from_millis(250),
+            late * 3 < unstopped,
             "the scan returned {late:?} after the stop (a first batch takes {unstopped:?})"
         );
         drop(snap);
@@ -426,12 +427,13 @@ fn a_stop_ends_a_trace_scan_promptly_while_the_buffer_is_summarised() {
 
 // ---------------------------------------------------------- state memory ---
 
-/// The trace scan charges to `state_bytes` the buffers' summaries, "one
-/// summary row group of the part being read ... and the partial summaries of
-/// the split trace being merged. All of it is charged". To take the partial
-/// of another part that holds a split trace it decodes that part's whole
-/// summary row group, which is charged nowhere. Here the other part holds
-/// 16,000 summaries with 1 KiB root names and is itself out of the range.
+/// The trace scan charges to `state_bytes` what it keeps, and the partial of
+/// another part that holds a split trace is read without decoding that part's
+/// whole summary row group. Here the other part holds 16,000 summaries with
+/// 1 KiB root names and is itself out of the range. Reading one row decodes
+/// one data page of the widest column (up to 1 MiB, by the writer's page
+/// size), which is not state the scan keeps, so the heap may pass the limit by
+/// 2 MiB (a whole row group is 16 MiB and more).
 #[test]
 fn a_trace_scan_holds_no_more_than_its_state_limit_besides_its_batches() {
     bounded(300, || {
@@ -474,7 +476,7 @@ fn a_trace_scan_holds_no_more_than_its_state_limit_besides_its_batches() {
             .map(|b| b.get_array_memory_size() as isize)
             .sum();
         assert!(
-            grown <= state as isize + held + MIB,
+            grown <= state as isize + held + 2 * MIB,
             "a scan limited to {} KiB of state grew the heap by {} KiB for one row",
             state >> 10,
             grown >> 10
@@ -525,7 +527,7 @@ fn laid_out(dir: &std::path::Path, n: u128, layout: Layout) -> Engine {
 }
 
 /// The time of a scan of everything over 2,000 traces laid out as `layout`
-/// must stay within ten times (and half a second) of the time over the same
+/// stays within ten times (and half a second) of the time over the same
 /// traces whole, each the best of two runs.
 fn assert_no_cliff(layout: Layout, scan: fn(&Snapshot) -> usize, rows_per_trace: usize) {
     let n: u128 = 2_000;
@@ -560,16 +562,17 @@ fn span_rows(snap: &Snapshot) -> usize {
     rows(&spans_of(snap, i64::MIN, i64::MAX, &[col::NAME]))
 }
 
-/// The trace scan of a split trace reads the partial of each other holder by
-/// decoding the holder's whole summary row group (up to 16,384 rows) for one
-/// row, so the work grows as split traces times the group size.
+/// The trace scan of a split trace reads the partial of each other holder as
+/// one row, with the lookups of one holder sharing what they read, so the work
+/// is about a pass over the summaries and not split traces times the size of
+/// a summary row group.
 #[test]
 fn a_trace_scan_of_split_traces_costs_about_a_pass_over_the_summaries() {
     bounded(900, || assert_no_cliff(Layout::Split, trace_rows, 1));
 }
 
 /// The same for a trace whose late span is buffered: its part's partial is
-/// read by decoding the part's whole summary row group.
+/// one row of the part's summary.
 #[test]
 fn a_trace_scan_of_traces_with_buffered_late_spans_costs_about_a_pass_over_the_summaries() {
     bounded(900, || {

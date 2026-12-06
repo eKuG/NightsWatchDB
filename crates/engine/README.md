@@ -1475,9 +1475,13 @@ does not block, and is not blocked by, ingest or flush.
     engine's `batch_limits.max_rows` rows. Its bytes of values are bounded
     by `batch_limits.max_bytes` for buffered records (measured as a page
     measures them) and by the part reader's 32 MiB for records of parts; one
-    record over the bound is a batch alone. Besides the batch it is producing
-    the scan holds the read-ahead of one chunk of rows of one part (rows
-    enough for about 32 MiB at the group's average stored row size).
+    record over the bound is a batch alone. A row limit of 0 is taken as 1.
+    Besides the batch it is producing the scan holds the read-ahead of one
+    chunk of rows of one part: the first chunk of a row group is at most 64
+    rows, and each next chunk is as many rows as the engine's
+    `batch_limits.max_bytes` allows at the in-memory size of the rows just
+    rebuilt (at least one row, at most `max_rows`), so a body stored as a
+    short reference to large pieces does not make the read-ahead larger.
   - *Limits.* `ScanLimits.stop` is checked before every batch and before
     every read, so a long skip over parts or groups ends at once. A stopped
     scan returns `Error::Unavailable` once and then ends: the error a stopped
@@ -1625,21 +1629,39 @@ does not block, and is not blocked by, ingest or flush.
     summary rows, and a row of a split trace is skipped by every holder but
     that one, which reads one summary row of each other holder and merges the
     partials in part order. The choice costs no IO. A row group is read once
-    per part; a split trace costs one summary row group read per extra holder
-    (`part_summary`) and one index search per holder.
+    per part. The row of another holder is found without decoding its row
+    group: the scan reads only the `start_ns` and `trace_id` columns of the
+    group the trace's index start points to (24 bytes a row), finds the row by
+    binary search and reads it with the other rows of its block of 8 (blocks counted from the
+    group's first row).
+    The keys of a group and the blocks read are kept for the next lookups
+    (least recently used dropped first); the keys of a group that would take
+    more than a quarter of `state_bytes` are not kept, and that group is
+    searched a slice of 512 rows at a time. So a split trace costs one block
+    read per extra holder, shared with its neighbours, and one index search
+    per holder.
   - *Order and size.* No order. A batch holds at most `batch_limits.max_rows`
     rows and at most `batch_limits.max_bytes` bytes of `root_service`,
     `root_name`, `models`, `session_id` and `user_id` values; a summary over
     the bound is a batch alone.
   - *Memory and limits.* Besides the batch it is producing the scan holds the
-    summaries of the buffers' traces and their ids (bounded by the buffer; they
-    are built when the scan starts, before they can be counted), one summary
-    row group of the part being read (counted at its size in memory), and the
-    partial summaries of the split trace being merged. All of it is charged to
-    `ScanLimits.state_bytes`; over it is `InvalidArgument`, never growth.
-    `ScanLimits.stop` is checked before every batch, every row of a part's
-    summaries and every read of a partial, so a trace with many holders still
-    stops; a stopped scan returns `Error::Unavailable` once and ends.
+    summaries of the buffers' traces and their ids (bounded by the buffer), one
+    summary row group of the part being read (counted at its size in memory),
+    the keys and row blocks of other holders (see above; the least recently used
+    are dropped to stay within the limit),
+    and the partial summaries of the split trace being merged. All of it is
+    charged to `ScanLimits.state_bytes`; over it is `InvalidArgument`, never
+    growth. The buffers' summaries are charged as each is built, so a buffer
+    that does not fit fails the scan as soon as it passes the limit, not after
+    it is all built; a block that alone passes the limit is `InvalidArgument`.
+    Reading a row decodes one data page of each column, up to 1 MiB for the
+    widest, which is not charged: it is freed as soon as the row is read.
+    `ScanLimits.stop` is checked before every batch, every
+    row of a part's summaries, every read of a partial and every buffered
+    trace summarised when the scan starts (and between the grouping of the
+    buffered rows and the summaries), so a trace with many holders or a large
+    buffer still stops promptly; a stopped scan returns `Error::Unavailable`
+    once and ends.
 - `scan_spans(self, from_ns, to_ns, columns, ScanLimits)` (in
   `src/scan/spans.rs`): the same for spans, with the shape, the limits and the
   error rules of `scan_logs`. Spans have an identity, so it de-duplicates.
@@ -1684,8 +1706,9 @@ does not block, and is not blocked by, ingest or flush.
     piece blocks, with split traces and copies in the scan); `resource` and
     `scope` are dictionary columns, not pieces.
   - *Order and size.* No order. A batch holds at most `batch_limits.max_rows`
-    rows, and the bytes of values of the part reader's bound or of a buffered
-    batch. Where copies are left out a batch is cut into runs of the rows
+    rows (a limit of 0 is taken as 1; a run of buffered rows is cut at it), and
+    the bytes of values of the part reader's bound or of a buffered batch.
+    Where copies are left out a batch is cut into runs of the rows
     kept, so a part with many lost copies gives many small batches.
   - *Memory.* `ScanLimits.state_bytes` bounds what is held besides batches,
     with no set of the spans seen. Reading parts: 16 bytes for each part, 8

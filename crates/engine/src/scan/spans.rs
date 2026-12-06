@@ -514,8 +514,10 @@ impl SpanScan {
         let Some(&first) = self.keep.get(self.at) else {
             return Ok(None);
         };
+        let most = self.at.saturating_add(self.snap.limits.max_rows.max(1));
         let mut end = self.at + 1;
         while end < self.keep.len()
+            && end < most
             && self.keep[end].batch == first.batch
             && self.keep[end].row == self.keep[end - 1].row + 1
         {
