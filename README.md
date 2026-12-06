@@ -98,11 +98,11 @@ were run once. The ClickHouse column is the earlier run.
 | ... search for a word, newest 20 spans, median | 0.3 ms | not measured on this run |
 | ... search for a phrase, median | 1.7 ms | not measured on this run |
 | 10M spans without text, stored | 431 MB | 469 MB |
-| ... open a trace, median | 0.6 to 0.7 ms (two runs; 0.5 at checkpoint 9) | 11.5 ms |
+| ... open a trace, median | 0.6 to 0.7 ms (two runs; the checkpoint 9 code gave the same on that day, 0.5 earlier) | 11.5 ms |
 | ... newest 50 traces of one service, median | 0.8 ms | 4.9 ms |
 | ... newest 50 traces with an error and one model, median | 0.8 ms | 773 ms |
 | ... token totals of chat spans by model, median | 154 to 155 ms (two runs) | 272 ms |
-| ... write 60,000 scores over HTTP | 35,700 a second (38,900 at checkpoint 9), 29 bytes each on disk | not measured |
+| ... write 60,000 scores over HTTP | 35,700 a second (the checkpoint 9 code gave 35,700 to 36,100 on that day, 38,900 earlier), 29 bytes each on disk | not measured |
 | ... newest 50 traces that have a score (one in ten does), median | 1.5 ms | not measured |
 | ... newest 50 traces with a rare score value (one in ten thousand), median | 230 to 237 ms (two runs) | not measured |
 | ... SQL, spans and mean length by service over all 10M spans, median | 99 ms | not measured |
@@ -201,11 +201,11 @@ takes about 10 ms because it collects every match of a part before taking the
 newest 100, and the logs of one trace probe every part in the range. A phrase search on traces has moved between checkpoints without its code
 changing: 1.50 ms at checkpoint 6, 1.73 at 7, 1.59 at 8, 1.71 to 1.82 at 9 and
 1.66 at 10, and the cause is still not found. At checkpoint 10 the load of 10M
-spans is 9% slower than at checkpoint 9 in two runs (37,100 spans a second
-against 40,700, with 6% more CPU for each million spans) and opening a trace on
-that data is 0.6 to 0.7 ms against 0.5; the other data sets did not slow down,
-the write path was not changed, and the cause is not known. A restart takes
-2% to 17% (up to 14 ms) longer. SQL reads what its filters cannot narrow in
+spans ran at 37,100 spans a second against the 40,700 recorded for checkpoint 9;
+the checkpoint 9 code run again on the same day gave 37,300, so that is the
+machine on the day and not the code. On the same day checkpoint 10 takes 3%
+more server CPU for each million spans, not explained. A restart takes
+2% to 17% (up to 14 ms) longer than the recorded figures. SQL reads what its filters cannot narrow in
 full: the newest 50 traces by SQL take 161 ms against 0.7 ms over HTTP.
 For metrics: there is no label index, so a filter or a `by` reads every series
 of the stream in the time range, and a query reads the whole 2-hour window of

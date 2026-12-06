@@ -1,0 +1,76 @@
+{
+  "commit": "88c2e0bcd5",
+  "dirty": false,
+  "date": "2026-12-06T21:57:38Z",
+  "dataset": {"name": "d2", "generator_flags": "--no-content --spans 10000000 --seed 1", "crash_batch_flags": "--no-content --traces 100 --seed 2", "compression": "gzip", "spans": 10000039, "traces": 545063, "encoded_bytes": 3622025986},
+  "profile": {"name": "small", "cpus": 2, "memory": "4g"},
+  "environment": {
+    "host_cpu": "Apple M4 Pro", "host_cores": 14,
+    "docker_version": "29.9.3", "docker_platform": "linux/aarch64", "docker_kernel": "7.0.14-linuxkit",
+    "docker_vm_cpus": 14, "docker_vm_memory_bytes": 16787087360
+  },
+  "images": {"server": "sha256:886956f3cddd1a5278f746081a20544435aaa5303266531aa10a407a9045a7f5", "tracegen": "sha256:c17779ee6e37c330d47d597ea9abb5c46c8c087712ed021012d9865106b64214", "querybench": "sha256:cc2d47652579949fc6a5d64d15d297e6f1f1e4e7efe9835e124c226e70b70a03"},
+  "measured_with": "cgroup",
+  "ingest": {
+    "spans": 10000039, "encoded_bytes": 3622025986, "wire_bytes": 473693167, "wall_s": 268.322,
+    "spans_per_s": 37269, "encoded_mb_per_s": 13.5, "wire_mb_per_s": 1.8,
+    "server_cpu_s": 47.35, "server_cpu_user_s": 41.94, "server_cpu_sys_s": 5.42,
+    "server_cpu_s_per_million_spans": 4.73, "server_peak_memory_bytes": 1204637696
+  },
+  "compaction": {
+    "enabled": true, "quiet": "5s",
+    "settle_s": 34, "settle_cpu_s": 1.43,
+    "parts_at_end_of_load": 93, "parts_settled": 95,
+    "engine_stats_settled": {"acked_lsn":19532,"annotation_bytes":0,"annotation_parts":0,"annotations_buffered":0,"annotations_dropped":0,"annotations_superseded":0,"annotations_written":0,"buffered_bytes":0,"bytes_ingested":3621947858,"duplicate_spans_dropped":0,"fatal":false,"flushed_lsn":19532,"flushes":32,"flushing":false,"last_compaction_error":null,"last_error":null,"last_maintenance_error":null,"log_bytes":0,"log_parts":0,"log_rows":0,"logs_buffered":0,"maintenance_passes":36,"merge_input_bytes":141899098,"merge_output_bytes":141524182,"merges_done":31,"merging":false,"metric_bytes":0,"metric_parts":0,"metric_points":0,"metric_points_deduplicated":0,"metrics_buffered":0,"parts":95,"parts_merged_away":62,"payload_logical_bytes":0,"payload_stored_bytes":0,"payload_unique_bytes":0,"records_ingested":19532,"retention_parts_removed":0,"windows_with_many_parts":0}
+  },
+  "storage": {
+    "parts_bytes": 431052391, "wal_bytes": 4116, "manifest_bytes": 427866, "total_bytes": 431488469,
+    "parts": 95, "bytes_per_span": 43.1, "parts_bytes_per_span": 43.1
+  },
+  "restart": {"clean_ms": 127.5, "crash_ms": 139.4, "crash_batch_spans": 2464, "server_peak_memory_after_restarts_bytes": 60661760},
+  "annotations": {"sent": 59967, "accepted": 59967, "rejected": 0, "post_s": 1.662, "per_s": 36074.6,
+    "in_parts_after_s": 28.6, "settle_after_s": 0,
+    "annotation_parts_after_flush": 95, "annotation_bytes_after_flush": 1742894,
+    "annotation_parts_settled": 95, "annotation_bytes_settled": 1742894,
+    "bytes_per_annotation": 29.1,
+    "volume_after": {"total_bytes": 433838694, "parts_bytes": 433328296, "wal_bytes": 4116, "measured_with_server_running": true}},
+  "queries": {"config":{"addr":"nwdb-bench-22539-server:4320","from_ns":1767225600000000000,"to_ns":1767315600000000000,"hour_start_ns":1767268800000000000,"n":200,"warmup":20,"seed":1,"concurrency":1,"service":"docs-qa","model":"gpt-4o"},
+"annotation":null,
+"exp_params":{"service":"docs-qa","model":"gpt-4o","from_ns":1767247299921061642,"to_ns":1767290699608087018,"min_span_start_ns":1767225600077548954,"max_span_start_ns":1767312399451599707},
+"discovered_traces":545163,"discovery_ms":2373.5,"server_span_count":10002503,"token_rows_truncated":false,
+"kinds":[
+{"kind":"open_trace","count":200,"errors":0,"p50_ms":0.691,"p95_ms":0.832,"p99_ms":0.955,"max_ms":1.042,"bytes":2649362},
+{"kind":"list_newest_50","count":200,"errors":0,"p50_ms":0.679,"p95_ms":0.723,"p99_ms":0.792,"max_ms":1.052,"bytes":3533800},
+{"kind":"list_service_50","count":200,"errors":0,"p50_ms":0.879,"p95_ms":0.934,"p99_ms":1.05,"max_ms":1.396,"bytes":3444600},
+{"kind":"list_model_50","count":200,"errors":0,"p50_ms":0.745,"p95_ms":0.778,"p99_ms":0.967,"max_ms":1.237,"bytes":3443200},
+{"kind":"list_error_50","count":200,"errors":0,"p50_ms":0.707,"p95_ms":0.737,"p99_ms":0.815,"max_ms":0.888,"bytes":3525800},
+{"kind":"tokens_range","count":200,"errors":0,"p50_ms":293.113,"p95_ms":322.558,"p99_ms":326.455,"max_ms":333.871,"bytes":165600},
+{"kind":"tokens_hour","count":200,"errors":0,"p50_ms":16.22,"p95_ms":16.888,"p99_ms":17.747,"max_ms":18.714,"bytes":158400},
+{"kind":"exp_list1","count":200,"errors":0,"p50_ms":0.779,"p95_ms":0.863,"p99_ms":1.002,"max_ms":1.095,"bytes":3462200},
+{"kind":"exp_list2","count":200,"errors":0,"p50_ms":0.846,"p95_ms":0.904,"p99_ms":0.946,"max_ms":0.981,"bytes":3455400},
+{"kind":"exp_agg","count":200,"errors":0,"p50_ms":154.027,"p95_ms":155.902,"p99_ms":158.22,"max_ms":159.744,"bytes":153200},
+{"kind":"search_word","count":200,"errors":0,"p50_ms":0.22,"p95_ms":0.259,"p99_ms":0.277,"max_ms":0.381,"bytes":8200},
+{"kind":"search_common_word","count":200,"errors":0,"p50_ms":0.219,"p95_ms":0.251,"p99_ms":0.264,"max_ms":0.361,"bytes":8200},
+{"kind":"search_and","count":200,"errors":0,"p50_ms":0.223,"p95_ms":0.271,"p99_ms":0.332,"max_ms":0.521,"bytes":8200},
+{"kind":"search_or","count":200,"errors":0,"p50_ms":0.221,"p95_ms":0.255,"p99_ms":0.287,"max_ms":0.362,"bytes":8200},
+{"kind":"search_not","count":200,"errors":0,"p50_ms":3.071,"p95_ms":3.129,"p99_ms":3.218,"max_ms":3.405,"bytes":8200},
+{"kind":"search_phrase","count":200,"errors":0,"p50_ms":0.232,"p95_ms":0.274,"p99_ms":0.394,"max_ms":0.472,"bytes":8200},
+{"kind":"search_prefix","count":200,"errors":0,"p50_ms":0.221,"p95_ms":0.251,"p99_ms":0.293,"max_ms":0.354,"bytes":8200},
+{"kind":"search_no_hit","count":200,"errors":0,"p50_ms":0.218,"p95_ms":0.25,"p99_ms":0.263,"max_ms":0.311,"bytes":8200}
+]},
+  "annotation_queries": {"config":{"addr":"nwdb-bench-22539-server:4320","from_ns":1767225600000000000,"to_ns":1767315600000000000,"hour_start_ns":1767268800000000000,"n":200,"warmup":20,"seed":1,"concurrency":1,"service":"docs-qa","model":"gpt-4o"},
+"annotation":{"sent":59967,"accepted":59967,"rejected":0,"seconds":1.662,"per_s":36074.6,"flush_wait_s":28.6,"quality_traces":54516,"annotation_parts":95,"annotation_bytes":1742894,"annotations_written":59967,"annotations_dropped":0},
+"exp_params":{"service":"docs-qa","model":"gpt-4o","from_ns":1767247299921061642,"to_ns":1767290699608087018,"min_span_start_ns":1767225600077548954,"max_span_start_ns":1767312399451599707},
+"discovered_traces":545163,"discovery_ms":2343.1,"server_span_count":10002503,"token_rows_truncated":false,
+"kinds":[
+{"kind":"annotate_post_500","count":120,"errors":0,"p50_ms":13.874,"p95_ms":14.617,"p99_ms":15.159,"max_ms":15.213,"bytes":3600},
+{"kind":"open_trace_annotated","count":200,"errors":0,"p50_ms":0.604,"p95_ms":0.847,"p99_ms":0.958,"max_ms":1.42,"bytes":3049878},
+{"kind":"list_annotated_50","count":200,"errors":0,"p50_ms":1.442,"p95_ms":1.528,"p99_ms":1.558,"max_ms":2.581,"bytes":4751600},
+{"kind":"list_annotation_label_50","count":200,"errors":0,"p50_ms":3.825,"p95_ms":3.997,"p99_ms":5.509,"max_ms":6.033,"bytes":4471400},
+{"kind":"list_annotation_value_50","count":200,"errors":0,"p50_ms":243.717,"p95_ms":253.288,"p99_ms":262.106,"max_ms":272.921,"bytes":4076800},
+{"kind":"open_trace_after","count":200,"errors":0,"p50_ms":0.586,"p95_ms":0.754,"p99_ms":0.871,"max_ms":0.963,"bytes":2651625},
+{"kind":"list_newest_50_after","count":200,"errors":0,"p50_ms":1.191,"p95_ms":1.267,"p99_ms":1.313,"max_ms":1.455,"bytes":3632600}
+]},
+  "server_peak_memory_after_queries_bytes": 613130240,
+  "server_peak_memory_after_annotations_bytes": 649043968
+}

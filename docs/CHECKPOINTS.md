@@ -1396,7 +1396,7 @@ identical to the byte on all four sets (431,488,469 on `d2`, 88,073,310 on `d1`,
 174,100,614 on `l1`, 59,266,553 on `m1`; 2.86 bytes a metric point, 33.5 bytes a
 log record).
 
-What got slower, and the cause is not known: **the `d2` load**, in both runs,
+What looked slower against the figures recorded for checkpoint 9: **the `d2` load**, in both runs,
 37,116 and 37,142 spans a second against 40,741 (-8.9% and -8.8%), with 6% more
 CPU for each million spans (4.86 and 4.87 s against 4.59) and annotations 8%
 slower to write; `d1`, `l1` and `m1`, which use the same write path, are 2% to
@@ -1404,8 +1404,13 @@ slower to write; `d1`, `l1` and `m1`, which use the same write path, are 2% to
 on `d2`**, 0.597 and 0.690 ms against 0.547 (+9% and +26%), a row that has
 always moved by about 0.1 ms. **Restart**: the clean restart to `/healthz` is 2%
 to 17% longer on all six runs and the restart after `kill -9` 1% to 15% longer,
-all under 15 ms (91.6 against 78.0 ms on `d1`). A run of the checkpoint 9 image
-on the same day, which would say whether any of this is the code, was not made.
+all under 15 ms (91.6 against 78.0 ms on `d1`). The checkpoint 9 code was then
+run again on `d2` the same day, twice: 37,269 and 37,334 spans a second, opening
+a trace 0.691 and 0.625 ms, clean restart 127.5 and 130.5 ms (132.0 and 143.0 at
+checkpoint 10). So the slower load and the slower open are the day (the state of
+the machine), not the code. What remains on the same day is 3% more server CPU
+for each million spans (4.86 and 4.87 s against 4.71 and 4.73), not explained.
+The restart on the other three data sets was not compared on the same day.
 Faster, with no explanation: `open_trace` on `m1`, 0.765 to 0.636 and 0.628 ms.
 
 SQL, by hand (there is no harness: `psql` 17 over a private network, `\timing`,
@@ -1477,8 +1482,8 @@ Known limits at this checkpoint:
   47 s, and the image is 292,696,665 bytes (279.1 MiB).
   `--no-default-features` builds a server without it.
 - The newest 50 traces by SQL take 161 ms where the HTTP listing takes 0.7 ms,
-  and the `d2` load is 9% slower than at checkpoint 9 with the cause unknown
-  (see the measured figures above).
+  and the `d2` load takes 3% more server CPU for each million spans than the
+  checkpoint 9 code run on the same day (see the measured figures above).
 - The fixes of the last round have not had a further independent examination.
   Four rounds each found an input that ended the process, so the bounds are not
   known to be complete. Until SQL runs in a process of its own with its own

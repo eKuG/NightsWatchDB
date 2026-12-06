@@ -961,9 +961,14 @@ What moved beyond the noise bar:
   no change to the engine's ingest, flush or merge code, to the segment
   writers or to the OTLP decoder; what every run does go through and what
   changed is the server binary (the SQL listener and its runtime, started with
-  the server). The cause is not known and was not looked for beyond reading
-  that list. A run of the checkpoint 9 image on the same day would say whether
-  it is the code or the day; it was not done.
+  the server). The checkpoint 9 code was then run again on the same day, twice
+  (`20261206T214801Z` and `20261206T220117Z`, commit `88c2e0bcd5`): 37,269 and
+  37,334 spans a second, 36,075 and 35,673 annotations a second, `open_trace`
+  0.691 and 0.625 ms. That is within 0.6% of checkpoint 10's two runs, so the
+  difference from the figure recorded for checkpoint 9 is the day (the state
+  of the machine), not the code. What remains between the two on the same day
+  is server CPU for each million spans, 4.71 and 4.73 s against 4.86 and 4.87
+  (3% more at checkpoint 10), and its cause was not looked for.
 - **Restart is a little slower.** The clean restart to `/healthz` is 2% to 17%
   longer on all six runs (the largest, `d1`, is 13.6 ms more: 91.6 against
   78.0 ms), and the restart after `kill -9` 1% to 15% longer. All of it is
