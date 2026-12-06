@@ -393,7 +393,7 @@ fn assert_unrelated_no_cliff(n: u64) {
 
 /// A scan that the state limit accepts for traces whole is accepted for the
 /// same traces split, at the SQL layer's default limit of 64 MiB and at
-/// 8 MiB: the cache of another holder's keys and rows is dropped to stay
+/// 16, 8, 4 and 2 MiB: the cache of another holder's keys and rows is dropped to stay
 /// within the limit, so it cannot be the cause of a refusal. 20,000 traces
 /// whole are scanned within 2 MiB; split over two parts, the part being
 /// read has two summary row groups.
@@ -409,7 +409,7 @@ fn a_trace_scan_of_split_traces_is_accepted_where_the_same_traces_whole_are() {
             got
         };
         assert_eq!(scan(false, 2 << 20).unwrap(), n as usize, "whole, 2 MiB");
-        for state in [64usize << 20, 8 << 20] {
+        for state in [64usize << 20, 16 << 20, 8 << 20, 4 << 20, 2 << 20] {
             match scan(true, state) {
                 Ok(got) => assert_eq!(got, n as usize),
                 Err(e) => panic!("split, a limit of {} MiB: {e}", state >> 20),
