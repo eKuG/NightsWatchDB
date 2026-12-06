@@ -1517,13 +1517,16 @@ does not block, and is not blocked by, ingest or flush.
     series scan on `series_id` for the metric name and the attributes. Order
     as asked, types as in the core schemas, each name once, `InvalidArgument`
     for an unknown or repeated one, an empty list gives batches with no column
-    and the right row count. All point columns are read from a part whatever
-    is asked for.
+    and the right row count. A part's point columns are read only if one
+    other than `time_ns` and `series_id` is asked for; then all of them are.
   - *Series.* One row per series, that is per stream (name, kind,
     temporality, monotonic flag, unit) and `series_id`, however many parts and
     buffers hold it, with the fields of the first input that holds it (parts
-    by part id, then the buffers; in the buffers the earliest buffered point,
-    as `metric_series` has it). `description` and `metadata` are not part of
+    by part id, then the frozen buffer, then the active buffer; in the buffers
+    the earliest point, by time and then arrival, of the first buffer that
+    holds it: each buffer is one input, the frozen one before the active one,
+    as the "Snapshot order" rule says, so a series keeps its fields when a
+    flush ends or parts are merged). `description` and `metadata` are not part of
     the identity and may differ between parts; the first part's are returned.
     Columns: those of `series_schema` that describe a series; `first_point`
     and `points` are positions inside one part, mean nothing once parts are
@@ -1538,7 +1541,9 @@ does not block, and is not blocked by, ingest or flush.
     directory of the window being read (its entries that the range can meet
     and their names) and the chunks of series rows and points of its parts
     (8,192 rows of each shared by the parts, at least one row per part,
-    measured after each read). For series, 40 bytes per buffered point, the
+    measured after each read of either, so the points passed on the way to the
+    range count too and a scan that would hold more than its limit fails with
+    `InvalidArgument`). For series, 40 bytes per buffered point, the
     list of the streams (names and 56 bytes each) and the chunks of series
     rows of the parts holding the stream being walked. So memory is bounded by
     the buffer, the streams of a window (all streams for series) and the
@@ -1546,8 +1551,14 @@ does not block, and is not blocked by, ingest or flush.
     parts holding one stream the chunk of each part is one row, and the scan
     holds one row and one read for each part; the compaction policy keeps the
     number of parts small, and that is the one bound that grows with the data.
-    Buffered keys are made before the first batch and sorted by stream, which
-    costs a pass over the buffer for each of the two steps.
+    Buffered keys are made before the first batch and sorted by stream: the
+    stream of each key is read once and the sort compares integers, with 4
+    bytes per buffered row held (and counted) while it runs. The stop flag is
+    checked every few thousand rows of that work and before and after the
+    sort. The dictionary keys of the buffer are checked once when a scan
+    starts, not again each time it reads the buffer. The charges of small
+    bookkeeping (directory entries, key lists, the annotation sort) are
+    approximate: they can be under the real use by about a factor of two.
 - `scan_annotations(self, columns, ScanLimits)` (in `src/scan/annotations.rs`):
   every annotation the snapshot shows, as batches of the columns asked for.
   Same shape as `scan_logs`: it owns the snapshot, is `Send + 'static` and

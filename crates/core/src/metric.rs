@@ -24,7 +24,7 @@
 //! span table. Core never parses it.
 
 use crate::builder::{ATTRS_BYTES_PER_ROW, PRESIZED_ROWS, STRING_COLUMN_LIMIT, put_bytes};
-use crate::columns::{Dict, bytes, dict, get};
+use crate::columns::{Dict, bytes, dict_with, get};
 use crate::origin::{KEY_BYTES, ORIGIN_COLUMNS, OriginBuilder, OriginColumn, slot};
 use crate::schema::check_batch;
 use crate::{BatchLimits, Error, Origin, OriginKeys, Result, col};
@@ -703,23 +703,37 @@ impl<'a> MetricColumns<'a> {
     /// Returns [`Error::InvalidArgument`] naming the first offending column;
     /// a span or log batch is refused.
     pub fn try_new(batch: &'a RecordBatch) -> Result<Self> {
+        Self::build(batch, true)
+    }
+
+    /// [`try_new`](Self::try_new) for a batch that `try_new` has already
+    /// accepted: everything is checked but the dictionary keys, the one part
+    /// of the check that grows with the rows. A batch never changes, so keys
+    /// that were inside their dictionaries still are. On a batch whose keys
+    /// were never checked, a key outside its dictionary panics when its row is
+    /// read.
+    pub fn try_new_after_check(batch: &'a RecordBatch) -> Result<Self> {
+        Self::build(batch, false)
+    }
+
+    fn build(batch: &'a RecordBatch, keys: bool) -> Result<Self> {
         check_batch("metric", &metric_schema(), batch)?;
         const W: &str = "metric";
         Ok(Self {
-            name: dict(W, batch, col::NAME)?,
-            unit: dict(W, batch, col::UNIT)?,
-            description: dict(W, batch, col::DESCRIPTION)?,
-            metadata: dict(W, batch, col::METADATA)?,
+            name: dict_with(W, batch, col::NAME, keys)?,
+            unit: dict_with(W, batch, col::UNIT, keys)?,
+            description: dict_with(W, batch, col::DESCRIPTION, keys)?,
+            metadata: dict_with(W, batch, col::METADATA, keys)?,
             kind: get(W, batch, col::KIND)?,
             temporality: get(W, batch, col::TEMPORALITY)?,
             monotonic: get(W, batch, col::MONOTONIC)?,
-            service_name: dict(W, batch, col::SERVICE_NAME)?,
-            scope_name: dict(W, batch, col::SCOPE_NAME)?,
-            scope_version: dict(W, batch, col::SCOPE_VERSION)?,
-            resource_schema_url: dict(W, batch, col::RESOURCE_SCHEMA_URL)?,
-            scope_schema_url: dict(W, batch, col::SCOPE_SCHEMA_URL)?,
-            resource: dict(W, batch, col::RESOURCE)?,
-            scope: dict(W, batch, col::SCOPE)?,
+            service_name: dict_with(W, batch, col::SERVICE_NAME, keys)?,
+            scope_name: dict_with(W, batch, col::SCOPE_NAME, keys)?,
+            scope_version: dict_with(W, batch, col::SCOPE_VERSION, keys)?,
+            resource_schema_url: dict_with(W, batch, col::RESOURCE_SCHEMA_URL, keys)?,
+            scope_schema_url: dict_with(W, batch, col::SCOPE_SCHEMA_URL, keys)?,
+            resource: dict_with(W, batch, col::RESOURCE, keys)?,
+            scope: dict_with(W, batch, col::SCOPE, keys)?,
             attrs: get(W, batch, col::ATTRS)?,
             series_id: get(W, batch, col::SERIES_ID)?,
             time_ns: get(W, batch, col::TIME_NS)?,

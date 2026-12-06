@@ -151,6 +151,9 @@ const VALUE_COLUMNS: [&str; 15] = [
     col::NEGATIVE_COUNTS,
 ];
 
+/// The only point column a scan that asks for no other takes.
+const TIME_COLUMNS: [&str; 1] = [col::TIME_NS];
+
 /// The point columns an exemplar read takes, in this order.
 const EXEMPLAR_COLUMNS: [&str; 3] = [col::TIME_NS, col::FLAGS, col::EXEMPLARS];
 
@@ -605,6 +608,8 @@ pub(crate) enum Proj {
     Exemplars,
     /// Every column of the points table, in the order of its schema.
     All,
+    /// `time_ns` alone.
+    Time,
 }
 
 impl Proj {
@@ -621,6 +626,7 @@ impl Proj {
             Proj::Values(n) => &VALUE_COLUMNS[..n],
             Proj::Exemplars => &EXEMPLAR_COLUMNS,
             Proj::All => &POINT_COLUMNS,
+            Proj::Time => &TIME_COLUMNS,
         }
     }
 }
@@ -700,6 +706,7 @@ fn part_record(b: &RecordBatch, row: usize, proj: Proj) -> Result<MetricRecord<'
         ..MetricRecord::default()
     };
     match proj {
+        Proj::Time => {}
         Proj::Exemplars => {
             p.flags = prim::<UInt32Type>(b, 1)?.value(row);
             p.exemplars = binary_at(b, 2, row)?;
@@ -789,6 +796,8 @@ pub(crate) struct PartInput {
     share: u64,
     /// Whether the series rows are read with `description` and `metadata`.
     details: bool,
+    /// Whether a read of points was made since [`Merge::take_read`].
+    read_points: bool,
 }
 
 impl PartInput {
@@ -808,6 +817,7 @@ impl PartInput {
             points_to: 0,
             share: 1,
             details: false,
+            read_points: false,
         }
     }
 
@@ -964,6 +974,7 @@ impl PartInput {
                 return Err(self.corrupt("a read of points returned another number of rows"));
             }
             self.points = points.into_iter().map(fit).collect();
+            self.read_points = true;
             self.points_from = row;
             self.points_to = row + count;
         }
@@ -1093,6 +1104,14 @@ impl<'a> Merge<'a> {
     /// The bytes of the chunks the part inputs hold.
     pub(crate) fn held_bytes(&self) -> usize {
         self.parts.iter().map(PartInput::held_bytes).sum()
+    }
+
+    /// Whether a part read points since the last call, to measure what the
+    /// inputs hold after each read.
+    pub(crate) fn take_read(&mut self) -> bool {
+        self.holders.iter().fold(false, |any, &i| {
+            std::mem::take(&mut self.parts[i].read_points) | any
+        })
     }
 
     /// Moves past the series at the heads without reading its points.
@@ -1279,6 +1298,19 @@ impl Snapshot {
             .flat_map(|b| b.iter())
             .chain(self.vis.metric_active.iter())
             .map(|b| MetricColumns::try_new(b))
+            .collect()
+    }
+
+    /// [`metric_buffer`](Self::metric_buffer) for a scan that has called it
+    /// once already: the batches of a snapshot never change, so their
+    /// dictionary keys need no second check, which would read every row.
+    pub(crate) fn metric_buffer_after_check(&self) -> Result<Vec<MetricColumns<'_>>> {
+        self.vis
+            .metric_frozen
+            .iter()
+            .flat_map(|b| b.iter())
+            .chain(self.vis.metric_active.iter())
+            .map(|b| MetricColumns::try_new_after_check(b))
             .collect()
     }
 

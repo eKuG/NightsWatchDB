@@ -120,6 +120,16 @@ pub(crate) fn dict<'b, V: 'static + Array>(
     batch: &'b RecordBatch,
     name: &str,
 ) -> Result<Dict<'b, V>> {
+    dict_with(what, batch, name, true)
+}
+
+/// [`dict`], where the keys are read only if `check_keys`.
+pub(crate) fn dict_with<'b, V: 'static + Array>(
+    what: &str,
+    batch: &'b RecordBatch,
+    name: &str,
+    check_keys: bool,
+) -> Result<Dict<'b, V>> {
     let array: &DictionaryArray<Int32Type> = get(what, batch, name)?;
     let values = array
         .values()
@@ -127,10 +137,11 @@ pub(crate) fn dict<'b, V: 'static + Array>(
         .downcast_ref::<V>()
         .ok_or_else(|| Error::invalid_argument(format!("{what} batch column `{name}`")))?;
     let keys = array.keys();
-    let inside = keys
-        .iter()
-        .flatten()
-        .all(|k| usize::try_from(k).is_ok_and(|k| k < values.len()));
+    let inside = !check_keys
+        || keys
+            .iter()
+            .flatten()
+            .all(|k| usize::try_from(k).is_ok_and(|k| k < values.len()));
     if !inside {
         return Err(Error::invalid_argument(format!(
             "{what} batch column `{name}` has a dictionary key outside its dictionary"
