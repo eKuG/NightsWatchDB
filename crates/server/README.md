@@ -165,7 +165,9 @@ on every interface (as it does the other two ports), so publish `4322` on the
 loopback address only: `-p 127.0.0.1:4322:4322`.
 
 The endpoint is the Cargo feature `sql`, on by default. Only the binary uses
-it; the library crate does not link the SQL library. A build with
+it; the library crate does not link the SQL library. It costs size: the release
+binary is 120,678,144 bytes (115.1 MiB) with it and 15,295,520 (14.6 MiB)
+without, and a clean release build takes 234 s against 47 s (4 CPUs). A build with
 `--no-default-features` leaves it out: `--pg-addr` is then off unless given,
 and giving it (or `NWDB_PG_ADDR`) with an address is a usage error (exit code
 2).

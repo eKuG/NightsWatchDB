@@ -7,7 +7,9 @@ work; and a PostgreSQL wire front end (`wire`) that serves the core over TCP.
 The `tables` module implements the six tables over the storage engine. It is
 the only crate that uses the SQL library, and the server library does not link
 it: the server binary composes it, behind the Cargo feature `sql` (on by
-default).
+default). It adds 105,382,624 bytes to the release binary (115.1 MiB against
+14.6 MiB) and 187 s to a clean release build (234 s against 47 s); `cargo build
+--release --no-default-features -p nightswatchdb` builds the server without it.
 
 ## What this is, and how to try it
 

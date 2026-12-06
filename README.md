@@ -85,8 +85,10 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 
 ## What the server measures today
 
-At checkpoint 9, on a laptop in Docker with 2 CPUs and 4 GB. Method, caveats
-and every number: [docs/benchmarks](docs/benchmarks/README.md).
+At checkpoint 10, on a laptop in Docker with 2 CPUs and 4 GB. Method, caveats
+and every number: [docs/benchmarks](docs/benchmarks/README.md). The 10M-span
+rows were run twice and show both figures where they differ; the text rows
+were run once. The ClickHouse column is the earlier run.
 
 | | NightsWatchDB server | ClickHouse baseline (earlier run) |
 |---|---|---|
@@ -94,20 +96,26 @@ and every number: [docs/benchmarks](docs/benchmarks/README.md).
 | ... newest 50 traces with an error and one model, median | 0.9 ms | 586 ms |
 | ... token totals of chat spans by model, median | 2.3 ms | 420 ms |
 | ... search for a word, newest 20 spans, median | 0.3 ms | not measured on this run |
-| ... search for a phrase, median | 1.7 to 1.8 ms (two runs) | not measured on this run |
+| ... search for a phrase, median | 1.7 ms | not measured on this run |
 | 10M spans without text, stored | 431 MB | 469 MB |
-| ... open a trace, median | 0.5 ms | 11.5 ms |
+| ... open a trace, median | 0.6 to 0.7 ms (two runs; 0.5 at checkpoint 9) | 11.5 ms |
 | ... newest 50 traces of one service, median | 0.8 ms | 4.9 ms |
 | ... newest 50 traces with an error and one model, median | 0.8 ms | 773 ms |
-| ... token totals of chat spans by model, median | 153 ms | 272 ms |
-| ... write 60,000 scores over HTTP | 38,900 a second, 29 bytes each on disk | not measured |
+| ... token totals of chat spans by model, median | 154 to 155 ms (two runs) | 272 ms |
+| ... write 60,000 scores over HTTP | 35,700 a second (38,900 at checkpoint 9), 29 bytes each on disk | not measured |
 | ... newest 50 traces that have a score (one in ten does), median | 1.5 ms | not measured |
-| ... newest 50 traces with a rare score value (one in ten thousand), median | 240 ms | not measured |
+| ... newest 50 traces with a rare score value (one in ten thousand), median | 230 to 237 ms (two runs) | not measured |
+| ... SQL, spans and mean length by service over all 10M spans, median | 99 ms | not measured |
+| ... SQL, the spans of one trace by `trace_id`, median | 1.9 ms | not measured |
+| ... SQL, the newest 50 traces from `traces` ordered by time, median | 161 ms (0.7 ms over HTTP) | not measured |
 
 The list and token queries and their parameters are the same on both sides.
 The runs are not: the baseline used the Collector exporter's schema as shipped
 and was measured on another day, and the server is measured over HTTP. A
 schema tuned for these queries would do much better than the baseline here.
+The SQL rows were timed by hand with `psql` (`\timing`, 20 runs after one
+discarded, one session per statement, the same 2 CPU and 4 GB limit, 1.5
+million metric points loaded beside the spans); there is no SQL harness yet.
 
 Logs, on 5.06 million generated log records (697.6 MB of OTLP requests, 30,000
 spans beside them), the same machine and profile. Two other systems were
@@ -142,7 +150,10 @@ loader and layout are this project's own, because there is no standard OTLP
 path into Iceberg. DuckDB was timed in its own process with no network hop,
 while the server and ClickHouse were timed over the network. Iceberg has no
 index, so a search is a scan that grows with the data. It is one small
-synthetic data set.
+synthetic data set. The server's side was measured again at checkpoint 10: 164,667
+records a second, 887 MiB at the peak of the load, the same 33.5 bytes a record,
+and medians of 0.46, 0.46, 1.6, 3.9, 9.1, 9.3 and 1.2 ms for the seven queries, all within
+12% of the figures above (the other systems were not run again).
 
 Metrics, on 14.4 million generated points (10,024 series, 65,619 exemplars,
 1,079 MB of OTLP requests: 200 simulated hosts and the GenAI histograms of
@@ -171,6 +182,7 @@ real data from several SDKs on one host would not.
 | ... exemplars of 5 minutes, median | 0.59 ms | 3.5 ms |
 
 The server's parts are smaller than both: 2.86 bytes a point, 0.37 of ClickHouse's 7.73 and 0.41 of the zstd level 3 stream (6.96), on generated data whose series repeat their times exactly. Its answers to the six queries were checked by the benchmark's own checks and the end-to-end run, not cell by cell against the reference used for ClickHouse. On queries it has the lower median on all six: 3.2 to 6.7 times lower on the five that compare, and the list of the streams is not comparable in kind, because ClickHouse scans every row for it. ClickHouse loaded faster, 246,000 points a second against 136,000, but the two rates are not the same measurement: the server answers a request only after it is in the log and synced, the generator sent one request at a time with the spans sharing the time, and the server used 11% of its two CPUs, so its rate is set by round trips and not by its CPU. The comparison has limits. The ClickHouse tables are the exporter's as shipped, and a tuned schema would differ. ClickHouse was loaded through the Collector, the server directly. It is one run each on generated data, measured separately on the same machine.
+The server's side was measured again at checkpoint 10 (two runs): 138,000 points a second, 2.86 bytes a point, and medians of 0.16, 2.4 to 2.8, 6.3, 5.9 to 6.0, 1.3 and 0.58 to 0.60 ms for the six queries, within 5% of the figures above except the series list in one run (the other systems were not run again).
 
 Not measured: Cassandra for logs. The Collector's Cassandra exporter kept
 3,004 of 26,008 records in a small test, because its table key has no time and
@@ -187,8 +199,14 @@ systems measured (33.5 bytes a record against 20.63 for ClickHouse and 17.47
 for Iceberg, and 1.46 times a plain zstd level 3 stream at 22.9), a log search
 takes about 10 ms because it collects every match of a part before taking the
 newest 100, and the logs of one trace probe every part in the range. A phrase search on traces has moved between checkpoints without its code
-changing: 1.50 ms at checkpoint 6, 1.73 at 7, 1.59 at 8 and 1.71 to 1.82 in
-two runs now, and the cause is still not found.
+changing: 1.50 ms at checkpoint 6, 1.73 at 7, 1.59 at 8, 1.71 to 1.82 at 9 and
+1.66 at 10, and the cause is still not found. At checkpoint 10 the load of 10M
+spans is 9% slower than at checkpoint 9 in two runs (37,100 spans a second
+against 40,700, with 6% more CPU for each million spans) and opening a trace on
+that data is 0.6 to 0.7 ms against 0.5; the other data sets did not slow down,
+the write path was not changed, and the cause is not known. A restart takes
+2% to 17% (up to 14 ms) longer. SQL reads what its filters cannot narrow in
+full: the newest 50 traces by SQL take 161 ms against 0.7 ms over HTTP.
 For metrics: there is no label index, so a filter or a `by` reads every series
 of the stream in the time range, and a query reads the whole 2-hour window of
 each part it touches. There is no PromQL, Prometheus API or remote write (metrics are
@@ -242,6 +260,11 @@ authentication yet. The API answers requests addressed to an IP address or to
 `localhost`; to reach it by another name, list the name in
 `--api-allowed-hosts`. Configuration, the API and the limits are described in
 the [server README](crates/server/README.md).
+
+The SQL library costs size: the release binary is 115.1 MiB (120,678,144 bytes)
+and the image 279.1 MiB; `cargo build --release --no-default-features -p
+nightswatchdb` builds a server without it, 14.6 MiB. A clean release build takes
+234 s with SQL and 47 s without, on 4 CPUs.
 
 ## SQL
 

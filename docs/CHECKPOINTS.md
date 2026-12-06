@@ -1183,7 +1183,9 @@ worlds, restarts and the stop flag; a corpus of 80 statements recorded from
 statements); the wire protocol over real sockets, with a counting allocator for
 memory and live `psql` in a container; and the end-to-end run. The SQL crate's
 tests are one binary (a second one that links the SQL library costs 0.3 to 0.5
-GB of disk): 292 tests, and 8 more are ignored (measurements run by hand).
+GB of disk): 292 tests, and 8 more are ignored (measurements run by hand). At the final code
+the whole workspace passes with 1,831 tests, and 12 more are ignored
+(measurements run by hand); the formatter check and the lints are clean.
 
 Removal checks took a rule or a fix out again to see a test fail, piece by
 piece: 18 rules in the annotation and trace scans, 16 in the span scan, 15 in
@@ -1378,6 +1380,57 @@ client in the middle of its start-up. The endpoint is for trusted clients on a
 trusted network; it listens on loopback by default, `--pg-addr ''` turns it
 off, and `--no-default-features` builds a server without it.
 
+Measured with the benchmark harness (2 CPUs, 4 GB; full results in
+[benchmarks](benchmarks/README.md)), commit `ee4dc31`, the same machine as
+checkpoint 9, `d1`, `l1` and `m1` once and `d2` twice (`m1` twice as well). The
+checkpoint reworked the metric, log and span read paths, and none of their
+numbers moved beyond run-to-run noise: of the six metric queries on `m1` the
+medians are within 5% of checkpoint 9 in both runs (`metrics_last` 6.464 to
+6.281 and 6.339 ms, `metrics_rate` 6.04 to 5.994 and 5.885) except
+`metrics_series` in one run (2.344 to 2.761 ms; 2.402 in the other); the log
+queries on `l1` are within 8% except `logs_errors` (1.796 to 1.591 ms); the
+eight text searches are within 10% on all four data sets, `search_phrase` on
+`d1` 1.660 ms (1.817 and 1.714 at checkpoint 9); and the listings, token
+totals and searches on `d2` are within 3%. Bytes on disk, parts and merges are
+identical to the byte on all four sets (431,488,469 on `d2`, 88,073,310 on `d1`,
+174,100,614 on `l1`, 59,266,553 on `m1`; 2.86 bytes a metric point, 33.5 bytes a
+log record).
+
+What got slower, and the cause is not known: **the `d2` load**, in both runs,
+37,116 and 37,142 spans a second against 40,741 (-8.9% and -8.8%), with 6% more
+CPU for each million spans (4.86 and 4.87 s against 4.59) and annotations 8%
+slower to write; `d1`, `l1` and `m1`, which use the same write path, are 2% to
+4% faster, and the checkpoint did not change the write path. **Opening a trace
+on `d2`**, 0.597 and 0.690 ms against 0.547 (+9% and +26%), a row that has
+always moved by about 0.1 ms. **Restart**: the clean restart to `/healthz` is 2%
+to 17% longer on all six runs and the restart after `kill -9` 1% to 15% longer,
+all under 15 ms (91.6 against 78.0 ms on `d1`). A run of the checkpoint 9 image
+on the same day, which would say whether any of this is the code, was not made.
+Faster, with no explanation: `open_trace` on `m1`, 0.765 to 0.636 and 0.628 ms.
+
+SQL, by hand (there is no harness: `psql` 17 over a private network, `\timing`,
+one session for each statement, 21 runs with the first dropped, the server at
+2 CPUs and 4 GB, `d2` plus 1,474,560 metric points). Median and slowest of 20, in
+ms, and the rows returned: `select count(*) from spans` 22.97 and 25.24 (1 row,
+10,000,039); the newest 50 traces from `traces` 161.2 and 165.5 (50; the HTTP
+listing of the same takes 0.7 ms); the 66 spans of one trace 1.91 and 2.49 (66;
+HTTP open 0.6 to 0.7); spans and mean length by service over all 10 million
+spans 99.1 and 112.7 (12); the same over one hour (427,730 spans) 9.1 and 12.2
+(12); a count with an `attr()` filter over that hour 326.9 and 332.5 (1; 74,118);
+a one-minute average of one metric (120 series, 172,800 points) joined to its
+series 566.8 and 580.4 (1,440); `select * from spans limit 200` 7.5 and 8.4
+(200). No statement was refused by a limit. The server's peak memory, since its
+start, after the load and every statement 21 times: 1,240,457,216 bytes (1,183
+MiB), 13 MiB above the peak before the SQL statements; after a restart and one
+run of each of the eight statements, 289,906,688 bytes (276.5 MiB).
+
+Size and build time, one build each in the pinned image with 4 CPUs and 8 GB
+and an empty target directory: the release binary is 120,678,144 bytes (115.1
+MiB) with SQL and 15,295,520 (14.6 MiB) with `--no-default-features`, 105,382,624
+bytes (7.9 times) less; a clean build takes 234 s and 47 s; the container image
+is 292,696,665 bytes (279.1 MiB; without SQL about 187 MB by subtraction, not
+built).
+
 Not built: TLS, passwords or SCRAM, `COPY`, writes of any kind, `LISTEN` and
 `NOTIFY`, multi-dimensional array parameters, spilling to disk, indexes or
 constraints in the catalog, and PromQL (metrics are queried through SQL).
@@ -1419,7 +1472,13 @@ Known limits at this checkpoint:
   commands (`\dp`, `\dd`, `\dL`, `\dC`, `\do`, `\dc`, `\dy`, `\dRp`, `\dF`)
   still fail.
 - The server binary and the container image are larger because of the SQL
-  library; `--no-default-features` builds a server without it.
+  library: the release binary is 120,678,144 bytes (115.1 MiB) against
+  15,295,520 (14.6 MiB) without it, a clean release build takes 234 s against
+  47 s, and the image is 292,696,665 bytes (279.1 MiB).
+  `--no-default-features` builds a server without it.
+- The newest 50 traces by SQL take 161 ms where the HTTP listing takes 0.7 ms,
+  and the `d2` load is 9% slower than at checkpoint 9 with the cause unknown
+  (see the measured figures above).
 - The fixes of the last round have not had a further independent examination.
   Four rounds each found an input that ended the process, so the bounds are not
   known to be complete. Until SQL runs in a process of its own with its own

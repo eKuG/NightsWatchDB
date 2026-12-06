@@ -877,3 +877,197 @@ Files in `experiments/expF/`: [SPEC.md](../../experiments/expF/SPEC.md),
 [results/run2/RESULTS.md](../../experiments/expF/results/run2/RESULTS.md),
 [official-m1.sh](../../experiments/expF/official-m1.sh). The queries of the
 server's benchmark: [METRICS_QUERIES.md](../../bench/querybench/METRICS_QUERIES.md).
+
+### Results at checkpoint 10
+
+Run on 2026-12-06 with the `small` profile (2 CPUs, 4 GB) on the same machine
+as checkpoint 9 (Apple M4 Pro, Docker 29.9.3), nothing else running, commit
+`ee4dc31`, tree clean. Checkpoint 10 adds SQL and a PostgreSQL-compatible
+endpoint. It reworked the metric read path, the span search's handling of
+copies of a span, and the log read path (so that the SQL scans could share
+them), and the server binary now links the SQL library. No new dataset is
+reported. `d1`, `l1`, `m1` and `d2` were run with the same method as at
+checkpoint 9; `d2` and `m1` were run twice (reasons below). The files are in
+[server/](server/), named `20261206T21…-ee4dc31bca-<data set>-small`. The
+second `m1` run was given the zstd sizes of the same request stream that
+checkpoint 9 measured (`BENCH_METRICS_ZSTD3_BYTES` and
+`BENCH_METRICS_ZSTD19_BYTES`), so its file has those rows; the first has them
+as "not measured".
+
+**Binary, build and image.** Built with `cargo build --release --locked -p
+nightswatchdb` in the pinned Rust image, 4 CPUs and 8 GB, a new empty target
+volume each time, the registry volume already filled (so no download time is
+in the figures). One build each; the wall time includes starting the
+container.
+
+| | With SQL (the default) | `--no-default-features` | Difference |
+|---|---|---|---|
+| Release binary | 120,678,144 bytes (115.1 MiB) | 15,295,520 bytes (14.6 MiB) | 105,382,624 bytes; 7.9 times as large |
+| Clean build, wall time | 234 s | 47 s | 187 s; 5.0 times as long |
+| Container image (`docker image inspect`, uncompressed) | 292,696,665 bytes (279.1 MiB) | not built | about 187.3 MB by subtracting the binary difference; not measured |
+
+The image is the one `scripts/bench.sh` built, on the Debian slim base. There
+is no earlier measurement of the binary or the image in these documents, so
+the growth is given against a build without the feature, not against
+checkpoint 9.
+
+**Traces, logs and metrics beside checkpoint 9 (commit `25ab4c2`).** The noise
+bar is the one earlier checkpoints used: a p50 within 10% is treated as noise,
+and a change beyond it was run a second time.
+
+| | `d2` checkpoint 9 | `d2` now (two runs) | Change |
+|---|---|---|---|
+| Spans a second during the load | 40,741 | 37,116; 37,142 | -8.9%; -8.8% |
+| Server CPU per million spans | 4.59 s | 4.86; 4.87 s | +5.9%; +6.1% |
+| Server peak memory during the load | 1,129.5 MiB | 1,166.8; 1,150.9 MiB | +3.3%; +1.9% |
+| Wait until settled / CPU in it | 34 s / 1.41 s | 33 s / 1.43 s; 34 s / 1.42 s | -3% / +1%; 0% / +1% |
+| Volume, bytes (parts) | 431,488,469 (95) | 431,488,469 (95), both | 0 |
+| Clean restart / after `kill -9` | 129.4 / 137.4 ms | 132.0 / 138.9; 143.0 / 149.3 ms | +2.0% / +1.1%; +10.5% / +8.7% |
+| Peak memory after queries / after annotations | 580.0 / 617.3 MiB | 580.7 / 603.2; 581.4 / 622.1 MiB | +0.1% / -2.3%; +0.3% / +0.8% |
+| Annotations a second | 38,908 | 35,659; 35,738 | -8.4%; -8.1% |
+| `open_trace` p50 / p99 | 0.547 / 0.823 ms | 0.597 / 0.960; 0.690 / 0.980 ms | +9.1% / +16.6%; +26.1% / +19.1% |
+
+| | `l1` checkpoint 9 | `l1` now | Change | `m1` checkpoint 9 | `m1` now (two runs) | Change |
+|---|---|---|---|---|---|---|
+| Spans a second during the load | 965 | 983 | +1.9% | 3,446 | 3,502; 3,500 | +1.6%; +1.6% |
+| Log records / metric points a second | 161,741 | 164,667 | +1.8% | 136,188 | 138,395; 138,316 | +1.6%; +1.6% |
+| Server CPU per million spans (`l1`) / per million points, whole load (`m1`) | 357.36 s | 355.37 s | -0.6% | 1.56 s | 1.56; 1.57 s | 0%; +0.6% |
+| Server peak memory during the load | 899.2 MiB | 886.6 MiB | -1.4% | 627.6 MiB | 628.5; 629.4 MiB | +0.1%; +0.3% |
+| Wait until settled | 40 s | 40 s | 0 | 36 s | 37 s; 36 s | +3%; 0 |
+| Volume, bytes | 174,100,614 | 174,100,614 | 0 | 59,266,553 | 59,266,553 (both) | 0 |
+| Stored bytes a record (`l1`) / a point (`m1`) | 33.5 | 33.5 | 0 | 2.86 | 2.86 (both) | 0 |
+| Clean restart / after `kill -9` | 110.3 / 100.8 ms | 122.4 / 115.4 ms | +11.0% / +14.5% | 86.1 / 88.7 ms | 88.1 / 89.7; 89.4 / 93.4 ms | +2.3% / +1.1%; +3.8% / +5.3% |
+| Peak memory after the queries (since the last start) | 31.9 MiB | 33.6 MiB | +5.4% | 25.7 MiB | 27.2; 28.1 MiB | +6.0%; +9.7% |
+
+| | `d1` checkpoint 9 (two runs) | `d1` now | Change |
+|---|---|---|---|
+| Spans a second during the load | 942; 962 | 981 | +4.1%; +2.0% |
+| Server CPU per million spans | 282.11; 277.08 s | 272.59 s | -3.4%; -1.6% |
+| Server peak memory during the load | 909.6; 888.7 MiB | 897.2 MiB | -1.4%; +1.0% |
+| Volume, bytes (parts) | 88,073,310 (61), both | 88,073,310 (61) | 0 |
+| Clean restart / after `kill -9` | 78.0 / 129.7; 78.2 / 123.1 ms | 91.6 / 140.5 ms | +17.4% / +8.3%; +17.1% / +14.1% |
+| Peak memory after queries / after annotations | 191.9 / 225.7; 191.5 / 235.0 MiB | 193.8 / 227.7 MiB | +1.0% / +0.9%; +1.2% / -3.1% |
+
+What moved beyond the noise bar:
+
+- **The `d2` load is slower, and it reproduced.** Both runs ingest 8.8% to
+  8.9% fewer spans a second than checkpoint 9 (37,116 and 37,142 against
+  40,741), with 6% more server CPU for each million spans, and annotations are
+  written 8% slower. Checkpoint 8 was 1.7% faster than checkpoint 7 on this
+  data set and checkpoint 9 2.7% faster than checkpoint 8, so this is outside
+  the spread seen between runs of the same code. `d1`, `l1` and `m1`, which
+  go through the same write path, did not slow down (`d1` and `l1` were 2% to
+  4% faster, `m1` 1.6% faster). The file list of the checkpoint's diff shows
+  no change to the engine's ingest, flush or merge code, to the segment
+  writers or to the OTLP decoder; what every run does go through and what
+  changed is the server binary (the SQL listener and its runtime, started with
+  the server). The cause is not known and was not looked for beyond reading
+  that list. A run of the checkpoint 9 image on the same day would say whether
+  it is the code or the day; it was not done.
+- **Restart is a little slower.** The clean restart to `/healthz` is 2% to 17%
+  longer on all six runs (the largest, `d1`, is 13.6 ms more: 91.6 against
+  78.0 ms), and the restart after `kill -9` 1% to 15% longer. All of it is
+  under 15 ms. A server that now also opens the SQL listener is a candidate;
+  it was not tested (a build with the feature off would show it).
+- **`open_trace` on `d2`** is 0.597 ms and 0.690 ms against 0.547 (9% and 26%
+  higher, the 99th percentile 17% and 19% higher). It has been 0.559, 0.546,
+  0.662 and 0.547 ms at checkpoints 6 to 9, so part of this is the movement
+  that this row has always had, but the second run is outside it. The span
+  search's handling of copies was reworked in this checkpoint; the listings
+  and searches that use it did not move (below). Not explained.
+- **`open_trace` on `m1` is 17% to 18% faster** in both runs (0.765 ms to
+  0.636 and 0.628). Nothing in the checkpoint explains it; checkpoint 9 may
+  have been a high run (the other trace listings of `m1` are within 2%).
+
+Not moved beyond noise: the metric read path. Of the six metric queries (`m1`),
+the first run had `metrics_series` 17.8% higher (2.344 to 2.761 ms); the
+second run had it at 2.402 ms (+2.5%), so that was noise. The other five are
+within 5% of checkpoint 9 at the median in both runs (`metrics_last` 6.464 to
+6.281 and 6.339 ms, `metrics_rate` 6.04 to 5.994 and 5.885, `metrics_quantile`
+1.298 to 1.355 and 1.293, `metrics_exemplars` 0.59 to 0.602 and 0.578,
+`metrics_list` 0.16 to 0.163 and 0.163). The log queries of `l1` are within 8%
+of checkpoint 9 except `logs_errors` (1.796 to 1.591 ms, 11% faster; its 99th
+percentile is 20% lower). The eight search kinds are within 10% on `d1`, `d2`,
+`l1` and `m1`, `search_phrase` on `d1` included (1.817 and 1.714 ms at
+checkpoint 9, 1.660 now). On `d2` the listings and searches are within 3% of
+checkpoint 9 at the median in both runs, and so are `tokens_range`,
+`tokens_hour` and `exp_agg`. Bytes on disk are the same to the byte on `d1`,
+`d2`, `l1` and `m1` (the part writer did not change), and so are the numbers
+of parts, merges and bytes merged.
+
+Other rows that moved more than 10% and are not a trend: `annotate_post_500`
+is five requests on `l1` and moved down (2.267 to 1.094 ms); on `d1` it is
+1.865 and 2.014 ms at checkpoint 9 against 1.705 now; on `d2`, 120 requests,
+12.839 against 14.118 and 13.955 ms (+10.0% and +8.7%, the same slowdown as
+the annotation rate above). On `m1`, `open_trace_annotated` and
+`open_trace_after` were 14% higher in the first run and 5% lower and 3% higher
+in the second; `list_annotation_label_50` was 1% higher in the first run and
+19% higher in the second (3.931 to 3.987 and 4.669 ms); `exp_list1` on `d1`
+is 11% under the second checkpoint 9 run and 2% under the first.
+
+#### SQL latencies
+
+There is no harness for SQL. These numbers were taken by hand: one run of a
+hand-made procedure, not the benchmark script. The server image that the `d2`
+run built (a release build, no debug), limited to 2 CPUs and 4 GB, on a
+private Docker network with no published port and a fresh volume, was loaded
+with the `d2` definition (10,000,039 spans, `--no-content --seed 1`) plus
+metrics (`--metrics --metrics-interval 60s --host-metrics 20`: 1,474,560
+points in 1,024 series), by the same generator with gzip as the script uses,
+and left until the buffer was flushed and compaction had settled (the same
+poll as the script: no merge, no window with more than one part, nothing
+buffered, twice in a row). Each statement was then sent from a
+`postgres:17-alpine` container on that network with `psql` 17, in one session
+for that statement, under `\timing on` with the output going to `/dev/null`,
+21 times; the first run is dropped and the median and the slowest of the other
+20 are given. Connection set-up is not in the numbers; the time is the one
+`psql` measures, from sending the statement to the end of the reply, including
+the transfer of the rows, with nothing else running. The row counts come from
+a separate run of each statement. The cache is warm. `count(*)` on `spans`
+returned 10,000,039.
+
+| | Statement | Rows returned | Median ms | Slowest of 20, ms | The HTTP API, `d2` p50 (two runs) |
+|---|---|---|---|---|---|
+| 1 | `select count(*) from spans` | 1 (10,000,039) | 22.974 | 25.235 | |
+| 2 | `select trace_id, root_service, root_name, span_count, start_time from traces order by start_time desc limit 50` | 50 | 161.228 | 165.532 | list the newest 50 traces: 0.705, 0.692 ms |
+| 3 | `select * from spans where trace_id = '<id>'` (a trace of 66 spans) | 66 | 1.910 | 2.493 | open a trace: 0.597, 0.690 ms |
+| 4 | `select service_name, count(*), avg(end_ns - start_ns) from spans group by service_name` (all 10,000,039 spans) | 12 | 99.055 | 112.650 | |
+| 5 | the same, with `start_time` in one hour (2026-01-01 12:00 to 13:00 UTC; 427,730 spans) | 12 | 9.119 | 12.182 | |
+| 6 | `select count(*) from spans where <that hour> and attr(attrs, 'gen_ai.provider.name') = 'anthropic'` | 1 (74,118) | 326.948 | 332.476 | |
+| 7 | `select date_bin('1 minute', p.time, timestamp '1970-01-01') as t, avg(coalesce(p.double_value, p.int_value)) from metric_points p join metric_series s on s.series_id = p.series_id where s.name = 'system.network.io' group by t order by t` (120 series, 172,800 points, the whole 24 hours) | 1,440 | 566.814 | 580.390 | |
+| 8 | `select * from spans limit 200` | 200 | 7.529 | 8.415 | |
+
+No statement was refused by a limit (memory, deadline) and none returned an
+error. `metric_points` has no `value` column (it has `int_value` and
+`double_value`), so statement 7 reads whichever is set.
+
+What this shows. A statement that reaches the storage through a key or a time
+range is fast: the spans of one trace in 1.9 ms (about three times the HTTP
+open of a trace, which returns the same spans; `select *` also carries every
+column through the wire), one hour of spans grouped in 9 ms, 200 spans in 7.5
+ms. A statement that reads everything costs by the size of the table: the
+aggregate over all 10 million spans takes 99 ms (it reads two columns), the
+JSON filter on `attrs` over one hour 327 ms (it parses the attributes of
+427,730 rows), and the metric series statement 567 ms for 172,800 points joined
+with 1,024 series. **The newest 50 traces by SQL take 161 ms, about 230 times
+the HTTP listing of the same 50 traces (0.7 ms).** This is consistent with the
+documented limit that only a time range and `trace_id` on spans reach the
+storage, so that `order by start_time desc limit 50` over `traces` has to read
+and sort all 545,063 summaries, while the HTTP route uses the engine's listing.
+It was not profiled. A client that browses the `traces` table sends this
+statement.
+
+Memory. The server's own cgroup peak since its start, read after the load and
+the 21 runs of each of the eight statements, is 1,240,457,216 bytes (1,183.0
+MiB); it was 1,226,719,232 (1,169.9 MiB) before the SQL statements, so the load
+set that peak and SQL added 13 MiB on top of it. To see what SQL alone needs the
+server was restarted (peak 59,490,304 bytes, 56.7 MiB, at start) and each of
+the eight statements was run once: the peak after them is 289,906,688 bytes
+(276.5 MiB). The default limits are 256 MiB for the operators of one statement
+and 64 MiB of scan state.
+
+What this does not show: one connection and one client, warm cache; joins of
+two large tables; many statements at once; a sort over a large selection of
+`spans` (the limits refuse it, as the checkpoint notes say); one laptop in
+Docker, so the figures compare the statements with each other and with the
+HTTP API on the same machine and are not product numbers.
