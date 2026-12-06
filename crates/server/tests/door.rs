@@ -614,6 +614,8 @@ async fn a_lost_log_is_refused_unless_accepted() {
         "127.0.0.1:0",
         "--api-addr",
         "127.0.0.1:0",
+        "--pg-addr",
+        "",
         "--data-dir",
     ];
     let refused = Command::new(bin)

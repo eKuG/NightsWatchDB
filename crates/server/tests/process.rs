@@ -41,6 +41,8 @@ fn start(dir: &std::path::Path) -> (Child, std::net::SocketAddr) {
             "127.0.0.1:0",
             "--api-addr",
             "127.0.0.1:0",
+            "--pg-addr",
+            "",
         ])
         .arg("--data-dir")
         .arg(dir)
@@ -194,6 +196,8 @@ fn start_opening(
             "127.0.0.1:0",
             "--api-addr",
             "127.0.0.1:0",
+            "--pg-addr",
+            "",
         ])
         .arg("--data-dir")
         .arg(dir)
@@ -251,6 +255,7 @@ async fn a_signal_during_start_up_exits_at_once() {
         let line = lines.next().expect("exited before listening").unwrap();
         if let Some(rest) = line.strip_prefix("listening: OTLP gRPC on ") {
             let (door, api) = rest.split_once(", HTTP API on ").unwrap();
+            let api = api.split(',').next().unwrap();
             break (door.to_owned(), api.to_owned());
         }
     };

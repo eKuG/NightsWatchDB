@@ -2099,6 +2099,7 @@ dependencies = [
  "nwdb-core",
  "nwdb-engine",
  "nwdb-otlp",
+ "nwdb-sql",
  "nwdb-testkit",
  "nwdb-wal",
  "opentelemetry-proto",

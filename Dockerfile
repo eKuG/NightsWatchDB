@@ -17,13 +17,16 @@ RUN useradd --system --uid 10001 --home-dir /var/lib/nightswatchdb --shell /usr/
 COPY --from=build /src/target/release/nightswatchdb /usr/local/bin/nightswatchdb
 USER nwdb
 VOLUME /var/lib/nightswatchdb
-EXPOSE 4317 4320
+EXPOSE 4317 4320 4322
 # The binary listens on loopback by default because it has no authentication
 # or TLS. In a container the published ports are the access control, so it
 # listens on every interface here. The API's Host check is on all the same: a
 # client that reaches it by a name (a container name on a Docker network) needs
-# NWDB_API_ALLOWED_HOSTS; an IP address or localhost always works.
+# NWDB_API_ALLOWED_HOSTS; an IP address or localhost always works. The SQL
+# port (PostgreSQL protocol) has no such check: whoever reaches it reads
+# everything.
 ENTRYPOINT ["nightswatchdb", \
     "--data-dir", "/var/lib/nightswatchdb", \
     "--otlp-grpc-addr", "0.0.0.0:4317", \
-    "--api-addr", "0.0.0.0:4320"]
+    "--api-addr", "0.0.0.0:4320", \
+    "--pg-addr", "0.0.0.0:4322"]

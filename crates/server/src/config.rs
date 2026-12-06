@@ -26,6 +26,9 @@ pub struct Config {
     pub otlp_grpc_addr: SocketAddr,
     /// Listen address of the HTTP query API.
     pub api_addr: SocketAddr,
+    /// Listen address of the PostgreSQL wire endpoint; `None` turns it off
+    /// (see the README).
+    pub pg_addr: Option<SocketAddr>,
     /// Extra host names the API answers to (see the README).
     pub api_allowed_hosts: Vec<String>,
     /// Start even if log files were lost (see the README).
@@ -49,6 +52,11 @@ Options (each also reads an environment variable; a flag wins):
   --data-dir DIR           NWDB_DATA_DIR         [./data]
   --otlp-grpc-addr IP:PORT NWDB_OTLP_GRPC_ADDR   [127.0.0.1:4317]
   --api-addr IP:PORT       NWDB_API_ADDR         [127.0.0.1:4320]
+  --pg-addr IP:PORT        NWDB_PG_ADDR          [127.0.0.1:4322]
+                           read-only SQL over the PostgreSQL wire protocol;
+                           an empty value turns it off. Anyone who can reach
+                           this address can read all stored data. Needs the
+                           `sql` feature, which is on by default
   --api-allowed-hosts LIST NWDB_API_ALLOWED_HOSTS [none]
                            comma-separated host names the API answers to
                            besides localhost and the loopback addresses
@@ -81,6 +89,7 @@ pub fn parse(
     let mut data_dir = None;
     let mut otlp = None;
     let mut api = None;
+    let mut pg = None;
     let mut hosts = None;
     let mut retention = None;
     let mut quiet = None;
@@ -113,6 +122,7 @@ pub fn parse(
             "--data-dir" => &mut data_dir,
             "--otlp-grpc-addr" => &mut otlp,
             "--api-addr" => &mut api,
+            "--pg-addr" => &mut pg,
             "--api-allowed-hosts" => &mut hosts,
             "--retention" => &mut retention,
             "--compaction-quiet" => &mut quiet,
@@ -142,6 +152,24 @@ pub fn parse(
     let addr = |s: String, what: &str| {
         s.parse::<SocketAddr>()
             .map_err(|e| format!("{what} `{s}` is not an IP:PORT address: {e}"))
+    };
+    // Unlike the other addresses, an empty flag or variable turns this one off.
+    // A build without the `sql` feature has it off unless it is given.
+    let pg_text =
+        match pg {
+            Some(v) => Some(v),
+            None => match env("NWDB_PG_ADDR") {
+                None => None,
+                Some(v) => Some(v.into_string().map_err(|_| {
+                    "environment variable NWDB_PG_ADDR is not valid UTF-8".to_owned()
+                })?),
+            },
+        };
+    let pg_addr = match pg_text {
+        None if cfg!(feature = "sql") => Some(addr("127.0.0.1:4322".into(), "PostgreSQL address")?),
+        None => None,
+        Some(t) if t.is_empty() => None,
+        Some(t) => Some(addr(t, "PostgreSQL address")?),
     };
     // A flag is parsed as given, so `--retention ""` is an error; an empty
     // variable counts as unset, like the others.
@@ -174,6 +202,7 @@ pub fn parse(
             "OTLP gRPC address",
         )?,
         api_addr: addr(pick(api, "NWDB_API_ADDR", "127.0.0.1:4320")?, "API address")?,
+        pg_addr,
         accept_lost_log: switch(accept_lost_log, "NWDB_ACCEPT_LOST_LOG")?,
         retention,
         no_compaction: switch(no_compaction, "NWDB_NO_COMPACTION")?,
@@ -243,6 +272,36 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("/flag"));
         assert_eq!(c.otlp_grpc_addr.to_string(), "[::1]:9");
         assert_eq!(c.api_addr.to_string(), "0.0.0.0:1");
+    }
+
+    #[test]
+    fn pg_addr_default_flag_environment_and_off() {
+        let get = |args: &[&str], env: &[(&str, &str)]| match run(args, env) {
+            Ok(Command::Run(c)) => Ok(c.pg_addr.map(|a| a.to_string())),
+            Ok(_) => panic!(),
+            Err(e) => Err(e),
+        };
+        let some = |s: &str| Ok(Some(s.to_owned()));
+        if cfg!(feature = "sql") {
+            assert_eq!(get(&[], &[]), some("127.0.0.1:4322"));
+        } else {
+            assert_eq!(get(&[], &[]), Ok(None));
+        }
+        assert_eq!(get(&["--pg-addr", "127.0.0.1:0"], &[]), some("127.0.0.1:0"));
+        assert_eq!(
+            get(&[], &[("NWDB_PG_ADDR", "0.0.0.0:1")]),
+            some("0.0.0.0:1")
+        );
+        assert_eq!(
+            get(&["--pg-addr=[::1]:2"], &[("NWDB_PG_ADDR", "x")]),
+            some("[::1]:2")
+        );
+        // An empty value turns it off, in the flag and in the variable.
+        assert_eq!(get(&["--pg-addr="], &[]), Ok(None));
+        assert_eq!(get(&["--pg-addr", ""], &[]), Ok(None));
+        assert_eq!(get(&[], &[("NWDB_PG_ADDR", "")]), Ok(None));
+        assert!(get(&["--pg-addr", "localhost:1"], &[]).is_err());
+        assert!(get(&[], &[("NWDB_PG_ADDR", "x")]).is_err());
     }
 
     #[test]
