@@ -254,6 +254,14 @@ and is recognised by the fixed start of its message (`error.rs`). A table's own
 `SqlError` passes through the library unchanged. The wire front end maps the
 classes to SQLSTATE.
 
+The message is plain text. A parser error is `syntax error: expected an SQL
+statement, found: selec at line 1, column 1` (the library prints it as the
+debug form of its error type). A memory pool that a sort, a join or an
+aggregate spent is one sentence, `the statement needed more memory for a sort
+than its memory limit allows: add a LIMIT or a WHERE, or select fewer
+columns`, class `ResourceLimit`; the size of the limit is in it only when the
+library's own message names the pool, which it does not for a sort.
+
 ## Read-only
 
 A statement can only read the tables of the source and the catalog. It is
@@ -262,7 +270,9 @@ accepts `CREATE TABLE`) is never called:
 
 1. The parsed statement is sorted before planning: `INSERT`, `UPDATE`,
    `DELETE`, `MERGE`, `TRUNCATE`, `CREATE ...`, `ALTER`, `DROP`, `COPY`,
-   `CREATE EXTERNAL TABLE`, `SET datafusion.*` are `ReadOnly`; more than one
+   `CREATE EXTERNAL TABLE`, `SET datafusion.*` are `ReadOnly` (`COPY` in
+   either direction, `\copy` of `psql` included, is refused before parsing,
+   because the parser would report it as a syntax error); more than one
    statement is `FeatureNotSupported`; a table name that is a string
    literal or contains `/`, and table functions that read files (`read_*`,
    `*parquet*`, `*_cache`) are `FeatureNotSupported`.
@@ -284,17 +294,42 @@ is stopped by the deadline; as functions that return a list they are capped
 ## Catalog and clients
 
 Every statement gets a catalog generated from the tables of its
-`Source::statement()`: database `nwdb`, schema `public`, `pg_catalog` (23
+`Source::statement()`: database `nwdb`, schema `public`, `pg_catalog` (39
 relations: namespace, class, attribute, type, database, settings, index,
 constraint and the rest the clients join), `information_schema` (`tables`,
 `columns`, `schemata`) and the functions clients call (`format_type`,
-`pg_get_expr`, `quote_ident`, `current_setting`, `version`, `attr` and so on).
+`pg_get_expr`, `quote_ident`, `current_setting`, `version`, `pg_typeof`,
+`attr` and so on).
 Types are PostgreSQL's: `information_schema.columns.data_type` and
-`format_type` say `bigint`, `text`, `timestamp with time zone`. A table's oid
+`format_type` say `bigint`, `text`, `timestamp with time zone`. The rows of
+`pg_type` are the rows of PostgreSQL 17.12 (taken from a real server, one table
+in `functions.rs`) in the columns clients read: category, input, output,
+receive and send functions, array type, alignment, storage, collation. A client
+chooses number, date and array handling from them: DBeaver and CloudBeaver show
+the six tables' columns as text, numeric, date-time and boolean, show
+timestamps with their zone and read `text[]`, `bigint[]` and `double
+precision[]` as arrays. `pg_attribute` has the length, by-value, alignment,
+storage and dimensions of its column's type. A table's oid
 is 16385 plus its position in the source's list, a column's `attnum` is its
 position plus one: stable while the source lists its tables in the same order.
 The session time zone is UTC and timestamp columns carry the zone `UTC`, so
 they print with an explicit offset.
+
+Most `pg_catalog` tables are empty by design: this database has no triggers,
+rules, policies, aggregates, tablespaces, event triggers, subscriptions,
+extensions, foreign data wrappers or servers, conversions, languages, operator
+classes or families, and no shared descriptions or role memberships. They
+exist, with the column names and kinds of PostgreSQL 17 (`catalog/columns.rs`),
+so that the folder of a database tool that reads one opens empty instead of
+failing; so do `pg_proc` (no functions are listed), `pg_extension` and
+`pg_roles` (one role, `nwdb`). `pg_policies` and `pg_available_extensions`,
+which are views in PostgreSQL, are empty tables. The functions those folders
+call exist and answer honestly: the sizes (`pg_total_relation_size`,
+`pg_table_size`, `pg_indexes_size`, `pg_database_size`) are 0, the definitions
+(`pg_get_ruledef`, `pg_get_triggerdef`, `pg_get_viewdef`, `pg_get_indexdef`,
+`pg_get_functiondef`), `pg_tablespace_location` and `shobj_description` are
+NULL, `pg_typeof` names the type the endpoint sends (`bigint` for an integer
+literal, which PostgreSQL calls `integer`), and every type is visible.
 
 `SERVER_VERSION` (17.12) is the one constant for the version the server
 reports (`server_version`, `version()`, `server_version_num`); the wire
@@ -310,10 +345,15 @@ the library is not shown either, so `SELECT name, name` has two columns named
 
 ### What the recorded statements are
 
-`tests/corpus.json` holds 55 statements as three clients sent them to a real
-PostgreSQL 17.12, with their parameters: psql 17.12 (24: connect, `\l`, `\dn`,
-`\dt`, `\d`, `\d+`, `\dv`, `\df`, `\bind`), CloudBeaver 26.3 over the
-PostgreSQL JDBC driver (24: connect, the table tree, columns, the data view)
+`tests/corpus.json` holds 80 statements as three clients sent them to a real
+PostgreSQL 17.12 or to this endpoint, with their parameters: psql 17.12 (29:
+connect, `\l`, `\dn`, `\dt`, `\d`, `\d+`, `\dv`, `\df`, `\bind`, and later
+`\dT`, `\du`, `\dx`, `\dn+`, `pg_typeof`), CloudBeaver 26.3 over the
+PostgreSQL JDBC driver (44: connect, the table tree, columns, the data view,
+and later the folders of the database and of a table: data types, functions,
+aggregates, event triggers, subscriptions, extensions, tablespaces, foreign
+data wrappers and servers, roles, operator classes and families, encodings,
+languages, available extensions, triggers, rules, policies, sizes)
 and Grafana OSS with its PostgreSQL data source (7: health check, version,
 table and column lists, time series and table queries). The tests run all of
 them and check the content: the six tables, the columns of `spans` with names,
@@ -834,3 +874,34 @@ array parameters.
   text nested deeper than 128 levels.
 - A statement that mixes the `pg_catalog` of PostgreSQL with expressions the
   library does not have still fails with the library's error.
+- A sort, join or aggregate that does not fit the memory limit of the
+  statement fails with `ResourceLimit` (53200); nothing spills to disk. DBeaver
+  and CloudBeaver trigger it: a click on a column header of the data viewer
+  sends `SELECT s.* FROM public.spans AS s ORDER BY s.start_time DESC` with no
+  `LIMIT`, and over a spans table whose rows carry large JSON text the sort
+  needs more than the limit (256 MiB by default). The error says to add a
+  `LIMIT` or a `WHERE` or to select fewer columns; the viewer's own filter
+  box (a `WHERE`) or the SQL editor does that. The same sort on the smaller
+  tables works.
+- DBeaver and CloudBeaver: the "Dependencies" folder of a table fails with
+  `TooComplex` (54001), because its statement joins more than 12 tables. The
+  "Jobs" folder reads `pgagent.pga_job`, which does not exist (as on a
+  PostgreSQL server without pgAgent) and shows no entries. The folders that
+  read the stub tables (triggers, rules, policies, event triggers,
+  subscriptions, extensions, tablespaces, foreign data wrappers and servers,
+  languages, encodings, operator classes and families, aggregates) open and
+  are empty. A table's Properties show owner `nwdb`, a row count estimate of 0
+  and sizes of 0, and "extended DDL" is not offered by CloudBeaver for any
+  table. The table DDL lists the columns and nothing else (no keys, indexes
+  or comments).
+- `psql` commands that read catalog tables this endpoint does not have or
+  columns it does not have, or use what the library cannot plan, still fail:
+  `\dp` (a type coercion the library rejects), `\dd` and `\dL` (the system
+  column `tableoid`), `\dC` (`pg_cast`), `\do` (`pg_operator`), `\dc`
+  (`pg_conversion_is_visible`), `\dy` (a column alias the library cannot
+  resolve), `\dRp` (`pubowner`), `\dF` (text search tables). `\d`, `\d+`,
+  `\dt`, `\dn+`, `\dT`, `\du`, `\dx`, `\l`, `\db`, `\df`, `\dg`, `\dew`,
+  `\des`, `\dRs`, `\da` and `\dA` work.
+- `information_schema.columns.data_type` of an array column says `text[]`
+  (PostgreSQL says `ARRAY` and puts `_text` in `udt_name`, which is also
+  given here).
