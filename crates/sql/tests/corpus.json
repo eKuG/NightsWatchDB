@@ -404,5 +404,196 @@
   "proto": "simple",
   "params": [],
   "sql": "SELECT time, severity_text, body FROM logs WHERE time BETWEEN '2026-12-06T06:27:52.350689168Z' AND '2026-12-06T12:27:52.350689168Z' ORDER BY time LIMIT 5"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: data types",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT t.oid,t.*,c.relkind,format_type(nullif(t.typbasetype, 0), t.typtypmod) as base_type_name, d.description\nFROM pg_catalog.pg_type t\nLEFT OUTER JOIN pg_catalog.pg_type et ON et.oid=t.typelem \nLEFT OUTER JOIN pg_catalog.pg_class c ON c.oid=t.typrelid\nLEFT OUTER JOIN pg_catalog.pg_description d ON t.oid=d.objoid\nWHERE t.typname IS NOT NULL\nAND (c.relkind IS NULL OR c.relkind = 'c') AND (et.typcategory IS NULL OR et.typcategory <> 'C')"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: functions",
+  "proto": "extended",
+  "params": [
+   "2200"
+  ],
+  "sql": "SELECT p.oid as poid,p.*,pg_catalog.pg_get_expr(p.proargdefaults, 0) as arg_defaults,d.description\nFROM pg_catalog.pg_proc p\nLEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=p.oid and d.classoid='pg_proc'::regclass  AND d.objsubid = 0\nWHERE p.pronamespace=$1\nORDER BY p.proname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: data types of a schema",
+  "proto": "extended",
+  "params": [
+   "2200"
+  ],
+  "sql": "SELECT t.oid,t.*,c.relkind,format_type(nullif(t.typbasetype, 0), t.typtypmod) as base_type_name, d.description\nFROM pg_catalog.pg_type t\nLEFT OUTER JOIN pg_catalog.pg_type et ON et.oid=t.typelem \nLEFT OUTER JOIN pg_catalog.pg_class c ON c.oid=t.typrelid\nLEFT OUTER JOIN pg_catalog.pg_description d ON t.oid=d.objoid\nWHERE t.typname IS NOT NULL\nAND (c.relkind IS NULL OR c.relkind = 'c') AND (et.typcategory IS NULL OR et.typcategory <> 'C')\nAND t.typnamespace=$1 "
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: aggregate functions",
+  "proto": "extended",
+  "params": [
+   "2200"
+  ],
+  "sql": "SELECT p.oid AS proc_oid,p.proname AS proc_name,a.*\nFROM pg_catalog.pg_aggregate a,pg_catalog.pg_proc p\nWHERE p.oid=a.aggfnoid AND p.pronamespace=$1\nORDER BY p.proname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: event triggers",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT pet.*, d.description FROM pg_catalog.pg_event_trigger pet\nLEFT OUTER JOIN pg_catalog.pg_description d ON pet.\"oid\" = d.objoid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: subscriptions",
+  "proto": "extended",
+  "params": [
+   "16384"
+  ],
+  "sql": "SELECT s.oid, s.subname, s.subowner, s.subenabled, s.subbinary, s.substream, s.subslotname, s.subsynccommit, s.subpublications, s.subtwophasestate, pg_catalog.shobj_description(s.oid, 'pg_subscription') AS description FROM pg_catalog.pg_subscription s WHERE s.subdbid=$1 ORDER BY s.subname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: extensions",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT \n e.oid,\n cfg.tbls,\n  n.nspname as schema_name,\n e.* \nFROM \n pg_catalog.pg_extension e \n join pg_namespace n on n.oid =e.extnamespace\n left join  (\n         select\n            ARRAY_AGG(ns.nspname || '.' ||  cls.relname) tbls, oid_ext\n          from\n            (\n            select\n                unnest(e1.extconfig) oid , e1.oid oid_ext\n            from\n                pg_catalog.pg_extension e1 ) c \n                join    pg_class cls on cls.oid = c.oid \n                join pg_namespace ns on ns.oid = cls.relnamespace\n            group by oid_ext        \n         ) cfg on cfg.oid_ext = e.oid\nORDER BY e.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: tablespaces",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT t.oid,t.*,pg_tablespace_location(t.oid) loc\nFROM pg_catalog.pg_tablespace t \nORDER BY t.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: foreign data wrappers",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT l.oid,l.*,p.pronamespace as handler_schema_id \nFROM pg_catalog.pg_foreign_data_wrapper l\nLEFT OUTER JOIN pg_catalog.pg_proc p ON p.oid=l.fdwhandler \nORDER BY l.fdwname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: foreign servers",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT l.oid,l.* FROM pg_catalog.pg_foreign_server l\nORDER BY l.srvname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: roles",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT a.oid,a.*,pd.description FROM pg_catalog.pg_roles a \nleft join pg_catalog.pg_shdescription pd on a.oid = pd.objoid\nORDER BY a.rolname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: operator classes",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT oc.oid,oc.* FROM pg_catalog.pg_opclass oc \nORDER BY oc.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: operator families",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT of.oid,of.* FROM pg_catalog.pg_opfamily of \nORDER BY of.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: encodings",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT c.contoencoding as encid,pg_catalog.pg_encoding_to_char(c.contoencoding) as encname\nFROM pg_catalog.pg_conversion c\nGROUP BY c.contoencoding\nORDER BY 2\n"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: languages",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT l.oid,l.* FROM pg_catalog.pg_language l \nORDER BY l.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver folder: available extensions",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT name,default_version,installed_version,comment FROM pg_catalog.pg_available_extensions ORDER BY name"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table: triggers",
+  "proto": "extended",
+  "params": [
+   "16385"
+  ],
+  "sql": "SELECT x.oid,x.*,p.pronamespace as func_schema_id,d.description\nFROM pg_catalog.pg_trigger x\nLEFT OUTER JOIN pg_catalog.pg_proc p ON p.oid=x.tgfoid \nLEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=x.oid AND d.objsubid=0 \nWHERE x.tgrelid = $1 AND NOT x.tgisinternal"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table: rules",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT r.oid,r.*, pg_get_ruledef(r.oid) AS definition\nFROM pg_rewrite r\nWHERE r.ev_class=16390 AND r.rulename <> '_RETURN'::name"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table: policies",
+  "proto": "extended",
+  "params": [
+   "public",
+   "spans"
+  ],
+  "sql": "select * from pg_catalog.pg_policies where schemaname=$1 and tablename=$2"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table: properties sizes",
+  "proto": "extended",
+  "params": [
+   "16385",
+   "16385"
+  ],
+  "sql": "select pg_catalog.pg_total_relation_size($1) as total_rel_size,pg_catalog.pg_relation_size($2) as rel_size"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dT",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname as \"Schema\",\n  pg_catalog.format_type(t.oid, NULL) AS \"Name\",\n  pg_catalog.obj_description(t.oid, 'pg_type') as \"Description\"\nFROM pg_catalog.pg_type t\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace\nWHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid))\n  AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)\n      AND n.nspname <> 'pg_catalog'\n      AND n.nspname <> 'information_schema'\n  AND pg_catalog.pg_type_is_visible(t.oid)\nORDER BY 1, 2;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\du",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT r.rolname, r.rolsuper, r.rolinherit,\n  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,\n  r.rolconnlimit, r.rolvaliduntil\n, r.rolreplication\n, r.rolbypassrls\nFROM pg_catalog.pg_roles r\nWHERE r.rolname !~ '^pg_'\nORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dx",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT e.extname AS \"Name\", e.extversion AS \"Version\", n.nspname AS \"Schema\", c.description AS \"Description\"\nFROM pg_catalog.pg_extension e LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace LEFT JOIN pg_catalog.pg_description c ON c.objoid = e.oid AND c.classoid = 'pg_catalog.pg_extension'::pg_catalog.regclass\nORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dn+",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname AS \"Name\",\n  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\",\n  CASE WHEN pg_catalog.array_length(n.nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(n.nspacl, E'\\n') END AS \"Access privileges\",\n  pg_catalog.obj_description(n.oid, 'pg_namespace') AS \"Description\"\nFROM pg_catalog.pg_namespace n\nWHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\nORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql pg_typeof",
+  "proto": "simple",
+  "params": [],
+  "sql": "select pg_typeof(1), pg_typeof('a'::text), pg_typeof(now());"
  }
 ]

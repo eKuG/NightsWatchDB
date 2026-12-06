@@ -42,7 +42,7 @@ fn same(dt: &DataType, core: &Option<String>, wire: &Option<String>) -> bool {
 async fn the_recorded_statements_over_the_wire() {
     limited(180, async {
         let items: Vec<Item> = serde_json::from_str(include_str!("../../corpus.json")).unwrap();
-        assert_eq!(items.len(), 55);
+        assert_eq!(items.len(), 80);
         let srv = start_product().await;
         let (sql, _) = product_engine();
         let mut c = Client::connect(srv.addr).await;
@@ -137,7 +137,7 @@ async fn the_recorded_statements_over_the_wire() {
             );
             rows_total += wire_rows.len();
         }
-        assert_eq!((simple + extended, control), (55, control));
+        assert_eq!((simple + extended, control), (80, control));
         assert!(
             simple >= 25 && extended >= 20,
             "{simple} simple, {extended} extended"

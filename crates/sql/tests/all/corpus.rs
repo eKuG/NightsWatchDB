@@ -163,9 +163,9 @@ fn sorted_six() -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_whole_corpus_runs_and_nothing_helper_is_shown() {
     let all = items();
-    assert_eq!(all.len(), 55);
-    assert_eq!(all.iter().filter(|i| i.client == "psql").count(), 24);
-    assert_eq!(all.iter().filter(|i| i.client == "cloudbeaver").count(), 24);
+    assert_eq!(all.len(), 80);
+    assert_eq!(all.iter().filter(|i| i.client == "psql").count(), 29);
+    assert_eq!(all.iter().filter(|i| i.client == "cloudbeaver").count(), 44);
     assert_eq!(all.iter().filter(|i| i.client == "grafana").count(), 7);
     let (sql, _) = product_engine();
     let mut kinds = std::collections::BTreeMap::new();
@@ -181,7 +181,7 @@ async fn the_whole_corpus_runs_and_nothing_helper_is_shown() {
             );
         }
     }
-    assert_eq!(kinds["Query"], 51);
+    assert_eq!(kinds["Query"], 76);
     assert_eq!(kinds["Set"], 3);
     assert_eq!(kinds["Empty"], 1);
     assert_eq!(kinds.len(), 3);
@@ -447,5 +447,394 @@ async fn the_canned_psql_replacements_keep_the_shape_psql_reads() {
     assert_eq!(
         scalar(&sql, "SELECT 'SELECT pubname'").await.unwrap(),
         "SELECT pubname"
+    );
+}
+
+/// What PostgreSQL 17 names the columns of these statements. Items 55 to 79 of the corpus are statements
+/// that failed before the catalog had the table, column or function they read: the folders of CloudBeaver
+/// (DBeaver), the table folders, and four `psql` commands. The stub tables are empty by design, so they
+/// answer no rows.
+const FOLDER_COLUMNS: &[(usize, &[&str])] = &[
+    (
+        56,
+        &[
+            "poid",
+            "oid",
+            "proname",
+            "pronamespace",
+            "proowner",
+            "prolang",
+            "procost",
+            "prorows",
+            "provariadic",
+            "prosupport",
+            "prokind",
+            "prosecdef",
+            "proleakproof",
+            "proisstrict",
+            "proretset",
+            "provolatile",
+            "proparallel",
+            "pronargs",
+            "pronargdefaults",
+            "prorettype",
+            "proargtypes",
+            "proallargtypes",
+            "proargmodes",
+            "proargnames",
+            "proargdefaults",
+            "protrftypes",
+            "prosrc",
+            "probin",
+            "prosqlbody",
+            "proconfig",
+            "proacl",
+            "arg_defaults",
+            "description",
+        ],
+    ),
+    (
+        58,
+        &[
+            "proc_oid",
+            "proc_name",
+            "aggfnoid",
+            "aggkind",
+            "aggnumdirectargs",
+            "aggtransfn",
+            "aggfinalfn",
+            "aggcombinefn",
+            "aggserialfn",
+            "aggdeserialfn",
+            "aggmtransfn",
+            "aggminvtransfn",
+            "aggmfinalfn",
+            "aggfinalextra",
+            "aggmfinalextra",
+            "aggfinalmodify",
+            "aggmfinalmodify",
+            "aggsortop",
+            "aggtranstype",
+            "aggtransspace",
+            "aggmtranstype",
+            "aggmtransspace",
+            "agginitval",
+            "aggminitval",
+        ],
+    ),
+    (
+        59,
+        &[
+            "oid",
+            "evtname",
+            "evtevent",
+            "evtowner",
+            "evtfoid",
+            "evtenabled",
+            "evttags",
+            "description",
+        ],
+    ),
+    (
+        60,
+        &[
+            "oid",
+            "subname",
+            "subowner",
+            "subenabled",
+            "subbinary",
+            "substream",
+            "subslotname",
+            "subsynccommit",
+            "subpublications",
+            "subtwophasestate",
+            "description",
+        ],
+    ),
+    (
+        61,
+        &[
+            "oid",
+            "tbls",
+            "schema_name",
+            "oid",
+            "extname",
+            "extowner",
+            "extnamespace",
+            "extrelocatable",
+            "extversion",
+            "extconfig",
+            "extcondition",
+        ],
+    ),
+    (
+        62,
+        &[
+            "oid",
+            "oid",
+            "spcname",
+            "spcowner",
+            "spcacl",
+            "spcoptions",
+            "loc",
+        ],
+    ),
+    (
+        63,
+        &[
+            "oid",
+            "oid",
+            "fdwname",
+            "fdwowner",
+            "fdwhandler",
+            "fdwvalidator",
+            "fdwacl",
+            "fdwoptions",
+            "handler_schema_id",
+        ],
+    ),
+    (
+        64,
+        &[
+            "oid",
+            "oid",
+            "srvname",
+            "srvowner",
+            "srvfdw",
+            "srvtype",
+            "srvversion",
+            "srvacl",
+            "srvoptions",
+        ],
+    ),
+    (
+        65,
+        &[
+            "oid",
+            "rolname",
+            "rolsuper",
+            "rolinherit",
+            "rolcreaterole",
+            "rolcreatedb",
+            "rolcanlogin",
+            "rolreplication",
+            "rolconnlimit",
+            "rolpassword",
+            "rolvaliduntil",
+            "rolbypassrls",
+            "rolconfig",
+            "oid",
+            "description",
+        ],
+    ),
+    (
+        66,
+        &[
+            "oid",
+            "oid",
+            "opcmethod",
+            "opcname",
+            "opcnamespace",
+            "opcowner",
+            "opcfamily",
+            "opcintype",
+            "opcdefault",
+            "opckeytype",
+        ],
+    ),
+    (
+        67,
+        &[
+            "oid",
+            "oid",
+            "opfmethod",
+            "opfname",
+            "opfnamespace",
+            "opfowner",
+        ],
+    ),
+    (68, &["encid", "encname"]),
+    (
+        69,
+        &[
+            "oid",
+            "oid",
+            "lanname",
+            "lanowner",
+            "lanispl",
+            "lanpltrusted",
+            "lanplcallfoid",
+            "laninline",
+            "lanvalidator",
+            "lanacl",
+        ],
+    ),
+    (
+        70,
+        &["name", "default_version", "installed_version", "comment"],
+    ),
+    (
+        71,
+        &[
+            "oid",
+            "oid",
+            "tgrelid",
+            "tgparentid",
+            "tgname",
+            "tgfoid",
+            "tgtype",
+            "tgenabled",
+            "tgisinternal",
+            "tgconstrrelid",
+            "tgconstrindid",
+            "tgconstraint",
+            "tgdeferrable",
+            "tginitdeferred",
+            "tgnargs",
+            "tgattr",
+            "tgargs",
+            "tgqual",
+            "tgoldtable",
+            "tgnewtable",
+            "func_schema_id",
+            "description",
+        ],
+    ),
+    (
+        72,
+        &[
+            "oid",
+            "oid",
+            "rulename",
+            "ev_class",
+            "ev_type",
+            "ev_enabled",
+            "is_instead",
+            "ev_qual",
+            "ev_action",
+            "definition",
+        ],
+    ),
+    (
+        73,
+        &[
+            "schemaname",
+            "tablename",
+            "policyname",
+            "permissive",
+            "roles",
+            "cmd",
+            "qual",
+            "with_check",
+        ],
+    ),
+    (74, &["total_rel_size", "rel_size"]),
+    (75, &["Schema", "Name", "Description"]),
+    (
+        76,
+        &[
+            "rolname",
+            "rolsuper",
+            "rolinherit",
+            "rolcreaterole",
+            "rolcreatedb",
+            "rolcanlogin",
+            "rolconnlimit",
+            "rolvaliduntil",
+            "rolreplication",
+            "rolbypassrls",
+        ],
+    ),
+    (77, &["Name", "Version", "Schema", "Description"]),
+    (78, &["Name", "Owner", "Access privileges", "Description"]),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_of_the_folders_of_database_tools_run_and_have_the_columns_of_postgresql() {
+    let all = items();
+    assert_eq!(all[55].client, "cloudbeaver");
+    assert_eq!(all[79].action, "psql pg_typeof");
+    for (i, columns) in FOLDER_COLUMNS {
+        let o = item(*i).await;
+        assert_eq!(o.names, *columns, "item {i}: {}", all[*i].action);
+        let want = match i {
+            65 | 74 | 76 | 78 => 1,
+            _ => 0,
+        };
+        assert_eq!(o.rows.len(), want, "item {i}: {}", all[*i].action);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_type_folder_lists_the_type_rows_with_the_columns_clients_read() {
+    // Item 55 asks for all types, item 57 for those of schema `public`, which has none.
+    for (i, rows) in [(55, 36), (57, 0)] {
+        let o = item(i).await;
+        assert_eq!(o.names[..2], ["oid", "oid"], "item {i}");
+        assert_eq!(
+            o.names[o.names.len() - 3..],
+            ["relkind", "base_type_name", "description"],
+            "item {i}"
+        );
+        assert_eq!(o.rows.len(), rows, "item {i}");
+        if rows == 0 {
+            continue;
+        }
+        for c in [
+            "typname",
+            "typcategory",
+            "typinput",
+            "typarray",
+            "typelem",
+            "typlen",
+        ] {
+            assert!(o.names.iter().any(|n| n == c), "item {i}: no {c}");
+        }
+        let by = |n: &str| -> std::collections::BTreeMap<String, String> {
+            o.texts("typname").into_iter().zip(o.texts(n)).collect()
+        };
+        let (cat, arr) = (by("typcategory"), by("typarray"));
+        assert_eq!(cat["int8"], "N");
+        assert_eq!(cat["text"], "S");
+        assert_eq!(cat["timestamptz"], "D");
+        assert_eq!(cat["bool"], "B");
+        assert_eq!(cat["_text"], "A");
+        assert_eq!(arr["text"], "1009");
+        assert_eq!(arr["timestamptz"], "1185");
+        assert_eq!(arr["_text"], "0");
+        // Every scalar type that has an array type names a type that is listed.
+        for (name, oid) in &arr {
+            if oid != "0" {
+                assert!(
+                    o.texts("oid").contains(oid),
+                    "item {i}: the array type {oid} of {name} is not listed"
+                );
+            }
+        }
+    }
+    // The statements that read the roles, sizes and types as values.
+    assert_eq!(item(65).await.texts("rolname"), vec!["nwdb"]);
+    let o = item(74).await;
+    assert_eq!(
+        o.rows,
+        vec![vec![Some("0".to_string()), Some("0".to_string())]]
+    );
+    assert_eq!(
+        item(78).await.rows,
+        vec![vec![
+            Some("public".to_string()),
+            Some("nwdb".to_string()),
+            None,
+            None
+        ]]
+    );
+    let o = item(79).await;
+    assert_eq!(
+        o.rows,
+        vec![vec![
+            Some("bigint".to_string()),
+            Some("text".to_string()),
+            Some("timestamp with time zone".to_string())
+        ]]
     );
 }
