@@ -1,19 +1,32 @@
-//! Stage 6: raw protocol checks against an in-process server (Describe before execution, SSLRequest, cancel request).
+//! The wire front end, with raw protocol checks against an in-process server (Describe before execution,
+//! SSLRequest, cancel request, the recorded statements).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nwdb_sql::wire::{Cfg, serve};
+use nwdb_sql::{Limits, Sql};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::support::{GenTable, TestSource};
 
 async fn server() -> std::net::SocketAddr {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
+    let source = TestSource::product(vec![
+        Arc::new(GenTable::endless("slow")),
+        Arc::new(GenTable::new("big", 250, 8192, Duration::ZERO)),
+    ]);
+    let limits = Limits {
+        memory_bytes: 64 << 20,
+        deadline: Duration::from_secs(30),
+        ..Limits::default()
+    };
     tokio::spawn(serve(
         l,
         Cfg {
-            mem_limit: 64 << 20,
-            timeout: Duration::from_secs(30),
+            sql: Sql::new(source, limits),
             max_rows: 1_000_000,
         },
     ));
@@ -116,7 +129,7 @@ async fn describe_before_execute() {
     }
     println!("WIRE row description before execution: {cols} columns {names:?}");
     assert_eq!(cols, 3);
-    assert_eq!(n, 2);
+    assert_eq!(oids, vec![23, 25]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -159,7 +172,7 @@ struct Item {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn corpus_over_the_wire() {
-    let items: Vec<Item> = serde_json::from_str(include_str!("corpus.json")).unwrap();
+    let items: Vec<Item> = serde_json::from_str(include_str!("../corpus.json")).unwrap();
     let addr = server().await;
     let (mut s, _, _) = connect(addr).await;
     let (mut ok, mut rows_total) = (0, 0);
@@ -209,8 +222,10 @@ async fn corpus_over_the_wire() {
                 .collect::<String>()
         );
     }
-    println!(
-        "WIREC_OK {ok} of {} statements answered without ErrorResponse, {rows_total} data rows",
-        items.len()
+    assert_eq!(
+        ok,
+        items.len(),
+        "every recorded statement is answered without an error"
     );
+    assert!(rows_total > 50);
 }

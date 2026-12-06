@@ -2099,7 +2099,6 @@ dependencies = [
  "nwdb-core",
  "nwdb-engine",
  "nwdb-otlp",
- "nwdb-sql",
  "nwdb-testkit",
  "nwdb-wal",
  "opentelemetry-proto",
@@ -2266,6 +2265,8 @@ dependencies = [
 name = "nwdb-sql"
 version = "0.0.1"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "datafusion",
  "futures",

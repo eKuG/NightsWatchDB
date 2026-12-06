@@ -1,0 +1,12 @@
+//! Every integration test of the crate, in one binary: each test binary that links the SQL library is
+//! 0.3 to 0.5 GB.
+
+mod catalog;
+mod corpus;
+mod engine;
+mod exec;
+mod functions;
+mod hints;
+mod readonly;
+mod support;
+mod wire;

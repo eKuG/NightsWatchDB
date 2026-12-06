@@ -1,19 +1,21 @@
-//! A generated table whose scan runs on a blocking thread behind a bounded channel.
+//! The adapter between a [`Table`] and the SQL library: one partition per scan, the table read on a
+//! blocking thread, its batches handed over through a small bounded channel.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 
-use datafusion::arrow::array::{
-    ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
-};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::TableType;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -21,64 +23,43 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
+use futures::Stream;
 
-/// What `scan` was called with.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScanCall {
-    /// Projected column indexes.
-    pub projection: Option<Vec<usize>>,
-    /// Filter expressions, rendered.
-    pub filters: Vec<String>,
-    /// Pushed limit.
-    pub limit: Option<usize>,
-}
+use crate::hints;
+use crate::table::{ScanRequest, Table, TableHints};
+use crate::{ErrorClass, SqlError};
 
-/// What the blocking producers did.
-#[derive(Debug, Default)]
-pub struct ProducerStats {
-    /// Batches handed to the channel.
-    pub batches: AtomicUsize,
-    /// Set when a send failed because the stream was dropped.
-    pub stopped_by_drop: AtomicBool,
-    /// Set when the producer ran to the end.
-    pub finished: AtomicBool,
-}
+/// Batches in flight between a scan thread and the engine. Memory in flight is this times the batch size.
+pub(crate) const SCAN_QUEUE: usize = 2;
 
-/// Table `(ts bigint, a text, b text, u text)`; row i has ts=i, a="a<i%100>", b = x for even i else y, u="u<i>".
+/// A [`Table`] as the SQL library's table.
 #[derive(Debug)]
-pub struct GenTable {
+pub(crate) struct Provider {
+    table: Arc<dyn Table>,
     schema: SchemaRef,
-    rows: usize,
-    batch_rows: usize,
-    batch_delay: Duration,
-    /// Every `scan` call, in order.
-    pub calls: Arc<Mutex<Vec<ScanCall>>>,
-    /// Shared producer counters.
-    pub stats: Arc<ProducerStats>,
+    hints: TableHints,
+    state_bytes: usize,
 }
 
-impl GenTable {
-    /// A table of `rows` rows delivered in batches of `batch_rows`, sleeping `batch_delay` before each batch.
-    pub fn new(rows: usize, batch_rows: usize, batch_delay: Duration) -> Self {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("ts", DataType::Int64, false),
-            Field::new("a", DataType::Utf8, false),
-            Field::new("b", DataType::Utf8, false),
-            Field::new("u", DataType::Utf8, false),
-        ]));
+impl Provider {
+    pub(crate) fn new(table: Arc<dyn Table>, state_bytes: usize) -> Self {
         Self {
-            schema,
-            rows,
-            batch_rows,
-            batch_delay,
-            calls: Arc::default(),
-            stats: Arc::default(),
+            schema: table.schema(),
+            hints: table.hints(),
+            table,
+            state_bytes,
         }
     }
 }
 
-#[async_trait::async_trait]
-impl TableProvider for GenTable {
+impl fmt::Debug for dyn Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Table({})", self.name())
+    }
+}
+
+#[async_trait]
+impl TableProvider for Provider {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -92,36 +73,31 @@ impl TableProvider for GenTable {
         _state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
-        limit: Option<usize>,
+        _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.calls.lock().unwrap().push(ScanCall {
-            projection: projection.map(|p| p.to_vec()),
-            filters: filters.iter().map(|f| f.to_string()).collect(),
-            limit,
-        });
-        let proj: Vec<usize> = projection
+        let columns: Vec<usize> = projection
             .map(|p| p.to_vec())
             .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
-        let schema = Arc::new(self.schema.project(&proj)?);
+        let schema = Arc::new(self.schema.project(&columns)?);
+        let found = hints::extract(filters, &self.schema, &self.hints);
         let props = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
         ));
-        Ok(Arc::new(GenExec {
+        Ok(Arc::new(ScanExec {
+            table: self.table.clone(),
             schema,
-            proj,
-            rows: self.rows,
-            batch_rows: self.batch_rows,
-            delay: self.batch_delay,
-            // Only a limit with no filter above can be honoured here; the engine keeps its own limit anyway.
-            limit,
-            stats: self.stats.clone(),
+            columns,
+            time: found.time,
+            equals: found.equals,
+            state_bytes: self.state_bytes,
             props,
         }))
     }
 
+    /// Every filter is Inexact: the engine always filters again, so no result depends on a hint.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
@@ -130,53 +106,39 @@ impl TableProvider for GenTable {
     }
 }
 
-#[derive(Debug)]
-struct GenExec {
+struct ScanExec {
+    table: Arc<dyn Table>,
+    /// The projected schema.
     schema: SchemaRef,
-    proj: Vec<usize>,
-    rows: usize,
-    batch_rows: usize,
-    delay: Duration,
-    limit: Option<usize>,
-    stats: Arc<ProducerStats>,
+    columns: Vec<usize>,
+    time: Option<(i64, i64)>,
+    equals: Vec<(usize, String)>,
+    state_bytes: usize,
     props: Arc<PlanProperties>,
 }
 
-impl DisplayAs for GenExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "GenExec: proj={:?} limit={:?}", self.proj, self.limit)
+impl fmt::Debug for ScanExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScanExec")
     }
 }
 
-fn make_batch(schema: &SchemaRef, proj: &[usize], from: usize, to: usize) -> Result<RecordBatch> {
-    let cols: Vec<ArrayRef> = proj
-        .iter()
-        .map(|&c| -> ArrayRef {
-            match c {
-                0 => Arc::new(Int64Array::from_iter_values((from..to).map(|i| i as i64))),
-                1 => Arc::new(StringArray::from_iter_values(
-                    (from..to).map(|i| format!("a{}", i % 100)),
-                )),
-                2 => Arc::new(StringArray::from_iter_values(
-                    (from..to).map(|i| if i % 2 == 0 { "x" } else { "y" }),
-                )),
-                _ => Arc::new(StringArray::from_iter_values(
-                    (from..to).map(|i| format!("u{i}")),
-                )),
-            }
-        })
-        .collect();
-    let opts = RecordBatchOptions::new().with_row_count(Some(to - from));
-    Ok(RecordBatch::try_new_with_options(
-        schema.clone(),
-        cols,
-        &opts,
-    )?)
+impl DisplayAs for ScanExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "ScanExec: table={} columns={:?} time={:?} equals={:?}",
+            self.table.name(),
+            self.columns,
+            self.time,
+            self.equals
+        )
+    }
 }
 
-impl ExecutionPlan for GenExec {
+impl ExecutionPlan for ScanExec {
     fn name(&self) -> &str {
-        "GenExec"
+        "ScanExec"
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -206,34 +168,83 @@ impl ExecutionPlan for GenExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let mut builder = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), 2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let request = ScanRequest {
+            columns: self.columns.clone(),
+            time: self.time,
+            equals: self.equals.clone(),
+            stop: stop.clone(),
+            state_bytes: self.state_bytes,
+        };
+        let mut builder = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), SCAN_QUEUE);
         let tx = builder.tx();
-        let (schema, proj, rows, step, delay, stats) = (
-            self.schema.clone(),
-            self.proj.clone(),
-            self.limit.map_or(self.rows, |l| l.min(self.rows)),
-            self.batch_rows,
-            self.delay,
-            self.stats.clone(),
-        );
+        let table = self.table.clone();
+        let expected = self.schema.clone();
+        let stop_in = stop.clone();
         builder.spawn_blocking(move || {
-            let mut from = 0;
-            while from < rows {
-                if !delay.is_zero() {
-                    std::thread::sleep(delay);
+            for item in table.scan(request).map_err(to_df)? {
+                let batch = item.map_err(to_df)?;
+                check_batch(&batch, &expected)?;
+                // A failed send means the reader is gone.
+                if stop_in.load(Ordering::Relaxed) || tx.blocking_send(Ok(batch)).is_err() {
+                    break;
                 }
-                let to = (from + step).min(rows);
-                let batch = make_batch(&schema, &proj, from, to)?;
-                if tx.blocking_send(Ok(batch)).is_err() {
-                    stats.stopped_by_drop.store(true, Ordering::SeqCst);
-                    return Ok(());
-                }
-                stats.batches.fetch_add(1, Ordering::SeqCst);
-                from = to;
             }
-            stats.finished.store(true, Ordering::SeqCst);
             Ok(())
         });
-        Ok(builder.build())
+        Ok(Box::pin(StopOnDrop {
+            inner: builder.build(),
+            stop,
+        }))
+    }
+}
+
+fn to_df(e: SqlError) -> DataFusionError {
+    DataFusionError::External(Box::new(e))
+}
+
+/// A table that returns other columns than it was asked for would corrupt every later operator.
+fn check_batch(batch: &RecordBatch, expected: &SchemaRef) -> Result<()> {
+    let ok = batch.num_columns() == expected.fields().len()
+        && batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(expected.fields())
+            .all(|(a, b)| a.data_type() == b.data_type());
+    if ok {
+        Ok(())
+    } else {
+        Err(to_df(SqlError::new(
+            ErrorClass::Internal,
+            "a table returned columns other than the requested ones",
+        )))
+    }
+}
+
+/// Sets the scan's stop flag when the reader drops the stream, so a table in the middle of a long read
+/// hears it too, not only at its next send.
+struct StopOnDrop {
+    inner: SendableRecordBatchStream,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Stream for StopOnDrop {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl RecordBatchStream for StopOnDrop {
+    fn schema(&self) -> arrow_schema::SchemaRef {
+        self.inner.schema()
     }
 }

@@ -1,4 +1,9 @@
-//! Statement rewrites applied to the parsed statement before planning, and wire-level statement classes.
+//! Rewrites of the parsed statement, so that SQL the clients send plans on the SQL library and its output
+//! is named as PostgreSQL names it.
+//!
+//! The planner wants unique output names, PostgreSQL does not. Where a rewrite needs a name of its own it
+//! uses [`HIDDEN`] to keep it unique: the name shown to the client is the text before that character, and a
+//! column whose name starts with it is helper data and is not shown.
 
 use std::ops::ControlFlow;
 
@@ -11,32 +16,11 @@ use datafusion::sql::sqlparser::ast::{
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 
-/// What the wire layer answers itself without asking the engine.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Control {
-    /// Comment-only or empty text: EmptyQueryResponse.
-    Empty,
-    /// `SET ...`, `RESET`, `DISCARD`: acknowledged, no effect.
-    Set,
-    /// `BEGIN` / `START TRANSACTION`.
-    Begin,
-    /// `COMMIT` / `END`.
-    Commit,
-    /// `ROLLBACK`.
-    Rollback,
-}
+/// Separates the shown part of an internal output name from the part that only keeps it unique.
+pub(crate) const HIDDEN: char = '\u{1}';
 
-/// Classify statements that never reach the engine.
-pub fn control(sql: &str) -> Option<Control> {
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-    match stmts.as_slice() {
-        [] => Some(Control::Empty),
-        [Sql::Set(_)] | [Sql::Reset(_)] | [Sql::Discard { .. }] => Some(Control::Set),
-        [Sql::StartTransaction { .. }] => Some(Control::Begin),
-        [Sql::Commit { .. }] => Some(Control::Commit),
-        [Sql::Rollback { .. }] => Some(Control::Rollback),
-        _ => None,
-    }
+fn internal(shown: &str, unique: impl std::fmt::Display) -> Ident {
+    Ident::with_quote('"', format!("{shown}{HIDDEN}{unique}"))
 }
 
 fn last_only(name: &mut ObjectName) {
@@ -225,50 +209,6 @@ fn is_regclass(dt: &DataType) -> bool {
         || matches!(dt, DataType::Custom(n, _) if n.to_string().to_lowercase().ends_with("regclass"))
 }
 
-/// Text-level replacements for statements the engine cannot express (correlated lateral functions, correlated
-/// non-equality subqueries). Keyed on psql 17 text; every other statement passes through unchanged.
-pub fn text(sql: &str) -> String {
-    let t = sql.trim_start();
-    // SHOW <setting> for the settings clients ask about: served by current_setting().
-    let words: Vec<&str> = t.trim_end_matches(';').split_whitespace().collect();
-    if let [show, name] = words.as_slice()
-        && show.eq_ignore_ascii_case("show")
-        && !["all", "tables", "columns"].contains(&name.to_lowercase().as_str())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return format!("SELECT current_setting('{name}') AS {name}");
-    }
-    let oid_of = |marker: &str| {
-        t.split(marker).nth(1).map(|r| {
-            r.trim_start_matches(|c| c == '\'' || c == ' ')
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-        })
-    };
-    if t.starts_with("SELECT pol.polname") {
-        let oid = oid_of("pol.polrelid =").unwrap_or_default();
-        return format!(
-            "SELECT polname, polpermissive, NULL AS roles, NULL AS qual, NULL AS check_expr, 'SELECT' AS cmd FROM pg_catalog.pg_policy WHERE polrelid = {oid}"
-        );
-    }
-    if t.starts_with("SELECT pubname") {
-        return "SELECT pubname, NULL AS a, NULL AS b FROM pg_catalog.pg_publication WHERE false"
-            .to_string();
-    }
-    let mut out = sql.to_string();
-    if let (Some(a), Some(b)) = (
-        out.find("(SELECT c.collname FROM pg_catalog.pg_collation c"),
-        out.find(") AS attcollation"),
-    ) {
-        out.replace_range(a..b + 1, "NULL");
-    }
-    out.replace(
-        " || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x)",
-        "",
-    )
-}
-
 struct Pg;
 
 impl VisitorMut for Pg {
@@ -392,7 +332,7 @@ fn hide_order_subqueries(q: &mut Query) {
     };
     for (i, o) in list.iter_mut().enumerate() {
         if o.expr.to_string().to_lowercase().contains("select") {
-            let alias = Ident::new(format!("__ord{i}"));
+            let alias = internal("", format!("ord{i}"));
             let expr = std::mem::replace(&mut o.expr, Expr::Identifier(alias.clone()));
             sel.projection
                 .push(SelectItem::ExprWithAlias { expr, alias });
@@ -421,15 +361,14 @@ fn fix_set_expr(body: &mut SetExpr) {
                         && parts.len() == 2
                         && quals.contains(&parts[0].value)
                     {
-                        let mut alias = parts[1].clone();
-                        alias.value = format!("{}_dup", alias.value);
+                        let alias = internal(&parts[1].value, "dup");
                         let expr = expr.clone();
                         *item = SelectItem::ExprWithAlias { expr, alias };
                         continue;
                     }
                     let key = expr.to_string();
                     if seen.contains(&key) {
-                        let alias = Ident::with_quote('"', format!("?column?{idx}"));
+                        let alias = internal("?column?", idx);
                         let expr = expr.clone();
                         *item = SelectItem::ExprWithAlias { expr, alias };
                     } else {
@@ -447,12 +386,72 @@ fn fix_set_expr(body: &mut SetExpr) {
 }
 
 /// Rewrite client-specific syntax in place.
-pub fn statement(stmt: &mut Statement) {
+pub(crate) fn statement(stmt: &mut Statement) {
     match stmt {
         Statement::Statement(s) => {
             let _ = s.visit(&mut Pg);
+            if let Sql::Query(q) = &mut **s {
+                name_outputs(&mut q.body);
+            }
         }
         Statement::Explain(e) => statement(&mut e.statement),
+        _ => {}
+    }
+}
+
+/// The name PostgreSQL gives an unnamed output: `?column?` for a constant or an operator, the function
+/// name for a function call (`count` for `count(*)`).
+fn pg_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Value(_) | Expr::UnaryOp { .. } | Expr::BinaryOp { .. } | Expr::Nested(_) => {
+            Some("?column?".into())
+        }
+        Expr::Function(f) => match f.name.0.as_slice() {
+            [ObjectNamePart::Identifier(i)] => Some(i.value.to_lowercase()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn name_outputs(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(sel) => {
+            // Wildcards expand to names we do not know here, so they always get the unique form.
+            let wild = sel.projection.iter().any(|i| {
+                matches!(
+                    i,
+                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                )
+            });
+            let mut taken: Vec<String> = sel
+                .projection
+                .iter()
+                .filter_map(|i| match i {
+                    SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                    SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(i.value.clone()),
+                    SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => {
+                        p.last().map(|i| i.value.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (idx, item) in sel.projection.iter_mut().enumerate() {
+                let SelectItem::UnnamedExpr(expr) = item else {
+                    continue;
+                };
+                let Some(name) = pg_name(expr) else { continue };
+                let alias = if wild || taken.contains(&name) {
+                    internal(&name, idx)
+                } else {
+                    taken.push(name.clone());
+                    Ident::with_quote('"', name)
+                };
+                let expr = expr.clone();
+                *item = SelectItem::ExprWithAlias { expr, alias };
+            }
+        }
+        SetExpr::SetOperation { left, .. } => name_outputs(left),
         _ => {}
     }
 }

@@ -1,16 +1,13 @@
-//! A minimal PostgreSQL wire front end (pgwire 0.43) over the SQL slice.
+//! A minimal PostgreSQL wire front end (pgwire 0.43) over the SQL core. It buffers each result and
+//! maps errors to SQLSTATE; streaming, binary formats and multi-statement text are still to do.
 
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::prelude::SessionContext;
 use futures::{Sink, StreamExt, stream};
 use pgwire::api::auth::StartupHandler;
 use pgwire::api::auth::noop::NoopStartupHandler;
@@ -28,59 +25,15 @@ use pgwire::tokio::process_socket;
 use pgwire::types::format::FormatOptions as PgFormatOptions;
 use tokio::net::TcpListener;
 
-use crate::engine::{self, Stage, StageError};
-use crate::pgcat;
-use crate::rewrite::{self, Control};
-use crate::scan::GenTable;
+use crate::{Cancel, ErrorClass, Prepared, Sql, SqlError, StatementKind};
 
-/// Per-statement limits.
-#[derive(Debug, Clone)]
+/// The server's settings.
+#[derive(Clone)]
 pub struct Cfg {
-    /// Memory pool per statement.
-    pub mem_limit: usize,
-    /// Deadline per statement.
-    pub timeout: Duration,
-    /// Row cap: the result is buffered inside `do_query` (see notes), so it must be bounded.
+    /// The SQL engine, with its limits.
+    pub sql: Sql,
+    /// Row cap: the result is buffered inside `do_query`, so it must be bounded.
     pub max_rows: usize,
-}
-
-enum Kind {
-    Control(Control),
-    Plan {
-        ctx: SessionContext,
-        plan: Box<LogicalPlan>,
-    },
-}
-
-/// A parsed statement kept between Parse and Execute.
-pub struct Prepared {
-    kind: Kind,
-}
-
-impl Debug for Prepared {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Prepared")
-    }
-}
-
-fn session(cfg: &Cfg) -> SessionContext {
-    let ctx = pgcat::new_session(Some(cfg.mem_limit));
-    // Scans with blocking producers: a slow endless one (for deadline and cancel) and a large one (for the memory cap).
-    ctx.register_table(
-        "slow",
-        Arc::new(GenTable::new(
-            usize::MAX / 2,
-            1000,
-            Duration::from_millis(50),
-        )),
-    )
-    .expect("slow");
-    ctx.register_table(
-        "big",
-        Arc::new(GenTable::new(2_000_000, 8192, Duration::ZERO)),
-    )
-    .expect("big");
-    ctx
 }
 
 fn pg_error(code: &str, msg: String) -> PgWireError {
@@ -91,18 +44,19 @@ fn pg_error(code: &str, msg: String) -> PgWireError {
     )))
 }
 
-fn to_pg(e: StageError) -> PgWireError {
-    let m = e.err.to_string();
-    let code = match e.stage {
-        Stage::Parse => "42601",
-        Stage::Refused => "25006",
-        Stage::Plan if m.contains("not found") => "42P01",
-        Stage::Plan if m.contains("not implemented") => "0A000",
-        Stage::Plan => "42601",
-        Stage::Exec if m.contains("Resources exhausted") => "53200",
-        Stage::Exec => "XX000",
+fn to_pg(e: SqlError) -> PgWireError {
+    let code = match e.class() {
+        ErrorClass::Syntax => "42601",
+        ErrorClass::UndefinedTable => "42P01",
+        ErrorClass::UndefinedColumn => "42703",
+        ErrorClass::UndefinedFunction => "42883",
+        ErrorClass::FeatureNotSupported => "0A000",
+        ErrorClass::ReadOnly => "25006",
+        ErrorClass::ResourceLimit => "53200",
+        ErrorClass::Deadline | ErrorClass::Cancelled => "57014",
+        ErrorClass::Internal => "XX000",
     };
-    pg_error(code, m.chars().take(600).collect())
+    pg_error(code, e.message().chars().take(600).collect())
 }
 
 fn pg_type(dt: &DataType) -> Type {
@@ -125,7 +79,7 @@ fn pg_type(dt: &DataType) -> Type {
     }
 }
 
-fn fields_of(schema: &datafusion::arrow::datatypes::Schema) -> Vec<FieldInfo> {
+fn fields_of(schema: &Schema) -> Vec<FieldInfo> {
     schema
         .fields()
         .iter()
@@ -195,23 +149,12 @@ fn to_rows(fields: &Arc<Vec<FieldInfo>>, batches: &[RecordBatch]) -> PgWireResul
 }
 
 async fn prepare(cfg: &Cfg, sql: &str) -> PgWireResult<Option<Arc<Prepared>>> {
-    if let Some(c) = rewrite::control(sql) {
-        return Ok(if c == Control::Empty {
-            None
-        } else {
-            Some(Arc::new(Prepared {
-                kind: Kind::Control(c),
-            }))
-        });
-    }
-    let ctx = session(cfg);
-    let plan = engine::plan_staged(&ctx, sql).await.map_err(to_pg)?;
-    Ok(Some(Arc::new(Prepared {
-        kind: Kind::Plan {
-            ctx,
-            plan: Box::new(plan),
-        },
-    })))
+    let p = cfg.sql.prepare(sql, &[]).await.map_err(to_pg)?;
+    Ok(if p.kind() == StatementKind::Empty {
+        None
+    } else {
+        Some(Arc::new(p))
+    })
 }
 
 /// The backend: one per server, shared by all connections.
@@ -243,21 +186,7 @@ impl QueryParser for PgParser {
     }
 
     fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
-        let Kind::Plan { plan, .. } = &stmt.kind else {
-            return Ok(vec![]);
-        };
-        let types = plan
-            .get_parameter_types()
-            .map_err(|e| pg_error("XX000", e.to_string()))?;
-        Ok((1..=types.len())
-            .map(|i| {
-                types
-                    .get(&format!("${i}"))
-                    .cloned()
-                    .flatten()
-                    .map_or(Type::TEXT, |d| pg_type(&d))
-            })
-            .collect())
+        Ok(stmt.parameter_types().iter().map(pg_type).collect())
     }
 
     fn get_result_schema(
@@ -265,10 +194,7 @@ impl QueryParser for PgParser {
         stmt: &Self::Statement,
         _column_format: Option<&Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
-        let Kind::Plan { plan, .. } = &stmt.kind else {
-            return Ok(vec![]);
-        };
-        Ok(fields_of(plan.schema().as_arrow()))
+        Ok(fields_of(&stmt.schema()))
     }
 }
 
@@ -283,61 +209,30 @@ impl Backend {
     }
 
     async fn run(&self, p: &Prepared, params: Vec<Option<String>>) -> PgWireResult<Response> {
-        let (ctx, plan) = match &p.kind {
-            Kind::Control(c) => {
-                return Ok(match c {
-                    Control::Empty => Response::EmptyQuery,
-                    Control::Set => Response::Execution(Tag::new("SET")),
-                    Control::Begin => Response::TransactionStart(Tag::new("BEGIN")),
-                    Control::Commit => Response::TransactionEnd(Tag::new("COMMIT")),
-                    Control::Rollback => Response::TransactionEnd(Tag::new("ROLLBACK")),
-                });
+        match p.kind() {
+            StatementKind::Query => {}
+            StatementKind::Empty => return Ok(Response::EmptyQuery),
+            StatementKind::Set => return Ok(Response::Execution(Tag::new("SET"))),
+            StatementKind::Begin => return Ok(Response::TransactionStart(Tag::new("BEGIN"))),
+            StatementKind::Commit => return Ok(Response::TransactionEnd(Tag::new("COMMIT"))),
+            StatementKind::Rollback => return Ok(Response::TransactionEnd(Tag::new("ROLLBACK"))),
+        }
+        // Dropping this future (client cancel) drops the stream, which stops the scans.
+        let mut stream = p.execute(&params, Cancel::new()).await.map_err(to_pg)?;
+        let schema = stream.schema();
+        let mut batches = vec![];
+        let mut rows = 0;
+        while let Some(b) = stream.next().await {
+            let b = b.map_err(to_pg)?;
+            rows += b.num_rows();
+            if rows > self.cfg.max_rows {
+                return Err(to_pg(SqlError::new(
+                    ErrorClass::ResourceLimit,
+                    format!("result exceeds {} rows", self.cfg.max_rows),
+                )));
             }
-            Kind::Plan { ctx, plan } => (ctx, (**plan).clone()),
-        };
-        let plan = if params.is_empty() {
-            plan
-        } else {
-            engine::bind_text_params(plan, &params).map_err(|err| {
-                to_pg(StageError {
-                    stage: Stage::Plan,
-                    err,
-                })
-            })?
-        };
-        let max_rows = self.cfg.max_rows;
-        let work = async {
-            let mut stream = engine::execute(ctx, plan).await?;
-            let schema = stream.schema();
-            let mut batches = vec![];
-            let mut rows = 0;
-            while let Some(b) = stream.next().await {
-                let b = b?;
-                rows += b.num_rows();
-                if rows > max_rows {
-                    return Err(DataFusionError::ResourcesExhausted(format!(
-                        "result exceeds {max_rows} rows"
-                    )));
-                }
-                batches.push(b);
-            }
-            Ok::<_, DataFusionError>((schema, batches))
-        };
-        // Dropping `work` (deadline or client cancel) drops the stream, which stops the blocking producers.
-        let (schema, batches) = match tokio::time::timeout(self.cfg.timeout, work).await {
-            Err(_) => {
-                return Err(pg_error(
-                    "57014",
-                    "canceling statement due to statement timeout".into(),
-                ));
-            }
-            Ok(r) => r.map_err(|err| {
-                to_pg(StageError {
-                    stage: Stage::Exec,
-                    err,
-                })
-            })?,
-        };
+            batches.push(b);
+        }
         let fields = Arc::new(fields_of(&schema));
         let rows = to_rows(&fields, &batches)?;
         Ok(Response::Query(QueryResponse::new(

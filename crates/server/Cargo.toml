@@ -20,7 +20,6 @@ nwdb-core = { path = "../core" }
 nwdb-engine = { path = "../engine" }
 nwdb-otlp = { path = "../otlp" }
 nwdb-wal = { path = "../wal" }
-nwdb-sql = { path = "../sql" }
 arrow-array.workspace = true
 serde.workspace = true
 serde_json.workspace = true
