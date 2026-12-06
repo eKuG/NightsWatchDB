@@ -495,3 +495,114 @@ async fn table_names_must_be_lower_case_and_unique() {
         assert_eq!(error_class(&sql, "SELECT 1").await, ErrorClass::Internal);
     }
 }
+
+/// Rows of the real `pg_type` of PostgreSQL 17.12 (`postgres:17-alpine`), in the columns clients read.
+#[tokio::test]
+async fn pg_type_rows_equal_the_ones_of_postgresql_17() {
+    let (sql, _) = product_engine();
+    let got: Vec<String> = rows(
+        &sql,
+        "SELECT oid, typname, typnamespace, typlen, typbyval, typtype, typcategory, typispreferred, \
+         typisdefined, typdelim, typrelid, typelem, typarray, typinput, typoutput, typreceive, typsend, \
+         typalign, typstorage, typnotnull, typbasetype, typtypmod, typndims, typcollation, typdefault \
+         FROM pg_catalog.pg_type WHERE oid IN (20, 25, 1184, 1009, 1016, 1022) ORDER BY oid",
+    )
+    .await
+    .into_iter()
+    .map(|r| {
+        r.into_iter()
+            .map(|c| c.unwrap_or_else(|| "NULL".into()))
+            .collect::<Vec<_>>()
+            .join("|")
+    })
+    .collect();
+    assert_eq!(
+        got,
+        vec![
+            "20|int8|11|8|true|b|N|false|true|,|0|0|1016|int8in|int8out|int8recv|int8send|d|p|false|0|-1|0|0|NULL",
+            "25|text|11|-1|false|b|S|true|true|,|0|0|1009|textin|textout|textrecv|textsend|i|x|false|0|-1|0|100|NULL",
+            "1009|_text|11|-1|false|b|A|false|true|,|0|25|0|array_in|array_out|array_recv|array_send|i|x|false|0|-1|0|100|NULL",
+            "1016|_int8|11|-1|false|b|A|false|true|,|0|20|0|array_in|array_out|array_recv|array_send|d|x|false|0|-1|0|0|NULL",
+            "1022|_float8|11|-1|false|b|A|false|true|,|0|701|0|array_in|array_out|array_recv|array_send|d|x|false|0|-1|0|0|NULL",
+            "1184|timestamptz|11|8|true|b|D|true|true|,|0|0|1185|timestamptz_in|timestamptz_out|timestamptz_recv|timestamptz_send|d|p|false|0|-1|0|0|NULL",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn columns_agree_with_their_pg_type_row() {
+    let list = |t| DataType::List(Arc::new(arrow_schema::Field::new("item", t, true)));
+    let columns = [
+        ("models", list(DataType::Utf8), true),
+        ("n", DataType::Int64, false),
+        ("at", utc(), false),
+        ("bounds", list(DataType::Float64), true),
+        ("k", DataType::Int32, false),
+    ];
+    let sql = engine(
+        TestSource::new(
+            vec![Arc::new(OneTable::new("arr", &columns)) as Arc<dyn Table>],
+            Default::default(),
+        ),
+        Limits::default(),
+    );
+    // Length, by-value, alignment, storage and array-ness of every column are those of its type row.
+    assert_eq!(
+        scalar(
+            &sql,
+            "SELECT count(*) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+             WHERE a.attnum > 0 AND a.attlen = t.typlen AND a.attbyval = t.typbyval \
+             AND a.attalign = t.typalign AND a.attstorage = t.typstorage \
+             AND (a.attndims = 1) = (t.typelem <> 0)"
+        )
+        .await,
+        scalar(
+            &sql,
+            "SELECT count(*) FROM pg_catalog.pg_attribute WHERE attnum > 0"
+        )
+        .await
+    );
+    assert_eq!(
+        rows(
+            &sql,
+            "SELECT a.attname, t.typname, format_type(a.atttypid, a.atttypmod), c.udt_name \
+             FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class k ON k.oid = a.attrelid \
+             JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
+             JOIN information_schema.columns c ON c.table_name = k.relname AND c.column_name = a.attname \
+             WHERE k.relname = 'arr' ORDER BY a.attnum"
+        )
+        .await,
+        vec![
+            vec![
+                Some("models".into()),
+                Some("_text".into()),
+                Some("text[]".into()),
+                Some("_text".into())
+            ],
+            vec![
+                Some("n".into()),
+                Some("int8".into()),
+                Some("bigint".into()),
+                Some("int8".into())
+            ],
+            vec![
+                Some("at".into()),
+                Some("timestamptz".into()),
+                Some("timestamp with time zone".into()),
+                Some("timestamptz".into())
+            ],
+            vec![
+                Some("bounds".into()),
+                Some("_float8".into()),
+                Some("double precision[]".into()),
+                Some("_float8".into())
+            ],
+            vec![
+                Some("k".into()),
+                Some("int4".into()),
+                Some("integer".into()),
+                Some("int4".into())
+            ],
+        ]
+    );
+}

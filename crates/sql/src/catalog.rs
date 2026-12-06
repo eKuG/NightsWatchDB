@@ -172,17 +172,24 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
         .iter()
         .flat_map(|t| {
             t.schema.fields().iter().enumerate().map(|(i, f)| {
+                let oid = pg_type_oid(f.data_type());
+                let ty = TYPES.iter().find(|t| t.oid == oid).expect("a listed type");
                 vec![
                     ("attrelid", I(t.oid)),
                     ("attstattarget", I(-1)),
                     ("attname", O(f.name().clone())),
-                    ("atttypid", I(pg_type_oid(f.data_type()))),
+                    ("atttypid", I(oid)),
+                    ("attlen", I(ty.len)),
                     ("attnum", I(i as i64 + 1)),
+                    ("attndims", I((ty.elem != 0) as i64)),
                     ("atttypmod", I(-1)),
+                    ("attbyval", B(ty.by_val())),
+                    ("attalign", O(ty.align.to_string())),
                     ("attnotnull", B(!f.is_nullable())),
-                    ("attstorage", S("p")),
+                    ("attstorage", O(ty.storage.to_string())),
                     ("attidentity", S("")),
                     ("attgenerated", S("")),
+                    ("attislocal", B(true)),
                 ]
             })
         })
@@ -194,29 +201,26 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 ("oid", I(t.oid)),
                 ("typname", S(t.name)),
                 ("typnamespace", I(11)),
+                ("typowner", I(10)),
                 ("typlen", I(t.len)),
+                ("typbyval", B(t.by_val())),
                 ("typtype", S("b")),
-                ("typcategory", S(if t.elem == 0 { "U" } else { "A" })),
+                ("typcategory", O(t.category.to_string())),
+                ("typispreferred", B(t.preferred)),
+                ("typisdefined", B(true)),
+                ("typdelim", S(",")),
                 ("typelem", I(t.elem)),
-                (
-                    "typinput",
-                    S(if t.elem == 0 {
-                        "-"
-                    } else {
-                        "pg_catalog.array_in"
-                    }),
-                ),
+                ("typarray", I(t.array)),
+                ("typinput", O(t.func("in"))),
+                ("typoutput", O(t.func("out"))),
+                ("typreceive", O(t.func("recv"))),
+                ("typsend", O(t.func("send"))),
+                ("typalign", O(t.align.to_string())),
+                ("typstorage", O(t.storage.to_string())),
+                ("typtypmod", I(-1)),
+                ("typcollation", I(t.collation)),
             ]
         })
-        .chain([vec![
-            ("oid", I(1034)),
-            ("typname", S("_aclitem")),
-            ("typnamespace", I(11)),
-            ("typtype", S("b")),
-            ("typcategory", S("A")),
-            ("typelem", I(1033)),
-            ("typinput", S("pg_catalog.array_in")),
-        ]])
         .collect();
     let class_rows: Vec<Row> = infos
         .iter()
@@ -363,6 +367,11 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                     ("typelem", Oid),
                     ("typarray", Oid),
                     ("typinput", Text),
+                    ("typoutput", Text),
+                    ("typreceive", Text),
+                    ("typsend", Text),
+                    ("typalign", Char),
+                    ("typstorage", Char),
                     ("typbasetype", Oid),
                     ("typtypmod", Int4),
                     ("typnotnull", Bool),

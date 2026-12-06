@@ -38,50 +38,336 @@ pub(crate) const SETTINGS: &[(&str, &str)] = &[
     ("integer_datetimes", "on"),
 ];
 
-/// A PostgreSQL type the catalog describes.
+/// A PostgreSQL type the catalog describes: the row of the real `pg_type` (PostgreSQL 17) in the columns
+/// clients read. Not stored, because the same for all of them: `typtype` is `b`, `typisdefined` true,
+/// `typdelim` `,`, `typrelid`, `typbasetype`, `typndims` 0, `typtypmod` -1, `typnotnull` false,
+/// `typdefault` NULL, `typowner` 10, `typnamespace` 11; `typbyval` follows from the length.
 pub(crate) struct PgType {
     pub oid: i64,
     pub name: &'static str,
     /// The name `format_type` and `information_schema.columns.data_type` print.
     pub sql_name: &'static str,
     pub len: i64,
+    pub category: char,
+    pub preferred: bool,
     /// For an array type, the element type.
     pub elem: i64,
+    /// For an element type, the array type.
+    pub array: i64,
+    pub align: char,
+    pub storage: char,
+    pub collation: i64,
+    /// The input, output, receive and send functions are this plus `in`, `out`, `recv`, `send`.
+    pub funcs: &'static str,
 }
 
-const fn ty(oid: i64, name: &'static str, sql_name: &'static str, len: i64, elem: i64) -> PgType {
+impl PgType {
+    pub fn by_val(&self) -> bool {
+        (1..=8).contains(&self.len)
+    }
+
+    /// `typinput`, `typoutput`, `typreceive` or `typsend`, by its suffix. `aclitem` has no binary form.
+    pub fn func(&self, suffix: &str) -> String {
+        if self.funcs == "aclitem" && suffix.len() > 3 {
+            return "-".into();
+        }
+        format!("{}{suffix}", self.funcs)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn ty(
+    oid: i64,
+    name: &'static str,
+    sql_name: &'static str,
+    len: i64,
+    category: char,
+    preferred: bool,
+    elem: i64,
+    array: i64,
+    align: char,
+    storage: char,
+    collation: i64,
+    funcs: &'static str,
+) -> PgType {
     PgType {
         oid,
         name,
         sql_name,
         len,
+        category,
+        preferred,
         elem,
+        array,
+        align,
+        storage,
+        collation,
+        funcs,
     }
 }
 
+/// Rows of `pg_type` of PostgreSQL 17.12, taken from a real server.
 pub(crate) const TYPES: &[PgType] = &[
-    ty(16, "bool", "boolean", 1, 0),
-    ty(17, "bytea", "bytea", -1, 0),
-    ty(19, "name", "name", 64, 0),
-    ty(20, "int8", "bigint", 8, 0),
-    ty(21, "int2", "smallint", 2, 0),
-    ty(23, "int4", "integer", 4, 0),
-    ty(25, "text", "text", -1, 0),
-    ty(26, "oid", "oid", 4, 0),
-    ty(700, "float4", "real", 4, 0),
-    ty(701, "float8", "double precision", 8, 0),
-    ty(1000, "_bool", "boolean[]", -1, 16),
-    ty(1005, "_int2", "smallint[]", -1, 21),
-    ty(1007, "_int4", "integer[]", -1, 23),
-    ty(1009, "_text", "text[]", -1, 25),
-    ty(1016, "_int8", "bigint[]", -1, 20),
-    ty(1022, "_float8", "double precision[]", -1, 701),
-    ty(1028, "_oid", "oid[]", -1, 26),
-    ty(1043, "varchar", "character varying", -1, 0),
-    ty(1082, "date", "date", 4, 0),
-    ty(1114, "timestamp", "timestamp without time zone", 8, 0),
-    ty(1184, "timestamptz", "timestamp with time zone", 8, 0),
-    ty(1700, "numeric", "numeric", -1, 0),
+    ty(
+        16, "bool", "boolean", 1, 'B', true, 0, 1000, 'c', 'p', 0, "bool",
+    ),
+    ty(
+        17, "bytea", "bytea", -1, 'U', false, 0, 1001, 'i', 'x', 0, "bytea",
+    ),
+    ty(
+        18, "char", "\"char\"", 1, 'Z', false, 0, 1002, 'c', 'p', 0, "char",
+    ),
+    ty(
+        19, "name", "name", 64, 'S', false, 18, 1003, 'c', 'p', 950, "name",
+    ),
+    ty(
+        20, "int8", "bigint", 8, 'N', false, 0, 1016, 'd', 'p', 0, "int8",
+    ),
+    ty(
+        21, "int2", "smallint", 2, 'N', false, 0, 1005, 's', 'p', 0, "int2",
+    ),
+    ty(
+        23, "int4", "integer", 4, 'N', false, 0, 1007, 'i', 'p', 0, "int4",
+    ),
+    ty(
+        25, "text", "text", -1, 'S', true, 0, 1009, 'i', 'x', 100, "text",
+    ),
+    ty(26, "oid", "oid", 4, 'N', true, 0, 1028, 'i', 'p', 0, "oid"),
+    ty(
+        700, "float4", "real", 4, 'N', false, 0, 1021, 'i', 'p', 0, "float4",
+    ),
+    ty(
+        701,
+        "float8",
+        "double precision",
+        8,
+        'N',
+        true,
+        0,
+        1022,
+        'd',
+        'p',
+        0,
+        "float8",
+    ),
+    ty(
+        1000,
+        "_bool",
+        "boolean[]",
+        -1,
+        'A',
+        false,
+        16,
+        0,
+        'i',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1001, "_bytea", "bytea[]", -1, 'A', false, 17, 0, 'i', 'x', 0, "array_",
+    ),
+    ty(
+        1002,
+        "_char",
+        "\"char\"[]",
+        -1,
+        'A',
+        false,
+        18,
+        0,
+        'i',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1003, "_name", "name[]", -1, 'A', false, 19, 0, 'i', 'x', 950, "array_",
+    ),
+    ty(
+        1005,
+        "_int2",
+        "smallint[]",
+        -1,
+        'A',
+        false,
+        21,
+        0,
+        'i',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1007,
+        "_int4",
+        "integer[]",
+        -1,
+        'A',
+        false,
+        23,
+        0,
+        'i',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1009, "_text", "text[]", -1, 'A', false, 25, 0, 'i', 'x', 100, "array_",
+    ),
+    ty(
+        1014, "_bpchar", "bpchar[]", -1, 'A', false, 1042, 0, 'i', 'x', 100, "array_",
+    ),
+    ty(
+        1015,
+        "_varchar",
+        "character varying[]",
+        -1,
+        'A',
+        false,
+        1043,
+        0,
+        'i',
+        'x',
+        100,
+        "array_",
+    ),
+    ty(
+        1016, "_int8", "bigint[]", -1, 'A', false, 20, 0, 'd', 'x', 0, "array_",
+    ),
+    ty(
+        1021, "_float4", "real[]", -1, 'A', false, 700, 0, 'i', 'x', 0, "array_",
+    ),
+    ty(
+        1022,
+        "_float8",
+        "double precision[]",
+        -1,
+        'A',
+        false,
+        701,
+        0,
+        'd',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1028, "_oid", "oid[]", -1, 'A', false, 26, 0, 'i', 'x', 0, "array_",
+    ),
+    ty(
+        1033, "aclitem", "aclitem", 16, 'U', false, 0, 1034, 'd', 'p', 0, "aclitem",
+    ),
+    ty(
+        1034,
+        "_aclitem",
+        "aclitem[]",
+        -1,
+        'A',
+        false,
+        1033,
+        0,
+        'd',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1042, "bpchar", "bpchar", -1, 'S', false, 0, 1014, 'i', 'x', 100, "bpchar",
+    ),
+    ty(
+        1043,
+        "varchar",
+        "character varying",
+        -1,
+        'S',
+        false,
+        0,
+        1015,
+        'i',
+        'x',
+        100,
+        "varchar",
+    ),
+    ty(
+        1082, "date", "date", 4, 'D', false, 0, 1182, 'i', 'p', 0, "date_",
+    ),
+    ty(
+        1114,
+        "timestamp",
+        "timestamp without time zone",
+        8,
+        'D',
+        false,
+        0,
+        1115,
+        'd',
+        'p',
+        0,
+        "timestamp_",
+    ),
+    ty(
+        1115,
+        "_timestamp",
+        "timestamp without time zone[]",
+        -1,
+        'A',
+        false,
+        1114,
+        0,
+        'd',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1182, "_date", "date[]", -1, 'A', false, 1082, 0, 'i', 'x', 0, "array_",
+    ),
+    ty(
+        1184,
+        "timestamptz",
+        "timestamp with time zone",
+        8,
+        'D',
+        true,
+        0,
+        1185,
+        'd',
+        'p',
+        0,
+        "timestamptz_",
+    ),
+    ty(
+        1185,
+        "_timestamptz",
+        "timestamp with time zone[]",
+        -1,
+        'A',
+        false,
+        1184,
+        0,
+        'd',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1231,
+        "_numeric",
+        "numeric[]",
+        -1,
+        'A',
+        false,
+        1700,
+        0,
+        'i',
+        'x',
+        0,
+        "array_",
+    ),
+    ty(
+        1700, "numeric", "numeric", -1, 'N', false, 0, 1231, 'i', 'm', 0, "numeric_",
+    ),
 ];
 
 /// The PostgreSQL type oid of an Arrow type; text for what has no better match.
