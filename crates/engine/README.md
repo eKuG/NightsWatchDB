@@ -1486,6 +1486,69 @@ does not block, and is not blocked by, ingest or flush.
     holds besides batches: the list of row groups of the part being read (16
     bytes each) and the cuts of one buffered batch (16 bytes each); over it
     is `InvalidArgument`, never growth. After any error the iterator ends.
+- `scan_spans(self, from_ns, to_ns, columns, ScanLimits)` (in
+  `src/scan/spans.rs`): the same for spans, with the shape, the limits and the
+  error rules of `scan_logs`. Spans have an identity, so it de-duplicates.
+  - *Visibility.* For every `(trace_id, span_id)` visible in the snapshot,
+    exactly one row: the copy `get_trace` shows. Of the copies of a span the
+    one with the smallest `arrival` is returned, and among equal values the
+    first in snapshot order (parts in list order, then the buffer being
+    flushed, then the active buffer). It is the rule of `get_trace` and
+    `search`, so a merge keeps the same copy, and so it can differ from what
+    `list_traces` and `aggregate_tokens` count until a merge: they count
+    every copy. It holds before, during and after flushes, merges and
+    retention.
+  - *Finding the copies.* The window of a part plays no part: copies of one
+    span can be in parts of different windows. A trace that is in one part
+    only has no copy among the parts. For a trace in the split map, every part
+    that holds it is read (the span ids and `arrival` of the trace's rows,
+    `rivals.rs`, the code `search` uses) whatever the time range ruled out,
+    because a copy outside the range can beat one inside it, and the winner of
+    each span id is kept in a winner cache. Only the parts that hold a split
+    trace read the columns `trace_id`, `span_id` and `arrival` (also when they
+    are not asked for; they are returned only if they are). A span of a buffer
+    can have a copy in a part the split map does not name (a buffered trace
+    that a part holds is not split), so the buffers are indexed: the rows of
+    both buffers sorted by `(trace_id, span_id, arrival, batch, row)`, which
+    keeps the first of each span, and for each buffered trace the parts that
+    hold it are found (the split map, or the part whose in-memory index has it,
+    by a walk forward over the sorted traces) and read for span ids and
+    `arrival`. A part's copy wins over a buffered one unless the buffered one
+    arrived before it, which it cannot (a part holds only log positions up to
+    the flushed one).
+  - *Range.* `from_ns..=to_ns`, both ends inclusive, is a hint on `start_ns`:
+    every visible span (the winning copy) in it is returned, others may be,
+    and a copy that loses never is. A part whose `min_start_ns` is above the
+    range or whose `max_start_ns` is below it is not read, nor is a row group
+    whose `start_ns` statistics are outside it; the window is never used.
+    What is still read for a span in range is the rivals of its split trace in
+    every holder, in range or not, once for each holder (more only if the
+    winner cache was emptied). Buffered spans are not pruned by time.
+  - *Columns.* As for logs, with the names of `span_schema`; the dictionary
+    columns stay dictionary columns. `attrs`, `events` and `links` are
+    rebuilt from their pieces if and only if asked for (a test counts the
+    piece blocks, with split traces and copies in the scan); `resource` and
+    `scope` are dictionary columns, not pieces.
+  - *Order and size.* No order. A batch holds at most `batch_limits.max_rows`
+    rows, and the bytes of values of the part reader's bound or of a buffered
+    batch. Where copies are left out a batch is cut into runs of the rows
+    kept, so a part with many lost copies gives many small batches.
+  - *Memory.* `ScanLimits.state_bytes` bounds what is held besides batches,
+    with no set of the spans seen. Reading parts: 16 bytes for each part, 8
+    for each row group of the part being read, 16 for each run of the batch
+    being cut, and the winner cache, 64 bytes for each span id and 160 for
+    each trace held. A trace is charged before it is read, at most as many
+    span ids as its holders' indexes have rows for it; if it does not fit with
+    what is held the cache is emptied first (the trace is read again if it
+    comes again: time, not a wrong answer), and if it does not fit alone the
+    scan fails with `InvalidArgument`. A trace in one part costs nothing.
+    Reading the buffers, after the cache is dropped: 40 bytes for each
+    buffered row (sorted, never a set of spans seen), and, for the one
+    buffered trace being decided that a part holds, 64 bytes for each row it
+    has there and 160. The state is the larger of the two. `ScanLimits.stop`
+    is checked before every batch, before every read of a trace and for every
+    buffered trace and batch while the buffer is indexed, so a large buffer
+    does not delay a stop.
 - `get_trace`: the trace's rows from every part (through the part reader's
   byte-bounded batches) and from the buffers, duplicates by span id removed
   (the copy with the smallest `arrival` kept, then the first found), ordered by `(start_ns, span_id)`, returned in
