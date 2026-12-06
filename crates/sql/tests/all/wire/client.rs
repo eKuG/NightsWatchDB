@@ -385,6 +385,17 @@ impl Client {
         self.wr.write_all(bytes).await.expect("write to the server");
     }
 
+    /// `unit` written `times` times, in chunks; blocks while the server does not read.
+    pub async fn send_repeated(&mut self, unit: &[u8], times: usize) {
+        let chunk = unit.repeat(8192);
+        let mut left = times;
+        while left > 0 {
+            let n = left.min(8192);
+            self.send_raw(&chunk[..n * unit.len()]).await;
+            left -= n;
+        }
+    }
+
     pub async fn send_all(&mut self, parts: &[Vec<u8>]) {
         let all: Vec<u8> = parts.concat();
         self.send_raw(&all).await;

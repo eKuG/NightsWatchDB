@@ -128,6 +128,8 @@ async fn a_wrong_key_or_pid_does_nothing() {
         assert!(cancel(srv.addr, c.pid, &c.key[..3]).await.is_empty());
         // Half a second later it is still streaming.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // Not one of them stopped the statement: its scan is still open.
+        assert!(!srv.slow.ended.load(SeqCst));
         for _ in 0..5 {
             assert_eq!(c.read().await.tag, b'D');
         }

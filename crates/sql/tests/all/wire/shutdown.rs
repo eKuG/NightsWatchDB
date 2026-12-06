@@ -71,6 +71,25 @@ async fn stopping_closes_idle_connections_and_takes_no_new_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_connection_stuck_where_only_the_bound_can_end_it_is_dropped_at_the_drain_bound() {
+    limited(90, async {
+        let mut srv = start_with(Limits::default(), |c| c.drain = Duration::from_millis(700)).await;
+        // A flood of Syncs, each answered with a ReadyForQuery that is never read: the server ends up
+        // blocked writing one, outside any statement.
+        let mut stuck = Client::connect(srv.addr).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            stuck.send_repeated(&sync(), 6_000_000),
+        )
+        .await;
+        let took = srv.stop(Duration::from_secs(20)).await;
+        assert!(took < Duration::from_millis(1800), "{took:?}");
+        assert!(stuck.closed_within(Duration::from_secs(10)).await);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_cannot_be_written_to_is_dropped_at_the_drain_bound() {
     limited(60, async {
         let mut srv = start_with(Limits::default(), |c| c.drain = Duration::from_millis(700)).await;

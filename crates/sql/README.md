@@ -2,9 +2,10 @@
 
 Ad-hoc SQL over the stored data. A read-only SQL core on DataFusion 56 that
 sees storage only as tables returning Arrow batches, a catalog that makes
-PostgreSQL clients (psql, CloudBeaver, Grafana) work, and a first version of a
-PostgreSQL wire front end (`wire`, see Known gaps). It is the only crate that
-uses the SQL library; it does not depend on the storage engine.
+PostgreSQL clients (psql, CloudBeaver, Grafana) work, and a PostgreSQL wire
+front end (`wire`, see Wire protocol) that serves the core over TCP. It is the
+only crate that uses the SQL library; it does not depend on the storage
+engine.
 
 ```rust
 let sql = Sql::new(source, Limits::default());
@@ -193,13 +194,113 @@ How they are made to plan:
   tied to `psql` 17, matched on the statement with its white space collapsed,
   and any text that matches no key is left alone.
 
+## Wire protocol
+
+`wire::serve(listener, WireConfig, stop)` accepts PostgreSQL protocol 3.0
+connections on a listener the caller binds, and returns once `stop` resolves
+and every connection is down. `WireConfig::new(sql)` has the defaults below.
+The messages are `pgwire` 0.43's (message types only); the connection loop is
+this crate's. No type of the SQL library is in the public API.
+
+### Supported
+
+- Start-up: `SSLRequest` and `GSSENCRequest` get the single byte `N`. Trust
+  authentication: any user and database are accepted. The server sends
+  `server_version` (`SERVER_VERSION`), `client_encoding` UTF8, `DateStyle`
+  `ISO, MDY`, `TimeZone` UTC, `integer_datetimes` on,
+  `standard_conforming_strings` on, `server_encoding` UTF8 and
+  `application_name` as the client sent it, then a process id and a secret key
+  from a random source.
+- Simple protocol: the text is split into statements by the SQL parser (a `;`
+  in a literal, a name or a comment does not split). They run in order and an
+  error stops the rest. Empty or comment-only text gives
+  `EmptyQueryResponse`. `SET`, `RESET`, `DISCARD`, `BEGIN`, `START
+  TRANSACTION`, `COMMIT`, `END`, `ROLLBACK` and `ABORT` are answered with
+  their command tags.
+- Extended protocol: `Parse` (named or unnamed, parameter oids given or not),
+  `Bind` (text or binary parameters, one format code or one per parameter;
+  result format codes for all columns or one per column), `Describe` of a
+  statement or a portal (control statements describe as `NoData`), `Execute`
+  with a row limit (`PortalSuspended`, and `Execute` again continues), `Close`,
+  `Flush`, `Sync`. After an error everything is skipped until `Sync`.
+- `CancelRequest` on a new connection, with the process id and key of the
+  session. It ends the statement of that session in any phase (planning,
+  waiting for a slot, streaming) with SQLSTATE 57014. A wrong pid or key does
+  nothing, and gets no reply. A cancel with no statement running does nothing.
+  A client that disconnects while a statement runs stops it: the scans see
+  their stop flag.
+- Types, in text and in binary: `bool`, `int2`, `int4`, `int8`, `float4`,
+  `float8`, `text` and `varchar`, `timestamptz` (microseconds), `oid`,
+  `int8[]`, `float8[]`, `text[]`. The Arrow Null type is sent as `text` with
+  NULL in every row. Any other type is sent as text, in text format only; a
+  binary result format for it is refused at `Bind` with 0A000, as is a binary
+  parameter of such a type. The oid in `RowDescription` always matches what is
+  written. The columns sent are exactly `Prepared::schema()`; a parameter's
+  oid is the one declared, else the planner's type.
+
+Decisions: a timestamp prints as `YYYY-MM-DD HH:MM:SS.ffffff+00`; one outside
+0001-01-01 to 9999-12-31 is error 22008 for that statement (the value is never
+wrapped or clipped). Floats print as the shortest text that reads back, in
+scientific form below 1e-4 and from 1e15, with `NaN`, `Infinity` and
+`-Infinity`. A text value that holds a NUL byte is error 22021 (PostgreSQL text
+cannot hold one); a text parameter with a NUL or invalid UTF-8 is 22021 at
+`Bind`. An array parameter has one dimension.
+
+### Limits
+
+| Limit | Default | At the limit |
+|---|---|---|
+| `max_connections` | 64 sessions | the next connection gets FATAL 53300 and is closed |
+| `max_message_bytes` | 16 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
+| `startup_timeout` | 10 s | a client that has not finished start-up is closed |
+| `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
+| statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |
+| portals per connection | 128 named, plus the unnamed one | `Bind` fails with 53400 |
+| suspended portals | 1 holds a running stream | `Execute` with a row limit on a second portal while one is suspended fails with 53400; close or finish the first |
+
+The engine's limits apply as they do to any caller: memory 53200, statement
+slots 53400, deadline 57014 with PostgreSQL's statement-timeout message,
+cancel 57014 with its own message, internal errors XX000. Messages are the
+first line of the engine's message with anything that looks like a file path
+replaced. Non-protocol bytes (an HTTP request, for one) close the connection.
+End of input from the client, also a half-close, is a disconnect.
+
+### Memory per connection
+
+Results are not collected. A connection holds: the message being read (at most
+`max_message_bytes`, grown as its bytes arrive, so a large declared length
+reserves nothing); output of at most 32 KiB plus one row, which is written to
+the socket before more rows are taken; one batch of the result being encoded;
+and its statements and portals (bounded above, a portal holds its parameters
+and a handle). The scans behind a statement keep what the engine documents
+(two batches each, plus the one being built). So a result of any size streams
+in a fixed amount of memory, as fast as the client reads. A client that stops
+reading blocks the socket write, so the server takes no more rows; the
+statement's deadline still runs, and when it passes the slot is freed and the
+connection is closed without a message (part of a message may be on the
+wire). Rows already encoded are sent when no further batch is ready, so a slow
+table's first rows arrive without waiting for a full buffer.
+
+### Transactions
+
+The database is read-only, so a transaction changes nothing but what is
+reported. `BEGIN` and `START TRANSACTION` make `ReadyForQuery` say `T`;
+`COMMIT`, `END`, `ROLLBACK` and `ABORT` make it say `I`. An error inside a
+transaction makes it say `E`; until the transaction ends, every statement but
+`COMMIT`, `END`, `ROLLBACK` and `ABORT` fails with 25P02 (as PostgreSQL does),
+and `COMMIT` of such a transaction answers `ROLLBACK`. `BEGIN` inside a
+transaction and `COMMIT` or `ROLLBACK` outside one send a warning notice and
+the usual tag. Each statement still reads one consistent state of its own: a
+transaction does not hold a snapshot between statements.
+
+### Not there
+
+TLS (`sslmode=require` is refused by the client after the `N`), passwords and
+SCRAM, `COPY`, writes of any kind, `LISTEN` and `NOTIFY`, and multi-dimensional
+array parameters.
+
 ## Known gaps
 
-- `wire.rs` is a first version kept compiling and tested. It buffers each
-  result (capped at `max_rows`), cancels only the running statement, takes
-  text parameters and results only, splits no multi-statement text, has no TLS
-  and no SCRAM, and sends the server version of its own library, not
-  `SERVER_VERSION`. The next change rewrites it on `Sql`.
 - The memory pool does not count everything (see Limits); the channel and the
   deadline are what bound the rest.
 - One partition per scan and one partition per statement: a heavy aggregate
