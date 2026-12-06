@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -36,7 +37,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 
 use super::error::{WireErr, from_sql, scrub};
 use super::types::{self, Col, Kind};
-use super::{Charge, Ctl, Server};
+use super::{Budget, Charge, Ctl, Server};
 use crate::statement::Segment;
 use crate::{Cancel, ErrorClass, Prepared, RowStream, SERVER_VERSION, SqlError, StatementKind};
 
@@ -54,6 +55,8 @@ const MAX_COLUMNS: usize = 1664;
 const STORED_FIXED: usize = 2048;
 /// What each result column and parameter of a stored statement costs, charged to the budget.
 const STORED_PER_ITEM: usize = 128;
+/// The longest name of a prepared statement or portal, in bytes (PostgreSQL cuts names at 63).
+const MAX_NAME: usize = 255;
 /// What the read buffer may hold beyond the longest message: the start of the next one.
 const READ_SLACK: usize = 8192;
 /// A read buffer with more spare capacity than this is replaced once it is mostly empty.
@@ -181,6 +184,10 @@ struct Conn {
     ctx: DecodeContext,
     ctl: Arc<Ctl>,
     _registration: Option<Registration>,
+    /// What this connection's statements and portals hold.
+    stored: Arc<Budget>,
+    /// Set once the socket has sent anything: it is then not the first to be closed for a newer one.
+    heard: Arc<AtomicBool>,
     stmts: HashMap<String, Arc<Stmt>>,
     portals: HashMap<String, Portal>,
     /// The portal that is suspended with a stream open (at most one).
@@ -201,7 +208,7 @@ pub(super) async fn run(
     server: Arc<Server>,
     socket: TcpStream,
     stop: watch::Receiver<bool>,
-    id: u64,
+    (id, heard): (u64, Arc<AtomicBool>),
     mut kill: oneshot::Receiver<()>,
 ) {
     let _ = socket.set_nodelay(true);
@@ -219,6 +226,11 @@ pub(super) async fn run(
         ctx,
         ctl: Arc::new(Ctl::default()),
         _registration: None,
+        stored: Arc::new(Budget {
+            limit: server.stored_share,
+            used: AtomicUsize::new(0),
+        }),
+        heard,
         stmts: HashMap::new(),
         portals: HashMap::new(),
         suspended: None,
@@ -413,7 +425,10 @@ impl Conn {
         make_room(&mut self.buf, limit);
         match self.rd.read_buf(&mut self.buf).await {
             Ok(0) => Err(Ended::Eof),
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.heard.store(true, Ordering::Relaxed);
+                Ok(())
+            }
             Err(_) => Err(Ended::Io),
         }
     }
@@ -959,6 +974,7 @@ impl Conn {
 
     async fn parse(&mut self, p: Parse) -> Result<(), Stop> {
         let name = p.name.unwrap_or_default();
+        name_fits(&name, "prepared statement")?;
         if !name.is_empty() {
             if self.stmts.contains_key(&name) {
                 return Err(WireErr::new(
@@ -984,27 +1000,26 @@ impl Conn {
             .watched(&cancel, sql.split(&p.query))
             .await?
             .map_err(sql_stop)?;
-        let stmt = match segments.len() {
-            0 => Stmt {
-                prepared: None,
-                cols: vec![],
-                param_oids: vec![],
-                param_kinds: vec![],
-                tag: Tag::Empty,
-                first: String::new(),
-                _charge: None,
-            },
+        let (mut stmt, text_len) = match segments.len() {
+            0 => (
+                Stmt {
+                    prepared: None,
+                    cols: vec![],
+                    param_oids: vec![],
+                    param_kinds: vec![],
+                    tag: Tag::Empty,
+                    first: String::new(),
+                    _charge: None,
+                },
+                0,
+            ),
             1 => {
                 let segment = segments.remove(0);
                 let text_len = segment.text.len();
-                let mut stmt = self.make_stmt(segment, &p.type_oids, &cancel).await?;
-                let items = stmt.cols.len() + stmt.param_oids.len();
-                stmt._charge = Some(
-                    self.server
-                        .stored
-                        .take(STORED_FIXED + text_len + STORED_PER_ITEM * items)?,
-                );
-                stmt
+                (
+                    self.make_stmt(segment, &p.type_oids, &cancel).await?,
+                    text_len,
+                )
             }
             _ => {
                 return Err(WireErr::new(
@@ -1014,6 +1029,11 @@ impl Conn {
                 .into());
             }
         };
+        let items = stmt.cols.len() + stmt.param_oids.len();
+        stmt._charge = Some(
+            self.stored
+                .take(STORED_FIXED + name.len() + text_len + STORED_PER_ITEM * items)?,
+        );
         self.stmts.insert(name, Arc::new(stmt));
         self.put(B::ParseComplete(ParseComplete::new()));
         Ok(())
@@ -1022,6 +1042,7 @@ impl Conn {
     fn bind(&mut self, b: Bind) -> Result<(), Stop> {
         let sname = b.statement_name.unwrap_or_default();
         let pname = b.portal_name.unwrap_or_default();
+        name_fits(&pname, "portal")?;
         let stmt = self.stmts.get(&sname).cloned().ok_or_else(|| {
             WireErr::new(
                 "26000",
@@ -1055,6 +1076,19 @@ impl Conn {
             .into());
         }
         let formats = formats(&b.parameter_format_codes, n, "parameter")?;
+        // A value is converted on the statement's driver at a multiple of its size, as a statement text
+        // is parsed: it has the same cap.
+        let max = self.server.max_statement_bytes;
+        if let Some(big) = b.parameters.iter().flatten().find(|p| p.len() > max) {
+            return Err(WireErr::new(
+                "54000",
+                format!(
+                    "a parameter value of {} bytes exceeds the limit of {max} bytes",
+                    big.len()
+                ),
+            )
+            .into());
+        }
         let mut params = Vec::with_capacity(n);
         for (i, p) in b.parameters.iter().enumerate() {
             params.push(match p {
@@ -1068,11 +1102,12 @@ impl Conn {
         }
         let binary = formats_for(&b.result_column_format_codes, &stmt.cols)?;
         let held = STORED_FIXED
+            + pname.len()
             + params
                 .iter()
                 .map(|p| STORED_PER_ITEM + p.as_ref().map_or(0, String::len))
                 .sum::<usize>();
-        let charge = self.server.stored.take(held)?;
+        let charge = self.stored.take(held)?;
         if pname.is_empty() {
             if self.suspended.as_deref() == Some("") {
                 self.suspended = None;
@@ -1351,6 +1386,20 @@ impl Conn {
             None => Ok(()),
         }
     }
+}
+
+/// A name a statement or portal is stored under is at most [`MAX_NAME`] bytes.
+fn name_fits(name: &str, what: &str) -> Result<(), WireErr> {
+    if name.len() > MAX_NAME {
+        return Err(WireErr::new(
+            "42622",
+            format!(
+                "{what} name of {} bytes is too long (at most {MAX_NAME})",
+                name.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn row_description(cols: &[Col], binary: &[bool]) -> RowDescription {

@@ -10,7 +10,7 @@ mod types;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,8 +36,9 @@ pub struct WireConfig {
     /// one is refused with error 54000. Default 256 KiB.
     pub max_statement_bytes: usize,
     /// What the prepared statements and bound portals of all connections together may hold, in bytes
-    /// (statement text, parameter values and a fixed charge for each); when it is full, Parse and Bind are
-    /// refused with error 53200 until something is closed. Default 64 MiB.
+    /// (names, statement text, parameter values and a fixed charge for each). Each connection has an
+    /// equal share, `max_stored_bytes / max_connections`, that no other connection can take; over its
+    /// share Parse and Bind are refused with error 53200 until something is closed. Default 64 MiB.
     pub max_stored_bytes: usize,
     /// How long a client has to finish the start-up (before the first ReadyForQuery). Default 10 s.
     pub startup_timeout: Duration,
@@ -84,7 +85,7 @@ impl Ctl {
     }
 }
 
-/// A server-wide budget of bytes, for what connections keep between messages.
+/// A budget of bytes for what one connection keeps between messages: its share of `max_stored_bytes`.
 pub(super) struct Budget {
     limit: usize,
     used: AtomicUsize,
@@ -104,7 +105,7 @@ impl Budget {
                 return Err(WireErr::new(
                     "53200",
                     format!(
-                        "prepared statements and portals hold too much memory (at most {} bytes on this server): close some",
+                        "prepared statements and portals of this connection hold too much memory (at most {} bytes for each connection): close some",
                         self.limit
                     ),
                 ));
@@ -142,25 +143,38 @@ struct Server {
     sessions: Arc<Semaphore>,
     /// Live sessions by process id: the secret key and the cancel handle.
     registry: Mutex<HashMap<i32, (i32, Arc<Ctl>)>>,
-    /// What prepared statements and portals hold, over all connections.
-    stored: Arc<Budget>,
-    /// Sockets that have not finished start-up, oldest first, each with the way to close it.
-    fresh: Mutex<BTreeMap<u64, oneshot::Sender<()>>>,
+    /// What the prepared statements and portals of one connection may hold.
+    stored_share: usize,
+    /// Sockets that have not finished start-up, oldest first, each with the way to close it and whether
+    /// it has sent anything.
+    fresh: Mutex<BTreeMap<u64, Fresh>>,
     max_fresh: usize,
     next_socket: AtomicU64,
 }
 
+/// A socket that has not finished start-up: the way to close it, and whether it has sent anything.
+type Fresh = (oneshot::Sender<()>, Arc<AtomicBool>);
+
 impl Server {
     /// A socket that has not started up yet holds no session. This caps how many such sockets exist, so
-    /// a flood of silent connections cannot grow without bound: the oldest one is closed to make room
-    /// for the new one, so a client that starts up is never the one turned away.
-    fn admit(&self, kill: oneshot::Sender<()>) -> u64 {
+    /// a flood of silent connections cannot grow without bound: to make room for the new one, the oldest
+    /// socket that has sent nothing is closed, and only when every one has sent something the oldest of
+    /// all, so a client in the middle of its start-up is not turned away by silent sockets.
+    fn admit(&self, kill: oneshot::Sender<()>, heard: Arc<AtomicBool>) -> u64 {
         let id = self.next_socket.fetch_add(1, Ordering::Relaxed);
         let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
-        fresh.insert(id, kill);
+        fresh.insert(id, (kill, heard));
         while fresh.len() > self.max_fresh {
-            if let Some((_, oldest)) = fresh.pop_first() {
-                let _ = oldest.send(());
+            let silent = fresh
+                .iter()
+                .find(|(_, (_, heard))| !heard.load(Ordering::Relaxed))
+                .map(|(id, _)| *id);
+            let evicted = match silent {
+                Some(id) => fresh.remove(&id),
+                None => fresh.pop_first().map(|(_, v)| v),
+            };
+            if let Some((kill, _)) = evicted {
+                let _ = kill.send(());
             }
         }
         id
@@ -201,10 +215,7 @@ pub async fn serve(
         startup_timeout: config.startup_timeout,
         sessions: Arc::new(Semaphore::new(config.max_connections)),
         registry: Mutex::new(HashMap::new()),
-        stored: Arc::new(Budget {
-            limit: config.max_stored_bytes,
-            used: AtomicUsize::new(0),
-        }),
+        stored_share: config.max_stored_bytes / config.max_connections.max(1),
         fresh: Mutex::new(BTreeMap::new()),
         max_fresh: config.max_connections * 2 + 16,
         next_socket: AtomicU64::new(0),
@@ -220,10 +231,11 @@ pub async fn serve(
                 Ok((socket, _)) => {
                     keepalive(&socket);
                     let (kill_tx, kill_rx) = oneshot::channel();
-                    let id = server.admit(kill_tx);
+                    let heard = Arc::new(AtomicBool::new(false));
+                    let id = server.admit(kill_tx, heard.clone());
                     let (server, stop) = (server.clone(), stop_rx.clone());
                     tasks.spawn(async move {
-                        conn::run(server.clone(), socket, stop, id, kill_rx).await;
+                        conn::run(server.clone(), socket, stop, (id, heard), kill_rx).await;
                         server.settled(id);
                     });
                 }
