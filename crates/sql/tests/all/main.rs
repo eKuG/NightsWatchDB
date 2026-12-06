@@ -2,6 +2,7 @@
 //! 0.3 to 0.5 GB.
 
 mod catalog;
+mod checks;
 mod corpus;
 mod engine;
 mod exec;

@@ -23,7 +23,7 @@ mod schema;
 mod snapshot;
 mod time;
 mod values;
-mod world;
+pub(crate) mod world;
 
 use world::World;
 
