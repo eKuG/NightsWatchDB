@@ -1,0 +1,408 @@
+[
+ {
+  "client": "psql",
+  "action": "psql connect",
+  "proto": "simple",
+  "params": [],
+  "sql": "select 1"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\l",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT\n    d.datname as \"Name\",\n    pg_catalog.pg_get_userbyid(d.datdba) as \"Owner\",\n    pg_catalog.pg_encoding_to_char(d.encoding) as \"Encoding\",\n    CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\",\n    d.datcollate as \"Collate\",\n    d.datctype as \"Ctype\",\n    d.datlocale as \"Locale\",\n    d.daticurules as \"ICU Rules\",\n    CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\"\n  FROM pg_catalog.pg_database d\n  ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dn",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname AS \"Name\",\n    pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\"\n  FROM pg_catalog.pg_namespace n\n  WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'\n  ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dt",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname as \"Schema\",\n    c.relname as \"Name\",\n    CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n    pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n  FROM pg_catalog.pg_class c\n       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n       LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam\n  WHERE c.relkind IN ('r','p','')\n        AND n.nspname <> 'pg_catalog'\n        AND n.nspname !~ '^pg_toast'\n        AND n.nspname <> 'information_schema'\n    AND pg_catalog.pg_table_is_visible(c.oid)\n  ORDER BY 1,2;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid,\n    n.nspname,\n    c.relname\n  FROM pg_catalog.pg_class c\n       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  WHERE c.relname OPERATOR(pg_catalog.~) '^(spans)$' COLLATE pg_catalog.default\n    AND pg_catalog.pg_table_is_visible(c.oid)\n  ORDER BY 2, 3;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n  FROM pg_catalog.pg_class c\n   LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n  LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n  WHERE c.oid = '16385';"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT a.attname,\n    pg_catalog.format_type(a.atttypid, a.atttypmod),\n    (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n     FROM pg_catalog.pg_attrdef d\n     WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n    a.attnotnull,\n    (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n     WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n    a.attidentity,\n    a.attgenerated\n  FROM pg_catalog.pg_attribute a\n  WHERE a.attrelid = '16385' AND a.attnum > 0 AND NOT a.attisdropped\n  ORDER BY a.attnum;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT pol.polname, pol.polpermissive,\n    CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n    pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n    pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n    CASE pol.polcmd\n      WHEN 'r' THEN 'SELECT'\n      WHEN 'a' THEN 'INSERT'\n      WHEN 'w' THEN 'UPDATE'\n      WHEN 'd' THEN 'DELETE'\n      END AS cmd\n  FROM pg_catalog.pg_policy pol\n  WHERE pol.polrelid = '16385' ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n  pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n    'd' = any(stxkind) AS ndist_enabled,\n    'f' = any(stxkind) AS deps_enabled,\n    'm' = any(stxkind) AS mcv_enabled,\n  stxstattarget\n  FROM pg_catalog.pg_statistic_ext\n  WHERE stxrelid = '16385'\n  ORDER BY nsp, stxname;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT pubname\n       , NULL\n       , NULL\n  FROM pg_catalog.pg_publication p\n       JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n       JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n  WHERE pc.oid ='16385' and pg_catalog.pg_relation_is_publishable('16385')\n  UNION\n  SELECT pubname\n       , pg_get_expr(pr.prqual, c.oid)\n       , (CASE WHEN pr.prattrs IS NOT NULL THEN\n           (SELECT string_agg(attname, ', ')\n             FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                  pg_catalog.pg_attribute\n            WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n          ELSE NULL END) FROM pg_catalog.pg_publication p\n       JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n       JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n  WHERE pr.prrelid = '16385'\n  UNION\n  SELECT pubname\n       , NULL\n       , NULL\n  FROM pg_catalog.pg_publication p\n  WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('16385')\n  ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid::pg_catalog.regclass\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhparent AND i.inhrelid = '16385'\n    AND c.relkind != 'p' AND c.relkind != 'I'\n  ORDER BY inhseqno;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = '16385'\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid,\n    n.nspname,\n    c.relname\n  FROM pg_catalog.pg_class c\n       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  WHERE c.relname OPERATOR(pg_catalog.~) '^(spans)$' COLLATE pg_catalog.default\n    AND pg_catalog.pg_table_is_visible(c.oid)\n  ORDER BY 2, 3;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, pg_catalog.array_to_string(c.reloptions || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x), ', ')\n  , c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname\n  FROM pg_catalog.pg_class c\n   LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\n  LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\n  WHERE c.oid = '16385';"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT a.attname,\n    pg_catalog.format_type(a.atttypid, a.atttypmod),\n    (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true)\n     FROM pg_catalog.pg_attrdef d\n     WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef),\n    a.attnotnull,\n    (SELECT c.collname FROM pg_catalog.pg_collation c, pg_catalog.pg_type t\n     WHERE c.oid = a.attcollation AND t.oid = a.atttypid AND a.attcollation <> t.typcollation) AS attcollation,\n    a.attidentity,\n    a.attgenerated,\n    a.attstorage,\n    a.attcompression AS attcompression,\n    CASE WHEN a.attstattarget=-1 THEN NULL ELSE a.attstattarget END AS attstattarget,\n    pg_catalog.col_description(a.attrelid, a.attnum)\n  FROM pg_catalog.pg_attribute a\n  WHERE a.attrelid = '16385' AND a.attnum > 0 AND NOT a.attisdropped\n  ORDER BY a.attnum;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT pol.polname, pol.polpermissive,\n    CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n    pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n    pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n    CASE pol.polcmd\n      WHEN 'r' THEN 'SELECT'\n      WHEN 'a' THEN 'INSERT'\n      WHEN 'w' THEN 'UPDATE'\n      WHEN 'd' THEN 'DELETE'\n      END AS cmd\n  FROM pg_catalog.pg_policy pol\n  WHERE pol.polrelid = '16385' ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT oid, stxrelid::pg_catalog.regclass, stxnamespace::pg_catalog.regnamespace::pg_catalog.text AS nsp, stxname,\n  pg_catalog.pg_get_statisticsobjdef_columns(oid) AS columns,\n    'd' = any(stxkind) AS ndist_enabled,\n    'f' = any(stxkind) AS deps_enabled,\n    'm' = any(stxkind) AS mcv_enabled,\n  stxstattarget\n  FROM pg_catalog.pg_statistic_ext\n  WHERE stxrelid = '16385'\n  ORDER BY nsp, stxname;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT pubname\n       , NULL\n       , NULL\n  FROM pg_catalog.pg_publication p\n       JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid\n       JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.pnnspid\n  WHERE pc.oid ='16385' and pg_catalog.pg_relation_is_publishable('16385')\n  UNION\n  SELECT pubname\n       , pg_get_expr(pr.prqual, c.oid)\n       , (CASE WHEN pr.prattrs IS NOT NULL THEN\n           (SELECT string_agg(attname, ', ')\n             FROM pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,\n                  pg_catalog.pg_attribute\n            WHERE attrelid = pr.prrelid AND attnum = prattrs[s])\n          ELSE NULL END) FROM pg_catalog.pg_publication p\n       JOIN pg_catalog.pg_publication_rel pr ON p.oid = pr.prpubid\n       JOIN pg_catalog.pg_class c ON c.oid = pr.prrelid\n  WHERE pr.prrelid = '16385'\n  UNION\n  SELECT pubname\n       , NULL\n       , NULL\n  FROM pg_catalog.pg_publication p\n  WHERE p.puballtables AND pg_catalog.pg_relation_is_publishable('16385')\n  ORDER BY 1;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid::pg_catalog.regclass\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhparent AND i.inhrelid = '16385'\n    AND c.relkind != 'p' AND c.relkind != 'I'\n  ORDER BY inhseqno;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\d+ spans",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT c.oid::pg_catalog.regclass, c.relkind, inhdetachpending, pg_catalog.pg_get_expr(c.relpartbound, c.oid)\n  FROM pg_catalog.pg_class c, pg_catalog.pg_inherits i\n  WHERE c.oid = i.inhrelid AND i.inhparent = '16385'\n  ORDER BY pg_catalog.pg_get_expr(c.relpartbound, c.oid) = 'DEFAULT', c.oid::pg_catalog.regclass::pg_catalog.text;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\dv",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname as \"Schema\",\n    c.relname as \"Name\",\n    CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END as \"Type\",\n    pg_catalog.pg_get_userbyid(c.relowner) as \"Owner\"\n  FROM pg_catalog.pg_class c\n       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n  WHERE c.relkind IN ('v','')\n        AND n.nspname <> 'pg_catalog'\n        AND n.nspname !~ '^pg_toast'\n        AND n.nspname <> 'information_schema'\n    AND pg_catalog.pg_table_is_visible(c.oid)\n  ORDER BY 1,2;"
+ },
+ {
+  "client": "psql",
+  "action": "psql \\df attr",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT n.nspname as \"Schema\",\n    p.proname as \"Name\",\n    pg_catalog.pg_get_function_result(p.oid) as \"Result data type\",\n    pg_catalog.pg_get_function_arguments(p.oid) as \"Argument data types\",\n   CASE p.prokind\n    WHEN 'a' THEN 'agg'\n    WHEN 'w' THEN 'window'\n    WHEN 'p' THEN 'proc'\n    ELSE 'func'\n   END as \"Type\"\n  FROM pg_catalog.pg_proc p\n       LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace\n  WHERE p.proname OPERATOR(pg_catalog.~) '^(attr)$' COLLATE pg_catalog.default\n    AND pg_catalog.pg_function_is_visible(p.oid)\n  ORDER BY 1, 2, 4;"
+ },
+ {
+  "client": "psql",
+  "action": "psql count",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT count(*) FROM spans;"
+ },
+ {
+  "client": "psql",
+  "action": "psql bind",
+  "proto": "extended",
+  "params": [
+   "svc",
+   "1"
+  ],
+  "sql": "SELECT count(*) FROM spans WHERE service_name = $1 AND kind = $2 "
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "simple",
+  "params": [],
+  "sql": "SET application_name = 'PostgreSQL JDBC Driver'"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SET application_name = 'CloudBeaver Community 26.3.0 - Main <nwdb>'"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT reset_val FROM pg_settings WHERE name = 'search_path'"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT current_schema(),session_user"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT n.oid,n.*,d.description FROM pg_catalog.pg_namespace n\n  LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=n.oid AND d.objsubid=0 AND d.classoid='pg_namespace'::regclass\n   ORDER BY nspname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [
+   "1034"
+  ],
+  "sql": "SELECT n.nspname = ANY(current_schemas(true)), n.nspname, t.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [
+   "1034"
+  ],
+  "sql": "SELECT typinput='pg_catalog.array_in'::regproc as is_array, typtype, typname, pg_type.oid   FROM pg_catalog.pg_type   LEFT JOIN (select ns.oid as nspoid, ns.nspname, r.r           from pg_namespace as ns           join ( select s.r, (current_schemas(false))[s.r] as nspname                    from generate_series(1, array_upper(current_schemas(false), 1)) as s(r) ) as r          using ( nspname )        ) as sp     ON sp.nspoid = typnamespace  WHERE pg_type.oid = $1  ORDER BY sp.r, pg_type.oid DESC"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SET application_name = 'CloudBeaver Community 26.3.0 - Metadata <nwdb>'"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [
+   "nwdb"
+  ],
+  "sql": "SELECT db.oid,db.* FROM pg_catalog.pg_database db WHERE datname=$1"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [
+   "standard_conforming_strings"
+  ],
+  "sql": "select * from pg_catalog.pg_settings where name=$1"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "select string_agg(word, ',') from pg_catalog.pg_get_keywords() where word <> ALL ('{a,abs,absolute,action,ada,add,admin,after,all,allocate,alter,always,and,any,are,array,as,asc,asensitive,assertion,assignment,asymmetric,at,atomic,attribute,attributes,authorization,avg,before,begin,bernoulli,between,bigint,binary,blob,boolean,both,breadth,by,c,call,called,cardinality,cascade,cascaded,case,cast,catalog,catalog_name,ceil,ceiling,chain,char,char_length,character,character_length,character_set_catalog,character_set_name,character_set_schema,characteristics,characters,check,checked,class_origin,clob,close,coalesce,cobol,code_units,collate,collation,collation_catalog,collation_name,collation_schema,collect,column,column_name,command_function,command_function_code,commit,committed,condition,condition_number,connect,connection_name,constraint,constraint_catalog,constraint_name,constraint_schema,constraints,constructors,contains,continue,convert,corr,corresponding,count,covar_pop,covar_samp,create,cross,cube,cume_dist,current,current_collation,current_date,current_default_transform_group,current_path,current_role,current_time,current_timestamp,current_transform_group_for_type,current_user,cursor,cursor_name,cycle,data,date,datetime_interval_code,datetime_interval_precision,day,deallocate,dec,decimal,declare,default,defaults,deferrable,deferred,defined,definer,degree,delete,dense_rank,depth,deref,derived,desc,describe,descriptor,deterministic,diagnostics,disconnect,dispatch,distinct,domain,double,drop,dynamic,dynamic_function,dynamic_function_code,each,element,else,end,end-exec,equals,escape,every,except,exception,exclude,excluding,exec,execute,exists,exp,external,extract,false,fetch,filter,final,first,float,floor,following,for,foreign,fortran,found,free,from,full,function,fusion,g,general,get,global,go,goto,grant,granted,group,grouping,having,hierarchy,hold,hour,identity,immediate,implementation,in,including,increment,indicator,initially,inner,inout,input,insensitive,insert,instance,instantiable,int,integer,intersect,intersection,interval,into,invoker,is,isolation,join,k,key,key_member,key_type,language,large,last,lateral,leading,left,length,level,like,ln,local,localtime,localtimestamp,locator,lower,m,map,match,matched,max,maxvalue,member,merge,message_length,message_octet_length,message_text,method,min,minute,minvalue,mod,modifies,module,month,more,multiset,mumps,name,names,national,natural,nchar,nclob,nesting,new,next,no,none,normalize,normalized,not,\"null\",nullable,nullif,nulls,number,numeric,object,octet_length,octets,of,old,on,only,open,option,options,or,order,ordering,ordinality,others,out,outer,output,over,overlaps,overlay,overriding,pad,parameter,parameter_mode,parameter_name,parameter_ordinal_position,parameter_specific_catalog,parameter_specific_name,parameter_specific_schema,partial,partition,pascal,path,percent_rank,percentile_cont,percentile_disc,placing,pli,position,power,preceding,precision,prepare,preserve,primary,prior,privileges,procedure,public,range,rank,read,reads,real,recursive,ref,references,referencing,regr_avgx,regr_avgy,regr_count,regr_intercept,regr_r2,regr_slope,regr_sxx,regr_sxy,regr_syy,relative,release,repeatable,restart,result,return,returned_cardinality,returned_length,returned_octet_length,returned_sqlstate,returns,revoke,right,role,rollback,rollup,routine,routine_catalog,routine_name,routine_schema,row,row_count,row_number,rows,savepoint,scale,schema,schema_name,scope_catalog,scope_name,scope_schema,scroll,search,second,section,security,select,self,sensitive,sequence,serializable,server_name,session,session_user,set,sets,similar,simple,size,smallint,some,source,space,specific,specific_name,specifictype,sql,sqlexception,sqlstate,sqlwarning,sqrt,start,state,statement,static,stddev_pop,stddev_samp,structure,style,subclass_origin,submultiset,substring,sum,symmetric,system,system_user,table,table_name,tablesample,temporary,then,ties,time,timestamp,timezone_hour,timezone_minute,to,top_level_count,trailing,transaction,transaction_active,transactions_committed,transactions_rolled_back,transform,transforms,translate,translation,treat,trigger,trigger_catalog,trigger_name,trigger_schema,trim,true,type,uescape,unbounded,uncommitted,under,union,unique,unknown,unnamed,unnest,update,upper,usage,user,user_defined_type_catalog,user_defined_type_code,user_defined_type_name,user_defined_type_schema,using,value,values,var_pop,var_samp,varchar,varying,view,when,whenever,where,width_bucket,window,with,within,without,work,write,year,zone}'::text[])"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT version()"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT * FROM pg_catalog.pg_enum WHERE 1<>1 LIMIT 1"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT reltype FROM pg_catalog.pg_class WHERE 1<>1 LIMIT 1"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT t.oid,t.*,c.relkind,format_type(nullif(t.typbasetype, 0), t.typtypmod) as base_type_name, d.description\n  FROM pg_catalog.pg_type t\n  LEFT OUTER JOIN pg_catalog.pg_type et ON et.oid=t.typelem \n  LEFT OUTER JOIN pg_catalog.pg_class c ON c.oid=t.typrelid\n  LEFT OUTER JOIN pg_catalog.pg_description d ON t.oid=d.objoid\n  WHERE t.typname IS NOT NULL\n  AND (c.relkind IS NULL OR c.relkind = 'c') AND (et.typcategory IS NULL OR et.typcategory <> 'C')"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver init-connection",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT * FROM pg_catalog.pg_enum"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver nav ~/database/nwdb_16384/schema/public_2200/table",
+  "proto": "extended",
+  "params": [
+   "2200"
+  ],
+  "sql": "SELECT c.oid,c.*,d.description,pg_catalog.pg_get_expr(c.relpartbound, c.oid) as partition_expr,  pg_catalog.pg_get_partkeydef(c.oid) as partition_key \n  FROM pg_catalog.pg_class c\n  LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=c.oid AND d.objsubid=0 AND d.classoid='pg_class'::regclass\n  WHERE c.relnamespace=$1 AND c.relkind not in ('i','I','c')"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver nav ~/database/nwdb_16384/schema/public_2200/table/spans_16385/attribute",
+  "proto": "extended",
+  "params": [
+   "16385"
+  ],
+  "sql": "SELECT c.relname,a.*,pg_catalog.pg_get_expr(ad.adbin, ad.adrelid, true) as def_value,dsc.description,dep.objid\n  FROM pg_catalog.pg_attribute a\n  INNER JOIN pg_catalog.pg_class c ON (a.attrelid=c.oid)\n  LEFT OUTER JOIN pg_catalog.pg_attrdef ad ON (a.attrelid=ad.adrelid AND a.attnum = ad.adnum)\n  LEFT OUTER JOIN pg_catalog.pg_description dsc ON (c.oid=dsc.objoid AND a.attnum = dsc.objsubid)\n  LEFT OUTER JOIN pg_depend dep on dep.refobjid = a.attrelid AND dep.deptype = 'i' and dep.refobjsubid = a.attnum and dep.classid = dep.refclassid\n  WHERE NOT a.attisdropped AND c.relkind not in ('i','I','c') AND c.oid=$1\n  ORDER BY a.attnum"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver nav ~/database/nwdb_16384/schema/public_2200/table/spans_16385/uniqueKey",
+  "proto": "extended",
+  "params": [
+   "16385"
+  ],
+  "sql": "SELECT c.oid,c.*,t.relname as tabrelname,rt.relnamespace as refnamespace,d.description, case when c.contype='c' then \"substring\"(pg_get_constraintdef(c.oid), 7) else null end consrc_copy\n  FROM pg_catalog.pg_constraint c\n  INNER JOIN pg_catalog.pg_class t ON t.oid=c.conrelid\n  LEFT OUTER JOIN pg_catalog.pg_class rt ON rt.oid=c.confrelid\n  LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=c.oid AND d.objsubid=0 AND d.classoid='pg_constraint'::regclass\n  WHERE c.conrelid=$1\n  ORDER BY c.oid"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver nav ~/database/nwdb_16384/schema/public_2200/table/spans_16385/index",
+  "proto": "extended",
+  "params": [
+   "16385"
+  ],
+  "sql": "SELECT i.*,i.indkey as keys,c.relname,c.relnamespace,c.relam,c.reltablespace,tc.relname as tabrelname,dsc.description,pg_catalog.pg_get_expr(i.indpred, i.indrelid) as pred_expr,pg_catalog.pg_get_expr(i.indexprs, i.indrelid, true) as expr,pg_catalog.pg_relation_size(i.indexrelid) as index_rel_size,pg_catalog.pg_stat_get_numscans(i.indexrelid) as index_num_scans FROM pg_catalog.pg_index i\n  INNER JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid\n  INNER JOIN pg_catalog.pg_class tc ON tc.oid=i.indrelid\n  LEFT OUTER JOIN pg_catalog.pg_description dsc ON i.indexrelid=dsc.objoid\n  WHERE  i.indrelid=$1 ORDER BY tabrelname, c.relname"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table-data spans",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT s.* FROM public.spans AS s"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table-data spans",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT c.oid, a.attnum, a.attname, c.relname, n.nspname, a.attnotnull OR (t.typtype = 'd' AND t.typnotnull), a.attidentity != '' OR pg_catalog.pg_get_expr(d.adbin, d.adrelid) LIKE '%nextval(%' FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON (c.relnamespace = n.oid) JOIN pg_catalog.pg_attribute a ON (c.oid = a.attrelid) JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) LEFT JOIN pg_catalog.pg_attrdef d ON (d.adrelid = a.attrelid AND d.adnum = a.attnum) JOIN (SELECT 16385 AS oid , 1 AS attnum UNION ALL SELECT 16385, 2 UNION ALL SELECT 16385, 3 UNION ALL SELECT 16385, 4 UNION ALL SELECT 16385, 5 UNION ALL SELECT 16385, 6 UNION ALL SELECT 16385, 7 UNION ALL SELECT 16385, 8 UNION ALL SELECT 16385, 9 UNION ALL SELECT 16385, 10 UNION ALL SELECT 16385, 11 UNION ALL SELECT 16385, 12 UNION ALL SELECT 16385, 13 UNION ALL SELECT 16385, 14 UNION ALL SELECT 16385, 15) vals ON (c.oid = vals.oid AND a.attnum = vals.attnum) where c.oid in (16385)"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver table-data spans",
+  "proto": "extended",
+  "params": [
+   "16385"
+  ],
+  "sql": "SELECT i.*,c.relnamespace FROM pg_catalog.pg_inherits i,pg_catalog.pg_class c WHERE i.inhrelid=$1 AND c.oid=i.inhparent ORDER BY i.inhseqno"
+ },
+ {
+  "client": "cloudbeaver",
+  "action": "cloudbeaver sql-editor count",
+  "proto": "extended",
+  "params": [],
+  "sql": "SELECT count(*) FROM spans"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana health",
+  "proto": "simple",
+  "params": [],
+  "sql": "-- ping"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana version",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT current_setting('server_version_num')::int/100 as version"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana timescale-version",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana list-tables",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT\n      CASE WHEN \n            quote_ident(table_schema) IN (\n            SELECT\n              CASE WHEN trim(s[i]) = '\"$user\"' THEN user ELSE trim(s[i]) END\n            FROM\n              generate_series(\n                array_lower(string_to_array(current_setting('search_path'),','),1),\n                array_upper(string_to_array(current_setting('search_path'),','),1)\n              ) as i,\n              string_to_array(current_setting('search_path'),',') s\n            )\n        THEN quote_ident(table_name)\n        ELSE quote_ident(table_schema) || '.' || quote_ident(table_name)\n      END AS \"table\"\n      FROM information_schema.tables\n      WHERE quote_ident(table_schema) NOT IN ('information_schema',\n                               'pg_catalog',\n                               '_timescaledb_cache',\n                               '_timescaledb_catalog',\n                               '_timescaledb_internal',\n                               '_timescaledb_config',\n                               'timescaledb_information',\n                               'timescaledb_experimental')\n      ORDER BY CASE WHEN \n            quote_ident(table_schema) IN (\n            SELECT\n              CASE WHEN trim(s[i]) = '\"$user\"' THEN user ELSE trim(s[i]) END\n            FROM\n              generate_series(\n                array_lower(string_to_array(current_setting('search_path'),','),1),\n                array_upper(string_to_array(current_setting('search_path'),','),1)\n              ) as i,\n              string_to_array(current_setting('search_path'),',') s\n            ) THEN 0 ELSE 1 END, 1"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana list-columns",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT quote_ident(column_name) AS \"column\", data_type AS \"type\"\n      FROM information_schema.columns\n      WHERE\n        CASE WHEN array_length(parse_ident('spans'),1) = 2\n          THEN quote_ident(table_schema) = (parse_ident('spans'))[1]\n            AND quote_ident(table_name) = (parse_ident('spans'))[2]\n          ELSE quote_ident(table_name) = 'spans'\n            AND \n            quote_ident(table_schema) IN (\n            SELECT\n              CASE WHEN trim(s[i]) = '\"$user\"' THEN user ELSE trim(s[i]) END\n            FROM\n              generate_series(\n                array_lower(string_to_array(current_setting('search_path'),','),1),\n                array_upper(string_to_array(current_setting('search_path'),','),1)\n              ) as i,\n              string_to_array(current_setting('search_path'),',') s\n            )\n        END"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana timeseries",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT floor(extract(epoch from time)/60)*60 AS time, avg(double_value) AS avg_v FROM metric_points WHERE time BETWEEN '2026-12-06T06:27:51.803902084Z' AND '2026-12-06T12:27:51.803902084Z' GROUP BY 1 ORDER BY 1"
+ },
+ {
+  "client": "grafana",
+  "action": "grafana table-format",
+  "proto": "simple",
+  "params": [],
+  "sql": "SELECT time, severity_text, body FROM logs WHERE time BETWEEN '2026-12-06T06:27:52.350689168Z' AND '2026-12-06T12:27:52.350689168Z' ORDER BY time LIMIT 5"
+ }
+]

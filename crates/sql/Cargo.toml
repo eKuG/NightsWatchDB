@@ -1,0 +1,30 @@
+[package]
+name = "nwdb-sql"
+description = "SQL over the stored data: a read-only SQL core on DataFusion and a PostgreSQL wire front end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lib]
+# Tests are in one integration binary: a second test binary linking the SQL library costs 0.3-0.5 GB.
+test = false
+doctest = false
+
+[dependencies]
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+datafusion = { version = "=56.0.0", default-features = false, features = ["sql", "recursive_protection", "unicode_expressions", "string_expressions", "datetime_expressions", "regex_expressions", "nested_expressions"] }
+pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+futures = "=0.3.34"
+async-trait = "=0.1.92"
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+serde = { workspace = true }
+
+[lints]
+workspace = true
