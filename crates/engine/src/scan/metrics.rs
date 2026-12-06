@@ -1,7 +1,7 @@
 //! The scans of the metric tables: the points and the series.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,8 +48,9 @@ impl Snapshot {
     /// joins it to [`scan_metric_series`](Self::scan_metric_series); in the
     /// order wanted, each once, with the types of the core schemas. An unknown
     /// or repeated name is [`Error::InvalidArgument`]. An empty list is
-    /// allowed: the batches have no column and the right number of rows. Every
-    /// point column is read from a part whatever is asked for.
+    /// allowed: the batches have no column and the right number of rows. A part's
+    /// point columns are read only if one other than `time_ns` and `series_id`
+    /// is asked for; then all of them are.
     ///
     /// **Order and size.** No order of rows is promised; the scan walks the
     /// windows in time order, each stream of a window one after the other and
@@ -68,7 +69,9 @@ impl Snapshot {
     /// the streams that the range can meet, and their names) and the chunks of
     /// series rows and points read from those parts, 8,192 rows of each in
     /// all and one row of each per part where there are more parts than that,
-    /// measured after each read. So it is bounded by the buffer, the streams
+    /// measured after each read of either, including the reads of points that
+    /// are only passed on the way to the range. While the buffered keys are
+    /// sorted, 4 bytes for each buffered row are held as well, and counted. So it is bounded by the buffer, the streams
     /// of one window and the number of parts, not by the points stored. After
     /// any error the iterator ends.
     ///
@@ -93,7 +96,17 @@ impl Snapshot {
         })?;
         let mut builder = MetricBatchBuilder::new(self.limits);
         let origin = builder.intern_origin(&Origin::default());
+        // A part's other point columns are read only if one is asked for.
+        let proj = if columns
+            .iter()
+            .all(|&n| n == col::TIME_NS || n == col::SERIES_ID)
+        {
+            Proj::Time
+        } else {
+            Proj::All
+        };
         Ok(PointScan {
+            proj,
             snap: self,
             from_ns,
             to_ns,
@@ -121,9 +134,11 @@ impl Snapshot {
     /// temporality, monotonic flag and unit) and its `series_id`. Each series
     /// that has a point in the snapshot is returned exactly once, however many
     /// parts and buffers hold it. Its fields are those of the first input
-    /// that holds it, in snapshot order: parts by part id, then the buffers; a
-    /// series that is only in the buffers has the fields of its earliest
-    /// buffered point. `description` and `metadata` are not part of the
+    /// that holds it, in snapshot order: parts by part id, then the frozen
+    /// buffer, then the active buffer; a series that is only in the buffers has
+    /// the fields of its earliest point (by time, then arrival) in the first of
+    /// the two buffers that holds it, so they do not change when a flush ends
+    /// or parts are merged. `description` and `metadata` are not part of the
     /// identity and may differ between parts; the first part's are returned.
     ///
     /// **No time range.** A series has no time: it lives as long as a point
@@ -146,10 +161,11 @@ impl Snapshot {
     /// `batch_limits`.
     ///
     /// **Limits.** As for [`scan_metric_points`](Self::scan_metric_points):
-    /// `limits.stop` is checked before every batch and every series. The
+    /// `limits.stop` is checked before every batch and every series, and
+    /// every few thousand buffered rows while the buffer is prepared. The
     /// state charged to `limits.state_bytes` is 40 bytes for each buffered
     /// point (the keys, which are kept until the series of the buffer are
-    /// walked), the list of the streams (their names and 56 bytes each), and
+    /// walked; 4 bytes more for each buffered row while they are sorted), the list of the streams (their names and 56 bytes each), and
     /// the chunks of series rows read from the parts of the stream being
     /// walked, all of its parts at once. The parts of a merge share 8,192
     /// series rows, so the chunk of each is that many over the number of parts,
@@ -216,6 +232,9 @@ fn ident<'a>(buf: &[MetricColumns<'a>], k: &BufKey) -> (&'a str, u8, u8, bool, &
     (r.name, r.kind, r.temporality, r.monotonic, r.unit)
 }
 
+/// Rows between two looks at the stop flag while the buffer is prepared.
+const STOP_EVERY: usize = 4096;
+
 /// The keys of the buffered points that `keep` accepts, in snapshot order.
 /// The count is charged before the keys are made.
 fn buffer_keys(
@@ -225,16 +244,20 @@ fn buffer_keys(
 ) -> Result<Vec<BufKey>> {
     let mut n = 0usize;
     for c in buf {
-        limits.check_stop()?;
-        n += (0..c.len())
-            .filter(|&row| keep(c.record(row).time_ns))
-            .count();
+        for row in 0..c.len() {
+            if row % STOP_EVERY == 0 {
+                limits.check_stop()?;
+            }
+            n += usize::from(keep(c.record(row).time_ns));
+        }
     }
     limits.check_state(n.saturating_mul(KEY_BYTES))?;
     let mut keys = Vec::with_capacity(n);
     for (batch, c) in buf.iter().enumerate() {
-        limits.check_stop()?;
         for row in 0..c.len() {
+            if row % STOP_EVERY == 0 {
+                limits.check_stop()?;
+            }
             let r = c.record(row);
             if keep(r.time_ns) {
                 keys.push(BufKey {
@@ -250,10 +273,58 @@ fn buffer_keys(
     Ok(keys)
 }
 
-/// Sorts keys by window, stream, series, time, batch and row.
-fn sort_keys(keys: &mut [BufKey], buf: &[MetricColumns<'_>]) {
-    let by = |k: &BufKey| (k.window, ident(buf, k), k.series, k.time_ns, k.batch, k.row);
-    keys.sort_unstable_by_key(by);
+/// Sorts keys by window, stream, series, input, time, batch and row. The input
+/// of a key is 0 for a batch before `first_active` and 1 from it on, so a
+/// scan that passes the number of frozen batches puts the frozen buffer before
+/// the active one; one that passes 0 has a single input. The stream of each key is read once and replaced by its
+/// rank among the streams, so a comparison is made of integers. The ranks
+/// are held, 4 bytes for each buffered row, only while the keys are sorted.
+fn sort_keys(
+    keys: &mut [BufKey],
+    buf: &[MetricColumns<'_>],
+    limits: &ScanLimits,
+    first_active: usize,
+) -> Result<()> {
+    let rows: usize = buf.iter().map(MetricColumns::len).sum();
+    limits.check_state(
+        keys.len()
+            .saturating_mul(KEY_BYTES)
+            .saturating_add(rows.saturating_mul(size_of::<u32>())),
+    )?;
+    limits.check_stop()?;
+    let mut rank: Vec<Vec<u32>> = buf.iter().map(|c| vec![0; c.len()]).collect();
+    let mut seen: HashMap<_, u32> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if i % STOP_EVERY == 0 {
+            limits.check_stop()?;
+        }
+        let id = ident(buf, k);
+        let next = seen.len() as u32;
+        rank[k.batch as usize][k.row as usize] = *seen.entry(id).or_insert(next);
+    }
+    let mut ids: Vec<_> = seen.into_iter().collect();
+    ids.sort_unstable();
+    let mut place = vec![0u32; ids.len()];
+    for (at, (_, first)) in ids.iter().enumerate() {
+        place[*first as usize] = at as u32;
+    }
+    for k in keys.iter() {
+        let r = &mut rank[k.batch as usize][k.row as usize];
+        *r = place[*r as usize];
+    }
+    limits.check_stop()?;
+    keys.sort_unstable_by_key(|k| {
+        (
+            k.window,
+            rank[k.batch as usize][k.row as usize],
+            k.series,
+            k.batch as usize >= first_active,
+            k.time_ns,
+            k.batch,
+            k.row,
+        )
+    });
+    limits.check_stop()
 }
 
 /// The ranges of `keys` of one window and stream each, in order. The keys must be sorted.
@@ -318,6 +389,8 @@ struct PointScan {
     snap: Snapshot,
     from_ns: i64,
     to_ns: i64,
+    /// The point columns read from a part.
+    proj: Proj,
     /// Where each asked column is in the metric schema.
     positions: Vec<usize>,
     limits: ScanLimits,
@@ -380,7 +453,7 @@ impl PointScan {
         for k in &mut keys {
             k.window = clusters[clusters.partition_point(|c| c.0 <= k.time_ns) - 1].0;
         }
-        sort_keys(&mut keys, &buf);
+        sort_keys(&mut keys, &buf, &self.limits, 0)?;
         self.fixed = keys.len() * KEY_BYTES + self.clusters.len() * WINDOW_BYTES;
         self.limits.check_state(self.fixed)?;
         self.keys = keys;
@@ -417,7 +490,7 @@ impl PointScan {
                 Ok(true)
             })?;
         }
-        let buf = self.snap.metric_buffer()?;
+        let buf = self.snap.metric_buffer_after_check()?;
         let key_end = self.key_at
             + self.keys[self.key_at..]
                 .iter()
@@ -448,6 +521,7 @@ impl PointScan {
             snap,
             from_ns,
             to_ns,
+            proj,
             positions,
             limits,
             builder,
@@ -460,12 +534,12 @@ impl PointScan {
             ..
         } = self;
         let a = active.as_mut().expect("a stream is active");
-        let buf = snap.metric_buffer()?;
+        let buf = snap.metric_buffer_after_check()?;
         let mut merge = Merge::new(
             std::mem::take(&mut a.inputs),
             &buf,
             &keys[a.keys.clone()],
-            Proj::All,
+            *proj,
         )
         .resume(std::mem::take(&mut a.cursor));
         loop {
@@ -479,7 +553,11 @@ impl PointScan {
                 a.walk = Some((merge.walk_start(true)?, id));
             }
             let (walk, id) = a.walk.as_mut().expect("a series is being walked");
-            match merge.walk_step(walk, *from_ns, *to_ns)? {
+            let step = merge.walk_step(walk, *from_ns, *to_ns)?;
+            if merge.take_read() {
+                limits.check_state(*fixed + *window_bytes + merge.held_bytes())?;
+            }
+            match step {
                 Step::Done => {
                     merge.skip();
                     a.walk = None;
@@ -499,6 +577,9 @@ impl PointScan {
                         ..merge.record_at(part, pos)?
                     };
                     builder.append_record(&r, origin);
+                    if merge.take_read() {
+                        limits.check_state(*fixed + *window_bytes + merge.held_bytes())?;
+                    }
                     if builder.is_full() {
                         limits.check_state(*fixed + *window_bytes + merge.held_bytes())?;
                         let batch = builder.finish().project(positions)?;
@@ -583,7 +664,7 @@ struct SeriesScan {
     builder: MetricBatchBuilder,
     origin: OriginKeys,
     started: bool,
-    /// The keys of the first buffered point of each series, by stream and
+    /// The key of the first buffered point of each series in snapshot order, by stream and
     /// series.
     keys: Vec<BufKey>,
     /// The bytes of the keys at their largest and of the stream list.
@@ -602,7 +683,14 @@ impl SeriesScan {
         for k in &mut keys {
             k.window = 0;
         }
-        sort_keys(&mut keys, &buf);
+        let frozen = self
+            .snap
+            .vis
+            .metric_frozen
+            .iter()
+            .flat_map(|b| b.iter())
+            .count();
+        sort_keys(&mut keys, &buf, &self.limits, frozen)?;
         keys.dedup_by(|b, a| a.series == b.series && ident(&buf, a) == ident(&buf, b));
         let mut found: BTreeMap<Identity, Range<usize>> = BTreeMap::new();
         let mut bytes = keys.len() * KEY_BYTES;
@@ -663,7 +751,7 @@ impl SeriesScan {
 
     /// Reads the active stream until a batch is full or the stream ends.
     fn run(&mut self) -> Result<()> {
-        let buf = self.snap.metric_buffer()?;
+        let buf = self.snap.metric_buffer_after_check()?;
         let a = self.active.as_mut().expect("a stream is active");
         let mut merge = Merge::new(
             std::mem::take(&mut a.inputs),
