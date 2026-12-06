@@ -950,6 +950,10 @@ What this does not bound:
   `make_array` of many `repeat` calls, each under 16 MiB) or one capped value
   repeated over many rows add up outside the memory pool, up to what the
   statement's text and plan bounds allow (see the worst case under Memory).
+- A call is one batch of rows, and the cap counts the bytes of all its rows
+  together. `'a' || col`, or a capped function over a text column, is refused
+  when one batch holds more than 16 MiB of that text, which an ordinary
+  statement over large text columns can meet.
 - `array_union`, `make_array` and the other functions that hold each argument
   once are not capped: their result is the sum of their arguments.
 - Matching a regular expression (`regexp_*`, `~`, `LIKE`) takes time

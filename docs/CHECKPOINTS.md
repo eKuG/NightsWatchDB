@@ -1449,9 +1449,9 @@ What was learned about method:
   the library allocates outside any limit the crate can set, and a failed
   allocation or a stack overflow ends the whole process, the only bound that
   closes the class is a process boundary.
-- A result is checked by running it, not by how plausible it sounds. A hand-back
-  that seemed too fast to be true was checked by running its tests again, and it
-  was true.
+- A result is checked by running it, not by how plausible it sounds. A fix whose
+  tests were said to pass sooner than seemed possible was checked by running
+  them again, and they passed.
 - A spike measured the cost of the dependency before the design was fixed. It
   is why the SQL library is in one crate outside the server library, so that the
   44 server test binaries stay small.
