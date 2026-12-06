@@ -655,6 +655,48 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
         stub("pg_relation_size", DataType::Int64, &[1, 2], |_, n| {
             Ok(Arc::new(Int64Array::from(vec![0; n])))
         }),
+        // The size of a table is not known to the catalog; the sizes are 0, the definitions NULL.
+        stub("pg_total_relation_size", DataType::Int64, &[1], |_, n| {
+            Ok(Arc::new(Int64Array::from(vec![0; n])))
+        }),
+        stub("pg_table_size", DataType::Int64, &[1], |_, n| {
+            Ok(Arc::new(Int64Array::from(vec![0; n])))
+        }),
+        stub("pg_indexes_size", DataType::Int64, &[1], |_, n| {
+            Ok(Arc::new(Int64Array::from(vec![0; n])))
+        }),
+        stub("pg_database_size", DataType::Int64, &[1], |_, n| {
+            Ok(Arc::new(Int64Array::from(vec![0; n])))
+        }),
+        stub("pg_tablespace_location", t.clone(), &[1], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("pg_get_ruledef", t.clone(), &[1, 2], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("pg_get_triggerdef", t.clone(), &[1, 2], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("pg_get_viewdef", t.clone(), &[1, 2], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("pg_get_indexdef", t.clone(), &[1, 3], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("pg_get_functiondef", t.clone(), &[1], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        stub("shobj_description", t.clone(), &[2], |_, n| {
+            Ok(Arc::new(StringArray::new_null(n)))
+        }),
+        // The name of the type of the argument as this endpoint sends it.
+        stub("pg_typeof", t.clone(), &[1], |a, n| {
+            let name = match a[0].data_type() {
+                DataType::Null => "unknown",
+                dt => type_name(pg_type_oid(dt)),
+            };
+            const_str(n, name)
+        }),
         stub("pg_stat_get_numscans", DataType::Int64, &[1], |_, n| {
             Ok(Arc::new(Int64Array::from(vec![0; n])))
         }),

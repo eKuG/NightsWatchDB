@@ -8,15 +8,17 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::arrow::array::{
     ArrayRef, BooleanArray, Float32Array, Int16Array, Int16Builder, Int32Array, ListBuilder,
-    RecordBatch, StringArray, StringBuilder, UInt32Array,
+    RecordBatch, StringArray, StringBuilder, TimestampMicrosecondArray, UInt32Array, UInt32Builder,
 };
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{MemorySchemaProvider, SchemaProvider, TableFunctionImpl, TableProvider};
 use datafusion::common::Result;
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::DataType as SqlType;
+
+mod columns;
 
 use crate::bounded;
 use crate::functions::{self, SETTINGS, TYPES, pg_type_oid};
@@ -35,6 +37,8 @@ enum T {
     Bool,
     TextArr,
     Int2Arr,
+    OidArr,
+    Tstz,
 }
 
 impl T {
@@ -49,6 +53,8 @@ impl T {
             T::Bool => DataType::Boolean,
             T::TextArr => list(DataType::Utf8),
             T::Int2Arr => list(DataType::Int16),
+            T::OidArr => list(DataType::UInt32),
+            T::Tstz => DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
         }
     }
 }
@@ -114,6 +120,12 @@ fn array(t: T, cells: Vec<Option<C>>) -> ArrayRef {
             cells.iter().for_each(|_| b.append_null());
             Arc::new(b.finish())
         }
+        OidArr => {
+            let mut b = ListBuilder::new(UInt32Builder::new());
+            cells.iter().for_each(|_| b.append_null());
+            Arc::new(b.finish())
+        }
+        Tstz => Arc::new(TimestampMicrosecondArray::new_null(cells.len()).with_timezone("UTC")),
     }
 }
 
@@ -575,20 +587,13 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
         (
             "pg_roles",
             table(
-                &[
-                    ("oid", Oid),
-                    ("rolname", Text),
-                    ("rolsuper", Bool),
-                    ("rolinherit", Bool),
-                    ("rolcreaterole", Bool),
-                    ("rolcreatedb", Bool),
-                    ("rolcanlogin", Bool),
-                ],
+                columns::PG_ROLES,
                 vec![vec![
                     ("oid", I(10)),
                     ("rolname", S("nwdb")),
                     ("rolsuper", B(false)),
                     ("rolcanlogin", B(true)),
+                    ("rolconnlimit", I(-1)),
                 ]],
             ),
         ),
@@ -604,19 +609,7 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 vec![],
             ),
         ),
-        (
-            "pg_proc",
-            table(
-                &[
-                    ("oid", Oid),
-                    ("proname", Text),
-                    ("pronamespace", Oid),
-                    ("proowner", Oid),
-                    ("prokind", Char),
-                ],
-                vec![],
-            ),
-        ),
+        ("pg_proc", table(columns::PG_PROC, vec![])),
         (
             "pg_policy",
             table(
@@ -671,13 +664,32 @@ fn catalog_tables(infos: &[Info]) -> Vec<(&'static str, Arc<dyn TableProvider>)>
                 vec![],
             ),
         ),
+        ("pg_extension", table(columns::PG_EXTENSION, vec![])),
+        ("pg_trigger", table(columns::PG_TRIGGER, vec![])),
+        ("pg_policies", table(columns::PG_POLICIES, vec![])),
+        ("pg_aggregate", table(columns::PG_AGGREGATE, vec![])),
+        ("pg_tablespace", table(columns::PG_TABLESPACE, vec![])),
+        ("pg_rewrite", table(columns::PG_REWRITE, vec![])),
+        ("pg_event_trigger", table(columns::PG_EVENT_TRIGGER, vec![])),
+        ("pg_subscription", table(columns::PG_SUBSCRIPTION, vec![])),
         (
-            "pg_extension",
-            table(
-                &[("oid", Oid), ("extname", Text), ("extversion", Text)],
-                vec![],
-            ),
+            "pg_available_extensions",
+            table(columns::PG_AVAILABLE_EXTENSIONS, vec![]),
         ),
+        (
+            "pg_foreign_data_wrapper",
+            table(columns::PG_FOREIGN_DATA_WRAPPER, vec![]),
+        ),
+        (
+            "pg_foreign_server",
+            table(columns::PG_FOREIGN_SERVER, vec![]),
+        ),
+        ("pg_shdescription", table(columns::PG_SHDESCRIPTION, vec![])),
+        ("pg_auth_members", table(columns::PG_AUTH_MEMBERS, vec![])),
+        ("pg_conversion", table(columns::PG_CONVERSION, vec![])),
+        ("pg_language", table(columns::PG_LANGUAGE, vec![])),
+        ("pg_opclass", table(columns::PG_OPCLASS, vec![])),
+        ("pg_opfamily", table(columns::PG_OPFAMILY, vec![])),
     ]
 }
 
