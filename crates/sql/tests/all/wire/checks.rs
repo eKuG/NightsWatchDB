@@ -1,0 +1,900 @@
+//! Properties of the wire front end that a peer without credentials can test from outside: what it can
+//! make the server hold, keep busy or say, and what survives it. Each test states one property in its
+//! name and in its failure message; some of them the front end does not meet yet.
+
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
+
+use nwdb_sql::Limits;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
+
+use super::alloc;
+use super::client::*;
+use super::fixtures::*;
+
+// ---- helpers ----
+
+/// The tests that measure the memory of the whole process run one at a time.
+async fn memory_turn() -> tokio::sync::MutexGuard<'static, ()> {
+    static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TURN.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+/// `n` times `1`, comma separated.
+fn ones(n: usize) -> String {
+    let mut s = String::with_capacity(2 * n);
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('1');
+    }
+    s
+}
+
+/// A runtime of its own for a server, so that what blocks its threads cannot block the test's client.
+struct ServerRuntime(Option<Runtime>);
+
+impl ServerRuntime {
+    fn new(workers: usize) -> Self {
+        Self(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        ))
+    }
+
+    async fn start(&self) -> Srv {
+        let rt = self.0.as_ref().expect("runtime");
+        rt.spawn(start()).await.expect("server started")
+    }
+}
+
+impl Drop for ServerRuntime {
+    fn drop(&mut self) {
+        // Dropping a runtime inside another one is not allowed; this does not wait.
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+const CHILD: &str = "NWDB_WIRE_CHECKS_CHILD";
+
+/// A server in a process of its own, for inputs that might end the process.
+struct ChildServer {
+    child: Child,
+    addr: SocketAddr,
+}
+
+impl ChildServer {
+    fn start() -> Self {
+        let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "wire::checks::server_in_a_child_process",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start the child process");
+        let out = child.stdout.take().expect("its output");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                // The test harness prints the test's name first, on the same line.
+                if let Some((_, a)) = line.split_once("listening on ") {
+                    let _ = tx.send(a.trim().to_string());
+                }
+            }
+        });
+        let addr = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the child server did not start")
+            .parse()
+            .expect("an address");
+        Self { child, addr }
+    }
+
+    /// How the process ended, if it has.
+    fn ended(&mut self) -> Option<ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+}
+
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "the server process of the tests that may end one; they start it themselves"]
+async fn server_in_a_child_process() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    let srv = start().await;
+    println!("listening on {}", srv.addr);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+}
+
+/// Start up on a raw socket and return the tags of what came back, up to ReadyForQuery or the end.
+async fn start_up_raw(addr: SocketAddr) -> String {
+    let mut s = TcpStream::connect(addr).await.expect("connect");
+    let _ = s.write_all(&startup_packet(&[("user", "u")])).await;
+    let mut got = vec![];
+    let mut chunk = [0u8; 4096];
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tags = tags_of(&got);
+        if tags.contains('Z') {
+            return tags;
+        }
+        match tokio::time::timeout_at(end.into(), s.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&chunk[..n]),
+            _ => return tags,
+        }
+    }
+}
+
+/// The tags of the complete backend messages in `b`.
+fn tags_of(mut b: &[u8]) -> String {
+    let mut tags = String::new();
+    while b.len() >= 5 {
+        let len = i32::from_be_bytes([b[1], b[2], b[3], b[4]]) as usize;
+        if b.len() < 1 + len {
+            break;
+        }
+        tags.push(b[0] as char);
+        b = &b[1 + len..];
+    }
+    tags
+}
+
+// ---- the process survives ----
+
+fn chain(term: &str, op: &str, n: usize) -> String {
+    let mut s = String::from("select ");
+    for i in 0..n {
+        if i > 0 {
+            s.push_str(op);
+        }
+        s.push_str(term);
+    }
+    s.push_str(" as v");
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chain_of_operators_does_not_end_the_server_process() {
+    limited(300, async {
+        let mut ended = vec![];
+        for (term, op) in [("1", "+"), ("'a'", "||"), ("true", " and ")] {
+            let mut server = ChildServer::start();
+            let addr = server.addr;
+            for n in [100, 300, 1_000, 3_000, 10_000, 100_000] {
+                let sql = chain(term, op, n);
+                let mut c = Client::connect(addr).await;
+                let t = Instant::now();
+                c.send_raw(&q(&sql)).await;
+                let r = c.until_ready_or_eof().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(status) = server.ended() {
+                    ended.push(format!(
+                        "{n} terms `{term}{op}{term}...` ({} bytes): {status}",
+                        sql.len()
+                    ));
+                    break;
+                }
+                eprintln!(
+                    "chain {term}{op} x{n}: {} in {:?}, {:?}",
+                    r.tags(),
+                    t.elapsed(),
+                    r.errors().first()
+                );
+            }
+            if server.ended().is_none() {
+                assert_eq!(Client::connect(addr).await.col("select 1").await, ["1"]);
+            }
+        }
+        assert!(
+            ended.is_empty(),
+            "one statement far below the message limit ended the whole server process, every \
+             session with it; a client must get an error instead: {ended:#?}"
+        );
+    })
+    .await;
+}
+
+// ---- memory ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_message_costs_a_bounded_multiple_of_its_size() {
+    limited(300, async {
+        let _turn = memory_turn().await;
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        // About 1 MiB of text that fails at planning (no such table): what it costs is reading and
+        // parsing it.
+        let sql = format!("select v from nosuchtable where v in ({})", ones(512 * 1024));
+        let msg = q(&sql);
+        let base = alloc::live();
+        alloc::reset_peak();
+        let t = Instant::now();
+        c.send_raw(&msg).await;
+        let r = c.until_ready().await;
+        let took = t.elapsed();
+        let peak = alloc::peak().saturating_sub(base);
+        assert_eq!(r.code().as_deref(), Some("42P01"), "{:?}", r.errors());
+        let times = peak as f64 / msg.len() as f64;
+        eprintln!("one message of {} bytes: peak {peak} bytes ({times:.0}x), {took:?}", msg.len());
+        assert!(
+            peak <= 16 * msg.len(),
+            "one Query message of {} bytes made the process hold {peak} bytes more at its peak \
+             ({times:.0} times its size) while it was read and parsed; at the default message limit \
+             of 16 MiB that is about {} MiB for a single message, and every connection may send one \
+             at the same time",
+            msg.len(),
+            (times * 16.0) as u64
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_hold_a_bounded_multiple_of_their_text() {
+    limited(300, async {
+        let _turn = memory_turn().await;
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        let sql = format!("select 1 as v where 1 in ({})", ones(64 * 1024));
+        let k = 4;
+        let mut msgs: Vec<Vec<u8>> = (0..k).map(|i| parse(&format!("s{i}"), &sql, &[])).collect();
+        msgs.push(sync());
+        c.send_all(&msgs).await;
+        let r = c.until_ready().await;
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        assert_eq!(r.tags(), format!("{}Z", "1".repeat(k)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let with = alloc::live();
+        let mut msgs: Vec<Vec<u8>> = (0..k).map(|i| close(b'S', &format!("s{i}"))).collect();
+        msgs.push(sync());
+        c.send_all(&msgs).await;
+        c.until_ready().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let held = with.saturating_sub(alloc::live());
+        let text = k * sql.len();
+        let times = held as f64 / text as f64;
+        eprintln!("{k} statements of {} bytes hold {held} bytes ({times:.0}x)", sql.len());
+        assert!(
+            held <= 16 * text,
+            "{k} prepared statements of {} bytes of text each held {held} bytes until they were \
+             closed ({times:.0} times their text); a connection may keep 256 named statements, each \
+             up to the 16 MiB message limit",
+            sql.len()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_buffer_stays_within_the_message_limit() {
+    limited(120, async {
+        let _turn = memory_turn().await;
+        let limit = 9 << 20;
+        let srv = start_with(Limits::default(), |c| c.max_message_bytes = limit).await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_all(&[parse("", "select 1", &[]), sync()]).await;
+        c.until_ready().await;
+        // A Bind of 8.5 MiB for a statement without parameters: refused as soon as it is read.
+        let big = vec![b'x'; 17 << 19];
+        let bytes = [bind("", "", &[], &[Some(big.as_slice())], &[]), sync()].concat();
+        drop(big);
+        let base = alloc::live();
+        alloc::reset_peak();
+        c.send_raw(&bytes).await;
+        let r = c.until_ready().await;
+        assert_eq!(r.code().as_deref(), Some("08P01"), "{:?}", r.errors());
+        let peak = alloc::peak().saturating_sub(base);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let kept = alloc::live().saturating_sub(base);
+        eprintln!("read buffer: peak {peak}, kept {kept}, limit {limit}");
+        assert!(
+            peak <= limit + (1 << 20),
+            "reading one message of 8.5 MiB took {peak} bytes at the peak, more than the message \
+             limit of {limit} bytes that bounds `the message being read`"
+        );
+        assert!(
+            kept <= 1 << 20,
+            "after the message was answered the connection still holds {kept} bytes"
+        );
+    })
+    .await;
+}
+
+// ---- slots, deadlines and disconnects ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspended_portal_frees_its_slot_at_its_deadline_while_the_client_does_not_read() {
+    limited(60, async {
+        let limits = Limits {
+            max_statements: 1,
+            deadline: Duration::from_secs(3),
+            ..Limits::default()
+        };
+        let srv = start_with(limits, |_| {}).await;
+        let mut a = Client::connect(srv.addr).await;
+        a.send_all(&[
+            parse("", "select n from slow", &[]),
+            bind("", "", &[], &[], &[]),
+            execute("", 1),
+            sync(),
+        ])
+        .await;
+        let r = a.until_ready().await;
+        assert!(r.tags().contains('s'), "{}", r.tags());
+        // The client keeps sending and stops reading. Each pair is answered with an error about as
+        // long as the request, so the server's writes block once the socket buffers are full.
+        let pair = [describe(b'S', &"z".repeat(9000)), sync()].concat();
+        let flood = tokio::spawn(async move {
+            loop {
+                a.send_raw(&pair).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut b = Client::connect(srv.addr).await;
+        let r = b.simple("select 1").await;
+        flood.abort();
+        assert!(
+            r.errors().is_empty(),
+            "the statement of a suspended portal is 3 s past its 3 s deadline, yet it still holds the \
+             only statement slot because its connection is blocked writing: {:?}",
+            r.errors()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminate_and_close_while_a_statement_runs_stops_it() {
+    limited(60, async {
+        let limits = Limits {
+            deadline: Duration::from_secs(40),
+            ..Limits::default()
+        };
+        let srv = start_with(limits, |_| {}).await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_raw(&q("select count(*) from slow")).await;
+        eventually(Duration::from_secs(5), "the scan started", || {
+            srv.slow.produced.load(SeqCst) > 0
+        })
+        .await;
+        // What a driver does when it gives up on a statement: Terminate, then close.
+        c.send_raw(&frame(b'X', &[])).await;
+        drop(c);
+        let t = Instant::now();
+        while !srv.slow.stopped.load(SeqCst) && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            srv.slow.stopped.load(SeqCst),
+            "a client sent Terminate and closed its connection while its statement ran; 5 s later \
+             the statement still runs and holds its slot (until its deadline of 40 s)"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_sockets_do_not_lock_out_a_client_while_sessions_are_free() {
+    limited(60, async {
+        let srv = start_with(Limits::default(), |c| c.max_connections = 2).await;
+        // Sockets that send nothing: no session is in use.
+        let mut silent = vec![];
+        for _ in 0..40 {
+            silent.push(TcpStream::connect(srv.addr).await.expect("connect"));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let tags = start_up_raw(srv.addr).await;
+        assert!(
+            tags.contains('Z'),
+            "no session is in use, but while 40 sockets that sent nothing are open a client that \
+             starts up is closed at once (it got `{tags}`, not even error 53300); the sockets need \
+             no credentials and are renewed every startup_timeout"
+        );
+        drop(silent);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_the_client_reads_slowly_ends_the_statement_and_keeps_the_session() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_raw(&q("select n, s from fast")).await;
+        c.read_until(b'D').await;
+        // A client slower than the result: for a moment it reads nothing, so the server waits on
+        // its writes. Then the user cancels.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(cancel(srv.addr, c.pid, &c.key).await.is_empty());
+        let r = c.until_ready_or_eof().await;
+        let rows = r.msgs.iter().filter(|m| m.tag == b'D').count();
+        let tail: String = r.tags().chars().filter(|t| *t != 'D').collect();
+        let closed = c.closed_within(Duration::from_secs(2)).await;
+        assert!(
+            r.code().as_deref() == Some("57014") && tail.ends_with('Z'),
+            "a cancel while the server waited on a slow reader must end the statement with 57014 \
+             and keep the session; after {rows} more rows the server sent `{tail}` and {}",
+            if closed {
+                "closed the connection"
+            } else {
+                "kept the connection"
+            }
+        );
+        assert_eq!(c.col("select 1").await, ["1"]);
+    })
+    .await;
+}
+
+// ---- counts that the protocol carries in 16 bits ----
+
+/// The number of field descriptions in the body of a RowDescription after its count.
+fn described_fields(mut b: &[u8]) -> usize {
+    let mut n = 0;
+    while let Some(end) = b.iter().position(|c| *c == 0) {
+        if b.len() < end + 1 + 18 {
+            break;
+        }
+        b = &b[end + 1 + 18..];
+        n += 1;
+    }
+    n
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_wider_than_the_column_count_field_is_refused() {
+    limited(300, async {
+        let _turn = memory_turn().await;
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        let cols: Vec<String> = (0..32_768).map(|i| format!("1 c{i}")).collect();
+        let sql = format!("select {}", cols.join(","));
+        c.send_all(&[parse("", &sql, &[]), describe(b'S', ""), sync()])
+            .await;
+        let r = c.until_ready().await;
+        if let Some(t) = r.msgs.iter().find(|m| m.tag == b'T') {
+            let count = i16::from_be_bytes([t.body[0], t.body[1]]);
+            let fields = described_fields(&t.body[2..]);
+            assert_eq!(
+                i64::from(count),
+                fields as i64,
+                "a RowDescription says it has {count} columns and describes {fields}: a result with \
+                 more columns than the 16-bit count can say must be an error (PostgreSQL allows 1664)"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_with_more_parameters_than_the_count_field_is_refused() {
+    limited(120, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_all(&[
+            parse("", "select $70000 as v", &[]),
+            describe(b'S', ""),
+            sync(),
+        ])
+        .await;
+        let r = c.until_ready().await;
+        if let Some(t) = r.msgs.iter().find(|m| m.tag == b't') {
+            let count = u16::from_be_bytes([t.body[0], t.body[1]]);
+            let oids = (t.body.len() - 2) / 4;
+            assert_eq!(
+                usize::from(count),
+                oids,
+                "a ParameterDescription says {count} parameters and lists {oids}: a statement with \
+                 more parameters than a Bind can carry (65535) must be refused at Parse"
+            );
+        }
+    })
+    .await;
+}
+
+// ---- types ----
+
+/// Unnamed Parse with `oids`, Bind with the given formats and values, Execute, Sync.
+async fn one_value(c: &mut Client, sql: &str, oids: &[u32], format: i16, v: &[u8]) -> Reply {
+    c.send_all(&[
+        parse("", sql, oids),
+        bind("", "", &[format], &[Some(v)], &[0]),
+        execute("", 0),
+        sync(),
+    ])
+    .await;
+    c.until_ready().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_parameters_cover_the_range_the_wire_carries() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        // Microseconds since 2000-01-01, and the text PostgreSQL gives back.
+        let cases: [(i64, &str); 3] = [
+            (-31_556_908_800_000_000, "1000-01-01 00:00:00.000000+00"),
+            (9_467_107_200_000_000, "2300-01-01 00:00:00.000000+00"),
+            (252_455_615_999_999_999, "9999-12-31 23:59:59.999999+00"),
+        ];
+        for (micros, want) in cases {
+            for (format, v) in [
+                (1, micros.to_be_bytes().to_vec()),
+                (0, want.as_bytes().to_vec()),
+            ] {
+                let r = one_value(&mut c, "select $1 as v", &[1184], format, &v).await;
+                assert!(
+                    r.errors().is_empty() && r.first_column() == [want],
+                    "a timestamptz parameter of {want} (format {format}) is inside the range the wire \
+                     carries (0001 to 9999) and must come back unchanged: {:?} {:?}",
+                    r.first_column(),
+                    r.errors()
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn float_parameters_take_nan_and_the_infinities() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        for (f, want) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (-0.0, "-0"),
+            (1.5, "1.5"),
+        ] {
+            for (format, v) in [
+                (1, f.to_be_bytes().to_vec()),
+                (0, want.as_bytes().to_vec()),
+            ] {
+                let r = one_value(&mut c, "select $1 as v", &[701], format, &v).await;
+                assert!(
+                    r.errors().is_empty() && r.first_column() == [want],
+                    "a float8 parameter {want} (format {format}) must come back unchanged: {:?} {:?}",
+                    r.first_column(),
+                    r.errors()
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_text_that_is_not_utf8_is_refused() {
+    limited(30, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        let mut body = b"select 'a".to_vec();
+        body.extend([0xff, 0xfe]);
+        body.extend(b"' as v\0");
+        c.send_raw(&frame(b'Q', &body)).await;
+        let r = c.until_ready().await;
+        assert_eq!(
+            r.code().as_deref(),
+            Some("22021"),
+            "a Query whose text is not UTF-8 must be refused (as a text parameter is), not run with \
+             the bytes replaced: got {:?} {:?}",
+            r.first_column(),
+            r.errors()
+        );
+    })
+    .await;
+}
+
+// ---- fairness ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fast_stream_does_not_starve_a_small_statement() {
+    limited(120, async {
+        let rt = ServerRuntime::new(1);
+        let srv = rt.start().await;
+        let mut a = Client::connect(srv.addr).await;
+        a.send_raw(&q("select n, s from fast")).await;
+        let reader = tokio::spawn(async move {
+            loop {
+                a.read().await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut b = Client::connect(srv.addr).await;
+        let t = Instant::now();
+        assert_eq!(b.col("select 1").await, ["1"]);
+        let took = t.elapsed();
+        reader.abort();
+        assert!(
+            took < Duration::from_secs(1),
+            "on a server with one thread, a statement took {took:?} while another connection read \
+             an endless fast result"
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heavy_statements_on_other_connections_do_not_stall_a_small_one() {
+    limited(300, async {
+        let _turn = memory_turn().await;
+        let rt = ServerRuntime::new(2);
+        let srv = rt.start().await;
+        let addr = srv.addr;
+        let sql = format!("select v from nosuchtable where v in ({})", ones(1 << 20));
+        let mut one = Client::connect(addr).await;
+        let t = Instant::now();
+        let r = one.simple(&sql).await;
+        let alone = t.elapsed();
+        assert_eq!(r.code().as_deref(), Some("42P01"), "{:?}", r.errors());
+        let mut small = Client::connect(addr).await;
+        let t = Instant::now();
+        assert_eq!(small.col("select 1").await, ["1"]);
+        let quiet = t.elapsed();
+        let mut heavy = vec![];
+        for _ in 0..3 {
+            let mut c = Client::connect(addr).await;
+            let m = q(&sql);
+            heavy.push(tokio::spawn(async move {
+                c.send_raw(&m).await;
+                c.until_ready().await.code()
+            }));
+        }
+        tokio::time::sleep(alone / 4).await;
+        let t = Instant::now();
+        assert_eq!(small.col("select 1").await, ["1"]);
+        let busy = t.elapsed();
+        for h in heavy {
+            assert_eq!(h.await.expect("heavy client").as_deref(), Some("42P01"));
+        }
+        eprintln!("one heavy alone {alone:?}; select 1 quiet {quiet:?}, busy {busy:?}");
+        assert!(
+            busy < Duration::from_millis(500).max(quiet * 5),
+            "`select 1` took {busy:?} while three other connections had statements of {} bytes \
+             being parsed (it takes {quiet:?} on a quiet server; one of those statements alone takes \
+             {alone:?}): parsing and planning occupy the server's runtime threads without yielding",
+            sql.len()
+        );
+    })
+    .await;
+}
+
+// ---- the protocol state machine: properties that hold ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_that_do_not_belong_in_a_session_end_it_cleanly() {
+    limited(60, async {
+        let srv = start().await;
+        for bytes in [
+            frame(b'y', b"x"),
+            frame(b'd', b"copy data"),
+            frame(b'p', b"secret\0"),
+        ] {
+            let mut c = Client::connect(srv.addr).await;
+            c.send_raw(&bytes).await;
+            let r = c.until_ready_or_eof().await;
+            assert_eq!(r.code().as_deref(), Some("08P01"), "{:?}", r.errors());
+            assert!(c.closed_within(Duration::from_secs(5)).await);
+        }
+        assert_eq!(Client::connect(srv.addr).await.col("select 1").await, ["1"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_or_rebinding_a_suspended_portal_frees_its_slot_at_once() {
+    limited(60, async {
+        let limits = Limits {
+            max_statements: 1,
+            ..Limits::default()
+        };
+        let srv = start_with(limits, |_| {}).await;
+        let mut c = Client::connect(srv.addr).await;
+        let suspend = [
+            parse("", "select n from slow", &[]),
+            bind("", "", &[], &[], &[]),
+            execute("", 1),
+            sync(),
+        ];
+        for free in [
+            vec![close(b'P', ""), sync()],
+            vec![
+                parse("", "select 1", &[]),
+                bind("", "", &[], &[], &[]),
+                sync(),
+            ],
+        ] {
+            c.send_all(&suspend).await;
+            assert!(c.until_ready().await.tags().contains('s'));
+            c.send_all(&free).await;
+            assert!(c.until_ready().await.errors().is_empty());
+            let t = Instant::now();
+            assert_eq!(c.col("select 2").await, ["2"]);
+            assert!(
+                t.elapsed() < Duration::from_millis(900),
+                "{:?}",
+                t.elapsed()
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_between_executes_of_a_portal_does_not_cancel_the_next_one() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_all(&[
+            parse("", "select n from trickle", &[]),
+            bind("p", "", &[], &[], &[]),
+            execute("p", 10),
+            sync(),
+        ])
+        .await;
+        assert!(c.until_ready().await.tags().contains('s'));
+        assert!(cancel(srv.addr, c.pid, &c.key).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c.send_all(&[execute("p", 10), sync()]).await;
+        let r = c.until_ready().await;
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        assert_eq!(r.rows().len(), 10);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_wrong_cancel_requests_disturbs_nothing() {
+    limited(60, async {
+        let srv = start().await;
+        let mut c = Client::connect(srv.addr).await;
+        c.send_raw(&q("select count(*) from trickle")).await;
+        let mut flood = vec![];
+        for i in 0..300i32 {
+            let (pid, key) = if i % 2 == 0 {
+                (c.pid, (i ^ 0x5a5a).to_be_bytes().to_vec())
+            } else {
+                (i.wrapping_mul(7919), c.key.clone())
+            };
+            flood.push(tokio::spawn(cancel(srv.addr, pid, key.leak())));
+        }
+        for f in flood {
+            assert!(f.await.expect("cancel").is_empty());
+        }
+        let r = c.until_ready().await;
+        assert!(r.errors().is_empty(), "{:?}", r.errors());
+        assert_eq!(r.first_column(), ["2000"]);
+        assert_eq!(Client::connect(srv.addr).await.col("select 1").await, ["1"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ssl_requests_without_end_do_not_outlast_the_startup_timeout() {
+    limited(30, async {
+        let srv = start_with(Limits::default(), |c| {
+            c.startup_timeout = Duration::from_millis(800)
+        })
+        .await;
+        let mut s = TcpStream::connect(srv.addr).await.expect("connect");
+        let t = Instant::now();
+        let mut answers = 0;
+        let mut one = [0u8; 1];
+        while t.elapsed() < Duration::from_secs(5) {
+            if s.write_all(&SSL_REQUEST).await.is_err() {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(2), s.read(&mut one)).await {
+                Ok(Ok(1)) => answers += 1,
+                _ => break,
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(answers > 3, "{answers}");
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "a socket that only sends SSLRequests stayed for {:?}",
+            t.elapsed()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disconnect_with_a_suspended_portal_frees_its_slot() {
+    limited(30, async {
+        let limits = Limits {
+            max_statements: 1,
+            ..Limits::default()
+        };
+        let srv = start_with(limits, |_| {}).await;
+        let mut a = Client::connect(srv.addr).await;
+        a.send_all(&[
+            parse("", "select n from slow", &[]),
+            bind("", "", &[], &[], &[]),
+            execute("", 1),
+            sync(),
+        ])
+        .await;
+        assert!(a.until_ready().await.tags().contains('s'));
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut b = Client::connect(srv.addr).await;
+        let t = Instant::now();
+        assert_eq!(b.col("select 1").await, ["1"]);
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_ends_every_kind_of_connection_within_the_drain() {
+    limited(60, async {
+        let mut srv = start_with(Limits::default(), |c| c.drain = Duration::from_secs(2)).await;
+        let mut idle = Client::connect(srv.addr).await;
+        let mut suspended = Client::connect(srv.addr).await;
+        suspended
+            .send_all(&[
+                parse("", "select n from slow", &[]),
+                bind("", "", &[], &[], &[]),
+                execute("", 1),
+                sync(),
+            ])
+            .await;
+        assert!(suspended.until_ready().await.tags().contains('s'));
+        let mut running = Client::connect(srv.addr).await;
+        running.send_raw(&q("select count(*) from slow")).await;
+        let silent = TcpStream::connect(srv.addr).await.expect("connect");
+        let mut half = TcpStream::connect(srv.addr).await.expect("connect");
+        half.write_all(&startup_packet(&[("user", "u")])[..6])
+            .await
+            .expect("write");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let took = srv.stop(Duration::from_secs(10)).await;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        for c in [&mut idle, &mut suspended, &mut running] {
+            let r = c.until_ready_or_eof().await;
+            assert!(
+                ["57P01", "57014"].contains(&r.code().as_deref().unwrap_or("")),
+                "{:?}",
+                r.errors()
+            );
+        }
+        drop((silent, half));
+    })
+    .await;
+}
