@@ -4,8 +4,9 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, BinaryOperator, DataType, Select, Expr, FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, SelectItem,
-    OrderByKind, SelectItemQualifiedWildcardKind, SetExpr, Statement as Sql, TableFactor, VisitMut, VisitorMut,
+    ArrayElemTypeDef, BinaryOperator, DataType, Expr, FunctionArguments, Ident, ObjectName,
+    ObjectNamePart, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Statement as Sql, TableFactor, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -72,7 +73,11 @@ fn norm_type(dt: &mut DataType) {
 }
 
 fn parse_expr(text: &str) -> Option<Expr> {
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
+    Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(text)
+        .ok()?
+        .parse_expr()
+        .ok()
 }
 
 fn parse_from(text: &str) -> Option<TableFactor> {
@@ -85,11 +90,21 @@ fn parse_from(text: &str) -> Option<TableFactor> {
     }
 }
 
-const AGGS: [&str; 7] = ["count(", "sum(", "min(", "max(", "avg(", "string_agg(", "array_agg("];
+const AGGS: [&str; 7] = [
+    "count(",
+    "sum(",
+    "min(",
+    "max(",
+    "avg(",
+    "string_agg(",
+    "array_agg(",
+];
 
 /// Apply `wrap` to the single output expression of a plain SELECT.
 fn wrap_single_projection(q: &mut Query, wrap: &str) -> bool {
-    let SetExpr::Select(sel) = &mut *q.body else { return false };
+    let SetExpr::Select(sel) = &mut *q.body else {
+        return false;
+    };
     if sel.projection.len() != 1 {
         return false;
     }
@@ -111,7 +126,6 @@ fn wrap_single_projection(q: &mut Query, wrap: &str) -> bool {
     }
 }
 
-
 struct Quals(Vec<String>);
 
 impl VisitorMut for Quals {
@@ -125,7 +139,12 @@ impl VisitorMut for Quals {
 }
 
 fn conjuncts(e: &Expr, out: &mut Vec<Expr>) {
-    if let Expr::BinaryOp { left, op: BinaryOperator::And, right } = e {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::And,
+        right,
+    } = e
+    {
         conjuncts(left, out);
         conjuncts(right, out);
     } else {
@@ -138,7 +157,10 @@ fn inner_aliases(sel: &Select) -> Vec<String> {
     for f in &sel.from {
         for t in std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)) {
             if let TableFactor::Table { name, alias, .. } = t {
-                v.push(alias.as_ref().map_or_else(|| name.0.last().map(|p| p.to_string()).unwrap_or_default(), |a| a.name.value.clone()));
+                v.push(alias.as_ref().map_or_else(
+                    || name.0.last().map(|p| p.to_string()).unwrap_or_default(),
+                    |a| a.name.value.clone(),
+                ));
             }
         }
     }
@@ -148,7 +170,9 @@ fn inner_aliases(sel: &Select) -> Vec<String> {
 /// Conditions of a scalar subquery that mention only outer tables are moved out as `CASE WHEN cond THEN (subquery) END`,
 /// because the engine can only decorrelate equalities between inner and outer columns.
 fn hoist_outer_conditions(q: &mut Query) -> Option<Expr> {
-    let SetExpr::Select(sel) = &mut *q.body else { return None };
+    let SetExpr::Select(sel) = &mut *q.body else {
+        return None;
+    };
     let inner = inner_aliases(sel);
     let sel_expr = sel.selection.take()?;
     let mut all = vec![];
@@ -157,11 +181,28 @@ fn hoist_outer_conditions(q: &mut Query) -> Option<Expr> {
     for c in all {
         let mut quals = Quals(vec![]);
         let _ = c.clone().visit(&mut quals);
-        if !quals.0.is_empty() && quals.0.iter().all(|q| !inner.contains(q)) { outer.push(c) } else { keep.push(c) }
+        if !quals.0.is_empty() && quals.0.iter().all(|q| !inner.contains(q)) {
+            outer.push(c)
+        } else {
+            keep.push(c)
+        }
     }
-    let join = |v: Vec<Expr>| v.iter().map(|e| format!("({e})")).collect::<Vec<_>>().join(" AND ");
-    sel.selection = if keep.is_empty() { None } else { parse_expr(&join(keep)) };
-    if outer.is_empty() { None } else { parse_expr(&join(outer)) }
+    let join = |v: Vec<Expr>| {
+        v.iter()
+            .map(|e| format!("({e})"))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    sel.selection = if keep.is_empty() {
+        None
+    } else {
+        parse_expr(&join(keep))
+    };
+    if outer.is_empty() {
+        None
+    } else {
+        parse_expr(&join(outer))
+    }
 }
 
 fn regclass_oid(name: &str) -> i64 {
@@ -180,26 +221,52 @@ fn regclass_oid(name: &str) -> i64 {
 }
 
 fn is_regclass(dt: &DataType) -> bool {
-    matches!(dt, DataType::Regclass) || matches!(dt, DataType::Custom(n, _) if n.to_string().to_lowercase().ends_with("regclass"))
+    matches!(dt, DataType::Regclass)
+        || matches!(dt, DataType::Custom(n, _) if n.to_string().to_lowercase().ends_with("regclass"))
 }
 
 /// Text-level replacements for statements the engine cannot express (correlated lateral functions, correlated
 /// non-equality subqueries). Keyed on psql 17 text; every other statement passes through unchanged.
 pub fn text(sql: &str) -> String {
     let t = sql.trim_start();
-    let oid_of = |marker: &str| t.split(marker).nth(1).map(|r| r.trim_start_matches(|c| c == '\'' || c == ' ').chars().take_while(|c| c.is_ascii_digit()).collect::<String>());
+    // SHOW <setting> for the settings clients ask about: served by current_setting().
+    let words: Vec<&str> = t.trim_end_matches(';').split_whitespace().collect();
+    if let [show, name] = words.as_slice()
+        && show.eq_ignore_ascii_case("show")
+        && !["all", "tables", "columns"].contains(&name.to_lowercase().as_str())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return format!("SELECT current_setting('{name}') AS {name}");
+    }
+    let oid_of = |marker: &str| {
+        t.split(marker).nth(1).map(|r| {
+            r.trim_start_matches(|c| c == '\'' || c == ' ')
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+    };
     if t.starts_with("SELECT pol.polname") {
         let oid = oid_of("pol.polrelid =").unwrap_or_default();
-        return format!("SELECT polname, polpermissive, NULL AS roles, NULL AS qual, NULL AS check_expr, 'SELECT' AS cmd FROM pg_catalog.pg_policy WHERE polrelid = {oid}");
+        return format!(
+            "SELECT polname, polpermissive, NULL AS roles, NULL AS qual, NULL AS check_expr, 'SELECT' AS cmd FROM pg_catalog.pg_policy WHERE polrelid = {oid}"
+        );
     }
     if t.starts_with("SELECT pubname") {
-        return "SELECT pubname, NULL AS a, NULL AS b FROM pg_catalog.pg_publication WHERE false".to_string();
+        return "SELECT pubname, NULL AS a, NULL AS b FROM pg_catalog.pg_publication WHERE false"
+            .to_string();
     }
     let mut out = sql.to_string();
-    if let (Some(a), Some(b)) = (out.find("(SELECT c.collname FROM pg_catalog.pg_collation c"), out.find(") AS attcollation")) {
+    if let (Some(a), Some(b)) = (
+        out.find("(SELECT c.collname FROM pg_catalog.pg_collation c"),
+        out.find(") AS attcollation"),
+    ) {
         out.replace_range(a..b + 1, "NULL");
     }
-    out.replace(" || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x)", "")
+    out.replace(
+        " || array(select 'toast.' || x from pg_catalog.unnest(tc.reloptions) x)",
+        "",
+    )
 }
 
 struct Pg;
@@ -235,7 +302,9 @@ impl VisitorMut for Pg {
                 let inner = std::mem::replace(&mut **expr, Expr::Identifier(Ident::new("x")));
                 *e = inner;
             }
-            Expr::Cast { expr, data_type, .. } => {
+            Expr::Cast {
+                expr, data_type, ..
+            } => {
                 if is_regclass(data_type)
                     && let Expr::Value(v) = &**expr
                     && let Some(name) = v.value.clone().into_string()
@@ -266,13 +335,28 @@ impl VisitorMut for Pg {
     }
 
     fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
-        let TableFactor::Table { name, args: Some(args), alias, .. } = t else { return ControlFlow::Continue(()) };
+        let TableFactor::Table {
+            name,
+            args: Some(args),
+            alias,
+            ..
+        } = t
+        else {
+            return ControlFlow::Continue(());
+        };
         last_only(name);
         let fname = name.to_string().to_lowercase();
         if ["pg_get_keywords"].contains(&fname.as_str()) {
             return ControlFlow::Continue(());
         }
-        let call = format!("{fname}({})", args.args.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
+        let call = format!(
+            "{fname}({})",
+            args.args
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let alias_name = alias.as_ref().map_or(fname.clone(), |a| a.name.to_string());
         let has_cols = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
         let text = if fname == "generate_series" || fname == "range" {
@@ -300,13 +384,18 @@ impl VisitorMut for Pg {
 
 /// `SELECT x.oid, x.*` and `SELECT NULL, NULL` are legal in PostgreSQL (duplicate output names); the engine wants unique names.
 fn hide_order_subqueries(q: &mut Query) {
-    let (SetExpr::Select(sel), Some(ob)) = (&mut *q.body, &mut q.order_by) else { return };
-    let OrderByKind::Expressions(list) = &mut ob.kind else { return };
+    let (SetExpr::Select(sel), Some(ob)) = (&mut *q.body, &mut q.order_by) else {
+        return;
+    };
+    let OrderByKind::Expressions(list) = &mut ob.kind else {
+        return;
+    };
     for (i, o) in list.iter_mut().enumerate() {
         if o.expr.to_string().to_lowercase().contains("select") {
             let alias = Ident::new(format!("__ord{i}"));
             let expr = std::mem::replace(&mut o.expr, Expr::Identifier(alias.clone()));
-            sel.projection.push(SelectItem::ExprWithAlias { expr, alias });
+            sel.projection
+                .push(SelectItem::ExprWithAlias { expr, alias });
         }
     }
 }
@@ -318,7 +407,10 @@ fn fix_set_expr(body: &mut SetExpr) {
                 .projection
                 .iter()
                 .filter_map(|i| match i {
-                    SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => Some(n.to_string()),
+                    SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(n),
+                        _,
+                    ) => Some(n.to_string()),
                     _ => None,
                 })
                 .collect();

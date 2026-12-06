@@ -10,9 +10,15 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 
 /// Runtime environment and configuration shared by every kind of session.
-pub fn base(mem_limit: Option<usize>) -> (SessionConfig, Arc<datafusion::execution::runtime_env::RuntimeEnv>) {
-    let mut rt = RuntimeEnvBuilder::new()
-        .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled));
+pub fn base(
+    mem_limit: Option<usize>,
+) -> (
+    SessionConfig,
+    Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+) {
+    let mut rt = RuntimeEnvBuilder::new().with_disk_manager_builder(
+        DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+    );
     if let Some(limit) = mem_limit {
         rt = rt.with_memory_limit(limit, 1.0);
     }
@@ -72,13 +78,18 @@ pub fn bind_text_params(plan: LogicalPlan, params: &[Option<String>]) -> Result<
 }
 
 /// Collect a stream into batches.
-pub async fn collect(stream: SendableRecordBatchStream) -> Result<Vec<datafusion::arrow::array::RecordBatch>> {
+pub async fn collect(
+    stream: SendableRecordBatchStream,
+) -> Result<Vec<datafusion::arrow::array::RecordBatch>> {
     use futures::TryStreamExt;
     stream.try_collect().await
 }
 
 /// Convenience for tests: run one statement to completion.
-pub async fn run(ctx: &SessionContext, sql: &str) -> Result<Vec<datafusion::arrow::array::RecordBatch>> {
+pub async fn run(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<Vec<datafusion::arrow::array::RecordBatch>> {
     let p = plan(ctx, sql).await?;
     collect(execute(ctx, p).await?).await
 }
@@ -108,24 +119,58 @@ pub struct StageError {
     pub err: datafusion::error::DataFusionError,
 }
 
+/// Parse, rewrite, plan and check one statement, tagging the failing stage.
+pub async fn plan_staged(
+    ctx: &SessionContext,
+    sql: &str,
+) -> std::result::Result<LogicalPlan, StageError> {
+    let e = |stage| move |err| StageError { stage, err };
+    let state = ctx.state();
+    let dialect = state.config().options().sql_parser.dialect;
+    let rewrite_on = std::env::var_os("NWDB_NO_REWRITE").is_none();
+    let text = if rewrite_on {
+        crate::rewrite::text(sql)
+    } else {
+        sql.to_string()
+    };
+    let mut stmt = state
+        .sql_to_statement(&text, &dialect)
+        .map_err(e(Stage::Parse))?;
+    if rewrite_on {
+        crate::rewrite::statement(&mut stmt);
+    }
+    let plan = state
+        .statement_to_plan(stmt)
+        .await
+        .map_err(e(Stage::Plan))?;
+    sql_options()
+        .verify_plan(&plan)
+        .map_err(e(Stage::Refused))?;
+    Ok(plan)
+}
+
+/// Bind text parameters and run a checked plan to completion.
+pub async fn exec_staged(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+    params: &[Option<String>],
+) -> std::result::Result<Vec<datafusion::arrow::array::RecordBatch>, StageError> {
+    let e = |stage| move |err| StageError { stage, err };
+    let plan = if params.is_empty() {
+        plan
+    } else {
+        bind_text_params(plan, params).map_err(e(Stage::Plan))?
+    };
+    let stream = execute(ctx, plan).await.map_err(e(Stage::Exec))?;
+    collect(stream).await.map_err(e(Stage::Exec))
+}
+
 /// Parse, rewrite, plan, check, bind text parameters and run to completion, tagging the failing stage.
 pub async fn run_staged(
     ctx: &SessionContext,
     sql: &str,
     params: &[Option<String>],
 ) -> std::result::Result<Vec<datafusion::arrow::array::RecordBatch>, StageError> {
-    let e = |stage| move |err| StageError { stage, err };
-    let state = ctx.state();
-    let dialect = state.config().options().sql_parser.dialect;
-    let rewrite_on = std::env::var_os("NWDB_NO_REWRITE").is_none();
-    let text = if rewrite_on { crate::rewrite::text(sql) } else { sql.to_string() };
-    let mut stmt = state.sql_to_statement(&text, &dialect).map_err(e(Stage::Parse))?;
-    if rewrite_on {
-        crate::rewrite::statement(&mut stmt);
-    }
-    let plan = state.statement_to_plan(stmt).await.map_err(e(Stage::Plan))?;
-    sql_options().verify_plan(&plan).map_err(e(Stage::Refused))?;
-    let plan = if params.is_empty() { plan } else { bind_text_params(plan, params).map_err(e(Stage::Plan))? };
-    let stream = execute(ctx, plan).await.map_err(e(Stage::Exec))?;
-    collect(stream).await.map_err(e(Stage::Exec))
+    let plan = plan_staged(ctx, sql).await?;
+    exec_staged(ctx, plan, params).await
 }

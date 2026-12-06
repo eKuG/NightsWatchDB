@@ -9,7 +9,8 @@ use nwdb_sql::scan::GenTable;
 
 fn ctx() -> datafusion::prelude::SessionContext {
     let ctx = new_session(None);
-    ctx.register_table("t", Arc::new(GenTable::new(10, 5, Duration::ZERO))).unwrap();
+    ctx.register_table("t", Arc::new(GenTable::new(10, 5, Duration::ZERO)))
+        .unwrap();
     ctx
 }
 
@@ -68,7 +69,10 @@ async fn read_only_and_no_files() {
         let r = engine::run(&c, sql).await;
         match r {
             Ok(b) => {
-                eprintln!("REFUSED? {sql}\n   -> NOT REFUSED, rows={}", b.iter().map(|b| b.num_rows()).sum::<usize>());
+                eprintln!(
+                    "REFUSED? {sql}\n   -> NOT REFUSED, rows={}",
+                    b.iter().map(|b| b.num_rows()).sum::<usize>()
+                );
                 leaked.push(*sql);
             }
             Err(e) => {
@@ -83,16 +87,28 @@ async fn read_only_and_no_files() {
     eprintln!("TABLE FUNCTIONS: {names:?}");
     for sql in ALLOWED {
         match engine::run(&c, sql).await {
-            Ok(b) => eprintln!("ALLOWED  {sql}: ok rows={}", b.iter().map(|b| b.num_rows()).sum::<usize>()),
-            Err(e) => eprintln!("ALLOWED? {sql}: ERROR {}", e.to_string().replace('\n', " | ")),
+            Ok(b) => eprintln!(
+                "ALLOWED  {sql}: ok rows={}",
+                b.iter().map(|b| b.num_rows()).sum::<usize>()
+            ),
+            Err(e) => eprintln!(
+                "ALLOWED? {sql}: ERROR {}",
+                e.to_string().replace('\n', " | ")
+            ),
         }
     }
-    for sql in ["SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables ORDER BY 1,2,3", "SELECT table_schema, table_name, column_name, ordinal_position, data_type FROM information_schema.columns WHERE table_name = 't'"] {
+    for sql in [
+        "SELECT table_catalog, table_schema, table_name, table_type FROM information_schema.tables ORDER BY 1,2,3",
+        "SELECT table_schema, table_name, column_name, ordinal_position, data_type FROM information_schema.columns WHERE table_name = 't'",
+    ] {
         let b = engine::run(&c, sql).await.unwrap();
         eprintln!("{sql}\n{}", pretty_format_batches(&b).unwrap());
     }
     // Plain `SessionContext::sql` (no options) is NOT safe: show what it would do.
     let unsafe_try = c.sql("CREATE TABLE sneaky AS SELECT 1 AS x").await;
-    eprintln!("ctx.sql without options: CREATE TABLE -> {:?}", unsafe_try.map(|_| "accepted"));
+    eprintln!(
+        "ctx.sql without options: CREATE TABLE -> {:?}",
+        unsafe_try.map(|_| "accepted")
+    );
     assert!(leaked.is_empty(), "not refused: {leaked:?}");
 }

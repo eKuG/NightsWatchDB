@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, Int64Array, RecordBatch, RecordBatchOptions, StringArray,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result;
@@ -16,7 +18,9 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+};
 
 /// What `scan` was called with.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,7 +99,9 @@ impl TableProvider for GenTable {
             filters: filters.iter().map(|f| f.to_string()).collect(),
             limit,
         });
-        let proj: Vec<usize> = projection.map(|p| p.to_vec()).unwrap_or_else(|| (0..self.schema.fields().len()).collect());
+        let proj: Vec<usize> = projection
+            .map(|p| p.to_vec())
+            .unwrap_or_else(|| (0..self.schema.fields().len()).collect());
         let schema = Arc::new(self.schema.project(&proj)?);
         let props = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
@@ -116,7 +122,10 @@ impl TableProvider for GenTable {
         }))
     }
 
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
     }
 }
@@ -145,14 +154,24 @@ fn make_batch(schema: &SchemaRef, proj: &[usize], from: usize, to: usize) -> Res
         .map(|&c| -> ArrayRef {
             match c {
                 0 => Arc::new(Int64Array::from_iter_values((from..to).map(|i| i as i64))),
-                1 => Arc::new(StringArray::from_iter_values((from..to).map(|i| format!("a{}", i % 100)))),
-                2 => Arc::new(StringArray::from_iter_values((from..to).map(|i| if i % 2 == 0 { "x" } else { "y" }))),
-                _ => Arc::new(StringArray::from_iter_values((from..to).map(|i| format!("u{i}")))),
+                1 => Arc::new(StringArray::from_iter_values(
+                    (from..to).map(|i| format!("a{}", i % 100)),
+                )),
+                2 => Arc::new(StringArray::from_iter_values(
+                    (from..to).map(|i| if i % 2 == 0 { "x" } else { "y" }),
+                )),
+                _ => Arc::new(StringArray::from_iter_values(
+                    (from..to).map(|i| format!("u{i}")),
+                )),
             }
         })
         .collect();
     let opts = RecordBatchOptions::new().with_row_count(Some(to - from));
-    Ok(RecordBatch::try_new_with_options(schema.clone(), cols, &opts)?)
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        cols,
+        &opts,
+    )?)
 }
 
 impl ExecutionPlan for GenExec {
@@ -175,15 +194,28 @@ impl ExecutionPlan for GenExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
     }
 
-    fn execute(&self, _partition: usize, _context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
         let mut builder = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), 2);
         let tx = builder.tx();
-        let (schema, proj, rows, step, delay, stats) =
-            (self.schema.clone(), self.proj.clone(), self.limit.map_or(self.rows, |l| l.min(self.rows)), self.batch_rows, self.delay, self.stats.clone());
+        let (schema, proj, rows, step, delay, stats) = (
+            self.schema.clone(),
+            self.proj.clone(),
+            self.limit.map_or(self.rows, |l| l.min(self.rows)),
+            self.batch_rows,
+            self.delay,
+            self.stats.clone(),
+        );
         builder.spawn_blocking(move || {
             let mut from = 0;
             while from < rows {

@@ -8,7 +8,12 @@ use futures::StreamExt;
 use nwdb_sql::engine::{self, new_session};
 use nwdb_sql::scan::GenTable;
 
-fn ctx_with(rows: usize, batch: usize, delay_ms: u64, mem: Option<usize>) -> (datafusion::prelude::SessionContext, Arc<GenTable>) {
+fn ctx_with(
+    rows: usize,
+    batch: usize,
+    delay_ms: u64,
+    mem: Option<usize>,
+) -> (datafusion::prelude::SessionContext, Arc<GenTable>) {
     let ctx = new_session(mem);
     let t = Arc::new(GenTable::new(rows, batch, Duration::from_millis(delay_ms)));
     ctx.register_table("t", t.clone()).unwrap();
@@ -24,16 +29,32 @@ async fn scan_arguments() {
         "SELECT a, count(*) FROM t WHERE b = 'x' GROUP BY a ORDER BY 2 DESC LIMIT 2",
     ] {
         let (ctx, t) = ctx_with(100, 10, 0, None);
-        let rows: usize = engine::run(&ctx, sql).await.unwrap().iter().map(|b| b.num_rows()).sum();
+        let rows: usize = engine::run(&ctx, sql)
+            .await
+            .unwrap()
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
         let calls = t.calls.lock().unwrap().clone();
         eprintln!("SQL: {sql}\n  rows={rows}\n  scan calls={calls:#?}");
         assert_eq!(calls.len(), 1);
     }
     // Plan text for the first statement.
     let (ctx, _t) = ctx_with(100, 10, 0, None);
-    let p = engine::plan(&ctx, "EXPLAIN SELECT a FROM t WHERE ts >= 1 AND ts < 9 AND b = 'x' LIMIT 3").await.unwrap();
-    for b in engine::collect(engine::execute(&ctx, p).await.unwrap()).await.unwrap() {
-        eprintln!("{}", datafusion::arrow::util::pretty::pretty_format_batches(&[b]).unwrap());
+    let p = engine::plan(
+        &ctx,
+        "EXPLAIN SELECT a FROM t WHERE ts >= 1 AND ts < 9 AND b = 'x' LIMIT 3",
+    )
+    .await
+    .unwrap();
+    for b in engine::collect(engine::execute(&ctx, p).await.unwrap())
+        .await
+        .unwrap()
+    {
+        eprintln!(
+            "{}",
+            datafusion::arrow::util::pretty::pretty_format_batches(&[b]).unwrap()
+        );
     }
 }
 
@@ -48,14 +69,25 @@ async fn memory_limit_is_enforced_without_spilling() {
         let (ctx, _t) = ctx_with(400_000, 8192, 0, mem);
         let r = engine::run(&ctx, sql).await;
         match &r {
-            Ok(b) => eprintln!("MEM {sql}: UNEXPECTED OK rows={}", b.iter().map(|b| b.num_rows()).sum::<usize>()),
-            Err(e) => eprintln!("MEM {sql}:\n  {e}\n  debug-variant={:?}", std::mem::discriminant(e)),
+            Ok(b) => eprintln!(
+                "MEM {sql}: UNEXPECTED OK rows={}",
+                b.iter().map(|b| b.num_rows()).sum::<usize>()
+            ),
+            Err(e) => eprintln!(
+                "MEM {sql}:\n  {e}\n  debug-variant={:?}",
+                std::mem::discriminant(e)
+            ),
         }
         assert!(r.is_err(), "{sql}");
     }
     // The same query with a generous cap works.
     let (ctx, _t) = ctx_with(400_000, 8192, 0, Some(2 * 1024 * 1024 * 1024));
-    let b = engine::run(&ctx, "SELECT count(*) FROM (SELECT u, count(*) FROM t GROUP BY u)").await.unwrap();
+    let b = engine::run(
+        &ctx,
+        "SELECT count(*) FROM (SELECT u, count(*) FROM t GROUP BY u)",
+    )
+    .await
+    .unwrap();
     eprintln!("MEM ok with large cap: {b:?}");
 }
 
@@ -67,18 +99,30 @@ async fn deadline_and_producer_stop() {
     let started = Instant::now();
     let r = tokio::time::timeout(Duration::from_millis(300), engine::collect(stream)).await;
     assert!(r.is_err(), "deadline must fire");
-    eprintln!("DEADLINE fired after {:?}; batches so far={}", started.elapsed(), t.stats.batches.load(Ordering::SeqCst));
+    eprintln!(
+        "DEADLINE fired after {:?}; batches so far={}",
+        started.elapsed(),
+        t.stats.batches.load(Ordering::SeqCst)
+    );
     // The stream was dropped with the timed-out future; the producer must notice on its next send.
     let t0 = Instant::now();
     while !t.stats.stopped_by_drop.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let after = t.stats.batches.load(Ordering::SeqCst);
-    eprintln!("DEADLINE producer stopped_by_drop={} after {:?}, batches={after}", t.stats.stopped_by_drop.load(Ordering::SeqCst), t0.elapsed());
+    eprintln!(
+        "DEADLINE producer stopped_by_drop={} after {:?}, batches={after}",
+        t.stats.stopped_by_drop.load(Ordering::SeqCst),
+        t0.elapsed()
+    );
     assert!(t.stats.stopped_by_drop.load(Ordering::SeqCst));
     assert!(!t.stats.finished.load(Ordering::SeqCst));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(after, t.stats.batches.load(Ordering::SeqCst), "no batches after stop");
+    assert_eq!(
+        after,
+        t.stats.batches.load(Ordering::SeqCst),
+        "no batches after stop"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -93,7 +137,12 @@ async fn early_drop_stops_producer() {
     while !t.stats.stopped_by_drop.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    eprintln!("DROP producer stopped_by_drop={} in {:?}, batches={}", t.stats.stopped_by_drop.load(Ordering::SeqCst), t0.elapsed(), t.stats.batches.load(Ordering::SeqCst));
+    eprintln!(
+        "DROP producer stopped_by_drop={} in {:?}, batches={}",
+        t.stats.stopped_by_drop.load(Ordering::SeqCst),
+        t0.elapsed(),
+        t.stats.batches.load(Ordering::SeqCst)
+    );
     assert!(t.stats.stopped_by_drop.load(Ordering::SeqCst));
 }
 
