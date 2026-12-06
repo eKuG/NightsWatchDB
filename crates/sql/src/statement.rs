@@ -40,10 +40,10 @@ pub(crate) struct Parsed {
 /// Levels of nesting a statement may have: expressions, sub-selects, and the operands of a chain of
 /// operators count one level each. Later stages (planning, running the plan, dropping it) recurse once
 /// per level on stacks this crate does not choose; see the README for how the number was measured.
-pub(crate) const MAX_DEPTH: usize = 100;
+pub(crate) const MAX_DEPTH: usize = 50;
 /// Tables one FROM clause may name: each is a level of joins in the plan, and running a join nests the
 /// streams of its inputs, which costs far more stack per level than an expression does.
-pub(crate) const MAX_TABLES: usize = 25;
+pub(crate) const MAX_TABLES: usize = 12;
 /// Tokens that can open a level (anything but names, literals and separators) one text may have. This
 /// is what keeps the depth measure itself within the stack of the thread that runs it: no tree is deeper
 /// than this.

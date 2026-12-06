@@ -108,10 +108,10 @@ touches the tree, and a statement over a bound fails with `TooComplex`:
   but names, literals and separators) number at most 20,000; this is flat (no
   recursion), and bounds the depth the next check can meet;
 - `UNION`, `INTERSECT` and `EXCEPT` appear at most 100 times;
-- expressions and sub-selects nest at most 100 levels (a chain of `a + b + c`
+- expressions and sub-selects nest at most 50 levels (a chain of `a + b + c`
   nests one level per operator); the measure stops at the first level over
   the limit, so it recurses at most that deep;
-- a FROM clause names at most 25 tables (each is a level of joins in the plan; a
+- a FROM clause names at most 12 tables (each is a level of joins in the plan; a
   `UNION` of many selects is not a chain, and is bounded by the count above);
 - a parameter number is at most 65,535 (checked before anything is sized by
   it).
@@ -122,11 +122,12 @@ too, and in a few places it backtracks over it and reports a syntax error.
 
 How the numbers were measured (debug build, a runtime worker with the 2 MiB
 stack that is the default; the largest input that ran, and the smallest that
-overflowed): a chain of `n+n+...` or `s||s||...` over a column, in the select
-list or in `WHERE`, ran at 400 operators and overflowed at 600; tables in one
-`FROM` list or one join chain ran at 100 and overflowed at 150 (the nested
-streams of a join cost far more per level than an expression). The limits are
-a quarter of the sizes that ran: 100 levels and 25 tables.
+overflowed): a chain of `n+n+...` or `s||s||...` over a column ran at 200
+operators in the select list and overflowed at 300 (in `WHERE` it ran at 400
+and overflowed at 600); tables in one `FROM` list or one join chain ran at 50
+and overflowed at 100 (the nested streams of a join cost far more per level
+than an expression). The limits are a quarter of the smallest sizes that ran:
+50 levels and 12 tables.
 
 `StatementKind` says who answers a statement:
 
@@ -634,7 +635,7 @@ the message is read. An array parameter has one dimension.
 | `max_stored_bytes` | 64 MiB for the whole server | prepared statements and bound portals of all connections are charged to one budget: a statement its text plus 2 KiB plus 128 bytes per result column and parameter, a portal 2 KiB plus 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
 | result columns | 1,664 per statement | a statement with more fails at `Parse` with 54011 (the count in a RowDescription is 16 bits) |
 | parameters | 65,535 per statement | a statement that uses a parameter number over it fails at `Parse` with 54001 |
-| nesting, tables | 100 levels, 25 tables in one FROM clause | 54001 (see Statement text and depth) |
+| nesting, tables | 50 levels, 12 tables in one FROM clause | 54001 (see Statement text and depth) |
 | `startup_timeout` | 10 s | a client that has not finished start-up is closed |
 | `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
 | statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |

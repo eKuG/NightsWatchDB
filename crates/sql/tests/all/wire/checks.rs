@@ -1057,8 +1057,8 @@ async fn statements_nested_too_deeply_are_errors_and_the_server_process_lives() 
         }
         // Chains and nesting the engine can run still run.
         for sql in [
-            repeated("select ", "1", "+", 60),
-            repeated("select 1 where ", "true", " and ", 80),
+            repeated("select ", "1", "+", 40),
+            repeated("select 1 where ", "true", " and ", 40),
             format!("select {}1{}", "(".repeat(20), ")".repeat(20)),
             format!("select {}1{}", "(select ".repeat(10), ")".repeat(10)),
         ] {
