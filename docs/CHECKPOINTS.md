@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [██████████░░░░░░]  10 of 16 checkpoints
+Progress  [███████████░░░░░]  11 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -20,7 +20,7 @@ Progress  [██████████░░░░░░]  10 of 16 checkpoin
 | 7 | Scores and annotations | done |
 | 8 | Logs | done |
 | 9 | Metrics | done |
-| 10 | SQL and a Postgres-compatible endpoint | |
+| 10 | SQL and a Postgres-compatible endpoint | done |
 | 11 | OTel-Arrow door | |
 | 12 | Semantic-convention mapping | |
 | 13 | Object-store backend | |
@@ -492,7 +492,8 @@ record of its own, attached to a trace or to one span of it.
   arrive within a deadline. No cross-origin permission is ever granted.
 
 Not built: deleting traces or spans, annotations arriving over OTLP, and a
-summary of scores over time. The last waits for SQL.
+summary of scores over time. The last waited for SQL, which checkpoint 10
+built: a summary of scores is a query over the `annotations` table.
 
 How it was tested: the encodings and the part file against truncation at
 every length and every single flipped bit (no flipped bit yields a wrong
@@ -650,7 +651,7 @@ searched over HTTP.
 
 Not built: OTLP/HTTP, live tail, patterns, metrics from logs, ascending order,
 de-duplication of retried records, a text query over the memory buffer, and
-SQL.
+SQL (built in checkpoint 10: the `logs` table).
 
 How it was tested: the table, the part files and the merge against truncation
 and against every byte of the five files set to three other values; random
@@ -939,7 +940,8 @@ can be listed, aggregated and read back over HTTP.
 
 Not built: PromQL, the Prometheus API and remote write, a label index, rollups,
 queries of summary points, a cap on the number of series, conversion between
-delta and cumulative, extrapolation in `rate`, OTLP/HTTP, and SQL.
+delta and cumulative, extrapolation in `rate`, OTLP/HTTP, and SQL (built in checkpoint 10: the
+`metric_series` and `metric_points` tables).
 
 How it was tested: the part files against truncation and damaged bytes; the
 series id against fixed ids; the bucket math against 37 hand-computed cases
@@ -1033,7 +1035,7 @@ points is a second rule to keep right and the cost is stated instead (see the
 limits); exemplars as a table of their own, because they stay with their point
 and cost little (0.07 bytes a point in the experiment); attribute columns
 promoted out of the attributes; summary quantiles, which are stored and listed
-and wait for SQL; a label index; rollups; extrapolation in `rate`; splitting a
+(checkpoint 10 reads them through SQL); a label index; rollups; extrapolation in `rate`; splitting a
 point's amount over its interval, so that the buckets of a range add up to its
 total; and a conversion between delta and cumulative.
 
@@ -1042,9 +1044,10 @@ Known limits at this checkpoint:
 - There is no label index. An attribute filter or a `by` reads every series of
   the stream in each part of the range.
 - No PromQL, no Prometheus API and no remote write. Metrics are read through
-  the four routes, and `rate` has no extrapolation, so it is not Prometheus
+  the four routes (and, since checkpoint 10, through SQL), and `rate` has no extrapolation, so it is not Prometheus
   `rate()`.
-- Summary points are stored and listed, and cannot be queried.
+- Summary points are stored and listed, and cannot be queried over HTTP. SQL,
+  built in checkpoint 10, reads them in `metric_points`.
 - Open files grow with live parts: 3 for a metric part, 8 for a log part and 9
   for a span part. The server raises its soft limit to the hard limit at
   start-up. Readers that open files on demand are left for a later checkpoint.
@@ -1079,3 +1082,270 @@ Known limits at this checkpoint:
 - The fixes of the examinations have not had a further independent
   examination.
 - No authentication or TLS.
+
+
+## Checkpoint 10: SQL and a PostgreSQL-compatible endpoint
+
+The stored traces, logs, metrics and annotations can be queried with SQL from
+any PostgreSQL client. The server has a second listener that speaks the
+PostgreSQL wire protocol, read-only, and six tables behind it. The pass mark
+is that a desktop database tool shows the table tree and runs a `SELECT`. The
+final check with the desktop tool is made by the maintainer by hand. What was
+checked automatically, against the real server image with generated data:
+`psql` 17, CloudBeaver (the web edition of DBeaver, which uses the same
+PostgreSQL driver and the same catalog code as the desktop tool) and Grafana's
+PostgreSQL data source. CloudBeaver connected, showed the tree down to the six
+tables with their columns, opened the data view of each table and ran
+`SELECT`, aggregate, filter and sort statements. Grafana's health check, table
+and column lists, and time series and table queries ran with no error
+response. `psql` ran `\dt`, `\d`, counts, filters, a join, `attr()`, `\bind`,
+`\watch` and a cancel with Ctrl-C.
+
+What was built:
+
+- **Six scans in the engine** (`nwdb-engine`, `src/scan/`): logs, metric
+  points, metric series, spans, annotations and traces. Each takes a snapshot
+  by value and returns an iterator of Arrow batches with the columns asked
+  for; the engine has no SQL library in it. A time range is a hint: every
+  visible row in it is returned, and others may be. A scan has a limit on its
+  state in bytes and a stop flag that ends it. Each follows the rule the
+  product already has for its kind. A log record is one row. A span is one row,
+  the copy that arrived first (the trace view's rule). A metric point is one row
+  for each series and time, the first copy in snapshot order. A metric series is
+  one row for each stream and series. An annotation is the newest record of its
+  identity unless that is a delete, with no pruning by time, because a newer
+  record replaces an older one whatever its time. A trace is the summary the
+  trace list shows, which counts every copy of a span until a merge. The
+  segment crate gained the reads this needed (summary rows by key, annotation
+  cursors that can be held), and the span search's rival-copy code and the
+  metric merge were reshaped so that scans could share them. Their tests passed
+  unchanged.
+- **The SQL core** (`nwdb-sql`, on DataFusion 56, pinned exactly): storage is
+  seen only through a `Source` and a `Table` interface, with one `Source` call,
+  and so one snapshot, for each statement. A statement is parsed, planned and
+  run with a memory pool that does not spill, a deadline, a cap on statements
+  running at once, cancel, and read-only enforced in three layers. A generated
+  catalog (`pg_catalog`, `information_schema` and the functions clients call)
+  makes the clients' own queries work, with PostgreSQL 17's type rows.
+- **Six tables:** `spans`, `traces`, `logs`, `metric_series`, `metric_points`
+  and `annotations`. Ids are lower-case hex text. Every stored time is a
+  `bigint` of nanoseconds and also a `timestamptz` twin. Attributes, events,
+  links, bodies, resources and scopes are JSON text, and the function
+  `attr(json, key)` reads one key. A filter on time, and `trace_id = '...'` on
+  spans, reach the storage; SQL filters the rest.
+- **The wire front end** (`nwdb-sql`, `wire`, on `pgwire` 0.43's message types
+  with a connection loop of this crate's own): the simple and extended
+  protocols, text and binary values, cancel in every phase, several statements
+  in one text, results streamed in constant memory, transaction state reported
+  as a client expects, and PostgreSQL error codes.
+- **The server flag.** `--pg-addr` (`NWDB_PG_ADDR`), default `127.0.0.1:4322`;
+  an empty value turns the endpoint off. SQL runs on a runtime and threads of
+  its own, so a heavy statement cannot take a thread that ingest needs. The
+  end-to-end script now checks the six tables with `psql` after the load and
+  after a clean stop.
+- **Limits** at the defaults: 64 sessions; a message of at most 4 MiB and a
+  statement text of at most 256 KiB; 256 MiB of operator memory, 64 MiB of scan
+  state and 60 s for each statement; 8 statements at once; 64 MiB for what is
+  prepared across all sessions. A statement is also bounded by its structure:
+  512 levels, 64 relations, 100 set operations, a weight and a plan of 70,000
+  nodes, all measured with every reference to a CTE expanded.
+
+Decisions (the reasons are in [design](DESIGN.md), decisions 25 to 33):
+
+- SQL runs on an embedded engine that sees storage only as tables; it is for
+  ad-hoc reads and is never in the write path. The scans are in the engine and
+  do not depend on the SQL library.
+- One crate holds the SQL library and the wire front end. The server library
+  does not link it: `main.rs` composes the endpoint behind the Cargo feature
+  `sql`, which is on by default. A test binary that linked DataFusion is about
+  0.5 GB, and the server has 44 of them.
+- The default port is 4322 on loopback. 5432 would collide with a local
+  PostgreSQL and stop the server from starting.
+- Trust authentication and no TLS, as on the HTTP API. Anyone who can reach the
+  address can read everything.
+- Read-only. There is no SQL write path, so no write can reach the log.
+- Statements run on threads this crate owns, with large stacks, and the caller
+  is answered at the deadline or the cancel at once.
+- Statements are bounded by their structure (what recurses or grows), not by
+  their length.
+- No spilling to disk. A sort or join over the memory limit fails with a
+  message that says to add a `LIMIT` or a `WHERE`.
+- Rewrites that could change what a statement means run only on statements that
+  read nothing but catalog tables. A statement over stored data gets only the
+  rewrites that keep its meaning; when the library cannot plan it, it gets the
+  library's own error or a plain "not supported", never another answer.
+
+How it was tested: the scans against a model of each product read, with random
+worlds, restarts and the stop flag; a corpus of 80 statements recorded from
+`psql`, CloudBeaver and Grafana, each asserted on content; every read-only form
+(DDL, DML, `COPY`, file paths, file-reading functions, engine options, several
+statements); the wire protocol over real sockets, with a counting allocator for
+memory and live `psql` in a container; and the end-to-end run. The SQL crate's
+tests are one binary (a second one that links the SQL library costs 0.3 to 0.5
+GB of disk): 269 tests, and 4 more are ignored (measurements run by hand).
+
+Removal checks took a rule or a fix out again to see a test fail, piece by
+piece: 18 rules in the annotation and trace scans, 16 in the span scan, 15 in
+the SQL core, 14 in the wire front end and 15 in the tables, and more for each
+fix. In each of those pieces between one and four rules were caught by no test,
+and got one. One (that the tables of one statement share one snapshot) has no
+reliable test from outside the crate and is checked by reading.
+
+The independent examinations were done as proofs: each finding is a failing
+test before it is fixed, so the number of failing tests is the number of
+proofs.
+
+- **Before the code,** an examination of the design, read-only. It found that
+  the product already has two rules for a span (the trace view and search show
+  one copy; the list and the token totals count copies until a merge), that
+  reading the parts and then the buffer is the wrong order for points,
+  annotations and traces, that pruning annotations by time would bring back
+  replaced and deleted ones, and that a held snapshot keeps buffer memory the
+  engine does not count. The design was changed before any scan was written.
+- **The scans** (two examiners, 16 and 13 tests, 7 and 5 failing). No scan
+  returned a wrong, missing or repeated row. They held more than they said: a
+  buffered batch could pass its row limit, the log read-ahead held 150 MiB for
+  64 KiB bodies, a trace scan decoded a whole summary row group for each split
+  trace without charging it (29.6 MB against a limit of 1 MiB, and 650 times
+  slower), a stop was not seen while the metric buffer was sorted, and a metric
+  series' description changed when a flush ended. All were fixed.
+- **A second look at those fixes** (14 tests, 6 failing). The scan of traces was
+  refused at every state limit, the SQL default included, once its cache was
+  full and a new group was charged: split traces broke every SQL `traces` scan.
+  It also held 69 MB before it refused at 1 MiB, and did not see a stop during
+  its sorts, which made the test of "stops" a coin flip (it failed 3 of 8 runs).
+  Fixed; the test now compares with a ratio that a loaded machine does not
+  break.
+- **The wire front end** (22 tests, 13 failing). **A statement of about 600
+  bytes, `select 1+1+...` 300 times, ended the whole server process:** the
+  planner recursed past the stack of a runtime thread. 144 silent sockets locked
+  every client out. Parsing cost 348 times the size of a message (1 MiB of text,
+  365 MB), a stored prepared statement held 165 times its text, a cancel dropped
+  the session of a slow reader, a closed connection did not stop its statement,
+  and a count of columns or parameters wrapped its 16 bits. All 13 were fixed.
+- **The SQL core and the tables** (35 tests, 24 failing). Three statements ended
+  the process: `SELECT $1000000000` (a 24 GB allocation), `repeat(...)` of a
+  large string (8 GB) and an operator chain of 100,000 terms. The deadline and
+  the cancel were not seen inside one call of a function or one planning step (a
+  30,000-item `IN` list planned for 13.6 s against a deadline of 1 s), the
+  memory pool did not bound a value that one call builds, and the rewrites that
+  make catalog statements work changed the meaning of ordinary ones (a `min()`
+  around a scalar subquery, a hoisted condition that gave NULL for 0,
+  `ARRAY(subquery)` losing its `ORDER BY`). The matching of `psql`'s own
+  statements was by substring and could panic. The fixes were: the structural
+  bounds, caps on the functions that build large values, the rewrite rule above,
+  and a catch for panics.
+- **A second look at the wire and core fixes** (19 tests, 14 failing). **The
+  process ended again, with about 4.6 KB of text:** a parenthesised join of 150
+  tables, a chain of 75 CTEs, derived tables nested 15 deep. The first fix had
+  bounded the spelling (50 levels, 12 tables in one FROM) and not what the
+  planner builds from it. Three statements of 750 bytes (14 CTEs, each reading
+  the one before) kept every runtime thread of SQL busy for about 13 s, and four
+  statements of 40 CTEs that read the one before twice, once cancelled, still
+  held every planning thread, so that all other statements were refused. Names of
+  statements were not charged, one connection could fill the server's budget for
+  prepared statements with 15 `Parse` messages, and an array parameter cost 55
+  times its size.
+- **The third round measured the expanded statement and the plan.** The first
+  two fix rounds had each bounded the surface, and an examiner had found a
+  deeper shape each time. The second moved all work to threads the crate owns (a
+  thread with a 64 MiB stack for each running statement, 256 MiB stacks for
+  planning), which kept the stack from overflowing and did not bound the time of
+  an expanded statement. This round counts levels, relations and weight with
+  every reference to a CTE expanded, in one walk of the text (so 40 CTEs that
+  double are measured from their text, not run), and counts the plan's nodes,
+  depth and weight once it is planned. The limits were measured again on the
+  stacks the crate owns, with the bounds lifted and the size of each shape
+  doubled until it was refused or took 20 s: no shape ended the process at any
+  size it reached. Time ended them, not the stack. The old bounds were 40 times
+  below the stack limit and still missed the expansion; the new ones are a
+  quarter or less of the largest size that ran (512 levels against chains of
+  2,048, 64 relations against joins of 1,024 and more). Removal checks of three
+  of the new bounds failed as expected. The slowest statements accepted take
+  about 2 s in a debug build.
+
+Altogether 69 proofs failed over the six sets of examinations (7 and 5, 6, 13,
+24 and 14) and the suite passes with none failing.
+
+Live clients found what the recorded statements could not. The first run of
+CloudBeaver against the real server showed every scalar column as one generic
+type (the rows of `pg_type` were not PostgreSQL's), array columns as
+`{"{claude-sonnet-4-5}"}`, timestamps without a zone, about twenty folders of
+the navigator failing to open, and a "Dependencies" statement that joined more
+than 12 tables and was refused. The type rows now are PostgreSQL 17's, the
+folders open (empty, because the database has no triggers, rules or policies),
+and the statement is accepted under the new bounds. A click on a column header
+of the data viewer still fails on the spans table: it sends a sort with no
+`LIMIT`, which needs more memory than the limit when the JSON text is large, and
+nothing spills. The error says what to do.
+
+What a client that can reach the port can still do. It can read every row and
+every value, because there is no authentication. It can run statements that
+together take a few gigabytes (the worst case at the defaults is about 3.6 GiB
+for running statements, parsing and buffers), and a value built by repeated
+concatenation can reach 2 GiB outside the memory pool. A regular expression with
+nested counted repetition can keep one statement running for minutes: the caller
+is answered at the deadline, but the statement keeps its slot, its thread and
+its CPU until the call returns. Eight such statements take every slot, and every
+other statement then waits one second and fails. The four planning threads can
+be kept busy for about 2 s at a time. 64 sessions can be held open, and there is
+no idle timeout (the system ends a session whose peer has vanished). A flood of
+sockets that each send one byte can still close a client in the middle of its
+start-up. The endpoint is for trusted clients on a trusted network.
+
+Not built: TLS, passwords or SCRAM, `COPY`, writes of any kind, `LISTEN` and
+`NOTIFY`, multi-dimensional array parameters, spilling to disk, indexes or
+constraints in the catalog, and PromQL (metrics are queried through SQL).
+
+Known limits at this checkpoint:
+
+- No authentication and no TLS on the SQL endpoint, and the limits above.
+- A sort, join or aggregate over the memory limit of a statement (256 MiB by
+  default) fails. DBeaver and CloudBeaver trigger it by sorting the whole spans
+  table from a column header.
+- Only a time range, and `trace_id` on spans, reach the storage. Any other
+  filter scans every row of the table, and series and annotations are always
+  scanned whole. A `LIMIT` stops a scan early.
+- A statement reads at most 8 stored tables at once (a table read twice counts
+  twice).
+- A call of a function, and planning, cannot be interrupted once begun. The
+  caller is answered at the deadline, and the slot is held until the call ends.
+- The operators of a statement run on one thread, so a heavy aggregate uses one
+  core.
+- `traces.span_count` and the token sums count every copy of a span until a
+  merge, and `spans` shows one. After a retry that crossed a flush the two differ
+  for the same trace. SQL has no `(from, to]` range and no default range, and
+  points flagged "no recorded value" are rows, unlike the API (the README of
+  `nwdb-sql` lists the differences).
+- Two kinds of statement over stored data are refused: a correlated scalar
+  subquery with a condition on the outer row inside, and `ARRAY(subquery)`.
+  `SHOW ALL`, `SHOW TABLES` and `DESCRIBE` are refused.
+- The statements that `psql`, CloudBeaver and Grafana send were recorded for
+  one version of each (`psql` 17, CloudBeaver 26.3, Grafana 13). Another client
+  may send a statement the catalog does not answer. Seven of `psql` 17's `\d`
+  queries are answered by replacements tied to that version, and a few `psql`
+  commands (`\dp`, `\dd`, `\dL`, `\dC`, `\do`, `\dc`, `\dy`, `\dRp`, `\dF`)
+  still fail.
+- The server binary and the container image are larger because of the SQL
+  library; `--no-default-features` builds a server without it.
+- The fixes of the third round have not had a further independent examination.
+
+What was learned about method:
+
+- A test that something must stop needs a time limit of its own. A removal
+  check that took out the deadline made the test that covered it wait for ever,
+  and it went unnoticed for 21 minutes. The same happened to a spin loop in
+  checkpoint 9.
+- A bound has to measure the thing that recurses or grows, not its spelling. A
+  limit on the nesting of brackets did not limit a chain of CTEs that expands at
+  planning, and a limit on the length of a text did not limit what 260 bytes of
+  memory for each byte of text cost.
+- A second look at every fix round paid off each time. Each found something that
+  the round before had made or missed, twice a crash.
+- Live tools found what a captured corpus could not: type rows that made every
+  column look the same, folders that failed on a missing table, a sort that the
+  viewer sends. The corpus holds only what a client sent on the day it was
+  recorded.
+- A spike measured the cost of the dependency before the design was fixed. It
+  is why the SQL library is in one crate outside the server library, so that the
+  44 server test binaries stay small.
