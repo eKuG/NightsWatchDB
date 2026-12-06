@@ -590,6 +590,41 @@ fn a_stop_between_batches_ends_the_scan() {
     }
 }
 
+/// A stop is seen in the middle of a long run of deletes, where no batch is
+/// made and so no check before a batch comes up.
+#[test]
+fn a_stop_is_seen_while_skipping_deletes() {
+    for flushed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = open(opts(dir.path()));
+        span(&e, 1, 1, 100);
+        for k in 0..100 {
+            let items: Vec<Annotation> = (0..1_000)
+                .map(|i| delete(1, None, &format!("n{k}-{i}"), "h"))
+                .collect();
+            annotate(&e, items);
+        }
+        if flushed {
+            e.flush().unwrap();
+        }
+        let l = limits();
+        let stop = l.stop.clone();
+        let it = e.snapshot().scan_annotations(&[], l).unwrap();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let results: Vec<_> = it.collect();
+        stopper.join().unwrap();
+        assert!(
+            matches!(results.as_slice(), [Err(Error::Unavailable(_))]),
+            "flushed: {flushed}, {} results",
+            results.len()
+        );
+        e.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn state_over_the_limit_is_an_error_not_growth() {
     let dir = tempfile::tempdir().unwrap();
