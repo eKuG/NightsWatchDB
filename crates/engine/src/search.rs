@@ -1,7 +1,7 @@
 //! Full-text search over the parts of a snapshot.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use arrow_array::types::Int32Type;
 use arrow_array::{
@@ -13,6 +13,7 @@ use nwdb_segment::{PartReader, SearchLimits};
 use nwdb_textindex::Query;
 
 use crate::query::{Snapshot, column};
+use crate::rivals::Rivals;
 
 /// Parameters of [`Snapshot::search`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,109 +151,6 @@ impl Held {
             self.hits.pop_last();
         }
         self.hits.insert(key, hit);
-    }
-}
-
-/// For each span id, the smallest `(arrival, part)` among its copies.
-type Earliest = HashMap<[u8; 8], (u64, usize)>;
-
-/// The most span entries the winner cache of one search holds in total. One
-/// trace with more spans than this is still held whole.
-const RIVALS_MAX_ENTRIES: usize = 1 << 20;
-
-/// The winners of the split traces a search asked about. When adding a trace
-/// would take the span entries of all traces past `max_entries`, it is emptied
-/// first: that costs reads again later, never a wrong answer.
-struct WinnerCache {
-    traces: HashMap<TraceId, Earliest>,
-    entries: usize,
-    max_entries: usize,
-}
-
-impl WinnerCache {
-    fn new() -> Self {
-        Self {
-            traces: HashMap::new(),
-            entries: 0,
-            max_entries: RIVALS_MAX_ENTRIES,
-        }
-    }
-
-    fn insert(&mut self, trace: TraceId, best: Earliest) {
-        if self.entries + best.len() > self.max_entries {
-            self.traces.clear();
-            self.entries = 0;
-        }
-        self.entries += best.len();
-        self.traces.insert(trace, best);
-    }
-}
-
-/// Decides whether a row of one part is the copy of its span that is shown.
-///
-/// A span stored in several parts is shown from the row with the smallest
-/// `arrival`; among equal values, from the part that is first in the list. A
-/// trace that is not in the split map is in one part, which never holds a
-/// span twice, so its rows win without a lookup. For a trace that is in the
-/// map, the span ids and `arrival` of the trace's rows are read once from
-/// every part that holds it (the one being searched included) and the winner
-/// of each span id is kept for the rest of the search, so a split trace costs
-/// one read per holder however many parts have matching rows in it.
-struct Rivals<'a> {
-    snapshot: &'a Snapshot,
-    /// The part being searched.
-    part: usize,
-    /// For each split trace asked about, the smallest `(arrival, part)` of
-    /// each of its span ids among all holders.
-    cache: WinnerCache,
-    /// Reads of a trace in a holder.
-    lookups: u64,
-}
-
-impl<'a> Rivals<'a> {
-    fn new(snapshot: &'a Snapshot) -> Self {
-        Self {
-            snapshot,
-            part: 0,
-            cache: WinnerCache::new(),
-            lookups: 0,
-        }
-    }
-
-    /// True if another part holds a copy of the span that wins over this one.
-    /// The time range and the query play no part: a copy that does not match
-    /// still hides the ones that arrived after it.
-    fn beaten(&mut self, trace: TraceId, span: SpanId, arrival: u64) -> Result<bool> {
-        let Some(holders) = self.snapshot.vis.split.holders(&trace) else {
-            return Ok(false);
-        };
-        if !self.cache.traces.contains_key(&trace) {
-            let mut best = Earliest::new();
-            for &h in holders {
-                let h = h as usize;
-                self.lookups += 1;
-                let reader = &self.snapshot.vis.parts[h].reader;
-                let batches = reader.read_trace(trace, Some(&[col::SPAN_ID, col::ARRIVAL]))?;
-                for batch in batches.into_iter().flatten() {
-                    let spans: &FixedSizeBinaryArray = column(&batch, col::SPAN_ID)?;
-                    let arrivals: &UInt64Array = column(&batch, col::ARRIVAL)?;
-                    for r in 0..batch.num_rows() {
-                        let id = SpanId::from_slice(spans.value(r))?.0;
-                        let rank = (arrivals.value(r), h);
-                        best.entry(id)
-                            .and_modify(|b| *b = (*b).min(rank))
-                            .or_insert(rank);
-                    }
-                }
-            }
-            self.cache.insert(trace, best);
-        }
-        Ok(self
-            .cache
-            .traces
-            .get(&trace)
-            .and_then(|best| best.get(&span.0))
-            .is_some_and(|&winner| winner < (arrival, self.part)))
     }
 }
 
@@ -404,7 +302,7 @@ fn collect(
     rows: &[u32],
     query: &SearchQuery,
     held: &mut Held,
-    rivals: &mut Rivals<'_>,
+    rivals: &mut Rivals<&Snapshot>,
     stats: &mut SearchStats,
 ) -> Result<()> {
     let mut i = 0;
@@ -475,7 +373,7 @@ impl<'a> HitColumns<'a> {
         r: usize,
         query: &SearchQuery,
         held: &mut Held,
-        rivals: &mut Rivals<'_>,
+        rivals: &mut Rivals<&Snapshot>,
     ) -> Result<()> {
         let start = self.start_ns.value(r);
         if start < query.from_ns || start >= query.to_ns {
@@ -511,33 +409,5 @@ impl<'a> HitColumns<'a> {
             request_model: optional(self.request_model, r),
         });
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn winners(n: u8) -> Earliest {
-        (0..n).map(|i| ([i; 8], (u64::from(i), 0))).collect()
-    }
-
-    #[test]
-    fn the_winner_cache_is_emptied_when_a_trace_would_pass_its_limit() {
-        let mut c = WinnerCache::new();
-        c.max_entries = 10;
-        c.insert(TraceId([1; 16]), winners(6));
-        c.insert(TraceId([2; 16]), winners(4));
-        assert_eq!((c.traces.len(), c.entries), (2, 10), "at the limit, kept");
-        c.insert(TraceId([3; 16]), winners(1));
-        assert_eq!(
-            (c.traces.len(), c.entries),
-            (1, 1),
-            "past it, emptied first"
-        );
-        assert!(c.traces.contains_key(&TraceId([3; 16])));
-        // One trace larger than the whole limit is still kept.
-        c.insert(TraceId([4; 16]), winners(12));
-        assert_eq!((c.traces.len(), c.entries), (1, 12));
     }
 }

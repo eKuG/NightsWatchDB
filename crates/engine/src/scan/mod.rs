@@ -10,7 +10,11 @@ use nwdb_core::{Error, Result};
 mod annotations;
 mod logs;
 mod metrics;
+mod spans;
 mod traces;
+
+#[cfg(test)]
+pub(crate) use spans::SpanScanStats;
 
 /// Limits of one scan.
 pub struct ScanLimits {

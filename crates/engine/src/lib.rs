@@ -14,8 +14,8 @@
 //! the same span twice. Every row records the log record it arrived in (its
 //! `arrival`), and of a span stored more than once the copy with the smallest
 //! `arrival` is the one shown: in a flush, in a merge, in
-//! [`Snapshot::get_trace`] and in [`Snapshot::search`], before and after any
-//! merge. Copies that landed in different parts are still counted by
+//! [`Snapshot::get_trace`], in [`Snapshot::search`] and in
+//! [`Snapshot::scan_spans`], before and after any merge. Copies that landed in different parts are still counted by
 //! [`Snapshot::list_traces`] and [`Snapshot::aggregate_tokens`] until the parts
 //! are merged (see [`CompactionOptions`]); a merge keeps one copy.
 
@@ -27,6 +27,7 @@ mod maintenance;
 pub mod metric_math;
 mod metric_read;
 mod query;
+mod rivals;
 mod rows;
 mod scan;
 mod search;
