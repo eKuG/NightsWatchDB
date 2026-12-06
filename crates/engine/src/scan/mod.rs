@@ -9,6 +9,7 @@ use nwdb_core::{Error, Result};
 
 mod annotations;
 mod logs;
+mod metrics;
 mod traces;
 
 /// Limits of one scan.

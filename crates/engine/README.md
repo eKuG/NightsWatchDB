@@ -1486,6 +1486,64 @@ does not block, and is not blocked by, ingest or flush.
     holds besides batches: the list of row groups of the part being read (16
     bytes each) and the cuts of one buffered batch (16 bytes each); over it
     is `InvalidArgument`, never growth. After any error the iterator ends.
+- `scan_metric_points(self, from_ns, to_ns, columns, ScanLimits)` and
+  `scan_metric_series(self, columns, ScanLimits)` (in `src/scan/`): every
+  visible metric point, and every series, as batches of the columns asked for,
+  with the same shape as `scan_logs` (a snapshot by value, an iterator of
+  `Result<RecordBatch>` that is `Send + 'static`, synchronous file IO, the
+  same `ScanLimits`, no order promised, the iterator ends after an error).
+  - *Points: visibility.* A point is `(series_id, time_ns)`. Each point of the
+    snapshot is returned once, from a part, the frozen buffer or the active
+    buffer, whatever a flush, a merge or a retention pass does meanwhile. Of
+    copies the first in snapshot order is returned (parts by part id, then the
+    frozen buffer, then the active buffer), which is the copy the product
+    reads keep; a test compares the values with `metric_query`. Points flagged
+    "no recorded value" are returned with their flags: a scan skips nothing.
+  - *Points: range.* `from_ns..=to_ns`, both ends inclusive, is a hint on
+    `time_ns`: every visible point in it is returned, others may be. A window
+    the range cannot meet, a part whose stream times it cannot meet, and a
+    buffered point outside it are not read. This does not weaken
+    de-duplication: copies of a point share its time, so a part left out holds
+    no copy of a point that is returned (a test puts copies in four inputs
+    and asks every range). Windows are walked in time order, as clusters of
+    overlapping part windows, as a query walks them; each stream of a window,
+    each series of a stream by time.
+  - *Points: columns.* The names of `points_schema` and `series_id`
+    (`FixedSizeBinary(16)`, not null), the series of the point: join it to the
+    series scan on `series_id` for the metric name and the attributes. Order
+    as asked, types as in the core schemas, each name once, `InvalidArgument`
+    for an unknown or repeated one, an empty list gives batches with no column
+    and the right row count. All point columns are read from a part whatever
+    is asked for.
+  - *Series.* One row per series, that is per stream (name, kind,
+    temporality, monotonic flag, unit) and `series_id`, however many parts and
+    buffers hold it, with the fields of the first input that holds it (parts
+    by part id, then the buffers; in the buffers the earliest buffered point,
+    as `metric_series` has it). `description` and `metadata` are not part of
+    the identity and may differ between parts; the first part's are returned.
+    Columns: those of `series_schema` that describe a series; `first_point`
+    and `points` are positions inside one part, mean nothing once parts are
+    merged, and are refused as unknown. There is no time range: a series has
+    no time, it lives as long as a point of it does; a caller that wants the
+    series of a range joins the points to the series on `series_id`.
+  - *Limits and memory.* `ScanLimits.stop` is checked before every batch and
+    before every point, series and window; a stopped scan returns
+    `Error::Unavailable` once. What the scan holds besides the batch it builds
+    is charged to `ScanLimits.state_bytes` (`InvalidArgument` over it): for
+    points, 40 bytes per buffered point in range, 16 per window, the stream
+    directory of the window being read (its entries that the range can meet
+    and their names) and the chunks of series rows and points of its parts
+    (8,192 rows of each shared by the parts, at least one row per part,
+    measured after each read). For series, 40 bytes per buffered point, the
+    list of the streams (names and 56 bytes each) and the chunks of series
+    rows of the parts holding the stream being walked. So memory is bounded by
+    the buffer, the streams of a window (all streams for series) and the
+    number of parts, not by the points or series stored. With more than 8,192
+    parts holding one stream the chunk of each part is one row, and the scan
+    holds one row and one read for each part; the compaction policy keeps the
+    number of parts small, and that is the one bound that grows with the data.
+    Buffered keys are made before the first batch and sorted by stream, which
+    costs a pass over the buffer for each of the two steps.
 - `scan_annotations(self, columns, ScanLimits)` (in `src/scan/annotations.rs`):
   every annotation the snapshot shows, as batches of the columns asked for.
   Same shape as `scan_logs`: it owns the snapshot, is `Send + 'static` and
