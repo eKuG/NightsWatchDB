@@ -17,6 +17,8 @@ use datafusion::logical_expr::{
 };
 use serde_json::value::RawValue;
 
+use crate::{ErrorClass, SqlError};
+
 /// The server version this crate reports, and the one the recorded client statements were taken against.
 /// `psql` picks its catalog queries by this value, so it is one constant.
 pub const SERVER_VERSION: &str = "17.12";
@@ -170,10 +172,16 @@ fn udf(name: &'static str, ret: DataType, sig: Signature, imp: Imp) -> ScalarUDF
     })
 }
 
-/// A catalog function: any number of arguments (including none) of any type.
-fn stub(name: &'static str, ret: DataType, imp: Imp) -> ScalarUDF {
+/// A catalog function of the given numbers of arguments, of any type; another count is a planning error.
+fn stub(name: &'static str, ret: DataType, arities: &[usize], imp: Imp) -> ScalarUDF {
     let sig = Signature::one_of(
-        vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+        arities
+            .iter()
+            .map(|&n| match n {
+                0 => TypeSignature::Nullary,
+                n => TypeSignature::Any(n),
+            })
+            .collect(),
         Volatility::Stable,
     );
     udf(name, ret, sig, imp)
@@ -235,6 +243,68 @@ fn list_len(a: &ArrayRef, i: usize) -> Option<i64> {
     }
 }
 
+/// `regclass_oid(name)`: the oid of a table of the statement, which the rewrite of `'name'::regclass`
+/// calls; a name that is no table is an `UndefinedTable` error, as in PostgreSQL.
+#[derive(Debug)]
+struct RegclassOid {
+    tables: Vec<(String, i64)>,
+    sig: Signature,
+}
+
+impl PartialEq for RegclassOid {
+    fn eq(&self, o: &Self) -> bool {
+        self.tables == o.tables
+    }
+}
+impl Eq for RegclassOid {}
+impl Hash for RegclassOid {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.tables.hash(h)
+    }
+}
+
+impl ScalarUDFImpl for RegclassOid {
+    fn name(&self) -> &str {
+        "regclass_oid"
+    }
+    fn signature(&self) -> &Signature {
+        &self.sig
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        let names = strs(&arrays[0])?;
+        let mut out = Vec::with_capacity(names.len());
+        for n in names.iter() {
+            out.push(match n {
+                None => None,
+                Some(n) => match self.tables.iter().find(|(t, _)| t == n) {
+                    Some((_, oid)) => Some(*oid),
+                    None => {
+                        return Err(datafusion::error::DataFusionError::External(Box::new(
+                            SqlError::new(
+                                ErrorClass::UndefinedTable,
+                                format!("relation \"{n}\" does not exist"),
+                            ),
+                        )));
+                    }
+                },
+            });
+        }
+        Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
+    }
+}
+
+/// The function for the tables (name and oid) of one statement.
+pub(crate) fn regclass_udf(tables: Vec<(String, i64)>) -> ScalarUDF {
+    ScalarUDF::new_from_impl(RegclassOid {
+        tables,
+        sig: Signature::exact(vec![DataType::Utf8], Volatility::Stable),
+    })
+}
+
 pub(crate) fn udfs() -> Vec<ScalarUDF> {
     let t = DataType::Utf8;
     vec![
@@ -251,65 +321,78 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
                 )))
             },
         ),
-        stub("pg_get_userbyid", t.clone(), |_, n| const_str(n, "nwdb")),
-        stub("pg_encoding_to_char", t.clone(), |_, n| {
+        stub("pg_get_userbyid", t.clone(), &[1], |_, n| {
+            const_str(n, "nwdb")
+        }),
+        stub("pg_encoding_to_char", t.clone(), &[1], |_, n| {
             const_str(n, "UTF8")
         }),
-        stub("pg_table_is_visible", DataType::Boolean, |_, n| {
+        stub("pg_table_is_visible", DataType::Boolean, &[1], |_, n| {
             Ok(Arc::new(BooleanArray::from(vec![true; n])))
         }),
-        stub("pg_function_is_visible", DataType::Boolean, |_, n| {
+        stub("pg_function_is_visible", DataType::Boolean, &[1], |_, n| {
             Ok(Arc::new(BooleanArray::from(vec![true; n])))
         }),
-        stub("pg_relation_is_publishable", DataType::Boolean, |_, n| {
-            Ok(Arc::new(BooleanArray::from(vec![false; n])))
-        }),
-        stub("pg_get_expr", t.clone(), |_, n| {
+        stub(
+            "pg_relation_is_publishable",
+            DataType::Boolean,
+            &[1],
+            |_, n| Ok(Arc::new(BooleanArray::from(vec![false; n]))),
+        ),
+        stub("pg_get_expr", t.clone(), &[2, 3], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("pg_get_function_result", t.clone(), |_, n| {
+        stub("pg_get_function_result", t.clone(), &[1], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("pg_get_function_arguments", t.clone(), |_, n| {
+        stub("pg_get_function_arguments", t.clone(), &[1], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("pg_get_partkeydef", t.clone(), |_, n| {
+        stub("pg_get_partkeydef", t.clone(), &[1], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("pg_get_constraintdef", t.clone(), |_, n| {
+        stub("pg_get_constraintdef", t.clone(), &[1, 2], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("pg_get_statisticsobjdef_columns", t.clone(), |_, n| {
+        stub(
+            "pg_get_statisticsobjdef_columns",
+            t.clone(),
+            &[1],
+            |_, n| Ok(Arc::new(StringArray::new_null(n))),
+        ),
+        stub("col_description", t.clone(), &[2], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("col_description", t.clone(), |_, n| {
+        stub("obj_description", t.clone(), &[1, 2], |_, n| {
             Ok(Arc::new(StringArray::new_null(n)))
         }),
-        stub("obj_description", t.clone(), |_, n| {
-            Ok(Arc::new(StringArray::new_null(n)))
-        }),
-        stub("pg_relation_size", DataType::Int64, |_, n| {
+        stub("pg_relation_size", DataType::Int64, &[1, 2], |_, n| {
             Ok(Arc::new(Int64Array::from(vec![0; n])))
         }),
-        stub("pg_stat_get_numscans", DataType::Int64, |_, n| {
+        stub("pg_stat_get_numscans", DataType::Int64, &[1], |_, n| {
             Ok(Arc::new(Int64Array::from(vec![0; n])))
         }),
-        stub("format_type", t.clone(), |a, _| {
+        stub("format_type", t.clone(), &[2], |a, _| {
             Ok(Arc::new(StringArray::from_iter(
                 ints(&a[0]).iter().map(|o| o.map(type_name)),
             )))
         }),
-        stub("current_database", t.clone(), |_, n| const_str(n, "nwdb")),
-        stub("current_schema", t.clone(), |_, n| const_str(n, "public")),
-        stub("session_user", t.clone(), |_, n| const_str(n, "nwdb")),
-        stub("current_user", t.clone(), |_, n| const_str(n, "nwdb")),
-        stub("user", t.clone(), |_, n| const_str(n, "nwdb")),
-        stub("version", t.clone(), |_, n| {
+        stub("current_database", t.clone(), &[0], |_, n| {
+            const_str(n, "nwdb")
+        }),
+        stub("current_schema", t.clone(), &[0], |_, n| {
+            const_str(n, "public")
+        }),
+        stub("session_user", t.clone(), &[0], |_, n| const_str(n, "nwdb")),
+        stub("current_user", t.clone(), &[0], |_, n| const_str(n, "nwdb")),
+        stub("user", t.clone(), &[0], |_, n| const_str(n, "nwdb")),
+        stub("version", t.clone(), &[0], |_, n| {
             const_str(n, &format!("PostgreSQL {SERVER_VERSION} (nwdb)"))
         }),
         stub(
             "current_schemas",
             DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            &[1],
             |a, n| {
                 let with_sys = a
                     .first()
@@ -323,7 +406,7 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
                 Ok(str_list((0..n).map(|_| Some(v.clone())).collect()))
             },
         ),
-        stub("current_setting", t.clone(), |a, _| {
+        stub("current_setting", t.clone(), &[1, 2], |a, _| {
             let names = strs(&a[0])?;
             Ok(Arc::new(StringArray::from_iter(names.iter().map(|n| {
                 n.and_then(|n| {
@@ -334,7 +417,7 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
                 })
             }))))
         }),
-        stub("quote_ident", t.clone(), |a, _| {
+        stub("quote_ident", t.clone(), &[1], |a, _| {
             Ok(Arc::new(StringArray::from_iter(
                 strs(&a[0])?.iter().map(|s| s.map(quote_ident)),
             )))
@@ -342,6 +425,7 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
         stub(
             "parse_ident",
             DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            &[1, 2],
             |a, _| {
                 Ok(str_list(
                     strs(&a[0])?
@@ -357,12 +441,12 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
                 ))
             },
         ),
-        stub("array_lower", DataType::Int64, |a, n| {
+        stub("array_lower", DataType::Int64, &[2], |a, n| {
             Ok(Arc::new(Int64Array::from_iter((0..n).map(|i| {
                 list_len(&a[0], i).filter(|l| *l > 0).map(|_| 1)
             }))))
         }),
-        stub("array_upper", DataType::Int64, |a, n| {
+        stub("array_upper", DataType::Int64, &[2], |a, n| {
             Ok(Arc::new(Int64Array::from_iter(
                 (0..n).map(|i| list_len(&a[0], i)),
             )))
