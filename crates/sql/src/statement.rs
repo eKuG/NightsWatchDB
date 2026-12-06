@@ -576,15 +576,21 @@ pub(crate) fn split(sql: &str) -> Result<Vec<Segment>, SqlError> {
     let tokens = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
         .map_err(|e| SqlError::new(ErrorClass::Syntax, e.to_string()))?;
-    let mut lines = vec![0usize];
-    lines.extend(sql.match_indices('\n').map(|(i, _)| i + 1));
-    // Byte offset of a 1-based line and column (a column counts characters).
-    let offset = |line: u64, column: u64| -> usize {
-        let start = lines[(line as usize - 1).min(lines.len() - 1)];
-        sql[start..]
-            .char_indices()
-            .nth(column as usize - 1)
-            .map_or(sql.len(), |(i, _)| start + i)
+    // Byte offset of a 1-based line and column (a column counts characters). The `;` tokens come in
+    // order, so one pass over the text finds them all: the time is linear in the text.
+    let (mut at, mut rest) = ((1u64, 1u64, 0usize), sql.chars());
+    let mut offset = |line: u64, column: u64| -> usize {
+        while (at.0, at.1) < (line, column) {
+            let Some(c) = rest.next() else {
+                return sql.len();
+            };
+            at = if c == '\n' {
+                (at.0 + 1, 1, at.2 + 1)
+            } else {
+                (at.0, at.1 + 1, at.2 + c.len_utf8())
+            };
+        }
+        at.2
     };
     let mut out = vec![];
     let mut from = 0;
