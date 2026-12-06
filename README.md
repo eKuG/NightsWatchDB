@@ -285,8 +285,9 @@ filter reads every row of the table.
 
 **There is no authentication and no TLS on this endpoint.** It is on loopback
 by default. Anyone who can reach the address can read everything stored and can
-load the server with statements. The endpoint is read-only: nothing can be
-written through it. Limits, differences from the HTTP API and known gaps are in
+load the server with statements, and a client that can reach the port may be
+able to end the server process. Keep it on loopback or a trusted network. The
+endpoint is read-only: nothing can be written through it. Limits, differences from the HTTP API and known gaps are in
 [the SQL README](crates/sql/README.md).
 
 ## Building and testing

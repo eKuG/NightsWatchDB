@@ -74,7 +74,8 @@ model output. For that reason all listeners default to the loopback address
   network case above).
 - **The SQL endpoint.** `--pg-addr` has no authentication and no TLS either, and
   no host check: any client that can reach the port can read every stored value
-  and can load the server with statements (see SQL endpoint). It is read-only.
+  and can load the server with statements, and it may be able to end the server
+  process, and ingest with it (see SQL endpoint). It is read-only.
 - **Files.** A data directory that the server creates has mode 0700. An
   existing directory is not changed.
 
@@ -158,8 +159,8 @@ Any user name and database name are accepted and no password is asked for.
 
 **There is no authentication and no TLS on this endpoint, as on the HTTP API.
 Anyone who can reach the address can read all stored data and can load the
-server with statements, so a bind address other than loopback needs a network
-you trust.** The endpoint is read-only: nothing can be written through it. The container image binds it
+server with statements, and may be able to end the server process, so a bind
+address other than loopback needs a network you trust.** The endpoint is read-only: nothing can be written through it. The container image binds it
 on every interface (as it does the other two ports), so publish `4322` on the
 loopback address only: `-p 127.0.0.1:4322:4322`.
 

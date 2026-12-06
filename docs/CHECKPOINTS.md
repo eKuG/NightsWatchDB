@@ -1148,7 +1148,8 @@ What was built:
   state and 60 s for each statement; 8 statements at once; 64 MiB for what is
   prepared across all sessions. A statement is also bounded by its structure:
   512 levels, 64 relations, 100 set operations, a weight and a plan of 70,000
-  nodes, all measured with every reference to a CTE expanded.
+  nodes, all measured with every reference to a CTE expanded; a type of at
+  most 32 levels; at most 4,096 grouping sets in a GROUP BY.
 
 Decisions (the reasons are in [design](DESIGN.md), decisions 25 to 33):
 
@@ -1182,7 +1183,7 @@ worlds, restarts and the stop flag; a corpus of 80 statements recorded from
 statements); the wire protocol over real sockets, with a counting allocator for
 memory and live `psql` in a container; and the end-to-end run. The SQL crate's
 tests are one binary (a second one that links the SQL library costs 0.3 to 0.5
-GB of disk): 269 tests, and 4 more are ignored (measurements run by hand).
+GB of disk): 292 tests, and 8 more are ignored (measurements run by hand).
 
 Removal checks took a rule or a fix out again to see a test fail, piece by
 piece: 18 rules in the annotation and trace scans, 16 in the span scan, 15 in
@@ -1264,8 +1265,41 @@ proofs.
   of the new bounds failed as expected. The slowest statements accepted take
   about 2 s in a debug build.
 
-Altogether 69 proofs failed over the six sets of examinations (7 and 5, 6, 13,
-24 and 14) and the suite passes with none failing.
+- **A last examination, of one property only:** no input a client can send may
+  end the server process or hold a thread, a slot or memory for ever (11 tests,
+  6 failing). The property was not met. Four inputs, each within every bound in
+  force, broke it. **An array type nested with `[]` suffixes** (`select
+  null::int[][]...` with 2,000 pairs, 4 KB of text) overflowed the stack of a
+  runtime thread, where the value formatter recurses once for each level; 5,000
+  pairs inside an expression overflowed the 64 MiB thread of the statement while
+  planning. The parser builds the suffixes in a loop its recursion counter does
+  not see, and the structural measure counted levels of expressions, queries and
+  tables, not of a type. **`GROUP BY CUBE` of 30 columns** (476 bytes) makes
+  2^30 grouping sets, in one case as a single allocation of 24 GiB, and the
+  process aborted; the structural weight saw about 31 nodes. **`select
+  count(*)` over a cross join of two series of 10^8 rows** was answered at the
+  deadline, and the statement kept its slot, its thread and a core (still held
+  300 s after a deadline of 3 s): a batch with no columns has a size of 0 and
+  is never charged, the join hands batch after batch to the aggregate without
+  yielding, and the statement's thread looked at its stop signal only between
+  polls. **Text doubled with `||`** (a statement of 232 bytes builds a value of
+  1.8 GB outside the memory pool; this had been written down as accepted): four
+  sessions at once ended a process limited to 7 GiB. `||` is an operator, and the
+  caps were on functions. The fixes bound each cause. A type nests at most 32
+  levels, counted in the text, in the casts of the plan, and on every result
+  column and parameter before anything is built from it. A GROUP BY makes at
+  most 4,096 grouping sets, counted on the parsed statement before anything is
+  planned. Every operator of a running statement looks at the stop signal and
+  the deadline before each batch (a wrapper around every operator of the
+  physical plan, with no measurable cost), so a loop over a child ends within one
+  batch. `||` and the concatenating functions are capped like the functions that
+  build values. Each has tests just under and over its bound and a removal check
+  that failed as expected. After the fixes the slot of the cross-join
+  statements comes back 6 to 16 ms after the stream ends.
+
+Altogether 75 proofs failed over the seven sets of examinations (7 and 5, 6, 13,
+24, 14 and 6) and the suite passes with none failing. The fixes of the last set
+have not had a further independent examination.
 
 Live clients found what the recorded statements could not. The first run of
 CloudBeaver against the real server showed every scalar column as one generic
@@ -1274,25 +1308,75 @@ type (the rows of `pg_type` were not PostgreSQL's), array columns as
 the navigator failing to open, and a "Dependencies" statement that joined more
 than 12 tables and was refused. The type rows now are PostgreSQL 17's, the
 folders open (empty, because the database has no triggers, rules or policies),
-and the statement is accepted under the new bounds. A click on a column header
-of the data viewer still fails on the spans table: it sends a sort with no
-`LIMIT`, which needs more memory than the limit when the JSON text is large, and
-nothing spills. The error says what to do.
+and the "Dependencies" statement, which joins 21 relations (`pg_depend` and 20
+left joins) under the limit of 64, works.
+
+The clients were run again on the finished tree (`psql` 17.12, CloudBeaver
+26.3.0, Grafana 13.3.2, against the real server image with generated data).
+CloudBeaver showed the tree down to the six tables and their columns, with the
+kinds text, numeric, datetime, boolean and array, arrays as arrays and
+timestamps with a zone; it showed the table DDL, opened the data view of all six
+tables, and opened all 102 folders of a walk of the tree with no error. A loop
+of 300 refreshes of the tree, with folder opens and data views, ran 7,701
+statements in 656 s with no error. A sort from a column header is refused on
+`spans` with the plain sentence about memory (it needs more memory than the
+limit when the JSON text is large, and nothing spills) and works on the other
+five tables. `psql` ran `\dt`, `\d`, `\d+`, `\dT`, `\du`, `\dn+` and `\l`, a
+statement with 500 ANDed conditions, and a cancel with Ctrl-C (57014, the
+session usable); a join of 70 catalog tables is refused with a plain sentence.
+Grafana's health check, the query builder's table and column lists, a time
+series with `$__timeFilter` and `$__timeGroup` and a table query gave no error
+response. The server held 576 MiB after all of it, its thread count did not grow
+(10 at the start, 9 at the end), and a SIGTERM with sessions open, one of them
+running a statement, ended it with exit code 0 in 0.4 s. One failure: a
+timestamp text beyond the year 2262 (`'9999-12-31'::timestamptz`) was answered
+with the name of an optimizer rule. Times are nanoseconds in 64 bits, so the
+refusal is right and the message was not. It is now SQLSTATE 22008 with a
+sentence that gives the range (1677-09-21 to 2262-04-11), and no optimizer rule
+name reaches a client any more.
 
 What a client that can reach the port can still do. It can read every row and
-every value, because there is no authentication. It can run statements that
-together take a few gigabytes (the worst case at the defaults is about 3.6 GiB
-for the running statements alone, besides connections, planning and prepared
-statements), and a value built by repeated
-concatenation can reach 2 GiB outside the memory pool. A regular expression with
-nested counted repetition can keep one statement running for minutes: the caller
-is answered at the deadline, but the statement keeps its slot, its thread and
-its CPU until the call returns. Eight such statements take every slot, and every
-other statement then waits one second and fails. The four planning threads can
-be kept busy for about 2 s at a time. 64 sessions can be held open, and there is
-no idle timeout (the system ends a session whose peer has vanished). A flood of
-sockets that each send one byte can still close a client in the middle of its
-start-up. The endpoint is for trusted clients on a trusted network.
+every value, because there is no authentication. **It may be able to end the
+server process, and ingest ends with it.** Each of four rounds of examination
+found an input that ended the process, and the last round found four more
+shapes within every bound of the third. Bounds on the shapes that are known do
+not close the class: the SQL library allocates outside any limit this crate can
+set, and an allocation failure or a stack overflow ends the whole process. The
+containment that would close the class is a process boundary (SQL in a process
+of its own, with its own memory limit); it is not built, and it is an open
+design item.
+
+It can also run statements that together take a few gigabytes (the worst case at
+the defaults is about 3.6 GiB for the running statements alone, besides
+connections, planning and prepared statements), and some things are bounded by
+nothing but the statement's own bounds:
+
+- A non-equi join that never matches loops inside one operator on one batch of
+  its probe side and holds its slot for that long: 30 s with 200,000 build
+  rows, about 300 s with 2,000,000 (in a debug build, after a deadline of 3 s).
+- An aggregate over 4,096 grouping sets works about 40 s on one batch before the
+  memory pool refuses it.
+- 480 window functions take about 25 s of planning on the statement's thread in
+  a debug build, which cannot be interrupted.
+- A large text literal is copied into every row of a batch outside the memory
+  pool. Eight statements that each select a 200 KiB literal in 1,000 columns
+  ended a process limited to 7 GiB.
+- Capped values side by side add up, because a cap is on one call.
+- A cap counts the bytes of one whole batch (16 MiB), so `'a' || col` over a
+  batch that holds more than that of text is refused, which an ordinary
+  statement over large text columns can meet.
+- A regular expression, such as one with nested counted repetition, can keep one
+  call busy for minutes.
+
+The caller is answered at the deadline in each case, but the statement keeps its
+slot, its thread and its CPU until the work returns. Eight such statements take
+every slot, and every other statement then waits one second and fails. The four
+planning threads can be kept busy for about 2 s at a time. 64 sessions can be
+held open, and there is no idle timeout (the system ends a session whose peer
+has vanished). A flood of sockets that each send one byte can still close a
+client in the middle of its start-up. The endpoint is for trusted clients on a
+trusted network; it listens on loopback by default, `--pg-addr ''` turns it
+off, and `--no-default-features` builds a server without it.
 
 Not built: TLS, passwords or SCRAM, `COPY`, writes of any kind, `LISTEN` and
 `NOTIFY`, multi-dimensional array parameters, spilling to disk, indexes or
@@ -1300,7 +1384,8 @@ constraints in the catalog, and PromQL (metrics are queried through SQL).
 
 Known limits at this checkpoint:
 
-- No authentication and no TLS on the SQL endpoint, and the limits above.
+- No authentication and no TLS on the SQL endpoint, and the limits above. A
+  client that can reach the port may be able to end the server process.
 - A sort, join or aggregate over the memory limit of a statement (256 MiB by
   default) fails. DBeaver and CloudBeaver trigger it by sorting the whole spans
   table from a column header.
@@ -1309,8 +1394,14 @@ Known limits at this checkpoint:
   scanned whole. A `LIMIT` stops a scan early.
 - A statement reads at most 8 stored tables at once (a table read twice counts
   twice).
-- A call of a function, and planning, cannot be interrupted once begun. The
-  caller is answered at the deadline, and the slot is held until the call ends.
+- A call of a function, planning, and the work one operator does on one batch
+  cannot be interrupted once begun. The caller is answered at the deadline, and
+  the slot is held until the work ends. Between batches every operator looks at
+  the stop signal.
+- A timestamp text outside 1677-09-21 to 2262-04-11 is refused with 22008, not
+  saturated. A cap on a value counts one call, which is one whole batch (16 MiB):
+  an operator such as `'a' || col` is refused over a batch that holds more than
+  that of text.
 - The operators of a statement run on one thread, so a heavy aggregate uses one
   core.
 - `traces.span_count` and the token sums count every copy of a span until a
@@ -1329,7 +1420,13 @@ Known limits at this checkpoint:
   still fail.
 - The server binary and the container image are larger because of the SQL
   library; `--no-default-features` builds a server without it.
-- The fixes of the third round have not had a further independent examination.
+- The fixes of the last round have not had a further independent examination.
+  Four rounds each found an input that ended the process, so the bounds are not
+  known to be complete. Until SQL runs in a process of its own with its own
+  memory limit, a client that can reach the SQL port may be able to end the
+  server process, and ingest ends with it. Keep the endpoint on loopback or a
+  trusted network, turn it off with `--pg-addr ''`, or build without it with
+  `--no-default-features`.
 
 What was learned about method:
 
@@ -1347,6 +1444,14 @@ What was learned about method:
   column look the same, folders that failed on a missing table, a sort that the
   viewer sends. The corpus holds only what a client sent on the day it was
   recorded.
+- A list of bounded shapes is not a closed class. Each round bounded the shapes
+  its examiners had found, and the next found others within every bound. While
+  the library allocates outside any limit the crate can set, and a failed
+  allocation or a stack overflow ends the whole process, the only bound that
+  closes the class is a process boundary.
+- A result is checked by running it, not by how plausible it sounds. A hand-back
+  that seemed too fast to be true was checked by running its tests again, and it
+  was true.
 - A spike measured the cost of the dependency before the design was fixed. It
   is why the SQL library is in one crate outside the server library, so that the
   44 server test binaries stay small.
