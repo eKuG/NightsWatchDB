@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
+    std::hint::black_box(nwdb_sql::ping());
     let args = std::env::args_os().skip(1);
     let config = match nwdb_server::config::parse(args, |k| std::env::var_os(k)) {
         Ok(Command::Run(c)) => c,
