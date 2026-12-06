@@ -154,20 +154,15 @@ impl LogScan {
         let reader = &self.snap.vis.log_parts[self.part].reader;
         let batches = reader.read_rows(self.rest.start, count, Some(&names))?;
         self.rest.start += count;
-        let max_rows = self.snap.limits.max_rows;
+        // A read of at most `chunk` rows, which is at most `max_rows`, returns
+        // batches within the row limit.
         for b in batches {
-            let mut at = 0;
-            while at < b.num_rows() {
-                let n = (b.num_rows() - at).min(max_rows);
-                let piece = b.slice(at, n);
-                // Only the counting column was read if none was asked for.
-                self.pending.push_back(if self.positions.is_empty() {
-                    piece.project(&[])?
-                } else {
-                    piece
-                });
-                at += n;
-            }
+            // Only the counting column was read if none was asked for.
+            self.pending.push_back(if self.positions.is_empty() {
+                b.project(&[])?
+            } else {
+                b
+            });
         }
         Ok(())
     }
