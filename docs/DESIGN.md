@@ -12,7 +12,8 @@ patterns that ordinary analytical stores serve badly: fetching one whole trace,
 and searching text.
 
 Metrics are stored as sent, delta and cumulative alike, and read through four
-HTTP routes of their own. Out of scope for now: PromQL, the Prometheus API and
+HTTP routes of their own and through SQL. All signals can be queried with SQL
+over a read-only PostgreSQL-compatible endpoint. Out of scope for now: PromQL, the Prometheus API and
 remote write, multi-node clustering, multi-statement transactions.
 
 ## The data it is built for
@@ -39,7 +40,8 @@ flowchart LR
   C[Compactor] <--> P
   Q[Product queries] --> B
   Q --> P
-  SQL[SQL engine, optional] -->|table interface| Q
+  PG[PostgreSQL clients] -->|wire protocol, read-only| SQL[nwdb-sql, optional]
+  SQL -->|six scans of a snapshot| Q
 ```
 
 **Write path.** A request is decoded once, appended to the write-ahead log,
@@ -67,10 +69,13 @@ retention removes them with the rest. Every read keeps one copy of each
 (series, time), wherever the copies are.
 
 **Two query paths.** The product's own queries (open a trace, list traces,
-aggregate, search) run on a small purpose-built executor. Ad-hoc SQL will run
-on an embedded SQL engine that sees the storage only as tables returning Arrow
-batches. If that engine changes or is removed, the product queries are
-unaffected.
+aggregate, search) run on a small purpose-built executor. Ad-hoc SQL runs on an
+embedded SQL engine (`nwdb-sql`, on DataFusion) that sees the storage only as
+six tables returning Arrow batches: the engine offers one scan for each, over
+one snapshot for each statement, and a PostgreSQL wire front end serves the
+engine to clients. The SQL layer is read-only and never in the write path. If
+it changes or is removed, the product queries are unaffected: the server builds
+without it.
 
 ## On-disk layout
 
@@ -127,6 +132,15 @@ windows.
 | 22 | A metric point's identity is `(series_id, time_ns)`. Of equal keys the first copy in snapshot order is kept, at flush, at merge and at every read. Snapshot order is parts by part id, then the frozen buffer, then the active buffer, each in arrival order. So the metric parts of a window are merged newest first, and the output gets an id above every live part, which keeps the read order | A retried request would otherwise double every sum, count and increase. Keeping the first differs from keeping the last only for unequal copies, which only a misconfigured sender makes. A flush gives its parts ids above every live part and keeps the first copy in arrival order; a merge keeps its earliest input's copy and takes the place of the newest parts. So the copy a read keeps does not change when points move into parts or parts are merged; a model walk over flushes, merges, restarts, crashes and retention checks every answer against a model that keeps every copy. Cost: a merge can only take the newest parts of a window. A quiet window of more than 32 parts is rewritten about parts / 32 times. Late data that arrives less often than the quiet period rewrites the whole window each time, the window's size over the late part's size per byte: with incompressible points, a late part every 30 s (within the quiet period) rewrote 1.5 bytes per byte flushed, a late part every 90 s rewrote 316 bytes per byte (266 MB for 844 KB). Nothing starves: a window fed steadily held at most 9 parts, and the policy's simulation of 4,096 flushes into one window stays under 7 bytes rewritten per byte and 25 parts. |
 | 23 | Read semantics of the metric routes. Ranges are (from, to], with buckets (from + i·step, min(from + (i+1)·step, to)] aligned to `from`. The whole amount of a point goes to the bucket of its time. A cumulative stream is read as chains, one per (series, start); a value below its predecessor is a reset and counts in full (for histograms: a count or bucket below, other bounds, a higher scale or another zero threshold). A point with the no-recorded-value flag is never counted and never a predecessor; its chain goes on. Cumulative `increase`, `rate` and `quantile` read back max(step, 10 minutes) for predecessors. A stream is found by the 2-hour windows the read range touches, in parts and buffer alike. Quantiles come from bucket counts, exponential ones at the lowest scale. Refused: queries of summary points, and any function not allowed for the stream's kind and temporality (`rate` of a gauge, `sum` of a cumulative sum, `last` of a delta sum) | These follow the OpenTelemetry data model where it has a rule: a point covers (start, time], a new start is a reset, the flag means no value. (from, to] puts a point exported at a bucket's end into that bucket, not the next. Chains per (series, start) keep two writers on one series from looking like resets. Nothing is split in proportion over a point's interval, so the buckets of a range add up to the total of the range. The look-back keeps totals independent of the step: a counter exported every 60 s, read over (1030, 1270], summed to 240 at step 60 and 180 at step 15 with one step of look-back, because the point at 1060 lost its predecessor; with 10 minutes it is 240 at every step (`the_total_increase_over_a_range_does_not_depend_on_the_step`). Resolving a stream by window makes the same request find the same streams before and after a flush or a merge. Costs: no extrapolation, so `rate` is not Prometheus `rate()`; a sender slower than every 10 minutes, read with a shorter step, still loses its first amount; a step that is not a multiple of the export interval makes values alternate between buckets. |
 | 24 | Memory of metrics is bounded by rules: the door charges a metrics request 43 times its decompressed size plus 96 KiB and refuses one whose charge passes the decoding pool; a query holds at most 64 MiB of state, checked after every point; series and exemplar reads share one chunk (8,192 series rows and 8,192 points) among all the parts in range; a merge sizes its reads by the bytes it measured per row of each stream | A point is a few bytes on the wire and hundreds in memory. 42 is the smallest round factor that keeps the worst decode measured at 0.85 of its bound or less: 4,097 points of 11 bytes that hold only a time, 34.4 bytes a request byte beyond the fixed part. One more is for the decompressed request that a compressed message also holds; the worst door measurement is 0.84 of the charge. 96 KiB because a request of one point already peaks near 90 KB in the 37-column builder. Traces and logs over the pool run alone; a metrics request is refused instead, and at the default 256 MiB pool the largest accepted is 6,240,398 bytes, about 5.95 MiB. A query checked after every point passes its budget by at most what one point adds; over it is a 400, never growth. The shared chunk keeps a series read at 11.2 MB over 4 parts and 11.4 MB over 48. A merge's reads follow measured bytes, not rows or a row group's average, because points of 160 or 640 buckets can share a row group with number points; at a 256 KiB chunk no merge peak is more than 10% above that of one input, from 1 to 16 inputs. The buffer counts 216 bytes per column of every batch on top of Arrow's estimate; a metric batch needs 202 to 209. Cost: a sender with more points than about 5.95 MiB of request sends several requests. |
+| 25 | SQL is for ad-hoc reads, on an embedded engine (DataFusion, pinned to one exact version) that sees storage only through a table interface; the engine crate has no SQL library in it and offers one scan for each of six tables (spans, traces, logs, metric series, metric points, annotations). A statement takes one snapshot. A scan returns Arrow batches with the columns asked for; a time range is a hint, and SQL filters again whatever a scan returns | The product queries stay as they are and SQL cannot slow or break them. A hint that may be wide cannot make an answer wrong, so a table that ignores hints is correct and only slower. Each scan follows the rule the product already has for its kind (a span: the copy that arrived first, as the trace view shows it; a metric point: the first copy per series and time; an annotation: the newest of its identity, with no pruning by time because a newer record replaces an older one whatever its time; a trace: the list's summary, which counts copies until a merge). A scan is blocking and bounded by a state limit and a stop flag. DataFusion's table and plan interfaces changed in each of four releases, so the adapter is small and the version is exact. Cost: for spans, SQL and the trace list can differ until a merge (the README of `nwdb-sql` lists the differences). |
+| 26 | One crate, `nwdb-sql`, holds the SQL library and the wire front end. The server library does not link it: the binary composes the endpoint, behind the Cargo feature `sql`, on by default | A spike measured the cost of the dependency: the release binary and the container image grow considerably, the dependency tree doubles in packages, and one test binary that links it is about 0.5 GB. The server has 44 test binaries; had the library linked the SQL crate each would have carried it. With the feature off the server has no SQL library in its tree. The wire front end needs the planner's types, which is why it is in the same crate. The tests of the crate are one binary for the same reason. |
+| 27 | The endpoint listens on `127.0.0.1:4322` by default, set by `--pg-addr` or `NWDB_PG_ADDR`; empty turns it off | 5432 is PostgreSQL's own port, and a server that finds it taken by a local PostgreSQL would fail to start. Loopback by default is the stance of the other two listeners. |
+| 28 | Trust authentication and no TLS: any user and database are accepted, and a request for TLS is answered with a refusal | Same stance as the HTTP API and the OTLP door. Whoever can reach the address can read everything and can load the server with statements, which the documentation says first. |
+| 29 | The endpoint is read-only, enforced in three layers: the parsed statement is sorted before planning, every plan is checked with the library's own options, and the session has no disk manager and no file tables. The library's plain entry point is never called | The library accepts `CREATE TABLE` on its plain entry point and compiles in file formats that can read local files. There is no write path from SQL to the log, and a read cannot reach a file. Every form was tried by a test (DDL, DML, `COPY`, paths and URLs as table names, file-reading functions, engine options, several statements). |
+| 30 | Each running statement runs on a thread of the crate's own, with a large stack and a runtime of its own; parsing and cutting a text run on a few planning threads with larger stacks. The caller is answered at its deadline or cancel at once, and the statement's slot is released when its thread really ends | The library has no statement timeout and cannot stop a call that has begun. Statements that recursed on a runtime's thread ended the process in three examinations. A slot held until the thread ends keeps the number of threads fixed however many statements are abandoned. Cost: a call that cannot be interrupted keeps its slot and its CPU until it returns. |
+| 31 | A statement is bounded by what recurses or grows, not by its length: levels, relations and weight measured on the parsed tree with every reference to a CTE expanded, in one walk; tokens that open a level, set operations and wildcards counted before and around it; the nodes, depth and weight of the logical plan counted before it is optimized; scans per statement; sizes of the values the functions can build | Two fix rounds that bounded the spelling (levels of brackets, tables in one FROM, the text's length) were followed by examinations that found deeper shapes that ended the process or kept every thread busy: a chain of CTEs, derived tables nested, a CTE read twice by the next. The bounds were then set from measurement on the stacks the crate owns: with the bounds lifted and each shape doubled, no shape ended the process, and time bound before the stack did. Each bound is a quarter or less of the largest size that ran. Cost: a very large generated statement is refused; the slowest accepted take about 2 s to plan in a debug build. |
+| 32 | No spilling to disk. A statement's memory pool is fixed (256 MiB by default); over it, a sort, join or aggregate fails, with a message that says to add a `LIMIT` or a `WHERE` | A temporary file is a write the endpoint otherwise never makes, and it would need a place, a limit and a cleanup. Nothing then grows past its limit and nothing is left on disk. Cost: DBeaver and CloudBeaver sort the whole spans table from a column header and fail on a large one. |
+| 33 | Rewrites of a statement run in two classes. Rewrites that could change what a statement means (dropping `COLLATE`, a scalar subquery made one row, a condition hoisted out of a subquery, `ARRAY(subquery)`) run only when every table the statement reads is a catalog table. Everything else gets the rewrites that keep its meaning: names, types and operators written the PostgreSQL way, functions in `FROM`, output names. A few `psql` statements the library cannot plan are replaced by canned ones, matched on tokens | Clients introspect with PostgreSQL's own catalog statements, which need these rewrites to run. An examination showed the same rewrites giving a wrong answer to ordinary statements, in ways no test of the catalog would see. A statement over stored data that the library cannot plan gets the library's error or "not supported", never another answer. Cost: some statements that PostgreSQL accepts are refused (a correlated scalar subquery with an outer condition inside, `ARRAY(subquery)`). |
 
 ## Crate layers
 
@@ -135,7 +149,7 @@ A crate may depend only on crates in lower layers.
 | Layer | Crates |
 |---|---|
 | 5 | `nightswatchdb` (the binary) |
-| 4 | `nwdb-sql` (the only crate that uses the SQL engine; optional) |
+| 4 | `nwdb-sql` (the only crate that uses the SQL library; holds the wire front end; optional) |
 | 3 | `nwdb-engine`, `nwdb-otlp`, `nwdb-otap` |
 | 2 | `nwdb-manifest`, later: summaries, entity graph |
 | 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex` |
@@ -145,6 +159,8 @@ Crates are added when their feature is built. Metrics added none: the metric
 tables are in `nwdb-core`, the decoder and the series id in `nwdb-otlp`, the
 part and its merge in `nwdb-segment`, the buffer, flush, merges and reads in
 `nwdb-engine`, and the door and the routes in the binary.
+SQL added `nwdb-sql`: the six scans are in `nwdb-engine`, and the endpoint is
+composed by the binary.
 
 ## Open items
 
@@ -158,7 +174,7 @@ part and its merge in `nwdb-segment`, the buffer, flush, merges and reads in
 - Metrics have no label index: an attribute filter or a `by` reads the series
   rows of the stream in each part of the range.
 - No PromQL, no Prometheus API and no remote write; metrics are read through
-  their own four routes.
+  their own four routes and through SQL.
 - No rollups: a long range reads raw points, and a query reads the whole
   2-hour window of each part it touches.
 - No cap on series: a sender with unbounded attribute values makes a series
@@ -177,4 +193,8 @@ part and its merge in `nwdb-segment`, the buffer, flush, merges and reads in
 - A buffered metric row costs about 200 bytes of heap in the 37-column builder,
   about 400 at its peak just after the builder's buffers double (1.65 MB for
   4,097 points of 11 bytes). That is what sets the door factor of 43.
-- Summary points are stored as sent and cannot be queried.
+- Summary points are stored as sent and cannot be queried over HTTP; SQL reads
+  them.
+- The SQL endpoint has no authentication and no TLS, and one statement can
+  still take much memory or keep a slot for minutes (decisions 28 and 31; the
+  list is in the README of `nwdb-sql`).
