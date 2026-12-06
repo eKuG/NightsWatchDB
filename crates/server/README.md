@@ -1,10 +1,12 @@
 # nightswatchdb (the server)
 
 The first runnable form of NightsWatchDB. One process opens a data directory
-with the storage engine and offers two doors:
+with the storage engine and offers three doors:
 
-- an **OTLP gRPC door** that accepts trace, log and metric exports, and
-- a small **HTTP API** that reads traces, logs and metrics back.
+- an **OTLP gRPC door** that accepts trace, log and metric exports,
+- a small **HTTP API** that reads traces, logs and metrics back, and
+- a read-only **SQL endpoint** that speaks the PostgreSQL wire protocol (see
+  SQL endpoint).
 
 The crate is a library (`nwdb_server`, so tests can start a server on
 ephemeral ports) plus the binary `nightswatchdb`.
@@ -12,7 +14,7 @@ ephemeral ports) plus the binary `nightswatchdb`.
 ## Security: read this first
 
 There is **no authentication and no TLS**. Trace content includes prompts and
-model output. For that reason both listeners default to the loopback address
+model output. For that reason all listeners default to the loopback address
 `127.0.0.1`.
 
 - **Host check.** A web page can make a browser send requests to
@@ -124,6 +126,7 @@ Both `--flag value` and `--flag=value` work.
 | `--data-dir` | `NWDB_DATA_DIR` | `./data` |
 | `--otlp-grpc-addr` | `NWDB_OTLP_GRPC_ADDR` | `127.0.0.1:4317` |
 | `--api-addr` | `NWDB_API_ADDR` | `127.0.0.1:4320` |
+| `--pg-addr` | `NWDB_PG_ADDR` | `127.0.0.1:4322`; an empty value turns the SQL endpoint off (see SQL endpoint) |
 | `--api-allowed-hosts` | `NWDB_API_ALLOWED_HOSTS` | none; comma-separated host names besides `localhost` and IP address literals, which are always allowed (see Security) |
 | `--accept-lost-log` | `NWDB_ACCEPT_LOST_LOG` | off; a switch (the variable is `1`, `true`, `0` or `false`) |
 | `--retention` | `NWDB_RETENTION` | unset: keep everything; otherwise a positive whole number and a unit `s`, `m`, `h` or `d`, such as `7d` |
@@ -135,6 +138,39 @@ Both `--flag value` and `--flag=value` work.
 Addresses are `IP:PORT`; host names are not resolved. The data directory is
 locked: a second process on the same directory fails to start. An argument or
 a `NWDB_*` variable that is not valid UTF-8 is a usage error (exit code 2).
+
+### SQL endpoint
+
+`--pg-addr` serves read-only SQL over the PostgreSQL wire protocol, so `psql`,
+CloudBeaver or Grafana can query the stored data (the tables and what they
+hold are in `crates/sql/README.md`). `--pg-addr ""` (or an empty
+`NWDB_PG_ADDR`) turns it off. Port 0 picks a free port; the address that was
+bound is in the `listening:` line on standard error, after `PostgreSQL on`.
+
+```sh
+psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
+```
+
+Any user name and database name are accepted and no password is asked for.
+
+**There is no authentication and no TLS on this endpoint, as on the HTTP API.
+Anyone who can reach the address can read all stored data, so a bind address
+other than loopback needs a network you trust.** The container image binds it
+on every interface (as it does the other two ports), so publish `4322` on the
+loopback address only: `-p 127.0.0.1:4322:4322`.
+
+The endpoint is the Cargo feature `sql`, on by default. Only the binary uses
+it; the library crate does not link the SQL library. A build with
+`--no-default-features` leaves it out: `--pg-addr` is then off unless given,
+and giving it (or `NWDB_PG_ADDR`) with an address is a usage error (exit code
+2).
+
+SQL work does not run on the runtime that serves OTLP ingest and the HTTP API.
+Planning a statement, and the table scans (which are blocking threads), run on
+a runtime of its own with two worker threads named `nwdb-sql`, so a heavy query
+cannot take a thread that ingest needs (it still shares the machine's CPUs and
+memory; each statement is bounded by the limits in `crates/sql/README.md`).
+The limits and the wire settings are the defaults: 64 sessions at once.
 
 ### Retention
 
@@ -1233,8 +1269,10 @@ chain.
 
 ## Shutdown
 
-On SIGTERM or SIGINT the server stops accepting connections and asks every
-open connection to finish. It waits up to 5 s (`drain_timeout` in
+On SIGTERM or SIGINT the SQL endpoint stops first (running statements are
+cancelled, open sessions are told and, after at most 5 s, dropped), because its
+scans read the engine. Then the server stops accepting connections and asks
+every open connection to finish. It waits up to 5 s (`drain_timeout` in
 `ServerOptions`) for requests in progress, then drops whatever is left, so an
 open but stalled export stream or an idle client never delays shutdown. Then
 it flushes the engine and exits with code 0. After a fatal engine error (met by

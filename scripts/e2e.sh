@@ -11,6 +11,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SERVER_IMAGE=nightswatchdb:e2e
 GEN_IMAGE=nwdb-tracegen:e2e
+PSQL_IMAGE=postgres:17-alpine
 NAME=nwdb-e2e-$$
 SERVER=$NAME-server
 TRACES=${E2E_TRACES:-3000}
@@ -31,7 +32,7 @@ OUT=$(mktemp -d)
 RANGE='from=0&to=9000000000000000000'
 
 cleanup() {
-  docker rm -f "$SERVER" "$NAME-gen" >/dev/null 2>&1 || true
+  docker rm -f "$SERVER" "$NAME-gen" "$NAME-psql" >/dev/null 2>&1 || true
   docker network rm "$NAME" >/dev/null 2>&1 || true
   docker volume rm "$NAME" >/dev/null 2>&1 || true
   rm -rf "$OUT"
@@ -544,10 +545,35 @@ wait_metrics_flushed() {
   done
 }
 
+# --- SQL -------------------------------------------------------------------------
+
+# psql_run STATEMENT: runs the statement (or a backslash command) with a real
+# psql on the script's network, unaligned and without headers, and prints the
+# output. The endpoint takes any user and database name.
+psql_run() {
+  docker run --rm --name "$NAME-psql" --network "$NAME" -e PGCONNECT_TIMEOUT=10 "$PSQL_IMAGE" \
+    psql -h "$SERVER" -p 4322 -U any -d nwdb -X -A -t -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# Needs SPANS: the six tables are listed and a count agrees with the generator.
+check_sql() {
+  label=$1
+  tables=$(psql_run '\dt' | cut -d'|' -f2 | sort | tr '\n' ' ') || fail "$label: psql dt failed"
+  want="annotations logs metric_points metric_series spans traces "
+  [ "$tables" = "$want" ] || fail "$label: the table list is '$tables', expected '$want'"
+  got=$(psql_run 'select count(*) from spans') || fail "$label: psql count failed"
+  [ "$got" = "$SPANS" ] || fail "$label: SQL counts $got spans, the generator sent $SPANS"
+  rows=$(psql_run 'select span_id, trace_id from spans limit 3') || fail "$label: psql select failed"
+  [ "$(printf '%s\n' "$rows" | grep -c '^[0-9a-f]\{16\}|[0-9a-f]\{32\}$')" = 3 ] ||
+    fail "$label: SQL did not return three span and trace ids: $rows"
+  echo "ok: $label: psql lists the six tables, counts $got spans and returns rows"
+}
+
 echo "== building images"
 docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
 docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
 docker network create "$NAME" >/dev/null
+docker pull -q "$PSQL_IMAGE" >/dev/null
 docker volume create "$NAME" >/dev/null
 
 echo "== start and load $TRACES traces (half uncompressed, half gzip with logs and metrics)"
@@ -592,6 +618,7 @@ check_log_search "after load"
 check_metrics "after load"
 post_annotations
 check_annotations "after load"
+check_sql "after load"
 
 echo "== kill -9 and restart"
 docker kill -s KILL "$SERVER" >/dev/null
@@ -614,6 +641,7 @@ check "after SIGTERM"
 lbuf=$(need_stat logs_buffered)
 [ "$lbuf" = 0 ] || fail "after SIGTERM: logs_buffered is $lbuf right after the start, expected 0 (a clean stop flushes): $(curl -fsS "http://$API/api/v1/stats")"
 check_annotations "after SIGTERM"
+check_sql "after SIGTERM"
 check_search "after SIGTERM"
 check_logs "after SIGTERM"
 check_log_search "after SIGTERM"

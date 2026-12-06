@@ -455,6 +455,8 @@ async fn a_200_survives_kill_9() {
                 "127.0.0.1:0",
                 "--api-addr",
                 "127.0.0.1:0",
+                "--pg-addr",
+                "",
             ])
             .arg("--data-dir")
             .arg(dir)
