@@ -9,14 +9,17 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
+use datafusion::arrow::array::{ArrayRef, StringBuilder};
+use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::catalog::default_table_source::source_as_provider;
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor};
+use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::{SQLOptions, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as Df;
 use futures::{FutureExt, Stream, StreamExt};
@@ -476,6 +479,9 @@ impl Shared {
         let budget = Arc::new(AtomicUsize::new(self.limits.scan_state_bytes));
         catalog::install(&ctx, &tables, budget.clone(), self.limits.memory_bytes);
         let plan = ctx.state().statement_to_plan(stmt).await?;
+        // Before anything else walks the plan: it is a tree whose shared parts (a CTE read twice) count
+        // once for each use, as every later stage sees them.
+        plan_budget(&plan)?;
         // The scan state budget of the statement is divided between its scans, which all exist at once.
         let scans = storage_scans(&plan)?;
         budget.store(
@@ -496,6 +502,92 @@ impl Shared {
 
 /// Scans of storage tables one statement may hold at once; each has a thread and its own state.
 pub(crate) const MAX_SCANS: usize = 8;
+
+/// Nodes a logical plan may have: plan nodes and the nodes of their expressions, sub-queries included,
+/// a part shared by two uses counted for each. An IN list of 65,536 literals fits.
+pub(crate) const MAX_PLAN_NODES: usize = 70_000;
+/// Levels of a logical plan on one path from its root, plan and expression nodes.
+pub(crate) const MAX_PLAN_DEPTH: usize = 1_000;
+/// The nodes of a logical plan, each counted once for each level it is nested in: the optimizer takes
+/// time that grows with it (a chain of `n` operators weighs about `n * n`).
+pub(crate) const MAX_PLAN_WEIGHT: usize = 600_000;
+
+/// The size of a plan, counted until the first limit is passed, so the count costs at most the limits.
+#[derive(Default)]
+struct PlanSize {
+    nodes: usize,
+    depth: usize,
+    deepest: usize,
+    weight: usize,
+}
+
+impl PlanSize {
+    fn enter(&mut self) -> TreeNodeRecursion {
+        self.nodes += 1;
+        self.depth += 1;
+        self.deepest = self.deepest.max(self.depth);
+        self.weight = self.weight.saturating_add(self.depth);
+        if self.over() {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.nodes > MAX_PLAN_NODES
+            || self.deepest > MAX_PLAN_DEPTH
+            || self.weight > MAX_PLAN_WEIGHT
+    }
+}
+
+impl<'n> TreeNodeVisitor<'n> for PlanSize {
+    type Node = LogicalPlan;
+
+    fn f_down(&mut self, node: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+        if self.enter() == TreeNodeRecursion::Stop {
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        node.apply_expressions(|e| e.visit(&mut ExprSize(self)))
+    }
+
+    fn f_up(&mut self, _: &'n LogicalPlan) -> datafusion::common::Result<TreeNodeRecursion> {
+        self.depth -= 1;
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+struct ExprSize<'a>(&'a mut PlanSize);
+
+impl<'n> TreeNodeVisitor<'n> for ExprSize<'_> {
+    type Node = Expr;
+
+    fn f_down(&mut self, _: &'n Expr) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(self.0.enter())
+    }
+
+    fn f_up(&mut self, _: &'n Expr) -> datafusion::common::Result<TreeNodeRecursion> {
+        self.0.depth -= 1;
+        Ok(TreeNodeRecursion::Continue)
+    }
+}
+
+/// A plan over [`MAX_PLAN_NODES`], [`MAX_PLAN_DEPTH`] or [`MAX_PLAN_WEIGHT`] is `TooComplex`. The walk
+/// recurses through the library's guarded recursion, which grows the stack on the heap when it runs low.
+fn plan_budget(plan: &LogicalPlan) -> Result<(), SqlError> {
+    let mut size = PlanSize::default();
+    plan.visit_with_subqueries(&mut size)?;
+    if size.over() {
+        return Err(SqlError::new(
+            ErrorClass::TooComplex,
+            format!(
+                "statement is too complex: its plan has more than {MAX_PLAN_NODES} nodes, nests more \
+                 than {MAX_PLAN_DEPTH} levels or weighs more than {MAX_PLAN_WEIGHT}"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// The number of scans of storage tables in the plan (subqueries included; catalog tables are in memory
 /// and do not count). More than [`MAX_SCANS`] is an error.
