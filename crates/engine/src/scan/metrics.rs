@@ -134,12 +134,15 @@ impl Snapshot {
     /// temporality, monotonic flag and unit) and its `series_id`. Each series
     /// that has a point in the snapshot is returned exactly once, however many
     /// parts and buffers hold it. Its fields are those of the first input
-    /// that holds it, in snapshot order: parts by part id, then the frozen
-    /// buffer, then the active buffer; a series that is only in the buffers has
-    /// the fields of its earliest point (by time, then arrival) in the first of
-    /// the two buffers that holds it, so they do not change when a flush ends
-    /// or parts are merged. `description` and `metadata` are not part of the
-    /// identity and may differ between parts; the first part's are returned.
+    /// that holds it, in the earliest window that holds it, and inside that
+    /// window in snapshot order: parts by part id, then the frozen buffer,
+    /// then the active buffer; inside a buffer the fields are those of the
+    /// series' earliest point (by time, then arrival). So they do not depend
+    /// on part ids across windows or on whether the data sits in a buffer or a
+    /// part, and do not change when a flush ends or parts are merged; only
+    /// retention of the earliest window can change them. `description` and
+    /// `metadata` are not part of the identity and may differ between parts;
+    /// those of the first input are returned.
     ///
     /// **No time range.** A series has no time: it lives as long as a point
     /// of it does, in any window. A caller that wants the series of a range
@@ -273,7 +276,9 @@ fn buffer_keys(
     Ok(keys)
 }
 
-/// Sorts keys by window, stream, series, input, time, batch and row. The input
+/// Sorts keys by window, stream, series, input, time, batch and row; with
+/// `window_last` by stream, series, window, input, time, batch and row, so the
+/// first key of a series is the one of its earliest window. The input
 /// of a key is 0 for a batch before `first_active` and 1 from it on, so a
 /// scan that passes the number of frozen batches puts the frozen buffer before
 /// the active one; one that passes 0 has a single input. The stream of each key is read once and replaced by its
@@ -284,6 +289,7 @@ fn sort_keys(
     buf: &[MetricColumns<'_>],
     limits: &ScanLimits,
     first_active: usize,
+    window_last: bool,
 ) -> Result<()> {
     let rows: usize = buf.iter().map(MetricColumns::len).sum();
     limits.check_state(
@@ -315,9 +321,10 @@ fn sort_keys(
     limits.check_stop()?;
     keys.sort_unstable_by_key(|k| {
         (
-            k.window,
+            if window_last { 0 } else { k.window },
             rank[k.batch as usize][k.row as usize],
             k.series,
+            if window_last { k.window } else { 0 },
             k.batch as usize >= first_active,
             k.time_ns,
             k.batch,
@@ -327,8 +334,13 @@ fn sort_keys(
     limits.check_stop()
 }
 
-/// The ranges of `keys` of one window and stream each, in order. The keys must be sorted.
-fn groups(keys: &[BufKey], buf: &[MetricColumns<'_>]) -> Vec<(Identity, Range<usize>)> {
+/// The ranges of `keys` of one stream each (of one window and stream each
+/// unless `across_windows`), in order. The keys must be sorted.
+fn groups(
+    keys: &[BufKey],
+    buf: &[MetricColumns<'_>],
+    across_windows: bool,
+) -> Vec<(Identity, Range<usize>)> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < keys.len() {
@@ -336,7 +348,9 @@ fn groups(keys: &[BufKey], buf: &[MetricColumns<'_>]) -> Vec<(Identity, Range<us
         let end = start
             + keys[start..]
                 .iter()
-                .take_while(|k| k.window == keys[start].window && ident(buf, k) == id)
+                .take_while(|k| {
+                    (across_windows || k.window == keys[start].window) && ident(buf, k) == id
+                })
                 .count();
         out.push((
             (id.0.to_string(), id.1, id.2, id.3, id.4.to_string()),
@@ -453,7 +467,7 @@ impl PointScan {
         for k in &mut keys {
             k.window = clusters[clusters.partition_point(|c| c.0 <= k.time_ns) - 1].0;
         }
-        sort_keys(&mut keys, &buf, &self.limits, 0)?;
+        sort_keys(&mut keys, &buf, &self.limits, 0, false)?;
         self.fixed = keys.len() * KEY_BYTES + self.clusters.len() * WINDOW_BYTES;
         self.limits.check_state(self.fixed)?;
         self.keys = keys;
@@ -496,7 +510,7 @@ impl PointScan {
                 .iter()
                 .take_while(|k| k.window == start)
                 .count();
-        for (id, r) in groups(&self.keys[self.key_at..key_end], &buf) {
+        for (id, r) in groups(&self.keys[self.key_at..key_end], &buf, false) {
             bytes += identity_bytes(&id);
             limits.check_state(fixed + bytes)?;
             found.entry(id).or_default().1 = self.key_at + r.start..self.key_at + r.end;
@@ -680,9 +694,6 @@ impl SeriesScan {
     fn start(&mut self) -> Result<()> {
         let buf = self.snap.metric_buffer()?;
         let mut keys = buffer_keys(&buf, &self.limits, &|_| true)?;
-        for k in &mut keys {
-            k.window = 0;
-        }
         let frozen = self
             .snap
             .vis
@@ -690,11 +701,11 @@ impl SeriesScan {
             .iter()
             .flat_map(|b| b.iter())
             .count();
-        sort_keys(&mut keys, &buf, &self.limits, frozen)?;
+        sort_keys(&mut keys, &buf, &self.limits, frozen, true)?;
         keys.dedup_by(|b, a| a.series == b.series && ident(&buf, a) == ident(&buf, b));
         let mut found: BTreeMap<Identity, Range<usize>> = BTreeMap::new();
         let mut bytes = keys.len() * KEY_BYTES;
-        for (id, r) in groups(&keys, &buf) {
+        for (id, r) in groups(&keys, &buf, true) {
             bytes += identity_bytes(&id);
             self.limits.check_state(bytes)?;
             found.insert(id, r);
@@ -732,6 +743,9 @@ impl SeriesScan {
                 }
             }
         }
+        // The parts are in id order; a stable sort puts the earliest window
+        // first and keeps id order inside a window.
+        inputs.sort_by_key(PartInput::window);
         self.active = Some(Active {
             identity,
             inputs,
@@ -759,6 +773,7 @@ impl SeriesScan {
             &self.keys[a.keys.clone()],
             Proj::All,
         )
+        .earliest_window_first()
         .resume(std::mem::take(&mut a.cursor));
         let id = &a.identity;
         loop {

@@ -822,6 +822,11 @@ impl PartInput {
     }
 
     /// Reads `description` and `metadata` of the series rows as well.
+    /// The start of the window of the part.
+    pub(crate) fn window(&self) -> i64 {
+        self.part.meta.window_start_ns
+    }
+
     pub(crate) fn with_details(mut self) -> Self {
         self.details = true;
         self
@@ -1003,6 +1008,9 @@ pub(crate) struct Merge<'a> {
     holders: Vec<usize>,
     /// The end of the keys of that series.
     buf_end: usize,
+    /// Whether the fields of a series come from the earliest window that
+    /// holds it (see [`earliest_window_first`](Self::earliest_window_first)).
+    by_window: bool,
 }
 
 impl<'a> Merge<'a> {
@@ -1024,7 +1032,33 @@ impl<'a> Merge<'a> {
             at: 0,
             holders: Vec::new(),
             buf_end: 0,
+            by_window: false,
         }
+    }
+
+    /// Makes [`view`](Self::view) and [`details`](Self::details) give the
+    /// fields of the input of the earliest window that holds the series: the
+    /// part inputs must be in the order window, then part id, and the keys
+    /// must be the first point of each series in the order window, frozen
+    /// buffer, active buffer, each with the real `window` of its point. A
+    /// part of the same window as the buffered point comes first.
+    pub(crate) fn earliest_window_first(mut self) -> Self {
+        self.by_window = true;
+        self
+    }
+
+    /// The part input whose fields the series at the heads has, or `None`
+    /// when they are the buffer's.
+    fn source(&self) -> Option<usize> {
+        let part = self.holders.first().copied();
+        if self.by_window
+            && self.buf_end > self.at
+            && let Some(i) = part
+            && self.keys[self.at].window < self.parts[i].window()
+        {
+            return None;
+        }
+        part
     }
 
     /// The smallest series id at the heads of the inputs, and which inputs
@@ -1061,7 +1095,7 @@ impl<'a> Merge<'a> {
 
     /// The series at the heads, as the first input that holds it has it.
     pub(crate) fn view(&self, id: [u8; 16]) -> Result<SeriesView<'_>> {
-        if let Some(&i) = self.holders.first() {
+        if let Some(i) = self.source() {
             return self.parts[i].view(id);
         }
         let k = self.keys[self.at];
@@ -1076,7 +1110,7 @@ impl<'a> Merge<'a> {
     /// `description` and `metadata` of the series at the heads, as the first
     /// input that holds it has them; the part inputs must be `with_details`.
     pub(crate) fn details(&self) -> Result<(Option<&str>, Option<&[u8]>)> {
-        if let Some(&i) = self.holders.first() {
+        if let Some(i) = self.source() {
             return self.parts[i].details();
         }
         let k = self.keys[self.at];

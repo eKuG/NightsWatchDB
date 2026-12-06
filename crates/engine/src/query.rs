@@ -12,7 +12,7 @@ use nwdb_core::{
 use nwdb_segment::{Annotation, Latest, PartReader, ScanOptions, SummaryScanRev};
 
 use crate::engine::{LiveAnnotationPart, Visible, WindowKey};
-use crate::rows::group_traces;
+use crate::rows::{group_traces, group_traces_checked, grouping_bytes};
 use crate::split::gallop;
 
 /// Parameters of [`Snapshot::list_traces`].
@@ -725,15 +725,19 @@ impl Snapshot {
 
     /// Partial summaries of the traces in the buffers, one per trace.
     pub(crate) fn buffer_summaries(&self) -> Result<HashMap<TraceId, TraceSummary>> {
-        self.buffer_summaries_with(|_| Ok(()))
+        self.buffer_summaries_with(|_| Ok(()), |_| Ok(()))
     }
 
     /// [`buffer_summaries`](Self::buffer_summaries), calling `each` with every
-    /// summary as it is built, and with `None` before and after the buffered rows
-    /// are grouped; an error from it ends the work and is returned.
+    /// summary as it is built, and with `None` before the buffered rows are
+    /// grouped, at least every few thousand rows while they are, and after;
+    /// and calling `room` with the bytes the grouping, then the grouping and
+    /// the map of the summaries, can hold at most, before they are allocated.
+    /// An error from either ends the work and is returned.
     pub(crate) fn buffer_summaries_with(
         &self,
         mut each: impl FnMut(Option<&TraceSummary>) -> Result<()>,
+        mut room: impl FnMut(usize) -> Result<()>,
     ) -> Result<HashMap<TraceId, TraceSummary>> {
         let batches: Vec<&Arc<RecordBatch>> = self.buffer().collect();
         let cols = batches
@@ -741,8 +745,14 @@ impl Snapshot {
             .map(|b| SpanColumns::try_new(b))
             .collect::<Result<Vec<_>>>()?;
         each(None)?;
-        let grouped = group_traces(&cols);
+        let rows: usize = cols.iter().map(SpanColumns::len).sum();
+        room(grouping_bytes(rows))?;
+        let grouped = group_traces_checked(&cols, Some(&mut || each(None)))?;
         each(None)?;
+        // The map as `with_capacity` allocates it: every slot and a control
+        // byte, and the grouping still held.
+        let pair = size_of::<(TraceId, TraceSummary)>() + 1;
+        room(grouping_bytes(rows).saturating_add(grouped.traces.len().saturating_mul(2 * pair)))?;
         let mut out = HashMap::with_capacity(grouped.traces.len());
         for t in &grouped.traces {
             let mut b = SummaryBuilder::new();

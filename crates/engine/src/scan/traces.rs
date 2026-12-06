@@ -54,10 +54,12 @@ impl Snapshot {
     /// is emitted only by that holder, which reads one summary row of each
     /// other holder and merges them in part order. No set of the traces seen
     /// is kept. The row of another holder is found from the `(start_ns,
-    /// trace_id)` keys of its summary row group and read with a few rows
-    /// after it; keys and rows are kept for the next lookups: the cost is a
-    /// block read per extra holder of a split trace (shared with the traces
-    /// next to it) and an index search per holder (in memory).
+    /// trace_id)` keys of its summary row group and read with the rows of its
+    /// block, a run of a data page's rows (8 to 4,096, as many as fit an eighth
+    /// of the state limit); keys and rows are kept for the next lookups: the
+    /// cost is a block read per extra holder of a split trace (shared with the
+    /// traces next to it, and a page is decoded about once whatever the order
+    /// of the lookups) and an index search per holder (in memory).
     ///
     /// **Order and size.** No order of rows is promised. A batch holds at most
     /// the rows of the engine's `batch_limits`, and at most as many bytes of
@@ -72,13 +74,17 @@ impl Snapshot {
     /// (least recently used dropped to stay within the limit), and the partial
     /// summaries of the split trace being merged. All of it is charged to
     /// `limits.state_bytes`, at its size in memory; over it is
-    /// [`Error::InvalidArgument`], never growth. The buffers' summaries are
-    /// charged as each is built. Reading a row decodes a data page of each
+    /// [`Error::InvalidArgument`], never growth. Every charge first drops
+    /// cached keys and rows, least recently used first, until it fits, so the
+    /// cache is never the reason for a refusal. What grouping the buffered
+    /// rows can hold (an upper bound) is charged before it is allocated, and
+    /// the buffers' summaries as each is built. Reading a row decodes a data page of each
     /// column (1 MiB at most), freed at once and not charged.
     ///
     /// **Limits.** `limits.stop` is checked before every batch, before every
     /// row of a part's summaries, before every read of a partial summary and
-    /// for every buffered trace summarised when the scan starts, so a scan
+    /// while the buffered spans are grouped (between the sorts and inside
+    /// them) and for every buffered trace summarised when the scan starts, so a scan
     /// that skips a lot, merges a trace with many holders or starts over a
     /// large buffer still stops; a stopped scan returns [`Error::Unavailable`] once and then
     /// ends. After any error the iterator ends.
@@ -109,6 +115,7 @@ impl Snapshot {
             keys: VecDeque::new(),
             blocks: VecDeque::new(),
             cache_bytes: 0,
+            row_bytes: 256,
             queue: Vec::new(),
             next_part: 0,
             scan: None,
@@ -151,16 +158,19 @@ struct GroupKeys {
 }
 
 /// Summary rows decoded together, so that lookups close to each other cost
-/// one read.
+/// one read; held as summaries, so that their size is exact.
 struct RowBlock {
     part: usize,
-    first: u64,
-    batches: Vec<RecordBatch>,
+    rows: Range<u64>,
+    summaries: Vec<TraceSummary>,
     bytes: usize,
 }
 
-/// Most summary rows of a row group read at once for one lookup.
-const BLOCK: u64 = 8;
+/// Fewest and most summary rows read at once for one lookup. A data page of a
+/// part's summary file holds up to `MAX_BLOCK` rows and a read decodes whole
+/// pages, so a block of that size costs a page and no more.
+const MIN_BLOCK: u64 = 8;
+const MAX_BLOCK: u64 = 4_096;
 
 struct TraceScan {
     snap: Snapshot,
@@ -178,10 +188,12 @@ struct TraceScan {
     /// holders, by (part, rows of the group), the most recently used first.
     /// They find the row of a trace without decoding the group.
     keys: VecDeque<GroupKeys>,
-    /// Decoded rows of those groups, `BLOCK` at most each, by (part, first
-    /// row), the most recently used first; and the bytes of keys and blocks.
+    /// Decoded rows of those groups, a page at most each, by (part, rows),
+    /// the most recently used first; and the bytes of keys and blocks.
     blocks: VecDeque<RowBlock>,
     cache_bytes: usize,
+    /// Bytes of a summary in memory, as measured on the last block read.
+    row_bytes: usize,
     queue: Vec<TraceId>,
     /// The next part to open, the part being read, its remaining row groups
     /// and the group being read.
@@ -207,22 +219,31 @@ impl TraceScan {
         let limits = &self.limits;
         let mut bytes = 0usize;
         // Each summary is charged as it is built, with its id's share of the
-        // queue and the map; a stop is seen before each one.
-        self.buffer = self.snap.buffer_summaries_with(|s| {
-            limits.check_stop()?;
-            if let Some(s) = s {
-                bytes += summary_bytes(s) + 3 * size_of::<TraceId>();
-                limits.check_state(bytes)?;
-            }
-            Ok(())
-        })?;
+        // queue and the map; a stop is seen before each one. What grouping the
+        // rows and making the map can hold is charged before it is allocated.
+        self.buffer = self.snap.buffer_summaries_with(
+            |s| {
+                limits.check_stop()?;
+                if let Some(s) = s {
+                    bytes += summary_bytes(s) + 3 * size_of::<TraceId>();
+                    limits.check_state(bytes)?;
+                }
+                Ok(())
+            },
+            |b| limits.check_state(b),
+        )?;
         self.queue = self.buffer.keys().copied().collect();
         self.buffer_bytes = bytes;
         self.limits.check_state(self.buffer_bytes)
     }
 
-    /// Charges the state held now, with `extra` more bytes.
-    fn charge(&self, extra: usize) -> Result<()> {
+    /// Charges the state held now, with `extra` more bytes. Every charge goes
+    /// through here: the cache is dropped to make room first, so it is never
+    /// the reason for a refusal, and only the state that cannot be given up
+    /// (the buffers' summaries, the group being read, `extra`) can be over
+    /// the limit.
+    fn charge(&mut self, extra: usize) -> Result<()> {
+        self.make_room(extra);
         self.limits
             .check_state(self.buffer_bytes + self.group_bytes + self.cache_bytes + extra)
     }
@@ -232,10 +253,10 @@ impl TraceScan {
     }
 
     /// Drops cached blocks, then cached keys, least recently used first, until
-    /// `bytes` more fit besides `held` and the rest of the state, or nothing
-    /// is cached.
-    fn make_room(&mut self, held: usize, bytes: usize) {
-        let base = self.buffer_bytes + self.group_bytes + held + bytes;
+    /// `extra` more bytes fit besides the rest of the state, or nothing is
+    /// cached.
+    fn make_room(&mut self, extra: usize) {
+        let base = self.buffer_bytes + self.group_bytes + extra;
         while base + self.cache_bytes > self.limits.state_bytes {
             if let Some(b) = self.blocks.pop_back() {
                 self.cache_bytes -= b.bytes;
@@ -286,14 +307,13 @@ impl TraceScan {
                         .reader
                         .summary_keys(rows.clone())?;
                     let bytes = keys.len() * size_of::<(i64, TraceId)>();
-                    self.make_room(held, bytes);
+                    self.charge(held + bytes)?;
                     self.cache_bytes += bytes;
                     self.keys.push_front(GroupKeys {
                         part,
                         rows: rows.clone(),
                         keys,
                     });
-                    self.charge(held)?;
                     0
                 }
             };
@@ -309,15 +329,63 @@ impl TraceScan {
         )))
     }
 
+    /// The rows read at once for a lookup: the most whole pages' worth that
+    /// fits an eighth of the state limit at the size a summary was last
+    /// measured, a power of two from `MIN_BLOCK` to `MAX_BLOCK`.
+    fn block_rows(&self) -> u64 {
+        let fit = (self.limits.state_bytes / 8 / self.row_bytes.max(1)) as u64;
+        1 << fit.clamp(MIN_BLOCK, MAX_BLOCK).ilog2()
+    }
+
+    /// Reads and caches the block of rows around row `row` of `group` of a
+    /// part, as large as `block_rows` says, or smaller if it does not fit
+    /// beside the rest of the state.
+    fn read_block(&mut self, part: usize, row: u64, group: Range<u64>, held: usize) -> Result<()> {
+        let mut most = MAX_BLOCK;
+        loop {
+            self.limits.check_stop()?;
+            let n = self.block_rows().min(most);
+            let first = group.start + (row - group.start) / n * n;
+            let count = (group.end - first).min(n);
+            let batches = self.snap.vis.parts[part]
+                .reader
+                .read_summary_rows(first, count)?;
+            let mut summaries = Vec::with_capacity(count as usize);
+            for b in &batches {
+                let cols = SummaryColumns::try_new(b)?;
+                summaries.extend((0..cols.len()).map(|i| cols.summary(i)));
+            }
+            drop(batches);
+            let bytes = summaries.iter().map(summary_bytes).sum::<usize>();
+            self.row_bytes = (bytes / summaries.len().max(1)).max(1);
+            match self.charge(held + bytes) {
+                Ok(()) => {
+                    self.cache_bytes += bytes;
+                    self.blocks.push_front(RowBlock {
+                        part,
+                        rows: first..first + count,
+                        summaries,
+                        bytes,
+                    });
+                    return Ok(());
+                }
+                Err(_) if n > MIN_BLOCK => most = n / 2,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// The partial summary one part holds for a trace, with `held` bytes
     /// charged besides what is cached here.
     ///
     /// The row is found from the keys of the summary row group it is in
     /// (`start_ns` and trace id, 24 bytes a row) and read with the rows of its
-    /// block (`BLOCK` rows counted from the group's first), so no row group is decoded whole. Keys
-    /// and blocks are kept for the next lookups and dropped least recently
-    /// used first to stay within the state limit; a block that alone passes
-    /// the limit is [`Error::InvalidArgument`].
+    /// block (up to a data page of the group's rows, at a multiple of the
+    /// block's size from the group's first), so no row group is decoded whole
+    /// and a page is decoded about once whatever the order of the lookups.
+    /// Keys and blocks are kept for the next lookups and dropped least
+    /// recently used first to stay within the state limit; a block that alone
+    /// passes the limit is [`Error::InvalidArgument`].
     fn partial(&mut self, part: usize, id: TraceId, held: usize) -> Result<TraceSummary> {
         self.limits.check_stop()?;
         let missing =
@@ -328,41 +396,22 @@ impl TraceScan {
             .ok_or_else(missing)?
             .start_ns;
         let (row, group) = self.locate(part, id, start, held)?;
-        let first = group.start + (row - group.start) / BLOCK * BLOCK;
         let at = match self
             .blocks
             .iter()
-            .position(|b| b.part == part && b.first == first)
+            .position(|b| b.part == part && b.rows.contains(&row))
         {
             Some(at) => at,
             None => {
-                let count = (group.end - first).min(BLOCK);
-                let batches = self.snap.vis.parts[part]
-                    .reader
-                    .read_summary_rows(first, count)?;
-                let bytes = batches.iter().map(RecordBatch::get_array_memory_size).sum();
-                self.make_room(held, bytes);
-                self.cache_bytes += bytes;
-                self.blocks.push_front(RowBlock {
-                    part,
-                    first,
-                    batches,
-                    bytes,
-                });
-                self.charge(held)?;
+                self.read_block(part, row, group, held)?;
                 0
             }
         };
         let block = self.blocks.remove(at).expect("found");
-        let mut local = (row - block.first) as usize;
-        let mut found = None;
-        for b in &block.batches {
-            if local < b.num_rows() {
-                found = Some(SummaryColumns::try_new(b)?.summary(local));
-                break;
-            }
-            local -= b.num_rows();
-        }
+        let found = block
+            .summaries
+            .get((row - block.rows.start) as usize)
+            .cloned();
         self.blocks.push_front(block);
         found.ok_or_else(missing)
     }
