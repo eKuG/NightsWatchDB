@@ -181,7 +181,8 @@ impl Prepared {
     /// Run the statement with text parameters (`None` is NULL). Every run plans again in a fresh session
     /// over a fresh `Source::statement()`, so a prepared statement holds no snapshot between runs. The
     /// returned stream ends with an error of class `Deadline` or `Cancelled` when the deadline passes or
-    /// `cancel` fires, also while rows are flowing; dropping it stops the scans.
+    /// `cancel` fires, also while rows are flowing; dropping it tells the statement's driver to stop, which
+    /// frees the slot once the driver has ended.
     pub async fn execute(
         &self,
         parameters: &[Option<String>],

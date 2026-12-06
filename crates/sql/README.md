@@ -62,12 +62,16 @@ A table that ignores hints is correct and only slower.
 
 ### Execution
 
-Each scan runs on a blocking thread and hands its batches over through a
-channel of two batches, so the memory in flight per scan is two batches plus
-the one being built. Each scan is one partition (the session has one target
-partition). When the reader is gone (stream dropped, deadline, cancel) the
-scan's `stop` flag is set at once and the thread ends at its next batch or
-send; a table in the middle of a long read should check the flag.
+Each scan runs on a blocking thread of the statement's driver (see Where
+statements run) and hands its batches over through a channel of two batches,
+so the memory in flight per scan is two batches plus the one being built. Each
+scan is one partition and the session has one target partition, so the
+operators of a statement run on one thread, its driver. When the reader is
+gone (stream dropped, deadline, cancel) the driver drops the scans' streams at
+its next poll, which sets each scan's `stop` flag; the scan thread ends at its
+next batch or send. A table in the middle of a long read should check the
+flag. A statement holds at most 8 scans of storage tables at once (see
+Limits).
 
 ## Engine API
 
@@ -87,32 +91,38 @@ about 260 times the text).
 ### Statement text and depth
 
 Everything that touches the text of a statement or its syntax tree runs on
-threads the engine owns, not on the caller's runtime: cutting a text into
-statements, tokenizing, parsing, rewriting, planning, building the stream and
-dropping all of these (and `Source::statement`, which is blocking). Such a
-job runs on a thread with a stack of 256 MiB (only the part a job reaches is
-ever touched), whatever stack the caller's runtime has, and at most 4 jobs run
-at once over all clones of one `Sql`. A job that cannot start within
+threads the engine owns, not on the caller's runtime. `prepare` and the
+cutting of a text into statements run as jobs on the planning threads: a job
+runs on a thread with a stack of 256 MiB (only the part a job reaches is ever
+touched), whatever stack the caller's runtime has, and at most 4 jobs run at
+once over all clones of one `Sql`. A job that cannot start within
 `STATEMENT_WAIT` fails with `ResourceLimit` ("too many statements are being
 planned"). The caller only waits for the result: a caller that stops waiting
 (a cancel, a disconnect) leaves the job to finish on its thread, which drops
-what it produced.
+what it produced. `execute` does not use these threads: it parses, rewrites,
+plans, builds the physical plan, runs it and drops all of it on the
+statement's driver (see Where statements run), whose stack is 64 MiB.
 
 Parsing, our rewrite, cloning, displaying and dropping the tree, planning and
-running the plan all recurse once per level of nesting, and running and
-dropping the plan do it on the caller's worker threads, whose stack this crate
-does not choose. So the nesting is bounded before anything but the checks
-touches the tree, and a statement over a bound fails with `TooComplex`:
+running the plan all recurse once per level of nesting. Every one of these
+stages now runs on a thread this crate owns, but the bounds below were
+measured when the physical plan ran on the caller's 2 MiB worker threads and
+have not been measured again, so the nesting is bounded before anything but
+the checks touches the tree, and a statement over a bound fails with
+`TooComplex`:
 
 - the tokens that can open a level (operators, keywords, brackets: anything
   but names, literals and separators) number at most 20,000; this is flat (no
   recursion), and bounds the depth the next check can meet;
-- `UNION`, `INTERSECT` and `EXCEPT` appear at most 100 times;
+- `UNION`, `INTERSECT` and `EXCEPT` appear at most 50 times;
 - expressions and sub-selects nest at most 50 levels (a chain of `a + b + c`
   nests one level per operator); the measure stops at the first level over
   the limit, so it recurses at most that deep;
 - a FROM clause names at most 12 tables (each is a level of joins in the plan; a
   `UNION` of many selects is not a chain, and is bounded by the count above);
+- the statement reads at most 8 storage tables at once (each read is a scan with
+  a thread and a state of its own): counted in the plan, subqueries and
+  repeated uses of a table included, catalog tables (in memory) not;
 - a parameter number is at most 65,535 (checked before anything is sized by
   it).
 
@@ -121,7 +131,7 @@ calls, sub-selects, unary operators); where it reports it, it is `TooComplex`
 too, and in a few places it backtracks over it and reports a syntax error.
 
 How the numbers were measured (debug build, a runtime worker with the 2 MiB
-stack that is the default; the largest input that ran, and the smallest that
+stack that is the default, which is where the physical plan then ran; the largest input that ran, and the smallest that
 overflowed): a chain of `n+n+...` or `s||s||...` over a column ran at 200
 operators in the select list and overflowed at 300 (in `WHERE` it ran at 400
 and overflowed at 600); tables in one `FROM` list or one join chain ran at 50
@@ -144,18 +154,87 @@ acknowledged, however the name is written: quoted in one piece
 (`"datafusion.execution.batch_size"`) or in parts, in any case. Text with more than one statement is not supported; the caller
 splits it.
 
+### Where statements run
+
+- **Callers' runtime.** `execute` only waits for its driver and receives from
+  it. No SQL computation runs on the caller's runtime: not parsing, planning,
+  constant folding, the operators nor a function call.
+- **Drivers.** Each running statement has a driver: a thread of this crate with
+  a stack of 64 MiB and a current-thread runtime of its own, started by
+  `execute` once it holds a slot. There are at most `max_statements` of them.
+  The driver parses, rewrites and plans the statement, builds the physical
+  plan, and polls the result stream, racing every poll against the statement's
+  stop signal and its deadline. It sends batches through a channel of two
+  batches. Scans run on blocking threads of the driver's runtime.
+- **The caller's stream.** `RowStream` receives from that channel and watches
+  the deadline and the `Cancel` with timers of the caller's runtime. When
+  either fires it answers `Deadline` or `Cancelled` at once, whatever the
+  driver is doing, and tells the driver to stop. A cancel or a deadline that
+  comes while `execute` still waits for the plan gives a stream whose first
+  poll is that error. Dropping the stream tells the driver to stop.
+- **The slot.** The driver holds the statement's slot, and the slot is released
+  only when the driver has really ended (after its scans have ended). A driver
+  between two polls ends at once when told to stop. A driver inside one call
+  of a function, or one planning step, cannot be interrupted: it finishes the
+  call first, and keeps its slot, its thread and its CPU until then. That is
+  the bound on threads and CPU: at most `max_statements` drivers exist, so
+  the process holds a fixed number of them however many statements are
+  abandoned, and a new statement waits for a slot (and fails after
+  `STATEMENT_WAIT`) while they finish. How long one call can run is bounded by
+  the limits on functions below.
+- **A panic** on a driver ends the statement with `Internal` and releases its
+  slot.
+
+### Bounded functions
+
+The library counts neither the values that one call of a function builds nor
+the time a call takes, and cannot stop a call that has begun. The session
+therefore registers wrappers, under the same names, for the functions whose
+result size is set by the value of an argument or whose time is not linear. A
+wrapper computes from the arguments how big a value the call would build, or
+how much work it would do, and refuses the call with `ResourceLimit` before
+anything is allocated:
+
+| what | functions | limit |
+|---|---|---|
+| value size | `repeat`, `lpad`, `rpad` (counted in characters, so up to 4 times as many bytes), `array_repeat`, `array_resize`, the list forms of `range` and `generate_series` (integers only; over dates and timestamps they are available as table functions only), `replace`, `regexp_replace` (a bound from the lengths, not the matches), `array_to_string`, `concat_ws`, `array_replace`, `array_replace_n`, `array_replace_all`, and their aliases (`list_*`, `array_join`) | one call builds at most the smaller of 16 MiB and `memory_bytes` |
+| work | `levenshtein`, `btrim`, `ltrim`, `rtrim`, `trim` with a set of characters | the product of the lengths in bytes of the two arguments, summed over the rows of the call, is at most 16,000,000 (about 0.2 s in a debug build) |
+| not registered | `arrow_cast`, `arrow_try_cast`, `cast_to_type`, `try_cast_to_type` | they reach large strings, lists and views, which the tables never produce |
+
+Every other scalar function is linear in its arguments (checked on arguments
+of 8 to 16 MiB: the slowest took under a second in a debug build), and its
+result is no larger than a fixed multiple of them. A test compares the
+registry of the session with its list of classified functions, so a library
+upgrade that adds a function fails it until the function is classified.
+
+What this does not bound:
+
+- A value can still grow by repeated concatenation (`||`, `concat`,
+  `array_concat`, `array_union`, nested calls of the functions above), each
+  step at most doubling it, up to the string array limit of the library (2 GiB
+  for text). Such a value is built outside the memory pool.
+- Matching a regular expression (`regexp_*`, `~`, `LIKE`) takes time
+  proportional to the text and to the compiled size of the pattern, and a
+  pattern with nested counted repetitions (`((a{1,30}){1,30}){1,30}`) can keep
+  one call busy for minutes. The caller is answered at the deadline, but the
+  driver keeps its slot until the call returns.
+- Functions that are linear can still take up to a second or two on values
+  near the 16 MiB cap.
+
 ### Limits
 
 | limit | default | what happens |
 |---|---|---|
-| `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels and buffers an operator does not register are not counted. |
-| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not; the stream ends with a `Deadline` error and the scans are stopped. |
-| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held until the stream ends or is dropped. `prepare` takes no slot; it and the start of `execute` use one of the 4 planning threads (see Statement text and depth). |
-| `scan_state_bytes` | 64 MiB per scan | handed to the table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
+| `memory_bytes` | 256 MiB per statement | operator state (hash tables, sort buffers) is counted in a pool of the statement; over it the statement fails with `ResourceLimit`. Spilling to disk is disabled: nothing grows past the limit and no temporary file is created. Batches in the scan channels, the channel to the caller and buffers an operator does not register are not counted. Values built by one call of a function are not counted either, but the functions that build them are capped (see Bounded functions). |
+| `deadline` | 60 s | counted from the start of `execute`, rows flowing or not. At the deadline the caller's stream ends with a `Deadline` error at once and tells the driver to stop; the driver stops at its next poll, and a call already running finishes first and keeps the slot (see Where statements run). |
+| `max_statements` | 8 running at once | a statement over the cap waits `STATEMENT_WAIT` (1 s) for a slot, then fails with `ResourceLimit`. The slot is held by the statement's driver until the driver has ended, not until the caller is done with the stream. `prepare` takes no slot; it uses one of the 4 planning threads (see Statement text and depth). |
+| `scan_state_bytes` | 64 MiB per statement | divided evenly between the scans of the statement (one scan gets all of it, eight get 8 MiB each) and handed to each table as `ScanRequest::state_bytes`; the table enforces it and fails with `ResourceLimit`. |
+| scans | 8 per statement | a statement that reads more than 8 storage tables at once (a table read twice is two scans) fails with `TooComplex` before anything is read. Catalog tables are in memory and do not count. |
 
-`Cancel` is a handle the caller keeps: `cancel()` ends the stream with a
-`Cancelled` error at once, also while rows are flowing. Dropping the stream
-has the same effect on the scans without an error.
+`Cancel` is a handle the caller keeps: `cancel()` makes the stream answer
+`Cancelled` at once, also while rows are flowing, and tells the driver to
+stop; the driver stops at its next poll (a call already running finishes
+first). Dropping the stream tells the driver to stop without an error.
 
 ### Errors
 
@@ -198,8 +277,9 @@ EXTERNAL TABLE` over files, `SET` of engine options, file paths and URLs as
 table names, the file-reading table functions, `EXPLAIN ANALYZE` of a
 forbidden statement and several statements in one text. They also check that
 nothing was scanned and no file was written. The generators `generate_series`
-and `range` stay available: an endless one is stopped by the deadline and the
-memory pool.
+and `range` stay available: as table functions they stream, and an endless one
+is stopped by the deadline; as functions that return a list they are capped
+(see Bounded functions).
 
 ## Catalog and clients
 
@@ -695,7 +775,16 @@ Worst case at the defaults, in bytes:
     parsing and planning   4 threads * 260 * max_statement_bytes
                            = 4 * 260 * 256 KiB                          = about 260 MiB
     stored statements      max_stored_bytes                             = 64 MiB
-    running statements     max_statements * memory_bytes (the engine's) = 2 GiB
+    running statements     max_statements * (memory_bytes + scan_state_bytes
+                           + driver stack, at most 64 MiB, touched only as deep
+                           as the statement recurses)
+                           = 8 * (256 + 64 + 64) MiB                    = about 3 GiB
+    outside the pool       one value of at most 16 MiB for each call of a
+                           capped function in progress, the batches of the
+                           scan channels (two for each of at most 8 scans per
+                           statement) and of the channel to the caller (two),
+                           and values grown by repeated concatenation (see
+                           Bounded functions)
 
 The first two lines are the cost of the front end, and move with the limits
 they name.
@@ -720,10 +809,24 @@ array parameters.
 
 ## Known gaps
 
-- The memory pool does not count everything (see Limits); the channel and the
-  deadline are what bound the rest.
-- One partition per scan and one partition per statement: a heavy aggregate
-  uses one core.
+- The memory pool does not count everything (see Limits and Bounded
+  functions): the batches in the channels, the values of capped functions
+  and values grown by repeated concatenation are outside it. The caps and the
+  deadline bound the rest, except what Bounded functions lists as not bound.
+- The operators of a statement run on one thread, its driver, and each scan
+  has a thread of its own: a heavy aggregate uses one core.
+- A call of a function that has begun cannot be interrupted. The caller is
+  answered at the deadline or the cancel, but the driver finishes the call and
+  holds its slot until then.
+- Two kinds of statement over storage tables are refused with
+  `FeatureNotSupported`, because the library cannot run them there and an
+  answer from a rewrite would not always be right: a correlated scalar
+  subquery that the library cannot turn into a join (one with a condition on
+  the outer row inside, such as `SELECT (SELECT count(*) FROM spans s WHERE
+  s.trace_id = t.trace_id AND t.span_count > 100) FROM traces t`) and
+  `ARRAY(subquery)`. A statement of these kinds gives the right answer or this
+  error, never another answer. Over catalog tables only the rewrites listed
+  under Catalog and clients apply.
 - `SHOW ALL`, `SHOW TABLES`, `SHOW COLUMNS` and `DESCRIBE` are refused (`FeatureNotSupported`); `SET` has no
   effect; there are no indexes, constraints, policies or comments in the
   catalog.
