@@ -113,7 +113,8 @@ async fn text_parameters_are_converted_to_the_planned_types() {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.class(), ErrorClass::Syntax);
+        // A value that does not convert is an error of the data, as in PostgreSQL (22P02).
+        assert_eq!(e.class(), ErrorClass::DataException);
     })
     .await
     .expect("test hung");

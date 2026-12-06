@@ -500,27 +500,37 @@ async fn one_array_parameter_costs_no_more_than_the_readme_gives_one_planning_th
         let _turn = memory_turn().await;
         let srv = start().await;
         let mut c = Client::connect(srv.addr).await;
-        // A text[] parameter of about 4 MiB, `{a,a,...}`: a Bind under the message limit.
-        let n = (2 << 20) - 1024;
-        let mut v = String::with_capacity(2 * n + 2);
-        v.push('{');
-        for i in 0..n {
-            if i > 0 {
-                v.push(',');
+        // A text[] parameter `{a,a,...}` of `n` elements.
+        let array = |n: usize| {
+            let mut v = String::with_capacity(2 * n + 2);
+            v.push('{');
+            for i in 0..n {
+                if i > 0 {
+                    v.push(',');
+                }
+                v.push('a');
             }
-            v.push('a');
-        }
-        v.push('}');
-        let all = [
-            parse("", "select cardinality($1) as n", &[1009]),
-            bind("", "", &[0], &[Some(v.as_bytes())], &[0]),
-            execute("", 0),
-            sync(),
-        ]
-        .concat();
+            v.push('}');
+            v
+        };
+        let send = |v: &str| {
+            [
+                parse("", "select cardinality($1) as n", &[1009]),
+                bind("", "", &[0], &[Some(v.as_bytes())], &[0]),
+                execute("", 0),
+                sync(),
+            ]
+            .concat()
+        };
+        // About 4 MiB: under the message limit, over the limit of one value.
+        c.send_raw(&send(&array((2 << 20) - 1024))).await;
+        let r = c.until_ready().await;
+        assert_eq!(r.code().as_deref(), Some("54000"), "{:?}", r.errors());
+        // The largest value there is.
+        let v = array(STATEMENT_CAP / 2 - 1);
         let base = alloc::live();
         alloc::reset_peak();
-        c.send_raw(&all).await;
+        c.send_raw(&send(&v)).await;
         let r = c.until_ready().await;
         let peak = alloc::peak().saturating_sub(base);
         let readme = 260 * (256 << 10);
@@ -530,12 +540,12 @@ async fn one_array_parameter_costs_no_more_than_the_readme_gives_one_planning_th
             r.first_column(),
             r.errors()
         );
+        assert_eq!(r.first_column(), [(STATEMENT_CAP / 2 - 1).to_string()]);
         assert!(
             peak <= readme,
             "one Bind and Execute of a text[] parameter of {} bytes made the process hold {peak} \
              bytes more at its peak ({} times the parameter); the README's worst case gives a planning \
-             thread 260 times max_statement_bytes ({readme} bytes), and a parameter is bounded only by \
-             the message limit",
+             thread 260 times max_statement_bytes ({readme} bytes)",
             v.len(),
             peak / v.len()
         );

@@ -706,7 +706,7 @@ fn bind(
     for (i, (p, dt)) in parameters.iter().zip(types).enumerate() {
         let bad = |e: datafusion::error::DataFusionError| {
             SqlError::new(
-                ErrorClass::Syntax,
+                ErrorClass::DataException,
                 format!("invalid value for parameter ${}: {e}", i + 1),
             )
         };
@@ -714,6 +714,9 @@ fn bind(
             None => ScalarValue::try_from(dt).map_err(bad)?,
             Some(s) => match dt {
                 DataType::List(item) => list_value(s, item.data_type()).map_err(bad)?,
+                DataType::Timestamp(TimeUnit::Nanosecond, zone) => {
+                    nanoseconds(s, zone.clone()).map_err(bad)?
+                }
                 _ => ScalarValue::try_from_string(s.clone(), dt).map_err(bad)?,
             },
         });
@@ -721,20 +724,57 @@ fn bind(
     Ok(plan.with_param_values(values)?)
 }
 
-/// A one-dimensional array in PostgreSQL's text form, `{a,"b c",NULL}`, as a list of `item` values.
+/// A timestamp parameter the planner typed in nanoseconds from the column it is compared with. The wire
+/// carries 0001-01-01 to 9999-12-31, which nanoseconds in 64 bits do not: a time outside 1677-09-21 to
+/// 2262-04-11 becomes the earliest or the latest nanosecond, before or after every stored time.
+fn nanoseconds(
+    text: &str,
+    zone: Option<Arc<str>>,
+) -> Result<ScalarValue, datafusion::error::DataFusionError> {
+    let exact = ScalarValue::try_from_string(
+        text.to_string(),
+        &DataType::Timestamp(TimeUnit::Nanosecond, zone.clone()),
+    );
+    if exact.is_ok() {
+        return exact;
+    }
+    match ScalarValue::try_from_string(
+        text.to_string(),
+        &DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
+    )? {
+        ScalarValue::TimestampMicrosecond(v, _) => Ok(ScalarValue::TimestampNanosecond(
+            v.map(|m| m.saturating_mul(1_000)),
+            zone,
+        )),
+        _ => exact,
+    }
+}
+
+/// A one-dimensional array in PostgreSQL's text form, `{a,"b c",NULL}`, as a list of `item` values. The
+/// elements are gathered as one text array and cast to `item` together: about the size of the text, not
+/// a value of the library for each element.
 fn list_value(
     text: &str,
     item: &DataType,
 ) -> Result<ScalarValue, datafusion::error::DataFusionError> {
-    let bad =
-        || datafusion::error::DataFusionError::Plan(format!("malformed array literal: {text}"));
+    let bad = || datafusion::error::DataFusionError::Plan("malformed array literal".to_string());
     let inner = text
         .trim()
         .strip_prefix('{')
         .and_then(|t| t.strip_suffix('}'))
         .ok_or_else(bad)?;
-    // (element text, whether it was quoted)
-    let mut elements: Vec<(String, bool)> = vec![];
+    let mut elements = StringBuilder::with_capacity(0, inner.len());
+    // An element is NULL when it is the unquoted word NULL; unquoted elements are trimmed.
+    let mut push = |cur: &mut String, quoted: bool| {
+        if quoted {
+            elements.append_value(cur.as_str());
+        } else if cur.trim().eq_ignore_ascii_case("null") {
+            elements.append_null();
+        } else {
+            elements.append_value(cur.trim());
+        }
+        cur.clear();
+    };
     let (mut cur, mut quoted, mut in_quotes, mut any) = (String::new(), false, false, false);
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -746,7 +786,7 @@ fn list_value(
                 quoted = true;
             }
             ',' if !in_quotes => {
-                elements.push((std::mem::take(&mut cur), quoted));
+                push(&mut cur, quoted);
                 quoted = false;
             }
             c => cur.push(c),
@@ -756,21 +796,16 @@ fn list_value(
         return Err(bad());
     }
     if any {
-        elements.push((cur, quoted));
+        push(&mut cur, quoted);
     }
-    let mut values = Vec::with_capacity(elements.len());
-    for (e, quoted) in elements {
-        values.push(if !quoted && e.trim().eq_ignore_ascii_case("null") {
-            ScalarValue::try_from(item)?
-        } else if quoted {
-            ScalarValue::try_from_string(e, item)?
-        } else {
-            ScalarValue::try_from_string(e.trim().to_string(), item)?
-        });
-    }
-    Ok(ScalarValue::List(ScalarValue::new_list_nullable(
-        &values, item,
-    )))
+    let strict = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let values: ArrayRef = cast_with_options(&elements.finish(), item, &strict)?;
+    Ok(SingleRowListArrayBuilder::new(values)
+        .with_nullable(true)
+        .build_list_scalar())
 }
 
 /// The schema a client sees and the columns that stay: the text of a name before [`HIDDEN`] is shown, a
