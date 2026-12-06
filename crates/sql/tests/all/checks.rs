@@ -86,9 +86,7 @@ fn child_statement(kind: &str) -> String {
             "+1".repeat(100_000)
         ),
         // 8 GB of text in one call of a function.
-        "large_repeat" => {
-            "SELECT length(repeat(arrow_cast('x', 'LargeUtf8'), 8000000000))".to_string()
-        }
+        "large_repeat" => "SELECT length(repeat('xx', 4000000000))".to_string(),
         // A recursive statement whose every step doubles the rows.
         "recursive_doubling" => "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT r.n + 1 FROM r \
              CROSS JOIN (VALUES (1), (2)) AS v(x) WHERE r.n < 40) SELECT count(*) FROM r"
@@ -595,7 +593,7 @@ fn timed(limits: Limits, text: &'static str) -> (Duration, Result<Cells, ErrorCl
 
 #[test]
 fn the_deadline_ends_a_statement_busy_in_one_function_call() {
-    let deadline = Duration::from_millis(200);
+    let deadline = Duration::from_millis(20);
     let limits = Limits {
         deadline,
         ..Limits::default()
@@ -603,9 +601,9 @@ fn the_deadline_ends_a_statement_busy_in_one_function_call() {
     let mut late = vec![];
     for text in [
         // Constant: computed while the statement is planned, inside `execute`.
-        "SELECT levenshtein(repeat('a', 15000), repeat('b', 15000))",
+        "SELECT levenshtein(repeat('a', 3900), repeat('b', 3900))",
         // Over rows: computed while the first batch is polled.
-        "SELECT levenshtein(s, t) FROM (VALUES (repeat('a', 15000), repeat('b', 15000))) AS v(s, t)",
+        "SELECT levenshtein(s, t) FROM (VALUES (repeat('a', 3900), repeat('b', 3900))) AS v(s, t)",
     ] {
         let (took, got) = timed(limits.clone(), text);
         if took >= deadline + Duration::from_secs(1) || got != Err(ErrorClass::Deadline) {
@@ -621,7 +619,7 @@ fn a_cancel_ends_a_statement_busy_in_one_function_call() {
     let (took, got) = within(90, async move {
         let p = sql
             .prepare(
-                "SELECT levenshtein(repeat('a', 15000), repeat('b', 15000))",
+                "SELECT levenshtein(repeat('a', 3900), repeat('b', 3900))",
                 &[],
             )
             .await
@@ -630,7 +628,7 @@ fn a_cancel_ends_a_statement_busy_in_one_function_call() {
         let c = cancel.clone();
         // A thread of its own, as a cancel from another connection: the statement's worker may be busy.
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
             c.cancel();
         });
         let started = Instant::now();
@@ -645,7 +643,7 @@ fn a_cancel_ends_a_statement_busy_in_one_function_call() {
     });
     assert!(
         took < Duration::from_secs(1) && got == Err(ErrorClass::Cancelled),
-        "cancelled after 100 ms, ended after {took:?} with {got:?}"
+        "cancelled after 20 ms, ended after {took:?} with {got:?}"
     );
 }
 

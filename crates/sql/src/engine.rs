@@ -473,7 +473,7 @@ impl Shared {
         validate(&tables)?;
         let ctx = session(&self.limits)?;
         let budget = Arc::new(AtomicUsize::new(self.limits.scan_state_bytes));
-        catalog::install(&ctx, &tables, budget.clone());
+        catalog::install(&ctx, &tables, budget.clone(), self.limits.memory_bytes);
         let plan = ctx.state().statement_to_plan(stmt).await?;
         // The scan state budget of the statement is divided between its scans, which all exist at once.
         let scans = storage_scans(&plan)?;
@@ -523,7 +523,7 @@ fn storage_scans(plan: &LogicalPlan) -> Result<usize, SqlError> {
 }
 
 /// A fresh session: PostgreSQL dialect, UTC, one partition, a memory pool of its own and no spilling.
-fn session(limits: &Limits) -> Result<SessionContext, SqlError> {
+pub(crate) fn session(limits: &Limits) -> Result<SessionContext, SqlError> {
     let runtime = RuntimeEnvBuilder::new()
         .with_disk_manager_builder(
             DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),

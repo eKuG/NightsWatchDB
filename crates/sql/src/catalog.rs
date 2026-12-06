@@ -18,6 +18,7 @@ use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::DataType as SqlType;
 
+use crate::bounded;
 use crate::functions::{self, SETTINGS, TYPES, pg_type_oid};
 use crate::scan::Provider;
 use crate::table::Table;
@@ -854,10 +855,12 @@ pub(crate) fn install(
     ctx: &SessionContext,
     tables: &[Arc<dyn Table>],
     state_bytes: Arc<AtomicUsize>,
+    memory_bytes: usize,
 ) {
     for u in functions::udfs() {
         ctx.register_udf(u);
     }
+    bounded::install(ctx, memory_bytes);
     ctx.register_udtf("pg_get_keywords", Arc::new(Keywords));
     let infos = infos(tables);
     ctx.register_udf(functions::regclass_udf(
