@@ -1,7 +1,7 @@
-//! More properties of the statement limits and the wire front end, stated from outside, one test each.
-//! A test that fails names the property in its name and says what happened instead. Statements that may
-//! end the process or hold the planning threads run against a server in a child process; every test has
-//! a time limit of its own.
+//! More properties of the statement limits and the wire front end, stated from outside, one test each:
+//! its name states the property and its message says what was seen when it does not hold. Statements
+//! that may end the process or hold the planning threads run against a server in a child process; every
+//! test has a time limit of its own.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -120,7 +120,7 @@ fn cte_chain(n: usize) -> String {
     s + &format!(" select count(*) from t{n}")
 }
 
-/// Derived tables nested `levels` deep, each in a FROM clause of 12 tables (the bound).
+/// Derived tables nested `levels` deep, each in a FROM clause of 12 tables.
 fn nested_twelves(levels: usize) -> String {
     let mut s = "(select 1 as x) d0".to_string();
     for k in 1..=levels {
@@ -179,9 +179,8 @@ async fn a_parenthesised_join_of_many_tables_does_not_end_the_server_process() {
         let ended = ends_the_server(texts).await;
         assert!(
             ended.is_empty(),
-            "a join written in parentheses counts as one table of its FROM clause, so the bound of 12 \
-             tables never sees it; one such statement far below the statement limit ended the whole \
-             server process, every session with it: {ended:#?}"
+            "a parenthesised join far below the statement limit must be refused or answered with the \
+             server process alive; these ended it, every session with it: {ended:#?}"
         );
     })
     .await;
@@ -198,9 +197,8 @@ async fn many_scalar_subqueries_in_one_select_list_do_not_end_the_server_process
         let ended = ends_the_server(texts).await;
         assert!(
             ended.is_empty(),
-            "every scalar subquery of a select list becomes a join of the plan, and none is counted \
-             by the bound of 12 tables; one such statement ended the whole server process: \
-             {ended:#?}"
+            "every scalar subquery of a select list becomes a join of the plan; a statement of many \
+             must be refused or answered with the server process alive; these ended it: {ended:#?}"
         );
     })
     .await;
@@ -213,8 +211,8 @@ async fn a_chain_of_ctes_does_not_end_the_server_process() {
         let ended = ends_the_server(texts).await;
         assert!(
             ended.is_empty(),
-            "each CTE of the chain joins the one before it, two tables per FROM clause; one such \
-             statement ended the whole server process: {ended:#?}"
+            "each CTE of the chain joins the one before it, two tables per FROM clause; a long chain \
+             must be refused or answered with the server process alive; these ended it: {ended:#?}"
         );
     })
     .await;
@@ -231,9 +229,9 @@ async fn derived_tables_of_twelve_tables_nested_do_not_end_the_server_process() 
         let ended = ends_the_server(texts).await;
         assert!(
             ended.is_empty(),
-            "every FROM clause names 12 tables (the bound) and the nesting is under 50 levels, yet \
-             the join chain is 11 times the nesting; one such statement ended the whole server \
-             process: {ended:#?}"
+            "every FROM clause names 12 tables and the join chain is 11 times the nesting; such a \
+             statement must be refused or answered with the server process alive; these ended it: \
+             {ended:#?}"
         );
     })
     .await;
@@ -300,9 +298,9 @@ async fn texts_of_semicolons_do_not_hold_the_planning_threads() {
             .expect("an answer within 30 s");
         assert!(
             code_of(&msgs).is_none(),
-            "four clients that each sent a Query of 262,000 semicolons (an empty statement list; \
-             cutting it into statements takes time quadratic in its length) and disconnected left \
-             the planning threads busy: another client's `select 1` got {:?} `{}` after {:?}",
+            "four clients that each sent a Query of 262,000 semicolons (an empty statement list) and \
+             disconnected left the planning threads busy: another client's `select 1` got {:?} `{}` \
+             after {:?}",
             code_of(&msgs),
             message_of(&msgs),
             t.elapsed()
@@ -345,8 +343,8 @@ async fn a_cancelled_statement_does_not_keep_a_planning_thread() {
         assert!(
             code_of(&msgs).is_none(),
             "one session sent a statement of {} bytes and cancelled it, four times (it got {codes:?}); \
-             each cancelled statement kept planning on its thread, and another client's `select 1` \
-             got {:?} `{}` after {:?}",
+             then another client's `select 1` got {:?} `{}` after {:?}: a cancelled statement still \
+             holds a planning thread",
             text.len(),
             code_of(&msgs),
             message_of(&msgs),
@@ -374,10 +372,16 @@ async fn statements_being_optimized_do_not_stall_a_small_one_on_other_connection
     limited(300, async {
         let server = ChildServer::start();
         let addr = server.addr;
-        let text = doubling(14);
+        // About the heaviest chain the limits accept: planned on a planning thread, then optimized and
+        // run on a driver.
+        let text = format!(
+            "select {} as v from (select 1 as x) t",
+            joined(450, |_| "x".to_string(), "+")
+        );
         let mut c = Raw::open(addr).await;
         let (parse_alone, run_alone, code) = parse_then_run(&mut c, &text).await;
         eprintln!("alone: parse {parse_alone:?}, bind and execute {run_alone:?}, {code:?}");
+        assert_eq!(code, None, "the statement runs");
         // Three sessions (one planning thread stays free) hold the statement parsed, then run it at
         // the same time.
         let mut heavy = vec![];
@@ -410,8 +414,7 @@ async fn statements_being_optimized_do_not_stall_a_small_one_on_other_connection
             worst < Duration::from_secs(1),
             "`select 1` took up to {worst:?} while three other sessions ran a statement of {} bytes \
              that they had already parsed (Bind and Execute alone take {run_alone:?}, Parse \
-             {parse_alone:?}); the statement is optimized and physically planned on the server's \
-             runtime threads, which it holds without yielding",
+             {parse_alone:?}): optimizing or physically planning it holds the server's runtime threads",
             text.len()
         );
         drop(heavy);
@@ -447,8 +450,7 @@ async fn names_of_stored_statements_and_portals_are_charged_to_the_budget() {
         assert!(
             refused.is_some() || held <= 2 * budget,
             "{k} statements and {k} portals with names of 1 MiB were all accepted under a budget of \
-             {budget} bytes, and the connection holds {held} bytes: the name of a statement or portal \
-             (up to the message limit, 256 statements and 128 portals per connection) is not charged"
+             {budget} bytes, and the connection holds {held} bytes: names must be bounded or charged"
         );
     })
     .await;
