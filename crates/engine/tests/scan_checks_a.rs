@@ -526,33 +526,58 @@ fn laid_out(dir: &std::path::Path, n: u128, layout: Layout) -> Engine {
     e
 }
 
-/// The time of a scan of everything over 2,000 traces laid out as `layout`
-/// stays within ten times (and half a second) of the time over the same
-/// traces whole, each the best of two runs.
-fn assert_no_cliff(layout: Layout, scan: fn(&Snapshot) -> usize, rows_per_trace: usize) {
-    let n: u128 = 2_000;
-    let time = |layout: Layout| {
-        let dir = tempfile::tempdir().unwrap();
-        let e = laid_out(dir.path(), n, layout);
-        let snap = e.snapshot();
-        let mut best = Duration::MAX;
-        for _ in 0..2 {
-            let t = Instant::now();
-            let got = scan(&snap);
-            best = best.min(t.elapsed());
-            assert_eq!(got, n as usize * rows_per_trace, "{layout:?}");
-        }
-        drop(snap);
-        e.shutdown().unwrap();
-        best
-    };
-    let whole = time(Layout::Whole);
-    let other = time(layout);
+/// The best of three timed scans of everything over `n` traces laid out as
+/// `layout`, in a fresh directory.
+fn best_scan_time(
+    layout: Layout,
+    n: u128,
+    scan: fn(&Snapshot) -> usize,
+    rows_per_trace: usize,
+) -> Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let e = laid_out(dir.path(), n, layout);
+    let snap = e.snapshot();
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let t = Instant::now();
+        let got = scan(&snap);
+        best = best.min(t.elapsed());
+        assert_eq!(got, n as usize * rows_per_trace, "{layout:?}");
+    }
+    drop(snap);
+    e.shutdown().unwrap();
+    best
+}
+
+/// The scan time over `4 * n` traces laid out as `layout` is at most eight
+/// times the time over `n` of them, plus 5 ms for the timer. Growth in
+/// proportion to the traces gives about four, growth with their square about
+/// sixteen, whatever the speed of the machine. The time over the same traces
+/// stored whole is printed, not bounded: a split trace costs more reads by
+/// design.
+fn assert_grows_in_proportion_to_the_traces(
+    layout: Layout,
+    scan: fn(&Snapshot) -> usize,
+    rows_per_trace: usize,
+    n: u128,
+) {
+    let small = best_scan_time(layout, n, scan, rows_per_trace);
+    let large = best_scan_time(layout, 4 * n, scan, rows_per_trace);
+    let whole = best_scan_time(Layout::Whole, n, scan, rows_per_trace);
+    eprintln!(
+        "{layout:?}: {n} traces {small:?}, {} traces {large:?} ({:.1}x); {n} traces whole {whole:?}",
+        4 * n,
+        large.as_secs_f64() / small.as_secs_f64()
+    );
     assert!(
-        other <= whole * 10 + Duration::from_millis(500),
-        "{n} traces {layout:?}: scanned in {other:?}, the same traces whole in {whole:?}"
+        large <= small * 8 + Duration::from_millis(5),
+        "{layout:?}: {n} traces scanned in {small:?}, {} traces in {large:?}",
+        4 * n
     );
 }
+
+/// The traces of the smaller run of the growth checks.
+const N_TRACES: u128 = 2_000;
 
 fn trace_rows(snap: &Snapshot) -> usize {
     rows(&traces_of(snap, i64::MIN, i64::MAX, &[col::TRACE_ID]))
@@ -563,35 +588,41 @@ fn span_rows(snap: &Snapshot) -> usize {
 }
 
 /// The trace scan of a split trace reads the partial of each other holder as
-/// one row, with the lookups of one holder sharing what they read, so the work
-/// is about a pass over the summaries and not split traces times the size of
-/// a summary row group.
+/// one row, with the lookups of one holder sharing what they read, so four
+/// times the split traces take about four times as long, not sixteen times
+/// (which work per split trace that grows with the data would give).
 #[test]
-fn a_trace_scan_of_split_traces_costs_about_a_pass_over_the_summaries() {
-    bounded(900, || assert_no_cliff(Layout::Split, trace_rows, 1));
-}
-
-/// The same for a trace whose late span is buffered: its part's partial is
-/// one row of the part's summary.
-#[test]
-fn a_trace_scan_of_traces_with_buffered_late_spans_costs_about_a_pass_over_the_summaries() {
+fn a_trace_scan_of_split_traces_grows_in_proportion_to_the_traces() {
     bounded(900, || {
-        assert_no_cliff(Layout::LateSpanBuffered, trace_rows, 1)
+        assert_grows_in_proportion_to_the_traces(Layout::Split, trace_rows, 1, N_TRACES)
     });
 }
 
-/// The span scan reads the copies of each split trace in every holder.
+/// The same for traces whose late span is buffered: the part's partial is one
+/// row of the part's summary.
 #[test]
-fn a_span_scan_of_split_traces_costs_about_a_pass_over_the_spans() {
-    bounded(900, || assert_no_cliff(Layout::Split, span_rows, 2));
+fn a_trace_scan_of_traces_with_buffered_late_spans_grows_in_proportion_to_the_traces() {
+    bounded(900, || {
+        assert_grows_in_proportion_to_the_traces(Layout::LateSpanBuffered, trace_rows, 1, N_TRACES)
+    });
+}
+
+/// The span scan reads the copies of each split trace in every holder, and
+/// four times the split traces take about four times as long.
+#[test]
+fn a_span_scan_of_split_traces_grows_in_proportion_to_the_traces() {
+    bounded(900, || {
+        assert_grows_in_proportion_to_the_traces(Layout::Split, span_rows, 2, N_TRACES)
+    });
 }
 
 /// The span scan reads, for each buffered trace that a part holds, the
-/// trace's copies in that part.
+/// trace's copies in that part, and four times the traces take about four
+/// times as long.
 #[test]
-fn a_span_scan_of_traces_with_buffered_late_spans_costs_about_a_pass_over_the_spans() {
+fn a_span_scan_of_traces_with_buffered_late_spans_grows_in_proportion_to_the_traces() {
     bounded(900, || {
-        assert_no_cliff(Layout::LateSpanBuffered, span_rows, 2)
+        assert_grows_in_proportion_to_the_traces(Layout::LateSpanBuffered, span_rows, 2, N_TRACES)
     });
 }
 
