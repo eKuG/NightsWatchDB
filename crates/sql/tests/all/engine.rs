@@ -213,7 +213,8 @@ async fn error_classes() {
 async fn statement_is_called_once_per_execution_for_all_its_tables() {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
     let (sql, source) = product_engine();
-    let p = sql.prepare("SELECT count(*) FROM spans s JOIN logs l ON s.trace_id = l.trace_id JOIN traces t ON t.trace_id = s.trace_id", &[])
+    // Not a join: a join that ends early drops the stream of a scan that has not started, so its request is a race.
+    let p = sql.prepare("SELECT count(*) FROM spans UNION ALL SELECT count(*) FROM logs UNION ALL SELECT count(*) FROM traces", &[])
         .await
         .unwrap();
     let before = source.calls.load(Ordering::SeqCst);
