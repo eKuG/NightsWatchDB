@@ -923,24 +923,8 @@ fn never_matching(build: usize) -> String {
 
 /// Such a join compares every row of its build side with one batch of its probe side inside one poll, so
 /// it gives its slot back when that batch is done, not at the deadline (README, Known gaps). How long that
-/// takes depends on the machine, so it is measured by hand, not bounded.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "a measurement: run it by name with --ignored --nocapture"]
-async fn measure_how_long_a_join_that_never_matches_keeps_its_slot() {
-    limited(300, async {
-        let text = never_matching(200_000);
-        let h = slot_held_for(&text, Duration::from_secs(120)).await;
-        eprintln!("{text}: slot back {h:?} after the stream ended");
-        assert!(
-            h.is_some(),
-            "the slot was still held 120 s after the deadline"
-        );
-    })
-    .await;
-}
-
-/// With a small build side the same join is answered at its deadline, the caller is not held, and the
-/// slot comes back soon after.
+/// takes depends on the machine: the measurement below prints it. With a small build side the same join
+/// is answered at its deadline, the caller is not held, and the slot comes back soon after.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_join_that_never_matches_is_answered_at_its_deadline_and_gives_its_slot_back() {
     limited(300, async {
