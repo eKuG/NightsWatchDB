@@ -2,6 +2,9 @@
 //! `MetricsService/Export`, handled by hand so that every
 //! byte is counted against a budget before the door holds it. A gRPC library
 //! would buffer and decompress a whole message before any of our code ran.
+//! The OpenTelemetry Arrow streams on the same port are in [`arrow`].
+
+mod arrow;
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -19,7 +22,7 @@ use std::convert::Infallible;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
 const TRACES_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
@@ -161,8 +164,26 @@ pub(crate) struct Shared {
     pub receive: Duration,
     /// How long a call waits for a call slot or for budget.
     pub budget_wait: Duration,
-    /// Export calls in progress, from before their first byte is read.
+    /// Export calls in progress, from before their first byte is read, and
+    /// messages of Arrow streams in progress, from their header on.
     pub calls: Arc<Semaphore>,
+    pub calls_cap: usize,
+    /// Set when the server shuts down: Arrow streams stop reading then.
+    pub stop: watch::Receiver<bool>,
+    /// Arrow streams open.
+    pub streams: Arc<Semaphore>,
+    pub streams_cap: usize,
+    /// Bytes of the dictionaries all Arrow streams hold.
+    pub dicts: Arc<Semaphore>,
+    pub dicts_cap: usize,
+    /// Batches of one Arrow stream that may wait for their status.
+    pub max_unacked: usize,
+    /// How long an Arrow stream may wait for its next message.
+    pub idle: Duration,
+    /// How long an Arrow stream is read.
+    pub max_age: Duration,
+    /// The size of the OTLP requests an Arrow batch is stored as.
+    pub request_bytes: usize,
 }
 
 /// A gRPC error: status code and message.
@@ -176,6 +197,18 @@ impl Fail {
 }
 
 impl Shared {
+    /// Free and total units of the call slots, the bytes-read pool, the
+    /// decoding pool, the dictionary pool and the Arrow streams.
+    pub fn room(&self) -> [(usize, usize); 5] {
+        [
+            (self.calls.available_permits(), self.calls_cap),
+            (self.wire.available_permits(), self.wire_cap),
+            (self.work.available_permits(), self.work_cap),
+            (self.dicts.available_permits(), self.dicts_cap),
+            (self.streams.available_permits(), self.streams_cap),
+        ]
+    }
+
     fn fail(&self, e: &Error) -> Fail {
         match e {
             Error::Unavailable(_) => Fail::new(UNAVAILABLE, e.to_string()),
@@ -330,8 +363,19 @@ fn encoding_of(req: &Request<Incoming>) -> Result<Encoding, Fail> {
         None | Some(b"identity") => Ok(Encoding::Identity),
         Some(b"gzip") => Ok(Encoding::Gzip),
         Some(b"zstd") => Ok(Encoding::Zstd),
+        // What the OpenTelemetry Arrow exporter sends: zstd at level 1 to 10.
+        Some(
+            b"zstdarrow1" | b"zstdarrow2" | b"zstdarrow3" | b"zstdarrow4" | b"zstdarrow5"
+            | b"zstdarrow6" | b"zstdarrow7" | b"zstdarrow8" | b"zstdarrow9" | b"zstdarrow10",
+        ) => Ok(Encoding::Zstd),
         Some(_) => Err(Fail::new(UNIMPLEMENTED, "unsupported grpc-encoding")),
     }
+}
+
+fn is_grpc(req: &Request<Incoming>) -> bool {
+    req.headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"))
 }
 
 /// Reads the one message of the call into a buffer that has room for the
@@ -552,13 +596,6 @@ fn export_response(rejected: u64, reason: &str) -> Vec<u8> {
     if rejected == 0 {
         return Vec::new();
     }
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
     // The partial success: field 1 int64 (varint), field 2 string.
     let mut inner = vec![0x08];
     varint(&mut inner, rejected);
@@ -571,6 +608,14 @@ fn export_response(rejected: u64, reason: &str) -> Vec<u8> {
     varint(&mut out, inner.len() as u64);
     out.extend_from_slice(&inner);
     out
+}
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
 }
 
 type Reply = BoxBody<Bytes, Infallible>;
@@ -625,14 +670,14 @@ pub(crate) async fn handle(
     shared: Arc<Shared>,
     req: Request<Incoming>,
 ) -> Result<Response<Reply>, Infallible> {
+    if let Some(signal) = arrow::route(&shared, &req) {
+        return Ok(arrow::serve(shared, req, signal).await);
+    }
     Ok(reply(export(&shared, req).await))
 }
 
 async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail> {
-    let grpc = req
-        .headers()
-        .get(CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+    let grpc = is_grpc(&req);
     let signal = match req.uri().path() {
         TRACES_PATH => Some(Signal::Traces(shared.traces)),
         LOGS_PATH => Some(Signal::Logs(shared.logs)),

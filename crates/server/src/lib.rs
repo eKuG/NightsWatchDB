@@ -78,6 +78,24 @@ pub struct ServerOptions {
     pub otlp_max_connections: usize,
     /// Open connections the API serves at once. Default 256.
     pub api_max_connections: usize,
+    /// OpenTelemetry Arrow streams open at once, all connections together;
+    /// one more is refused with `UNAVAILABLE`. Default 64.
+    pub max_arrow_streams: usize,
+    /// Bytes of dictionaries all Arrow streams hold together. Default 256 MiB.
+    pub arrow_dictionary_bytes: usize,
+    /// Batches of one Arrow stream that may wait for their status; the door
+    /// reads no further message of the stream until a status has been sent.
+    /// Default 32.
+    pub arrow_max_unacked: usize,
+    /// How long an Arrow stream may be silent between messages before it is
+    /// ended with status OK. Default 60 s.
+    pub arrow_idle_timeout: Duration,
+    /// How long an Arrow stream is read before it is ended with status OK.
+    /// Default 10 min.
+    pub arrow_max_age: Duration,
+    /// The size an Arrow batch is cut into to be stored, as OTLP requests of
+    /// whole rows. Default 4 MiB.
+    pub arrow_request_bytes: usize,
 }
 
 impl ServerOptions {
@@ -102,6 +120,12 @@ impl ServerOptions {
             api_body_timeout: Duration::from_secs(30),
             otlp_max_connections: 1024,
             api_max_connections: 256,
+            max_arrow_streams: 64,
+            arrow_dictionary_bytes: 256 * 1024 * 1024,
+            arrow_max_unacked: 32,
+            arrow_idle_timeout: Duration::from_secs(60),
+            arrow_max_age: Duration::from_secs(600),
+            arrow_request_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -113,6 +137,7 @@ pub struct Server {
     api_addr: SocketAddr,
     stop: watch::Sender<bool>,
     fatal: Arc<Notify>,
+    door: Arc<door::Shared>,
     grpc: JoinHandle<()>,
     api: JoinHandle<()>,
 }
@@ -164,6 +189,9 @@ impl Server {
 
         let listener = TcpListener::bind(options.otlp_grpc_addr).await?;
         let otlp_grpc_addr = listener.local_addr()?;
+        let calls_cap = options.max_calls.max(1);
+        let streams_cap = options.max_arrow_streams.max(1);
+        let dicts_cap = options.arrow_dictionary_bytes.min(u32::MAX as usize);
         let shared = Arc::new(door::Shared {
             engine: engine.clone(),
             traces,
@@ -177,8 +205,19 @@ impl Server {
             stall: options.stall_timeout,
             receive: options.receive_timeout,
             budget_wait: options.budget_wait,
-            calls: Arc::new(Semaphore::new(options.max_calls.max(1))),
+            calls: Arc::new(Semaphore::new(calls_cap)),
+            calls_cap,
+            stop: stopped.clone(),
+            streams: Arc::new(Semaphore::new(streams_cap)),
+            streams_cap,
+            dicts: Arc::new(Semaphore::new(dicts_cap)),
+            dicts_cap,
+            max_unacked: options.arrow_max_unacked.max(1),
+            idle: options.arrow_idle_timeout,
+            max_age: options.arrow_max_age,
+            request_bytes: options.arrow_request_bytes.max(1),
         });
+        let door_state = shared.clone();
         let service = service_fn(move |req| door::handle(shared.clone(), req));
         let h2 = serve::h2_builder();
         let grpc = tokio::spawn(serve::run(
@@ -224,9 +263,19 @@ impl Server {
             api_addr,
             stop,
             fatal,
+            door: door_state,
             grpc,
             api,
         })
+    }
+
+    /// Free and total units of what the door shares between calls, in this
+    /// order: call slots, the bytes-read pool, the decoding pool, the
+    /// dictionary pool of Arrow streams and the Arrow streams. For tests that
+    /// check that everything is given back.
+    #[doc(hidden)]
+    pub fn door_room(&self) -> [(usize, usize); 5] {
+        self.door.room()
     }
 
     /// The bound address of the OTLP gRPC door.

@@ -2098,6 +2098,7 @@ dependencies = [
  "hyper-util",
  "nwdb-core",
  "nwdb-engine",
+ "nwdb-otap",
  "nwdb-otlp",
  "nwdb-sql",
  "nwdb-testkit",

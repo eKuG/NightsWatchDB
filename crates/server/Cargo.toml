@@ -26,6 +26,7 @@ nwdb-sql = { path = "../sql", optional = true }
 nwdb-core = { path = "../core" }
 nwdb-engine = { path = "../engine" }
 nwdb-otlp = { path = "../otlp" }
+nwdb-otap = { path = "../otap" }
 nwdb-wal = { path = "../wal" }
 arrow-array.workspace = true
 serde.workspace = true

@@ -258,7 +258,9 @@ the same port and by the same code:
 The path chooses only the decoder and the record's format tag; framing,
 compression, size limits, budget, timeouts, call slots and the rule that the
 reply follows durability are shared, and so are the pools: a trace, a log and
-a metrics export draw on the same budget and the same call slots. Any other path
+a metrics export draw on the same budget and the same call slots. The same port
+also serves OpenTelemetry Arrow streams (see
+[OpenTelemetry Arrow streams](#opentelemetry-arrow-streams)). Any other path
 is `UNIMPLEMENTED`. Messages up to 64 MiB are
 accepted (or the log's record limit, if that is smaller), uncompressed or after
 decompression.
@@ -283,8 +285,10 @@ defaults and has no flags for them.
 
 For each call:
 
-1. `grpc-encoding` may be absent, `identity`, `gzip` or `zstd`. Replies always
-   carry `grpc-accept-encoding: identity,gzip,zstd`.
+1. `grpc-encoding` may be absent, `identity`, `gzip` or `zstd`; `zstdarrow1`
+   to `zstdarrow10` (the names the OpenTelemetry Arrow exporter gives zstd at
+   each level) are zstd. Replies always carry
+   `grpc-accept-encoding: identity,gzip,zstd`.
 2. The call takes one of the `max_calls` slots before the first byte of its
    body is read, and keeps it until the call ends. A call that cannot get a
    slot within `budget_wait` is refused with `UNAVAILABLE`.
@@ -451,6 +455,108 @@ What remains **outside** the budget, and its bound:
   door is exposed to many untrusted connections.
 - **The engine's buffers**, which hold accepted records until they are flushed
   and have their own limits (see the engine README).
+
+### OpenTelemetry Arrow streams
+
+The door also serves the three streaming methods of OpenTelemetry Arrow
+(OTAP), which the Collector's OpenTelemetry Arrow exporter uses:
+
+- `/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/ArrowTraces`,
+- `/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs`, and
+- `/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics`.
+
+Each call is a bidirectional stream. The sender writes gRPC messages, each a
+`BatchArrowRecords`; the door answers each batch with one uncompressed
+`BatchStatus` (`batch_id`, `status_code`, `status_message`), in the order the
+batches become durable. `grpc-encoding` is chosen as for `Export` (the
+exporter's `zstdarrowN` is zstd per message). Metrics are not decoded yet: a
+metrics stream ends with `UNIMPLEMENTED`, which makes the exporter send OTLP
+instead.
+
+The messages of a stream are decoded in order, by one decoder that keeps the
+stream's dictionaries from message to message. A batch is cut into OTLP
+requests of whole rows of about `arrow_request_bytes`, and each request is
+stored as an `Export` request is: the same decoder, the same format tag, the
+request's bytes as the record. The next message is read without waiting for
+the previous batch to be durable; **a batch's status is sent once every request
+it became is durable**.
+
+For each message:
+
+1. The 5-byte header is read. A stream that waits here holds no call slot and
+   nothing of the budget.
+2. The batch takes a place among the stream's un-acknowledged batches, then a
+   call slot, which it keeps until its status is sent.
+3. The length is taken from the bytes-read pool, also until the status is
+   sent, and the payload is read under `stall_timeout` and `receive_timeout`.
+4. A compressed message is expanded as for `Export` (stated size, assumed size,
+   expanded again up to the limit), under a charge from the decoding pool of
+   twice the size plus 64 KiB (and 240 KiB more for zstd); once expanded, the
+   charge shrinks to the expanded message.
+5. The decoder reads the message's headers, the IPC bytes they declare are
+   taken from the decoding pool, and the message is decoded on a blocking
+   thread. What the stream's dictionaries grew by is taken from the dictionary
+   pool without waiting.
+6. Each request is charged as an `Export` request (16 or 28 times its size plus
+   64 KiB), decoded on a blocking thread and handed to the engine; its charge is
+   given back when it is durable.
+
+A charge the decoding pool can never grant while the message holds what it
+already holds is "too large", not "busy".
+
+| Situation | Answer |
+|---|---|
+| Every request of the batch durable | status `OK` |
+| The engine has no room (`Unavailable`) or a request fails to become durable | status `UNAVAILABLE`; the stream goes on |
+| First message of the stream: not valid OTAP, over a decoder limit, or more than the decoding pool | status `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`, then the stream ends with `grpc-status: 0`; a message that is not protobuf has no batch id and ends the stream with that code instead |
+| The same on a later message; no budget, call slot or place among the un-acknowledged batches within `budget_wait`; the dictionary pool full | no status for that batch; the statuses owed are sent, then `grpc-status: 14` (`UNAVAILABLE`) |
+| Below the protocol: bad framing, unknown `grpc-encoding`, zstd window, a message over the limit or over the bytes-read pool, `stall_timeout`, `receive_timeout` | the code `Export` gives for it, after the statuses owed; no status for that message |
+| A metrics stream | `UNIMPLEMENTED` |
+| The sender half-closes; no message within `arrow_idle_timeout`; the stream is older than `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
+| Shutdown | the stream stops reading, sends the statuses owed as their batches become durable, then `grpc-status: 14` |
+| `max_arrow_streams` streams open | the stream is refused with `UNAVAILABLE` |
+
+A stream that ends before it has sent a status gets a trailers-only reply.
+`INVALID_ARGUMENT` and `RESOURCE_EXHAUSTED` statuses are permanent for the
+exporter: it drops the batch. On a later message the fault can lie in the
+state the stream built from earlier messages rather than in the batch, so
+that batch gets no status: the exporter sends every batch without a status
+again on a new stream, where it is the first message.
+
+**What a re-send can store twice.** The exporter sends again every batch that
+was answered `UNAVAILABLE` and every batch whose status it did not get before
+the stream ended. Requests of such a batch that were already stored are stored
+again: those before the request the engine had no room for, or all of them when
+the status was lost on the way. Spans and metric points de-duplicate (a merge
+drops the copy; until then counts can include it); log records have no identity
+and are stored twice.
+
+Bounds, set in `ServerOptions`:
+
+| Bound | Default |
+|---|---|
+| Open Arrow streams, all connections together (`max_arrow_streams`) | 64 |
+| Dictionaries of all streams (`arrow_dictionary_bytes`) | 256 MiB, a pool of its own; a stream gives its part back when it ends. One stream holds at most 64 MiB, or the pool if that is smaller (a decoder limit) |
+| Un-acknowledged batches per stream (`arrow_max_unacked`) | 32; the door reads no further message of the stream until a status has been sent |
+| Silence between messages (`arrow_idle_timeout`) | 60 s |
+| Age of a stream (`arrow_max_age`) | 10 min, checked between messages |
+| Size of the requests a batch is cut into (`arrow_request_bytes`) | 4 MiB |
+
+The decoder's limits that must fit the pools are taken from them: the
+dictionaries of one stream at most the dictionary pool, the IPC bytes of one
+message at most the decoding pool, and one row at most what the decoding pool
+can charge for a request that holds it. The other decoder limits are its
+defaults (see the README of the otap crate).
+
+A stream the door does not read stalls the other streams of its connection,
+because the connection's flow-control window is no larger than one stream's.
+So the wait for a place among the un-acknowledged batches is bounded by
+`budget_wait`, like every other wait. A sender that never reads its statuses
+(its window for them stays closed) has at most `arrow_max_unacked` batches read
+(one more status may sit in the HTTP/2 layer); after `budget_wait` its stream
+ends and gives back everything except those small status messages, which wait
+with the stream until the connection closes. Besides the pools, a stream holds
+between messages the rest of the last DATA frame it read (less than 16 KiB).
 
 ## The HTTP API
 
@@ -1287,7 +1393,9 @@ cancelled, open sessions are told and, after at most 5 s, dropped), because its
 scans read the engine. Then the server stops accepting connections and asks
 every open connection to finish. It waits up to 5 s (`drain_timeout` in
 `ServerOptions`) for requests in progress, then drops whatever is left, so an
-open but stalled export stream or an idle client never delays shutdown. Then
+open but stalled export stream or an idle client never delays shutdown. An
+OpenTelemetry Arrow stream stops reading at once, sends the statuses of the
+batches that become durable in that time and ends with `UNAVAILABLE`. Then
 it flushes the engine and exits with code 0. After a fatal engine error (met by
 a request, or by the background flush, which is checked once a second) it
 does the same and exits with code 1. A second SIGTERM or SIGINT exits at once
