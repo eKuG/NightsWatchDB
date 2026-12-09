@@ -308,63 +308,144 @@ Checks that the same data reads back equal whichever way it was sent. It
 builds the server image (`nightswatchdb:cmp`), the generator and the
 comparison program (`bench/compare`), and starts two servers with empty data
 and one OpenTelemetry Collector (`otel/opentelemetry-collector-contrib:0.166.0`)
-on a private network. The Collector takes OTLP gRPC from the generator and
-sends every signal to both servers: to A with the `otlp` exporter, to B with
-the `otlp` or the `otelarrow` exporter. The `otelarrow` configuration sets
-`disable_downgrade: true`, so the exporter cannot fall back to OTLP. Both
-exporters block instead of dropping and retry a failed send.
+on a private network. The Collector sends every signal to both servers: to A
+with the `otlp` exporter, to B with the `otlp` or the `otelarrow` exporter. The
+`otelarrow` configuration sets `disable_downgrade: true`, so the exporter
+cannot fall back to OTLP, and leaves compression, streams and stream lifetime
+at their defaults. Both exporters block instead of dropping and retry a failed
+send.
 
 ```sh
 scripts/compare-doors.sh                    # door B = otelarrow (the default)
-scripts/compare-doors.sh --door-b otlp      # both doors OTLP: proves the script
+scripts/compare-doors.sh --door-b otlp      # both doors OTLP: the control, must be equal
 scripts/compare-doors.sh --door-b otlp --off attr-maps,sorted-lists
-scripts/compare-doors.sh --door-b otlp --plant   # self-test, must fail
+scripts/compare-doors.sh --door-b otelarrow --plant   # self-test, must fail
 ```
 
-The data is about 1500 traces (spans with large text attributes, a log record
-for every span), 40000 service log records and 27000 metric points: host
-series (cumulative in one run, delta in the other), explicit histograms, an
-exponential histogram and their exemplars. `CMP_TRACES`, `CMP_SERVICE_LOGS` and
-`CMP_METRIC_HOSTS` change the amounts. A probe of one trace goes first; if
-server B has not received it after 20 seconds the run stops with the Collector
-counters and its exporter error lines (this is what happens when the server has
-no Arrow service). Then the script waits, at most 10 minutes and stopping after
-60 seconds without progress, until the Collector's own counters show every
-span, log record and metric point sent to both servers with nothing queued.
+The server image is built with `docker build` on every run, so it always comes
+from the working tree (the layers are cached when nothing changed).
 
-It reads `spans`, `logs`, `metric_series` and `metric_points` of both servers
-through the SQL port and compares them. Spans are matched by
+### What it sends
+
+Two sources go through the same Collector, so both reach both exporters:
+
+- Generated load, over OTLP gRPC: about 1500 traces (spans with large text
+  attributes, a log record for every span), 40000 service log records and
+  27000 metric points: host series (cumulative in one run, delta in the other),
+  explicit histograms, an exponential histogram and their exemplars.
+  `CMP_TRACES`, `CMP_SERVICE_LOGS` and `CMP_METRIC_HOSTS` change the amounts. A
+  probe of one trace goes first; if server B has not received it after 20
+  seconds the run stops with the Collector counters and its exporter error
+  lines (this is what happens when the server has no Arrow service).
+- The inputs of the OTAP test fixtures (`crates/otap/tests/fixtures/*/input-<n>.otlp`,
+  75 files, each one serialized OTLP export request), posted to the Collector's
+  OTLP/HTTP receiver (`/v1/traces`, `/v1/logs`, `/v1/metrics`, protobuf). They
+  carry what the generator does not: span events and links; bool, double,
+  bytes, array and map attribute values; empty keys, unset values and repeated
+  keys; summaries and exponential histograms; metric metadata; records without
+  a time or with a time past the year 2262, which the server refuses at both
+  doors (the OTLP door says so in a partial-success reply, the Arrow door has
+  no such reply). Some of them reuse trace and span ids of others, and the store
+  keeps one span for an id, so which one stays depends on arrival order: each
+  request is therefore delivered to both servers before the next is posted.
+
+The script prints how many requests were posted and accepted, how many spans,
+log records and metric points the fixtures added at the Collector and, after
+the comparison, how many rows they added to each server. Then it waits, at most
+10 minutes and stopping after 60 seconds without progress, until the
+Collector's own counters show everything it accepted sent to both servers, or
+failed for good, with nothing queued. Before the comparison it prints what the
+two doors did: Collector retries, batches and bytes sent over Arrow, partial-
+success replies and Arrow stream ends in the Collector's log. After the
+comparison it prints the servers' own counters (`records_ingested`,
+`duplicate_spans_dropped`, `metric_points_deduplicated`) and, for the Arrow
+door, how many streams it opened and how each ended, how each batch was
+answered, and how many requests it stored (the `arrow_` counters of
+`/api/v1/stats`).
+
+### What equal means
+
+The comparison program reads `spans`, `logs`, `metric_series` and
+`metric_points` of both servers through the SQL port. Spans are matched by
 (`trace_id`, `span_id`), log records as a multiset of whole records, metric
 points by (series description, time); the series description is the resource,
 scope, name, unit, kind, temporality, monotonic flag and point attributes, not
-the stored series id. Counts per table are always printed. What is normalised
-before comparing (each step can be switched off with `--off` and its counts on
-each side are printed):
+the stored series id. Counts per table are always printed. The SQL surface
+writes attributes as JSON in stored order and keeps a repeated key as many
+times as it was sent, and it writes an int as `1` and a double as `1.0`, so
+objects are compared as multisets of key and typed value (a repeated key
+counts as many times as it occurs) and the number text is compared as it is.
+Bytes are base64 strings, so bytes and a string of the same text look alike.
+
+What is normalised before comparing (each step can be switched off with `--off`
+and its counts on each side are printed):
 
 - `null-empty`: a NULL text or JSON column equals an empty string.
 - `empty-resource-scope`: an empty resource or scope equals `{}` and NULL.
-- `attr-maps`: attributes, resource and scope are key to typed value maps at every
-  level, in any order (a repeated key: the last wins).
+- `attr-maps`: attributes, resource, scope and the attributes of events, links
+  and exemplars are multisets of entries, in any order.
 - `sorted-lists`: span events, span links and exemplars are compared as sorted lists.
-- `drop-empty-attrs-a`: on side A, attributes with an empty key or an unset value are removed.
-- `drop-metadata-a`: on side A, metric metadata is removed.
 - `nan-equal`: NaN equals NaN.
+
+With `--door-b otelarrow` the Collector's Arrow encoder is the reference
+implementation, which loses some things before the data reaches the server
+(listed in `crates/otap/tests/fixtures/README.md`). They are removed from A or
+counted as upstream loss, and only at the attribute-list level where the
+encoder drops them, not inside nested values:
+
+- `drop-empty-attrs-a`: on side A, attributes with an empty key or an unset
+  value are removed.
+- `drop-metadata-a`: on side A, metric metadata is removed.
+- `zero-stat-loss`: a histogram or exponential histogram point whose sum, min
+  or max is exactly 0 on A and absent on B.
+- `resource-merge-loss`: a resource or scope that is the same on both sides
+  except that an int or an unset attribute value became the same text as a
+  string on B (the encoder merges resources that differ only in that).
+
+With `--door-b otlp` nothing is lost between the doors, so these four are off
+and the comparison is strict. Rows that differ only by one of the two loss
+kinds are counted in their own section and do not fail the run. The number of
+series that have an equal description and a different series id is printed as
+information, as are the counts of objects with a repeated key and of NULL
+columns per table and column.
 
 Resource grouping is not compared: each row carries its own resource and scope.
 
-Two kinds of difference are counted in their own section, "upstream loss", and
-do not fail the run: `zero-stat-loss` (a histogram or exponential histogram
-point whose sum, min or max is exactly 0 on A and absent on B) and
-`int-as-string-loss` (a resource or scope that is the same on both sides except
-that an int attribute value became the same digits as a string on B). The
-number of series that have an equal description and a different series id is
-printed as information. Anything else is a failure: up to 20 differing rows
-per table are printed with both sides, and the exit status is not zero.
+### Verdict
+
+Every table prints its number of differing rows. When there are none the
+program prints `EQUAL` and the script ends with `OK: door B (...) reads back
+equal to door A`. Otherwise the program prints `NOT EQUAL`, up to 20 differing
+rows per table with the columns that differ and both values from the first
+difference (rows that exist only on one side are listed as such), and the
+script ends with `FAIL: the servers do not read back equal` and exit status 1.
 
 `--plant` puts a processor on the Collector's pipeline B only, which changes
 one attribute on about one span in sixteen, drops the log records of severity
-ERROR and alters one metric unit; the run must fail and show those rows.
+ERROR and alters one metric unit; the run must then fail and show those rows.
 
-A run takes about 30 to 40 seconds once the images are built (the first build of the server image takes several minutes). Every container, network
-and volume it makes is named `nwdb-cmp-*` and is removed on exit; the images
-stay.
+A run takes a few minutes once the images are built (the posting of the
+fixtures one at a time takes about a minute and a half; the first build of the
+server image takes several minutes). Every container, network and volume it
+makes is named `nwdb-cmp-*` and is removed on exit; the images stay.
+
+### Gaps
+
+- The generated load and the fixtures are fixed data; nothing is random per run.
+- Spans of the fixtures are delivered one request at a time, so the comparison
+  does not cover concurrent arrival of colliding span ids.
+- Bytes and strings, and a NaN or infinite double and the string of the same
+  name, cannot be told apart in the JSON the SQL surface returns.
+- Resource grouping, dictionary state across stream restarts and very large
+  batches are not covered beyond what the generated load does.
+- The store keeps one span for a trace and span id, so a span batch that was
+  sent twice does not show as extra rows. The signs are a higher
+  `duplicate_spans_dropped` on B than on A, which the server counts when it
+  merges parts, some time after the delivery, and the door's own count of
+  batches that ended without a status after part of them was stored
+  (`arrow_batches_without_status_partly_stored`). Log records would show a
+  re-sent batch as extra rows. The Collector's retry counter does not see a
+  batch the `otelarrow` exporter sends again.
+- Only one stream lifetime of 30 seconds and the default stream count are
+  exercised, and the script does not capture the headers of the Arrow calls; it
+  reads the Collector's counters and log.

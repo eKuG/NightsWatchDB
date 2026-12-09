@@ -24,16 +24,17 @@ import (
 const (
 	nNullEmpty     = "null-empty"           // a NULL text or JSON column equals ""
 	nEmptyResScope = "empty-resource-scope" // an empty resource or scope equals {} and NULL
-	nAttrMaps      = "attr-maps"            // objects compared as key to value maps, order ignored
+	nAttrMaps      = "attr-maps"            // objects compared as multisets of key and value, order ignored
 	nSortedLists   = "sorted-lists"         // events, links and exemplars compared as sorted lists
 	nDropEmptyA    = "drop-empty-attrs-a"   // side A: attributes with an empty key or an unset value are removed
 	nDropMetadataA = "drop-metadata-a"      // side A: metric metadata is removed
 	nNaN           = "nan-equal"            // NaN equals NaN
+	nDupKeys       = "dup-keys"             // info only: objects that repeat a key
 	lZeroStat      = "zero-stat-loss"       // upstream loss: sum, min or max of 0 on A and absent on B
-	lIntAsString   = "int-as-string-loss"   // upstream loss: an int in resource or scope became a string on B
+	lResourceMerge = "resource-merge-loss"  // upstream loss: an int or an unset value in resource or scope became a string on B
 )
 
-var allSteps = []string{nNullEmpty, nEmptyResScope, nAttrMaps, nSortedLists, nDropEmptyA, nDropMetadataA, nNaN, lZeroStat, lIntAsString}
+var allSteps = []string{nNullEmpty, nEmptyResScope, nAttrMaps, nSortedLists, nDropEmptyA, nDropMetadataA, nNaN, lZeroStat, lResourceMerge}
 
 var (
 	off    = map[string]bool{}
@@ -47,6 +48,15 @@ func hit(step string, side int) {
 		counts[step] = &[2]int{}
 	}
 	counts[step][side]++
+}
+
+// curTable is the table being read; hitNull counts a NULL turned into an empty
+// string, in total and for its column.
+var curTable string
+
+func hitNull(col string, side int) {
+	hit(nNullEmpty, side)
+	hit(nNullEmpty+" "+curTable+"."+col, side)
 }
 
 // Columns that are derived twins or arrival bookkeeping, not data.
@@ -129,11 +139,25 @@ func value(d *json.Decoder) (any, error) {
 
 func quote(s string) string { b, _ := json.Marshal(s); return string(b) }
 
+// The levels of an object in canon: an attribute list (what an encoder may
+// drop empty keys and unset values from), a record of events, links or
+// exemplars (whose "attributes" member is an attribute list) and a value nested
+// in an attribute or a body (kept whole by every encoder).
+const (
+	lvlAttrs = iota
+	lvlRecord
+	lvlValue
+)
+
 // canon writes v in canonical form. asStr writes integer numbers as strings
-// (used for the loose key and the int-as-string check).
-func canon(v any, side int, asStr bool) string {
+// and unset values as empty strings (used for the loose key and the
+// resource-merge check).
+func canon(v any, side int, asStr bool, lvl int) string {
 	switch x := v.(type) {
 	case nil:
+		if asStr {
+			return `""`
+		}
 		return "null"
 	case string:
 		return quote(x)
@@ -147,39 +171,39 @@ func canon(v any, side int, asStr bool) string {
 	case []any:
 		parts := make([]string, len(x))
 		for i, e := range x {
-			parts[i] = canon(e, side, asStr)
+			parts[i] = canon(e, side, asStr, lvlValue)
 		}
 		return "[" + strings.Join(parts, ",") + "]"
 	case object:
 		var ps []pair
 		for _, p := range x {
-			if side == 0 && on(nDropEmptyA) && (p.k == "" || p.v == nil) {
+			if lvl == lvlAttrs && side == 0 && on(nDropEmptyA) && (p.k == "" || (p.v == nil && !asStr)) {
 				hit(nDropEmptyA, side)
 				continue
 			}
 			ps = append(ps, p)
 		}
+		parts := make([]string, len(ps))
+		seen := map[string]bool{}
+		dup := false
+		for i, p := range ps {
+			child := lvlValue
+			if lvl == lvlRecord && p.k == "attributes" {
+				child = lvlAttrs
+			}
+			parts[i] = quote(p.k) + ":" + canon(p.v, side, asStr, child)
+			dup = dup || seen[p.k]
+			seen[p.k] = true
+		}
+		if dup && !asStr {
+			hit(nDupKeys, side)
+		}
 		if on(nAttrMaps) {
-			// the last of a repeated key wins, as in a JSON parser
-			last := map[string]int{}
-			for i, p := range ps {
-				last[p.k] = i
-			}
-			var uniq []pair
-			for i, p := range ps {
-				if last[p.k] == i {
-					uniq = append(uniq, p)
-				}
-			}
-			if !sort.SliceIsSorted(uniq, func(i, j int) bool { return uniq[i].k < uniq[j].k }) || len(uniq) != len(ps) {
+			// a repeated key stays: the entries are compared as a multiset
+			if !sort.StringsAreSorted(parts) {
 				hit(nAttrMaps, side)
 			}
-			sort.SliceStable(uniq, func(i, j int) bool { return uniq[i].k < uniq[j].k })
-			ps = uniq
-		}
-		parts := make([]string, len(ps))
-		for i, p := range ps {
-			parts[i] = quote(p.k) + ":" + canon(p.v, side, asStr)
+			sort.Strings(parts)
 		}
 		return "{" + strings.Join(parts, ",") + "}"
 	}
@@ -191,11 +215,11 @@ func canon(v any, side int, asStr bool) string {
 func canonList(v any, side int) string {
 	a, ok := v.([]any)
 	if !ok || !on(nSortedLists) {
-		return canon(v, side, false)
+		return canon(v, side, false, lvlValue)
 	}
 	parts := make([]string, len(a))
 	for i, e := range a {
-		parts[i] = canon(e, side, false)
+		parts[i] = canon(e, side, false, lvlRecord)
 	}
 	if !sort.StringsAreSorted(parts) {
 		hit(nSortedLists, side)
@@ -207,7 +231,7 @@ func canonList(v any, side int) string {
 var jsonCols = map[string]bool{"attrs": true, "resource": true, "scope": true, "metadata": true, "events": true, "links": true, "exemplars": true, "body": true}
 
 // jsonCol returns the canonical text of a JSON column, and for resource and
-// scope also the loose form that writes integers as strings.
+// scope also the loose form that writes integers as strings and unset values as empty strings.
 func jsonCol(name string, v any, side int) (string, string) {
 	s, _ := v.(string)
 	rs := name == "resource" || name == "scope"
@@ -224,7 +248,7 @@ func jsonCol(name string, v any, side int) (string, string) {
 		}
 		if on(nNullEmpty) {
 			if v == nil {
-				hit(nNullEmpty, side)
+				hitNull(name, side)
 			}
 			return "", ""
 		}
@@ -243,7 +267,11 @@ func jsonCol(name string, v any, side int) (string, string) {
 	if name == "events" || name == "links" || name == "exemplars" {
 		return canonList(t, side), ""
 	}
-	return canon(t, side, false), canon(t, side, true)
+	lvl := lvlAttrs
+	if name == "body" {
+		lvl = lvlValue
+	}
+	return canon(t, side, false, lvl), canon(t, side, true, lvl)
 }
 
 func fmtVal(v any, side int) string {
@@ -280,6 +308,7 @@ func read(ctx context.Context, addr, name string, side int) (*table, error) {
 		return nil, err
 	}
 	defer conn.Close(ctx)
+	curTable = name
 	rs, err := conn.Query(ctx, "select * from "+name)
 	if err != nil {
 		return nil, err
@@ -311,7 +340,7 @@ func read(ctx context.Context, addr, name string, side int) (*table, error) {
 				}
 			case v == nil:
 				if fds[i].DataTypeOID == textOID && on(nNullEmpty) {
-					hit(nNullEmpty, side)
+					hitNull(n, side)
 					r.cols[n] = ""
 				} else {
 					r.cols[n] = "NULL"
@@ -351,8 +380,8 @@ func eq(a, b row, cols []string, losses map[string]int) []string {
 			losses[lZeroStat]++
 			continue
 		}
-		if on(lIntAsString) && (c == "resource" || c == "scope") && a.cols[c+"~"] == bv {
-			losses[lIntAsString]++
+		if on(lResourceMerge) && (c == "resource" || c == "scope") && a.cols[c+"~"] == bv {
+			losses[lResourceMerge]++
 			continue
 		}
 		diffs = append(diffs, c)
@@ -420,12 +449,49 @@ func compareRows(name string, ra, rb []row, cols []string, display func(row) str
 	sort.Strings(order)
 	losses := map[string]int{}
 	fails, shown, lossRows := 0, 0, 0
+	var left struct{ a, b []row }
 	report := func(format string, args ...any) {
 		fails++
 		if shown < maxDiff {
 			shown++
 			fmt.Printf(format, args...)
 		}
+	}
+	// pairUp pairs rows of the two sides by the fewest differing columns and
+	// reports each pair, so that a row that differs shows how; it stops when
+	// the pairs to try exceed limit, and returns the rows not paired.
+	pairUp := func(as, bs []row, limit int) ([]row, []row) {
+		for len(as) > 0 && len(bs) > 0 && len(as)*len(bs) <= limit {
+			bi, bj, best := 0, 0, len(cols)+1
+			for i := range as {
+				for j := range bs {
+					if n := len(eq(as[i], bs[j], cols, map[string]int{})); n < best {
+						bi, bj, best = i, j, n
+					}
+				}
+			}
+			l := map[string]int{}
+			d := eq(as[bi], bs[bj], cols, l)
+			if len(d) == 0 {
+				// the pair differs only by upstream loss (the rows had different keys)
+				lossRows++
+				for k, n := range l {
+					losses[k] += n
+				}
+				as = append(as[:bi], as[bi+1:]...)
+				bs = append(bs[:bj], bs[bj+1:]...)
+				continue
+			}
+			var sb strings.Builder
+			for _, c := range d {
+				av, bv := around(as[bi].cols[c], bs[bj].cols[c])
+				fmt.Fprintf(&sb, "    %s (from the first difference)\n      A: %s\n      B: %s\n", c, av, bv)
+			}
+			report("  %s DIFFERS %s\n%s", name, display(as[bi]), sb.String())
+			as = append(as[:bi], as[bi+1:]...)
+			bs = append(bs[:bj], bs[bj+1:]...)
+		}
+		return as, bs
 	}
 	for _, k := range order {
 		x := groups[k]
@@ -449,27 +515,21 @@ func compareRows(name string, ra, rb []row, cols []string, display func(row) str
 				}
 			}
 		}
-		for len(x.a) > 0 && len(x.b) > 0 {
-			d := eq(x.a[0], x.b[0], cols, map[string]int{})
-			var sb strings.Builder
-			for _, c := range d {
-				av, bv := around(x.a[0].cols[c], x.b[0].cols[c])
-				fmt.Fprintf(&sb, "    %s (from the first difference)\n      A: %s\n      B: %s\n", c, av, bv)
-			}
-			report("  %s DIFFERS %s\n%s", name, display(x.a[0]), sb.String())
-			x.a, x.b = x.a[1:], x.b[1:]
-		}
-		for _, r := range x.a {
-			report("  %s ONLY IN A: %s\n", name, display(r))
-		}
-		for _, r := range x.b {
-			report("  %s ONLY IN B: %s\n", name, display(r))
-		}
+		x.a, x.b = pairUp(x.a, x.b, 1<<30)
+		left.a = append(left.a, x.a...)
+		left.b = append(left.b, x.b...)
+	}
+	left.a, left.b = pairUp(left.a, left.b, 10000)
+	for _, r := range left.a {
+		report("  %s ONLY IN A: %s\n", name, display(r))
+	}
+	for _, r := range left.b {
+		report("  %s ONLY IN B: %s\n", name, display(r))
 	}
 	if fails > shown {
 		fmt.Printf("  %s: ... %d more differing rows not shown\n", name, fails-shown)
 	}
-	fmt.Printf("%s: %d differing rows; upstream loss: %d rows (%s %d, %s %d)\n", name, fails, lossRows, lZeroStat, losses[lZeroStat], lIntAsString, losses[lIntAsString])
+	fmt.Printf("%s: %d differing rows; upstream loss: %d rows (%s %d, %s %d)\n", name, fails, lossRows, lZeroStat, losses[lZeroStat], lResourceMerge, losses[lResourceMerge])
 	return fails
 }
 
@@ -500,7 +560,13 @@ func main() {
 	b := flag.String("b", "", "SQL address of server B, host:port")
 	offFlag := flag.String("off", "", "comma separated normalisations to switch off: "+strings.Join(allSteps, ","))
 	flag.IntVar(&maxDiff, "max-diff", 20, "differing rows shown per table")
+	doorB := flag.String("door-b", "otelarrow", "how B was fed: otlp or otelarrow; for otlp nothing is lost upstream, so the upstream-loss steps are off")
 	flag.Parse()
+	if *doorB == "otlp" {
+		for _, s := range []string{nDropEmptyA, nDropMetadataA, lZeroStat, lResourceMerge} {
+			off[s] = true
+		}
+	}
 	for _, s := range strings.Split(*offFlag, ",") {
 		if s != "" {
 			off[s] = true
@@ -541,7 +607,7 @@ func main() {
 	logKey := func(r row) string {
 		var names []string
 		for c := range r.cols {
-			if c != "resource" && c != "scope" {
+			if c != "resource" && c != "scope" && !strings.HasSuffix(c, "~") {
 				names = append(names, c)
 			}
 		}
@@ -594,6 +660,17 @@ func main() {
 			state = "  (switched off)"
 		}
 		fmt.Printf("  %-22s %9d %9d%s\n", s, c[0], c[1], state)
+	}
+	fmt.Println("== info (not a failure): objects with a repeated key, and NULLs per column (on A, on B)")
+	var info []string
+	for k := range counts {
+		if k == nDupKeys || strings.HasPrefix(k, nNullEmpty+" ") {
+			info = append(info, k)
+		}
+	}
+	sort.Strings(info)
+	for _, k := range info {
+		fmt.Printf("  %-40s %9d %9d\n", k, counts[k][0], counts[k][1])
 	}
 	if fails > 0 {
 		fmt.Printf("NOT EQUAL: %d differing rows in total\n", fails)

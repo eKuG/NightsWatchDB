@@ -7,6 +7,8 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
 
 processors:
   # Self-test only: changes that pipeline B makes and A does not.

@@ -1,7 +1,8 @@
 #!/bin/sh
-# Sends the same generated data to two servers through one OpenTelemetry
-# Collector, door A always OTLP gRPC and door B OTLP or OpenTelemetry Arrow,
-# then reads both servers back through SQL and checks that the data is equal.
+# Sends the same data to two servers through one OpenTelemetry Collector, door
+# A always OTLP gRPC and door B OTLP or OpenTelemetry Arrow, then reads both
+# servers back through SQL and checks that the data is equal. The data is
+# generated load plus the OTAP test fixtures posted over OTLP/HTTP.
 # Everything it creates (containers, network, volumes, all named nwdb-cmp-*) is
 # removed on exit; the images stay. See scripts/README.md.
 set -eu
@@ -85,12 +86,18 @@ start_server() {
 # exporter (0 when there is none yet).
 metric() {
   curl -fsS "http://$COLLECTOR/metrics" 2>/dev/null |
-    awk -v n="$1" -v e="exporter=\"$2\"" '$0 ~ "^" n "(_total)?[{ ]" && index($0, e) {s += $NF} END {printf "%d\n", s + 0}'
+    awk -v n="$1" -v e="${3:-exporter}=\"$2\"" '$0 ~ "^" n "(_total)?[{ ]" && index($0, e) {s += $NF} END {printf "%d\n", s + 0}'
 }
 
-# delivered EXPORTER: spans, log records and metric points the exporter sent.
+# delivered EXPORTER: spans, log records and metric points the exporter is done
+# with, sent or finally failed (a server may refuse some of the fixtures).
 delivered() {
-  echo "$(metric otelcol_exporter_sent_spans "$1") $(metric otelcol_exporter_sent_log_records "$1") $(metric otelcol_exporter_sent_metric_points "$1")"
+  echo "$(($(metric otelcol_exporter_sent_spans "$1") + $(metric otelcol_exporter_send_failed_spans "$1"))) $(($(metric otelcol_exporter_sent_log_records "$1") + $(metric otelcol_exporter_send_failed_log_records "$1"))) $(($(metric otelcol_exporter_sent_metric_points "$1") + $(metric otelcol_exporter_send_failed_metric_points "$1")))"
+}
+
+# accepted: spans, log records and metric points the Collector's receiver took.
+accepted() {
+  echo "$(metric otelcol_receiver_accepted_spans otlp receiver) $(metric otelcol_receiver_accepted_log_records otlp receiver) $(metric otelcol_receiver_accepted_metric_points otlp receiver)"
 }
 
 # Prints the Collector's counters and the last exporter error lines.
@@ -98,6 +105,22 @@ collector_state() {
   for e in otlp/a "$EXPORTER_B"; do
     echo "exporter $e: sent $(delivered "$e") (spans logs points), failed $(metric otelcol_exporter_send_failed_spans "$e") $(metric otelcol_exporter_send_failed_log_records "$e") $(metric otelcol_exporter_send_failed_metric_points "$e"), queue $(metric otelcol_exporter_queue_size "$e")"
   done
+}
+
+# retries EXPORTER: how many times the Collector logged a retry of a send.
+retries() {
+  docker logs "$COLL" 2>&1 | grep -c "Will retry.*\"otelcol.component.id\": \"$1\"" || true
+}
+
+# collector_log_counts: what the Collector's log (debug level) says about the
+# two exporters: replies that report refused items, and Arrow stream ends.
+collector_log_counts() {
+  docker logs "$COLL" > "$OUT/collector.log" 2>&1
+  for e in otlp/a "$EXPORTER_B"; do
+    echo "Collector log, $e: $(grep -c "Partial success.*\"otelcol.component.id\": \"$e\"" "$OUT/collector.log" || true) partial-success replies"
+  done
+  [ "$DOOR" = otelarrow ] || return 0
+  echo "Collector log: $(grep -c 'arrow stream shutdown' "$OUT/collector.log" || true) Arrow stream shutdowns, $(grep 'arrow stream shutdown' "$OUT/collector.log" | grep -vc '"message": "EOF"' || true) of them not EOF"
 }
 
 collector_errors() {
@@ -127,6 +150,32 @@ jnum() {
     END {if (!found) print 0}' "$1"
 }
 
+# post_fixtures: every input of the OTAP test fixtures (one serialized OTLP
+# export request each) to the Collector's OTLP/HTTP receiver, so that it goes
+# through both exporters like the generated load.
+#
+# Some fixtures share trace and span ids with others, and the store keeps one
+# span for an id, so which one stays depends on arrival order. Each request is
+# therefore delivered to both servers before the next is posted, which gives
+# both the same order (planted runs wait for A only: B changes data there).
+post_fixtures() {
+  posted=0 ok=0
+  for d in "$ROOT"/crates/otap/tests/fixtures/*/; do
+    sig=$(sed -n 's/.*"signal": *"\([a-z]*\)".*/\1/p' "$d/case.json")
+    for f in "$d"input-*.otlp; do
+      posted=$((posted + 1))
+      code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/x-protobuf' --data-binary @"$f" "http://$COLLECTOR_HTTP/v1/$sig")
+      if [ "$code" = 200 ]; then ok=$((ok + 1)); else echo "fixture $(basename "$d")/$(basename "$f"): HTTP $code"; continue; fi
+      i=0
+      until [ "$(delivered otlp/a)" = "$(accepted)" ] && { [ "$PLANT" = 1 ] || [ "$(delivered "$EXPORTER_B")" = "$(accepted)" ]; }; do
+        i=$((i + 1))
+        [ "$i" -le 2400 ] || fail "$(basename "$d")/$(basename "$f") was not delivered to both servers within 2 minutes"
+        sleep 0.05
+      done
+    done
+  done
+}
+
 echo "== building images"
 docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
 docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
@@ -146,11 +195,12 @@ else
 fi
 EXPORTER_B=otlp/b
 [ "$DOOR" = otlp ] || EXPORTER_B=otelarrow/b
-docker run -d --name "$COLL" --network "$NET" -p 127.0.0.1::8888 \
+docker run -d --name "$COLL" --network "$NET" -p 127.0.0.1::8888 -p 127.0.0.1::4318 \
   -e B_TRACES="$PT" -e B_LOGS="$PL" -e B_METRICS="$PM" \
   -v "$ROOT/scripts/compare-doors/collector-$DOOR.yaml":/etc/collector.yaml:ro \
   "$COLLECTOR_IMAGE" --config /etc/collector.yaml >/dev/null
 COLLECTOR=$(docker port "$COLL" 8888/tcp | head -n 1)
+COLLECTOR_HTTP=$(docker port "$COLL" 4318/tcp | head -n 1)
 i=0
 until curl -fsS "http://$COLLECTOR/metrics" >/dev/null 2>&1; do
   i=$((i + 1))
@@ -193,6 +243,14 @@ for s in 99 1 2; do
   POINTS=$((POINTS + $(jnum "$OUT/gen-$s.json" number metrics) + $(jnum "$OUT/gen-$s.json" histogram metrics) + $(jnum "$OUT/gen-$s.json" exponential_histogram metrics)))
 done
 echo "generator sent $SPANS spans, $LOGS log records, $POINTS metric points"
+[ "$(accepted)" = "$SPANS $LOGS $POINTS" ] || fail "the Collector accepted $(accepted) (spans logs points), not what the generator sent"
+
+echo "== fixtures: the OTAP test inputs over OTLP/HTTP"
+post_fixtures
+echo "fixtures: posted $posted requests, accepted $ok"
+EXPECT=$(accepted)
+set -- $EXPECT
+echo "fixtures added $(($1 - SPANS)) spans, $(($2 - LOGS)) log records, $(($3 - POINTS)) metric points at the Collector"
 
 echo "== waiting for the Collector to deliver everything"
 i=0
@@ -203,8 +261,8 @@ while :; do
   q=$(($(metric otelcol_exporter_queue_size otlp/a) + $(metric otelcol_exporter_queue_size "$EXPORTER_B")))
   if [ "$da $db" = "$last" ]; then stuck=$((stuck + 1)); else stuck=0; fi
   last="$da $db"
-  if [ "$da" = "$SPANS $LOGS $POINTS" ] && [ "$q" = 0 ]; then
-    [ "$db" != "$SPANS $LOGS $POINTS" ] || break
+  if [ "$da" = "$EXPECT" ] && [ "$q" = 0 ]; then
+    [ "$db" != "$EXPECT" ] || break
     # with planted drops B delivers less: done when it has not moved for 10 s
     [ "$PLANT" = 1 ] && [ "$stuck" -ge 10 ] && break
   fi
@@ -213,18 +271,33 @@ while :; do
   if [ "$stuck" -gt 60 ] || [ "$i" -gt 600 ]; then
     collector_state >&2
     collector_errors >&2
-    fail "the Collector did not deliver $SPANS spans, $LOGS logs, $POINTS points to both servers (A: $da, B: $db)"
+    fail "the Collector did not deliver $EXPECT (spans logs points) to both servers (A: $da, B: $db)"
   fi
   sleep 1
 done
 collector_state
 failed=$(($(metric otelcol_exporter_send_failed_spans "$EXPORTER_B") + $(metric otelcol_exporter_send_failed_log_records "$EXPORTER_B") + $(metric otelcol_exporter_send_failed_metric_points "$EXPORTER_B")))
-[ "$failed" = 0 ] || echo "note: $failed items failed on a first try at B and were retried"
+[ "$failed" = 0 ] || echo "note: $failed items failed for good at $EXPORTER_B (refused by the server)"
+echo "Collector retries: otlp/a $(retries otlp/a), $EXPORTER_B $(retries "$EXPORTER_B")"
+collector_log_counts
+[ "$DOOR" != otelarrow ] || echo "$EXPORTER_B batches sent over Arrow: $(metric otelcol_exporter_compressed_size_count "$EXPORTER_B"), $(metric otelcol_exporter_sent_wire "$EXPORTER_B") bytes on the wire"
 
 echo "== comparing the two servers through SQL"
 rc=0
 docker run --rm --name nwdb-cmp-compare --network "$NET" "$CMP_IMAGE" \
-  --a "$A:4322" --b "$B:4322" --off "$OFF" || rc=$?
+  --a "$A:4322" --b "$B:4322" --door-b "$DOOR" --off "$OFF" > "$OUT/compare.txt" 2>&1 || rc=$?
+cat "$OUT/compare.txt"
+# rows of each server beyond the generated load are the fixtures' rows
+awk -v s="$SPANS" -v l="$LOGS" -v p="$POINTS" '
+  $1 == "spans" && NF == 3 {sa = $2; sb = $3}
+  $1 == "logs" && NF == 3 {la = $2; lb = $3}
+  $1 == "metric_points" && NF == 3 {pa = $2; pb = $3}
+  END {printf "rows the fixtures added: A spans %d logs %d points %d, B spans %d logs %d points %d\n", sa - s, la - l, pa - p, sb - s, lb - l, pb - p}' "$OUT/compare.txt"
+# read after the comparison: duplicate spans are dropped when the server merges its parts, which takes a while
+for x in "$A $API_A" "$B $API_B"; do
+  set -- $x
+  echo "server $1 stats: $(curl -fsS "http://$2/api/v1/stats" | grep -o '"\(records_ingested\|duplicate_spans_dropped\|metric_points_deduplicated\|last_error\|arrow_[a-z_]*\)":[^,]*' | paste -sd' ' -)"
+done
 echo "wall time: $(($(date +%s) - START)) s"
 [ "$rc" = 0 ] || fail "the servers do not read back equal (door B: $DOOR)"
 echo "OK: door B ($DOOR) reads back equal to door A"
