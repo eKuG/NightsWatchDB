@@ -1411,9 +1411,4 @@ fn hostile_ipc_framing_is_invalid() {
     );
 }
 
-#[test]
-fn metrics_are_not_built() {
-    let mut s = Stream::new(Signal::Metrics, Limits::default());
-    assert_eq!(kind(s.measure(&[])), ErrorKind::Unsupported);
-    assert_eq!(kind(s.decode(&[])), ErrorKind::Unsupported);
-}
+mod metrics;

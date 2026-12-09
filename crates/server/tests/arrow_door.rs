@@ -42,15 +42,14 @@ const NORMALIZED: [&str; 7] = [
 ];
 
 /// The parsed replies, with what may differ between two servers that hold
-/// the same rows taken out: the position of a log record in the log (`key`)
-/// and the cursor built from it. Parsing keeps the last of repeated keys
-/// and does not see their order.
-fn parsed(replies: &[Vec<u8>], logs: bool) -> Vec<Value> {
+/// the same rows taken out: the position of a log record in the log (`key`).
+/// Parsing keeps the last of repeated keys and does not see their order.
+fn parsed(replies: &[Vec<u8>], signal: Signal) -> Vec<Value> {
     replies
         .iter()
         .map(|r| {
             let mut v: Value = serde_json::from_slice(r).unwrap();
-            if logs {
+            if signal == Signal::Logs {
                 for row in v["logs"].as_array_mut().unwrap() {
                     row.as_object_mut().unwrap().remove("key");
                 }
@@ -60,27 +59,53 @@ fn parsed(replies: &[Vec<u8>], logs: bool) -> Vec<Value> {
         .collect()
 }
 
+/// Metrics cases with a nested map whose keys come in another order than the
+/// reference output has them (its order is random): a series id is built
+/// from the attributes as they are, nested maps in their order, so the two
+/// doors give these series other ids. Their series and exemplars are compared without ids.
+const OTHER_IDS: [&str; 2] = ["metrics-compression-none", "metrics-gauge-sum"];
+
+fn without_ids(replies: &mut [Value]) {
+    for v in replies {
+        for (list, id) in [("series", "id"), ("exemplars", "series")] {
+            if let Some(Value::Array(items)) = v.get_mut(list) {
+                for item in items.iter_mut() {
+                    item.as_object_mut().unwrap().remove(id);
+                }
+                items.sort_by_key(|i| i.to_string());
+            }
+        }
+    }
+}
+
+/// A case of which the OTLP decoder refuses every point (a metric without a
+/// name, points at time zero): both doors store nothing, and the Arrow batch
+/// is still answered OK.
+const NOTHING_STORED: [&str; 1] = ["metrics-edge-attributes"];
+
 fn assert_same(case: &Case, got: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
-    assert!(
-        want.iter().any(|r| r.len() > 40),
-        "{}: nothing stored",
+    let stored = want.iter().any(|r| r.len() > 40);
+    assert_eq!(
+        stored,
+        !NOTHING_STORED.contains(&case.name.as_str()),
+        "{}: stored {stored}",
         case.name
     );
-    if !case.logs && !NORMALIZED.contains(&case.name.as_str()) {
+    if case.signal == Signal::Traces && !NORMALIZED.contains(&case.name.as_str()) {
         assert!(got == want, "{} {what}: replies differ", case.name);
     }
-    assert_eq!(
-        parsed(got, case.logs),
-        parsed(want, case.logs),
-        "{} {what}",
-        case.name
-    );
+    let (mut got, mut want) = (parsed(got, case.signal), parsed(want, case.signal));
+    if OTHER_IDS.contains(&case.name.as_str()) {
+        without_ids(&mut got);
+        without_ids(&mut want);
+    }
+    assert_eq!(got, want, "{} {what}", case.name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_fixture_stores_what_the_otlp_door_stores() {
     let cases = cases();
-    assert_eq!(cases.len(), 20);
+    assert_eq!(cases.len(), 32);
     for case in &cases {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let plain = start(opts(dirs[0].path())).await;
@@ -105,7 +130,7 @@ async fn every_fixture_stores_what_the_otlp_door_stores() {
         let mut replies = Vec::new();
         for s in [&plain, &zstd, &otlp] {
             flush(s).await;
-            replies.push(read_back(s, case.logs).await);
+            replies.push(read_back(s, case).await);
         }
         assert_same(case, &replies[0], &replies[2], "uncompressed");
         assert_same(case, &replies[1], &replies[2], "zstdarrow5");
@@ -124,8 +149,10 @@ async fn streams_share_one_connection() {
     let names = [
         "traces-stream-dict-growth",
         "logs-stream-dict-growth",
+        "metrics-stream-dict-growth",
         "traces-stream-dict-upgrade-u16",
         "logs-stream-dict-upgrade-u16",
+        "metrics-stream-dict-upgrade-u16",
     ];
     let mut tasks = Vec::new();
     for name in names {
@@ -140,7 +167,7 @@ async fn streams_share_one_connection() {
     for t in tasks {
         t.await.unwrap();
     }
-    assert_room_full(&server, "four streams").await;
+    assert_room_full(&server, "six streams").await;
     server.shutdown().await.unwrap();
 }
 
@@ -182,71 +209,81 @@ async fn pipelined_batches_are_answered_once_durable_after_a_half_close() {
 }
 
 /// A batch cut into many requests is answered once, after all of them are
-/// durable.
+/// durable, and reads back as the same batch stored as one request. For
+/// metrics the cut falls between the data points of one metric, whose
+/// pieces each repeat the metric.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_cut_into_requests_is_answered_once_all_are_durable() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut o = opts(dir.path());
-    o.arrow_request_bytes = 1;
-    let held = sync_gate(&mut o);
-    let server = start(o).await;
-    let case = load("traces-basic");
-    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
-    let before = ingested(&server);
-    held.store(true, Ordering::SeqCst);
-    let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
-    s.send(&case.messages[0]);
-    let deadline = tokio::time::Instant::now() + T;
-    while ingested(&server) < before + 3 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the batch was not cut"
+    // A metrics case without points the store refuses, whose first batch
+    // has a metric of more than one point.
+    let metrics = [
+        "metrics-gauge-sum",
+        "metrics-summary",
+        "metrics-edge-ordering",
+        "metrics-compression-none",
+    ]
+    .into_iter()
+    .map(load)
+    .find_map(|case| {
+        let mut s = nwdb_otap::Stream::new(Signal::Metrics, Default::default());
+        let batch = s.decode(&case.messages[0]).unwrap();
+        let metrics = batch.rows();
+        let pieces = batch.requests(1).count() as u64;
+        (pieces > metrics).then_some((case, metrics + 1))
+    })
+    .expect("a metric of several points");
+    for (case, cut) in [(load("traces-basic"), 3), metrics] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = opts(dir.path());
+        o.arrow_request_bytes = 1;
+        let held = sync_gate(&mut o);
+        let server = start(o).await;
+        let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+        let before = ingested(&server);
+        held.store(true, Ordering::SeqCst);
+        let mut s = Arrow::open(&mut send, case.arrow_path(), None).await;
+        s.send(&case.messages[0]);
+        let deadline = tokio::time::Instant::now() + T;
+        while ingested(&server) < before + cut {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{}: the batch was not cut",
+                case.name
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        s.quiet(Duration::from_millis(300)).await;
+        held.store(false, Ordering::SeqCst);
+        let status = s.status(T).await;
+        assert_eq!((status.batch_id, status.status_code), (case.ids()[0], OK));
+        s.end();
+        let (more, end) = s.finish(T).await;
+        assert!(more.is_empty(), "{more:?}");
+        assert_eq!(end.code, OK);
+
+        // What is stored is what the same batch stores as one request.
+        let dir2 = tempfile::tempdir().unwrap();
+        let whole = start(opts(dir2.path())).await;
+        let mut send = connect::<Feed>(whole.otlp_grpc_addr()).await;
+        let mut s = Arrow::open(&mut send, case.arrow_path(), None).await;
+        s.send(&case.messages[0]);
+        s.end();
+        assert_all_ok(&s.finish(T).await.0, &case.ids()[..1], &case.name);
+        flush(&server).await;
+        flush(&whole).await;
+        let got = read_back(&server, &case).await;
+        let want = read_back(&whole, &case).await;
+        assert!(!want.is_empty());
+        assert_eq!(
+            parsed(&got, case.signal),
+            parsed(&want, case.signal),
+            "{}",
+            case.name
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_room_full(&server, "cut batch").await;
+        server.shutdown().await.unwrap();
+        whole.shutdown().await.unwrap();
     }
-    s.quiet(Duration::from_millis(300)).await;
-    held.store(false, Ordering::SeqCst);
-    let status = s.status(T).await;
-    assert_eq!((status.batch_id, status.status_code), (case.ids()[0], OK));
-    s.end();
-    let (more, end) = s.finish(T).await;
-    assert!(more.is_empty(), "{more:?}");
-    assert_eq!(end.code, OK);
-
-    // What is stored is what the OTLP door stores for the uncut request.
-    let dir2 = tempfile::tempdir().unwrap();
-    let otlp = start(opts(dir2.path())).await;
-    export_expected(&otlp, &case).await;
-    flush(&server).await;
-    flush(&otlp).await;
-    let got = read_back(&server, false).await;
-    let want = read_back(&otlp, false).await;
-    assert_eq!(parsed(&got, false), parsed(&want, false));
-    assert_room_full(&server, "cut batch").await;
-    server.shutdown().await.unwrap();
-    otlp.shutdown().await.unwrap();
-}
-
-// The metrics route answers UNIMPLEMENTED, which tells the exporter to fall
-// back to OTLP, until the decoder builds metrics. This test is to be replaced
-// by metrics fixtures in the comparison above then.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn metrics_streams_are_unimplemented() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = start(opts(dir.path())).await;
-    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
-    let case = load("metrics-gauge-sum");
-    let mut s = Arrow::open(&mut send, ARROW_METRICS, None).await;
-    s.send(&case.messages[0]);
-    let (statuses, end) = s.finish(T).await;
-    assert!(statuses.is_empty(), "{statuses:?}");
-    assert_eq!(
-        (end.code, end.trailers_only),
-        (UNIMPLEMENTED, true),
-        "{end:?}"
-    );
-    assert_room_full(&server, "metrics").await;
-    server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

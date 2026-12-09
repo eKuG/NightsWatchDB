@@ -9,6 +9,7 @@ use bytes::{Buf, BufMut, Bytes};
 use http::Request;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::SendRequest;
+pub use nwdb_otap::Signal;
 use nwdb_server::Server;
 use prost::Message;
 use std::io::Write;
@@ -30,6 +31,7 @@ pub const ARROW_METRICS: &str =
     "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics";
 pub const OTLP_TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 pub const OTLP_LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+pub const OTLP_METRICS: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
 
 pub const OK: i32 = 0;
 pub const INVALID_ARGUMENT: i32 = 3;
@@ -55,7 +57,7 @@ pub struct BatchStatus {
 /// of it (empty for none).
 pub struct Case {
     pub name: String,
-    pub logs: bool,
+    pub signal: Signal,
     pub messages: Vec<Vec<u8>>,
     pub expected: Vec<Vec<u8>>,
 }
@@ -64,12 +66,12 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../otap/tests/fixtures")
 }
 
-/// Every traces and logs case, by name.
+/// Every case, by name.
 pub fn cases() -> Vec<Case> {
     let mut names: Vec<String> = std::fs::read_dir(fixtures())
         .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().is_dir())
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("traces-") || n.starts_with("logs-"))
         .collect();
     names.sort();
     names.iter().map(|n| load(n)).collect()
@@ -90,7 +92,13 @@ pub fn load(name: &str) -> Case {
         .collect();
     Case {
         name: name.to_owned(),
-        logs: name.starts_with("logs-"),
+        signal: if name.starts_with("logs-") {
+            Signal::Logs
+        } else if name.starts_with("metrics-") {
+            Signal::Metrics
+        } else {
+            Signal::Traces
+        },
         messages,
         expected,
     }
@@ -98,25 +106,65 @@ pub fn load(name: &str) -> Case {
 
 impl Case {
     pub fn arrow_path(&self) -> &'static str {
-        if self.logs { ARROW_LOGS } else { ARROW_TRACES }
+        match self.signal {
+            Signal::Traces => ARROW_TRACES,
+            Signal::Logs => ARROW_LOGS,
+            Signal::Metrics => ARROW_METRICS,
+        }
     }
 
     pub fn otlp_path(&self) -> &'static str {
-        if self.logs { OTLP_LOGS } else { OTLP_TRACES }
+        match self.signal {
+            Signal::Traces => OTLP_TRACES,
+            Signal::Logs => OTLP_LOGS,
+            Signal::Metrics => OTLP_METRICS,
+        }
     }
 
-    fn signal(&self) -> nwdb_otap::Signal {
-        if self.logs {
-            nwdb_otap::Signal::Logs
-        } else {
-            nwdb_otap::Signal::Traces
+    /// The times of every data point of the expected requests: none for
+    /// traces and logs.
+    pub fn point_times(&self) -> Vec<u64> {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+        if self.signal != Signal::Metrics {
+            return Vec::new();
         }
+        let mut times = Vec::new();
+        for e in &self.expected {
+            let r = ExportMetricsServiceRequest::decode(e.as_slice()).unwrap();
+            for m in r
+                .resource_metrics
+                .iter()
+                .flat_map(|r| &r.scope_metrics)
+                .flat_map(|s| &s.metrics)
+            {
+                match &m.data {
+                    Some(Data::Gauge(g)) => {
+                        times.extend(g.data_points.iter().map(|p| p.time_unix_nano))
+                    }
+                    Some(Data::Sum(g)) => {
+                        times.extend(g.data_points.iter().map(|p| p.time_unix_nano))
+                    }
+                    Some(Data::Histogram(g)) => {
+                        times.extend(g.data_points.iter().map(|p| p.time_unix_nano))
+                    }
+                    Some(Data::ExponentialHistogram(g)) => {
+                        times.extend(g.data_points.iter().map(|p| p.time_unix_nano))
+                    }
+                    Some(Data::Summary(g)) => {
+                        times.extend(g.data_points.iter().map(|p| p.time_unix_nano))
+                    }
+                    None => {}
+                }
+            }
+        }
+        times
     }
 
     /// The batch id of each message, and the bytes of dictionaries the
     /// stream holds after it, as the decoder sees them.
     pub fn decoded(&self) -> Vec<(i64, u64)> {
-        let mut s = nwdb_otap::Stream::new(self.signal(), Default::default());
+        let mut s = nwdb_otap::Stream::new(self.signal, Default::default());
         self.messages
             .iter()
             .map(|m| {
@@ -132,7 +180,7 @@ impl Case {
 
     /// The bytes of IPC data message `n` declares, in the stream.
     pub fn declared(&self, n: usize) -> u64 {
-        let mut s = nwdb_otap::Stream::new(self.signal(), Default::default());
+        let mut s = nwdb_otap::Stream::new(self.signal, Default::default());
         for m in &self.messages[..n] {
             s.decode(m).unwrap();
         }
@@ -493,33 +541,121 @@ async fn get(server: &Server, target: &str) -> Vec<u8> {
     r.body
 }
 
-/// What a server returns for its data: for traces, the list and then the
-/// view of each listed trace; for logs, the listing of every record.
-pub async fn read_back(server: &Server, logs: bool) -> Vec<Vec<u8>> {
-    if logs {
-        let body = get(
+/// What a server returns for the data of `case`: for traces, the list and
+/// then the view of each listed trace; for logs, the listing of every record;
+/// for metrics, the list of streams and, for each stream, its series, its
+/// exemplars and a query with every function over buckets fine enough to
+/// hold the points apart (a function the stream does not allow is the 400
+/// reply, compared as well).
+pub async fn read_back(server: &Server, case: &Case) -> Vec<Vec<u8>> {
+    match case.signal {
+        Signal::Logs => {
+            let body = get(
+                server,
+                &format!("/api/v1/logs?from=0&to={}&limit=1000", i64::MAX),
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(v.get("next").is_none(), "more than one page of logs");
+            vec![body]
+        }
+        Signal::Traces => {
+            let list = get(
+                server,
+                "/api/v1/traces?from=0&to=9000000000000000000&limit=1000",
+            )
+            .await;
+            let v: serde_json::Value = serde_json::from_slice(&list).unwrap();
+            let traces = v["traces"].as_array().unwrap();
+            assert!(traces.len() < 1000, "more than one page of traces");
+            let mut out = vec![list.clone()];
+            for t in traces {
+                let id = t["trace_id"].as_str().unwrap();
+                out.push(get(server, &format!("/api/v1/traces/{id}")).await);
+            }
+            out
+        }
+        Signal::Metrics => read_metrics(server, &case.point_times()).await,
+    }
+}
+
+async fn read_metrics(server: &Server, times: &[u64]) -> Vec<Vec<u8>> {
+    let (Some(&first), Some(&last)) = (times.iter().min(), times.iter().max()) else {
+        return Vec::new();
+    };
+    let (from, to) = (first.saturating_sub(1), last.max(first) + 1);
+    let range = format!("from={from}&to={to}");
+    let step = (to - from).div_ceil(2000).max(1);
+    let list = get(server, &format!("/api/v1/metrics?{range}&limit=1000")).await;
+    let v: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    assert!(v.get("next").is_none(), "more than one page of metrics");
+    let mut out = vec![list.clone()];
+    for m in v["metrics"].as_array().unwrap() {
+        let mut select = format!(
+            "name={}&kind={}&unit={}",
+            escape(m["name"].as_str().unwrap()),
+            m["kind"].as_str().unwrap(),
+            escape(m["unit"].as_str().unwrap_or(""))
+        );
+        if let Some(t) = m.get("temporality") {
+            select += &format!("&temporality={}", t.as_str().unwrap());
+        }
+        if let Some(b) = m.get("monotonic") {
+            select += &format!("&monotonic={b}");
+        }
+        let series = get(
             server,
-            &format!("/api/v1/logs?from=0&to={}&limit=1000", i64::MAX),
+            &format!("/api/v1/metrics/series?{select}&{range}&limit=1000"),
         )
         .await;
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(v.get("next").is_none(), "more than one page of logs");
-        return vec![body];
-    }
-    let list = get(
-        server,
-        "/api/v1/traces?from=0&to=9000000000000000000&limit=1000",
-    )
-    .await;
-    let v: serde_json::Value = serde_json::from_slice(&list).unwrap();
-    let traces = v["traces"].as_array().unwrap();
-    assert!(traces.len() < 1000, "more than one page of traces");
-    let mut out = vec![list.clone()];
-    for t in traces {
-        let id = t["trace_id"].as_str().unwrap();
-        out.push(get(server, &format!("/api/v1/traces/{id}")).await);
+        let s: serde_json::Value = serde_json::from_slice(&series).unwrap();
+        assert!(s.get("next").is_none(), "more than one page of series");
+        out.push(series);
+        out.push(
+            get(
+                server,
+                &format!("/api/v1/metrics/exemplars?{select}&{range}&limit=1000"),
+            )
+            .await,
+        );
+        for f in [
+            "last",
+            "min",
+            "max",
+            "avg",
+            "sum",
+            "count",
+            "increase",
+            "rate",
+            "quantile&q=0.5",
+            "quantile&q=0.99",
+        ] {
+            let target = format!("/api/v1/metrics/query?{select}&{range}&step={step}&fn={f}");
+            let r = common::http(server.api_addr(), "GET", &target, "").await;
+            assert!(r.status == 200 || r.status == 400, "{target}: {}", r.status);
+            out.push(
+                format!(
+                    "{{\"status\":{},\"reply\":{}}}",
+                    r.status,
+                    String::from_utf8(r.body).unwrap()
+                )
+                .into_bytes(),
+            );
+        }
     }
     out
+}
+
+/// `s` percent-encoded for a query string.
+fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// The free and total units of the door's limits are equal again within a

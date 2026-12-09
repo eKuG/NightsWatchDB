@@ -73,9 +73,14 @@ pub(crate) fn next_frame<'a>(rest: &mut &'a [u8]) -> Result<Option<Frame<'a>>, E
     Ok(Some(Frame { msg, body }))
 }
 
+/// The most a zstd frame can decompress to, per byte of the frame.
+const MAX_RATIO: u64 = 32 * 1024;
+
 /// The bytes a record batch or dictionary batch holds once decompressed, from
-/// the sizes its buffers declare: nothing is decompressed or allocated.
-fn declared(rb: &arrow_ipc::RecordBatch<'_>, body: &[u8]) -> Result<u64, Error> {
+/// the sizes its buffers declare: nothing is decompressed or allocated. The
+/// flag says that a buffer declares more than its frame could hold; the caller
+/// refuses that after it has compared the size with its limit.
+fn declared(rb: &arrow_ipc::RecordBatch<'_>, body: &[u8]) -> Result<(u64, bool), Error> {
     let compressed = match rb.compression() {
         None => false,
         Some(c) => {
@@ -89,6 +94,7 @@ fn declared(rb: &arrow_ipc::RecordBatch<'_>, body: &[u8]) -> Result<u64, Error> 
         .buffers()
         .ok_or_else(|| invalid("ipc: record batch has no buffers"))?;
     let mut total = 0u64;
+    let mut implausible = false;
     for b in bufs {
         let (off, len) = (b.offset(), b.length());
         let range = usize::try_from(off)
@@ -106,21 +112,29 @@ fn declared(rb: &arrow_ipc::RecordBatch<'_>, body: &[u8]) -> Result<u64, Error> 
                 .get(range.0..range.0 + 8)
                 .filter(|_| range.1 - range.0 >= 8)
                 .ok_or_else(|| invalid("ipc: a compressed buffer has no length prefix"))?;
+            let frame = (range.1 - range.0 - 8) as u64;
             match i64::from_le_bytes(prefix.try_into().unwrap()) {
-                -1 => (range.1 - range.0 - 8) as u64,
-                n if n >= 0 => n as u64,
+                -1 => frame,
+                n if n >= 0 => {
+                    // No frame holds more than this many times its own size:
+                    // a run of one repeated byte costs 4 bytes per 128 KiB block.
+                    implausible |= (n as u64) > frame.saturating_mul(MAX_RATIO);
+                    n as u64
+                }
                 _ => return Err(invalid("ipc: a compressed buffer declares a negative size")),
             }
         };
         total = total.saturating_add(n);
     }
-    Ok(total)
+    Ok((total, implausible))
 }
 
-/// The declared decompressed bytes of the messages of one payload.
-pub(crate) fn declared_payload(record: &[u8]) -> Result<u64, Error> {
+/// The declared decompressed bytes of the messages of one payload, and
+/// whether a buffer declares more than its frame could hold.
+pub(crate) fn declared_payload(record: &[u8]) -> Result<(u64, bool), Error> {
     let mut rest = record;
     let mut total = 0u64;
+    let mut implausible = false;
     while let Some(f) = next_frame(&mut rest)? {
         let rb = match f.msg.header_type() {
             MessageHeader::Schema => continue,
@@ -131,9 +145,11 @@ pub(crate) fn declared_payload(record: &[u8]) -> Result<u64, Error> {
             _ => return Err(invalid("ipc: unexpected message type")),
         };
         let rb = rb.ok_or_else(|| invalid("ipc: message has no data"))?;
-        total = total.saturating_add(declared(&rb, f.body)?);
+        let (n, bad) = declared(&rb, f.body)?;
+        total = total.saturating_add(n);
+        implausible |= bad;
     }
-    Ok(total)
+    Ok((total, implausible))
 }
 
 /// The values of one dictionary: the chunks, oldest first.
@@ -256,7 +272,7 @@ impl Ipc {
                         .keep
                         .get(&id)
                         .ok_or_else(|| invalid(format!("ipc: unknown dictionary id {id}")))?;
-                    let bytes = declared(&data, f.body)?;
+                    let (bytes, _) = declared(&data, f.body)?;
                     let held = st.bytes();
                     let old = st.dicts.get(&id);
                     let (kept, chunks) = match (d.isDelta(), old) {

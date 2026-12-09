@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     ArrowPrimitiveType, DurationNanosecondType, Float64Type, Int32Type, Int64Type,
-    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, PrimitiveArray, RecordBatch,
-    StringArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float64Array, ListArray,
+    PrimitiveArray, RecordBatch, StringArray,
 };
 use arrow_buffer::NullBuffer;
 
@@ -63,6 +63,7 @@ pub(crate) type Bin = Col<BinaryArray>;
 pub(crate) type Fixed = Col<FixedSizeBinaryArray>;
 pub(crate) type U8c = Col<PrimitiveArray<UInt8Type>>;
 pub(crate) type U32c = Col<PrimitiveArray<UInt32Type>>;
+pub(crate) type U64c = Col<PrimitiveArray<UInt64Type>>;
 pub(crate) type I32c = Col<PrimitiveArray<Int32Type>>;
 pub(crate) type I64c = Col<PrimitiveArray<Int64Type>>;
 pub(crate) type F64c = Col<PrimitiveArray<Float64Type>>;
@@ -127,6 +128,75 @@ impl Uints {
     }
 }
 
+/// A list column of plain values. A null list is an empty one, and a null
+/// element reads as the default value, as the reference consumer does.
+pub(crate) struct Lists<T: ArrowPrimitiveType> {
+    list: ListArray,
+    vals: PrimitiveArray<T>,
+    nulls: Option<NullBuffer>,
+}
+
+/// The first and one past the last element of the list in a row.
+fn list_range(
+    list: &ListArray,
+    nulls: Option<&NullBuffer>,
+    i: usize,
+) -> Result<(usize, usize), Error> {
+    if nulls.is_some_and(|n| n.is_null(i)) {
+        return Ok((0, 0));
+    }
+    let o = list.value_offsets();
+    let (Some(&a), Some(&b)) = (o.get(i), o.get(i + 1)) else {
+        return Err(invalid("a list column is shorter than its batch"));
+    };
+    match (usize::try_from(a), usize::try_from(b)) {
+        (Ok(a), Ok(b)) if a <= b && b <= list.values().len() => Ok((a, b)),
+        _ => Err(invalid("a list offset is out of range")),
+    }
+}
+
+impl<T: ArrowPrimitiveType> Lists<T> {
+    /// The range of element indices of row `i`.
+    pub(crate) fn range(&self, i: usize) -> Result<(usize, usize), Error> {
+        list_range(&self.list, self.nulls.as_ref(), i)
+    }
+
+    /// Element `j`; a null element is the default value.
+    pub(crate) fn get(&self, j: usize) -> T::Native {
+        if self.vals.is_null(j) {
+            T::Native::default()
+        } else {
+            self.vals.value(j)
+        }
+    }
+}
+
+/// A list of `{quantile, value}` structs.
+pub(crate) struct Quantiles {
+    list: ListArray,
+    nulls: Option<NullBuffer>,
+    items: arrow_array::StructArray,
+    quantile: Option<Float64Array>,
+    value: Option<Float64Array>,
+}
+
+impl Quantiles {
+    pub(crate) fn range(&self, i: usize) -> Result<(usize, usize), Error> {
+        list_range(&self.list, self.nulls.as_ref(), i)
+    }
+
+    /// The quantile and value of element `j`. A null element, like a null
+    /// field, is a zero.
+    pub(crate) fn get(&self, j: usize) -> (f64, f64) {
+        let f = |a: &Option<Float64Array>| {
+            a.as_ref()
+                .filter(|a| !self.items.is_null(j) && a.is_valid(j))
+                .map_or(0.0, |a| a.value(j))
+        };
+        (f(&self.quantile), f(&self.value))
+    }
+}
+
 /// Reads the columns of one decoded payload.
 pub(crate) struct Reader<'a> {
     pub batch: &'a RecordBatch,
@@ -185,6 +255,53 @@ impl Reader<'_> {
                 keys,
                 chunks: Chunks { arrs, starts },
             },
+        }))
+    }
+
+    /// A list column whose elements are `T`, or `None` if the schema does not
+    /// have it. Lists are never dictionary-encoded.
+    pub(crate) fn list<T: ArrowPrimitiveType>(
+        &self,
+        path: &str,
+    ) -> Result<Option<Lists<T>>, Error> {
+        let Some((arr, outer)) = self.find(path)? else {
+            return Ok(None);
+        };
+        let wrong = || invalid(format!("column {path} has an unexpected type"));
+        let list = arr.as_list_opt::<i32>().ok_or_else(wrong)?.clone();
+        let vals = list
+            .values()
+            .as_primitive_opt::<T>()
+            .ok_or_else(wrong)?
+            .clone();
+        let nulls = union(list.nulls(), outer.as_ref());
+        Ok(Some(Lists { list, vals, nulls }))
+    }
+
+    /// A list of `{quantile, value}` structs, or `None` if the schema does not have it.
+    pub(crate) fn quantiles(&self, path: &str) -> Result<Option<Quantiles>, Error> {
+        let Some((arr, outer)) = self.find(path)? else {
+            return Ok(None);
+        };
+        let wrong = || invalid(format!("column {path} has an unexpected type"));
+        let list = arr.as_list_opt::<i32>().ok_or_else(wrong)?.clone();
+        let items = list.values().as_struct_opt().ok_or_else(wrong)?.clone();
+        let child = |n: &str| -> Result<Option<Float64Array>, Error> {
+            items
+                .column_by_name(n)
+                .map(|c| {
+                    c.as_primitive_opt::<Float64Type>()
+                        .cloned()
+                        .ok_or_else(wrong)
+                })
+                .transpose()
+        };
+        Ok(Some(Quantiles {
+            nulls: union(list.nulls(), outer.as_ref()),
+            quantile: child("quantile")?,
+            value: child("value")?,
+            list,
+            items,
         }))
     }
 

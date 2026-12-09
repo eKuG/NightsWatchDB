@@ -5,17 +5,34 @@
 use arrow_array::StringArray;
 use std::collections::HashMap;
 
-use crate::Limits;
 use crate::cbor;
 use crate::cols::{Bin, Boolc, Dur, F64c, Fixed, I32c, I64c, Reader, Str, Ts, U8c, U32c, Uints};
 use crate::error::{Error, invalid, too_large};
 use crate::ipc::Decoded;
+use crate::metrics::MetricCols;
 use crate::wire::{Count, Sink, varint_len, wrap};
+use crate::{Limits, Signal};
 
 /// Payload type numbers (`ArrowPayloadType`).
 pub(crate) mod ty {
     pub const RESOURCE_ATTRS: i32 = 1;
     pub const SCOPE_ATTRS: i32 = 2;
+    pub const METRICS: i32 = 10;
+    pub const NUMBER_POINTS: i32 = 11;
+    pub const SUMMARY_POINTS: i32 = 12;
+    pub const HISTOGRAM_POINTS: i32 = 13;
+    pub const EXP_HISTOGRAM_POINTS: i32 = 14;
+    pub const NUMBER_POINT_ATTRS: i32 = 15;
+    pub const SUMMARY_POINT_ATTRS: i32 = 16;
+    pub const HISTOGRAM_POINT_ATTRS: i32 = 17;
+    pub const EXP_HISTOGRAM_POINT_ATTRS: i32 = 18;
+    pub const NUMBER_EXEMPLARS: i32 = 19;
+    pub const HISTOGRAM_EXEMPLARS: i32 = 20;
+    pub const EXP_HISTOGRAM_EXEMPLARS: i32 = 21;
+    pub const NUMBER_EXEMPLAR_ATTRS: i32 = 22;
+    pub const HISTOGRAM_EXEMPLAR_ATTRS: i32 = 23;
+    pub const EXP_HISTOGRAM_EXEMPLAR_ATTRS: i32 = 24;
+    pub const METRIC_ATTRS: i32 = 26;
     pub const LOGS: i32 = 30;
     pub const LOG_ATTRS: i32 = 31;
     pub const SPANS: i32 = 40;
@@ -26,7 +43,7 @@ pub(crate) mod ty {
     pub const SPAN_LINK_ATTRS: i32 = 45;
 }
 
-fn reader(d: &Decoded) -> Reader<'_> {
+pub(crate) fn reader(d: &Decoded) -> Reader<'_> {
     Reader {
         batch: &d.batch,
         plan: &d.plan,
@@ -34,7 +51,7 @@ fn reader(d: &Decoded) -> Reader<'_> {
     }
 }
 
-fn is_zero(b: &[u8]) -> bool {
+pub(crate) fn is_zero(b: &[u8]) -> bool {
     b.iter().all(|x| *x == 0)
 }
 
@@ -43,7 +60,7 @@ fn max_len(l: &Limits) -> u64 {
     l.max_row_bytes.min(u64::from(u32::MAX))
 }
 
-fn checked_len(n: u64, l: &Limits, what: &str) -> Result<u32, Error> {
+pub(crate) fn checked_len(n: u64, l: &Limits, what: &str) -> Result<u32, Error> {
     if n > max_len(l) {
         return Err(too_large(format!(
             "{what} is {n} bytes as OTLP, more than {}",
@@ -54,12 +71,12 @@ fn checked_len(n: u64, l: &Limits, what: &str) -> Result<u32, Error> {
 }
 
 /// A time that OTLP carries as an unsigned number.
-fn time(v: i64) -> Result<u64, Error> {
+pub(crate) fn time(v: i64) -> Result<u64, Error> {
     u64::try_from(v).map_err(|_| invalid("a time is before the epoch"))
 }
 
 /// `values` is true when no two rows have the same id (rows without one are not counted).
-fn distinct(ids: &[Option<u32>]) -> bool {
+pub(crate) fn distinct(ids: &[Option<u32>]) -> bool {
     let mut v: Vec<u32> = ids.iter().flatten().copied().collect();
     if v.windows(2).all(|w| w[0] < w[1]) {
         return true;
@@ -70,7 +87,7 @@ fn distinct(ids: &[Option<u32>]) -> bool {
 
 /// Resolves an id column: delta-encoded ids are summed (checked), plain ones
 /// taken as they are; nothing may pass `max`. A row with no id stays without.
-fn resolve(
+pub(crate) fn resolve(
     raw: Option<Uints>,
     plain: bool,
     max: u32,
@@ -102,14 +119,19 @@ fn resolve(
     Ok(out)
 }
 
-fn ids(r: &Reader<'_>, path: &str, max: u32, what: &str) -> Result<Vec<Option<u32>>, Error> {
+pub(crate) fn ids(
+    r: &Reader<'_>,
+    path: &str,
+    max: u32,
+    what: &str,
+) -> Result<Vec<Option<u32>>, Error> {
     let plain = r.plan.plain.contains(path);
     resolve(r.uints(path)?, plain, max, r.batch.num_rows(), what)
 }
 
 /// Rows indexed by parent id: `order` lists row numbers sorted by parent, rows
 /// of one parent in the order they arrived.
-fn sorted_by(parent: &[u32]) -> Vec<u32> {
+pub(crate) fn sorted_by(parent: &[u32]) -> Vec<u32> {
     let mut order: Vec<u32> = (0..parent.len() as u32).collect();
     if !parent.windows(2).all(|w| w[0] <= w[1]) {
         order.sort_by_key(|&r| parent[r as usize]);
@@ -117,7 +139,7 @@ fn sorted_by(parent: &[u32]) -> Vec<u32> {
     order
 }
 
-fn rows_of<'a>(order: &'a [u32], parent: &[u32], p: u32) -> &'a [u32] {
+pub(crate) fn rows_of<'a>(order: &'a [u32], parent: &[u32], p: u32) -> &'a [u32] {
     let lo = order.partition_point(|&r| parent[r as usize] < p);
     let hi = order.partition_point(|&r| parent[r as usize] <= p);
     &order[lo..hi]
@@ -363,7 +385,7 @@ impl Attrs {
     }
 }
 
-fn emit_attrs<S: Sink>(
+pub(crate) fn emit_attrs<S: Sink>(
     attrs: &Option<Attrs>,
     id: Option<u32>,
     field: u8,
@@ -378,13 +400,13 @@ fn emit_attrs<S: Sink>(
 // ---- events and links ----
 
 /// A child table of spans (events or links): rows by parent span id.
-struct Children {
+pub(crate) struct Children {
     parent: Vec<u32>,
     order: Vec<u32>,
     /// The id of each row that has attributes.
-    id: Vec<Option<u32>>,
-    attrs: Option<Attrs>,
-    len: Vec<u32>,
+    pub(crate) id: Vec<Option<u32>>,
+    pub(crate) attrs: Option<Attrs>,
+    pub(crate) len: Vec<u32>,
 }
 
 impl Children {
@@ -397,10 +419,6 @@ impl Children {
     ) -> Result<Self, Error> {
         let r = reader(d);
         let n = d.batch.num_rows();
-        let id = ids(&r, "id", u32::MAX, "an id")?;
-        if !distinct(&id) {
-            return Err(invalid("two rows of a child table have the same id"));
-        }
         let raw = r
             .uints("parent_id")?
             .ok_or_else(|| invalid("a child table has no parent_id"))?;
@@ -417,6 +435,15 @@ impl Children {
                 p.filter(|p| *p <= u32::from(u16::MAX))
                     .ok_or_else(|| invalid("a parent span id passes its range"))?,
             );
+        }
+        Self::new(d, attrs, parent)
+    }
+
+    /// A child table whose parent ids are already resolved.
+    pub(crate) fn new(d: &Decoded, attrs: Option<Attrs>, parent: Vec<u32>) -> Result<Self, Error> {
+        let id = ids(&reader(d), "id", u32::MAX, "an id")?;
+        if !distinct(&id) {
+            return Err(invalid("two rows of a child table have the same id"));
         }
         let order = sorted_by(&parent);
         Ok(Self {
@@ -534,11 +561,11 @@ impl Links {
 }
 
 /// An id field. It is always written; an all-zero id is the same as none.
-fn put_id<S: Sink>(s: &mut S, field: u8, id: Option<&[u8]>) {
+pub(crate) fn put_id<S: Sink>(s: &mut S, field: u8, id: Option<&[u8]>) {
     s.bytes(field, id.filter(|i| !is_zero(i)).unwrap_or(&[]));
 }
 
-fn emit_children<S: Sink, F>(
+pub(crate) fn emit_children<S: Sink, F>(
     ch: &Children,
     parent: u32,
     field: u8,
@@ -699,14 +726,16 @@ pub(crate) struct LogCols {
 pub(crate) enum Kind {
     Spans(Box<SpanCols>),
     Logs(Box<LogCols>),
+    Metrics(Box<MetricCols>),
 }
 
 /// A batch: its root rows and everything they refer to.
 pub(crate) struct Tables {
     pub c: Common,
     pub kind: Kind,
-    /// Length of each root row as OTLP: the span or log record message.
-    pub row_len: Vec<u32>,
+    /// Length of each root row as OTLP: the span, log record or metric message
+    /// (a metric with all its data points).
+    pub row_len: Vec<u64>,
 }
 
 impl SpanCols {
@@ -834,6 +863,38 @@ impl Tables {
         match &self.kind {
             Kind::Spans(k) => k.emit(&self.c, i, s),
             Kind::Logs(k) => k.emit(&self.c, i, s),
+            Kind::Metrics(k) => k.emit(&self.c, i, 0, k.points(i), s),
+        }
+    }
+
+    /// Data points of root row `i` that a request may split between: 0 unless
+    /// the row is a metric.
+    pub(crate) fn points(&self, i: usize) -> u32 {
+        match &self.kind {
+            Kind::Metrics(k) => k.points(i),
+            _ => 0,
+        }
+    }
+
+    /// The size of root row `i` holding only its data points `lo..hi`.
+    pub(crate) fn piece_len(&self, i: usize, lo: u32, hi: u32) -> u64 {
+        match &self.kind {
+            Kind::Metrics(k) => k.piece_len(i, lo, hi),
+            _ => self.row_len[i],
+        }
+    }
+
+    /// Root row `i` holding only its data points `lo..hi`.
+    pub(crate) fn emit_piece<S: Sink>(
+        &self,
+        i: usize,
+        lo: u32,
+        hi: u32,
+        s: &mut S,
+    ) -> Result<(), Error> {
+        match &self.kind {
+            Kind::Metrics(k) => k.emit(&self.c, i, lo, hi, s),
+            _ => self.emit_row(i, s),
         }
     }
 }
@@ -843,8 +904,13 @@ pub(crate) type Parts = HashMap<i32, Decoded>;
 
 /// Builds the tables of a batch from its root payload and the others.
 /// `None` when the root has no rows.
-pub(crate) fn build(spans: bool, mut parts: Parts, l: &Limits) -> Result<Option<Tables>, Error> {
-    let root_ty = if spans { ty::SPANS } else { ty::LOGS };
+pub(crate) fn build(signal: Signal, mut parts: Parts, l: &Limits) -> Result<Option<Tables>, Error> {
+    let spans = signal == Signal::Traces;
+    let root_ty = match signal {
+        Signal::Traces => ty::SPANS,
+        Signal::Logs => ty::LOGS,
+        Signal::Metrics => ty::METRICS,
+    };
     let Some(root) = parts.remove(&root_ty) else {
         return Ok(None);
     };
@@ -862,7 +928,9 @@ pub(crate) fn build(spans: bool, mut parts: Parts, l: &Limits) -> Result<Option<
     let scope_attrs = attrs(ty::SCOPE_ATTRS, u16max)?;
     let r = reader(&root);
     let c = Common::read(&r, res_attrs, scope_attrs)?;
-    let kind = if spans {
+    let kind = if signal == Signal::Metrics {
+        Kind::Metrics(Box::new(MetricCols::read(&r, &c, &mut parts, l)?))
+    } else if spans {
         let span_attrs = attrs(ty::SPAN_ATTRS, u16max)?;
         let event_attrs = attrs(ty::SPAN_EVENT_ATTRS, u32::MAX)?;
         let link_attrs = attrs(ty::SPAN_LINK_ATTRS, u32::MAX)?;
@@ -920,7 +988,12 @@ pub(crate) fn build(spans: bool, mut parts: Parts, l: &Limits) -> Result<Option<
     for i in 0..rows {
         let mut n = Count(0);
         t.emit_row(i, &mut n)?;
-        let n = checked_len(n.0, l, "a root row")?;
+        let n = if signal == Signal::Metrics {
+            // A metric's data points are each bounded on their own.
+            n.0
+        } else {
+            u64::from(checked_len(n.0, l, "a root row")?)
+        };
         t.row_len.push(n);
     }
     Ok(Some(t))

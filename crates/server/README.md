@@ -469,15 +469,17 @@ Each call is a bidirectional stream. The sender writes gRPC messages, each a
 `BatchArrowRecords`; the door answers each batch with one uncompressed
 `BatchStatus` (`batch_id`, `status_code`, `status_message`), in the order the
 batches become durable. `grpc-encoding` is chosen as for `Export` (the
-exporter's `zstdarrowN` is zstd per message). Metrics are not decoded yet: a
-metrics stream ends with `UNIMPLEMENTED`, which makes the exporter send OTLP
-instead.
+exporter's `zstdarrowN` is zstd per message). Traces, logs and metrics are all
+served.
 
 The messages of a stream are decoded in order, by one decoder that keeps the
 stream's dictionaries from message to message. A batch is cut into OTLP
 requests of whole rows of about `arrow_request_bytes`, and each request is
 stored as an `Export` request is: the same decoder, the same format tag, the
-request's bytes as the record. The next message is read without waiting for
+request's bytes as the record. A metric with many data points can be cut
+between its points; each piece repeats the metric, its resource and its scope,
+and the points of the pieces are those of the metric, each stored once. The
+next message is read without waiting for
 the previous batch to be durable; **a batch's status is sent once every request
 it became is durable**.
 
@@ -497,12 +499,18 @@ For each message:
    taken from the decoding pool, and the message is decoded on a blocking
    thread. What the stream's dictionaries grew by is taken from the dictionary
    pool without waiting.
-6. Each request is charged as an `Export` request (16 or 28 times its size plus
-   64 KiB), decoded on a blocking thread and handed to the engine; its charge is
-   given back when it is durable.
+6. Each request is charged as an `Export` request (16, 28 or 43 times its size
+   for traces, logs or metrics, plus 64 KiB, or 96 KiB for metrics), decoded on
+   a blocking thread and handed to the engine; its charge is given back when it
+   is durable.
 
 A charge the decoding pool can never grant while the message holds what it
-already holds is "too large", not "busy".
+already holds is "too large", not "busy". The door cuts a batch no wider than
+the decoding pool can still charge for one request while the batch holds its
+own charge, so a request it cut needs more than that only when it is one row
+(a span, a log record or one data point of a metric) that needs more alone.
+That row is too large for every signal: unlike an `Export` request, a request
+the door cut itself is never run alone with the whole pool.
 
 | Situation | Answer |
 |---|---|
@@ -511,12 +519,16 @@ already holds is "too large", not "busy".
 | First message of the stream: not valid OTAP, over a decoder limit, or more than the decoding pool | status `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`, then the stream ends with `grpc-status: 0`; a message that is not protobuf has no batch id and ends the stream with that code instead |
 | The same on a later message; no budget, call slot or place among the un-acknowledged batches within `budget_wait`; the dictionary pool full | no status for that batch; the statuses owed are sent, then `grpc-status: 14` (`UNAVAILABLE`) |
 | Below the protocol: bad framing, unknown `grpc-encoding`, zstd window, a message over the limit or over the bytes-read pool, `stall_timeout`, `receive_timeout` | the code `Export` gives for it, after the statuses owed; no status for that message |
-| A metrics stream | `UNIMPLEMENTED` |
 | The sender half-closes; no message within `arrow_idle_timeout`; the stream is older than `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
 | Shutdown | the stream stops reading, sends the statuses owed as their batches become durable, then `grpc-status: 14` |
 | `max_arrow_streams` streams open | the stream is refused with `UNAVAILABLE` |
 
 A stream that ends before it has sent a status gets a trailers-only reply.
+Rows the OTLP decoder refuses (as `Export` would: a span with an id of the
+wrong length, a log record without a time, a metric without a name, a sum or
+histogram without an aggregation temporality) are left out and the rest of the
+batch is stored, and its status is still `OK`: this protocol has no way to
+report them, where the `Export` reply carries them in `partial_success`.
 `INVALID_ARGUMENT` and `RESOURCE_EXHAUSTED` statuses are permanent for the
 exporter: it drops the batch. On a later message the fault can lie in the
 state the stream built from earlier messages rather than in the batch, so

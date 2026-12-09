@@ -9,8 +9,6 @@ pub enum ErrorKind {
     Invalid,
     /// A limit in [`crate::Limits`] was passed.
     TooLarge,
-    /// The signal is not built yet.
-    Unsupported,
 }
 
 /// A failed call: a kind and a message for a log line.
@@ -37,7 +35,6 @@ impl fmt::Display for Error {
         let kind = match self.kind {
             ErrorKind::Invalid => "invalid OTAP",
             ErrorKind::TooLarge => "limit passed",
-            ErrorKind::Unsupported => "unsupported",
         };
         write!(f, "{kind}: {}", self.message)
     }
@@ -55,13 +52,6 @@ pub(crate) fn invalid(message: impl Into<String>) -> Error {
 pub(crate) fn too_large(message: impl Into<String>) -> Error {
     Error {
         kind: ErrorKind::TooLarge,
-        message: message.into(),
-    }
-}
-
-pub(crate) fn unsupported(message: impl Into<String>) -> Error {
-    Error {
-        kind: ErrorKind::Unsupported,
         message: message.into(),
     }
 }

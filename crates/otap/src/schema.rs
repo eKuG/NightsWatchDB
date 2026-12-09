@@ -19,6 +19,7 @@ pub(crate) enum Ty {
     U8,
     U16,
     U32,
+    U64,
     /// An id column read at any unsigned width (parent ids of attributes).
     UAny,
     I32,
@@ -46,7 +47,12 @@ pub(crate) enum Enc {
 
 pub(crate) enum Kind {
     Leaf(Ty, Enc),
+    /// A struct whose children are leaves or lists.
     Struct(&'static [Spec]),
+    /// A list of `U64` or `F64` values, never dictionary-encoded.
+    List(Ty),
+    /// A list of structs whose children are leaves of plain types.
+    ListOfStruct(&'static [Spec]),
 }
 
 pub(crate) struct Spec {
@@ -70,6 +76,18 @@ const fn parent(name: &'static str, ty: Ty) -> Spec {
     Spec {
         name,
         kind: Kind::Leaf(ty, Enc::Parent),
+    }
+}
+const fn list(name: &'static str, ty: Ty) -> Spec {
+    Spec {
+        name,
+        kind: Kind::List(ty),
+    }
+}
+const fn list_of(name: &'static str, fields: &'static [Spec]) -> Spec {
+    Spec {
+        name,
+        kind: Kind::ListOfStruct(fields),
     }
 }
 const fn nested(name: &'static str, fields: &'static [Spec]) -> Spec {
@@ -138,6 +156,84 @@ pub(crate) const LOGS: &[Spec] = &[
     leaf("event_name", Ty::Utf8),
 ];
 
+pub(crate) const METRICS: &[Spec] = &[
+    id("id", Ty::U16),
+    nested("resource", RESOURCE),
+    nested("scope", SCOPE),
+    leaf("schema_url", Ty::Utf8),
+    leaf("metric_type", Ty::U8),
+    leaf("name", Ty::Utf8),
+    leaf("description", Ty::Utf8),
+    leaf("unit", Ty::Utf8),
+    leaf("aggregation_temporality", Ty::I32),
+    leaf("is_monotonic", Ty::Bool),
+];
+
+const BUCKETS: &[Spec] = &[leaf("offset", Ty::I32), list("bucket_counts", Ty::U64)];
+const QUANTILE: &[Spec] = &[leaf("quantile", Ty::F64), leaf("value", Ty::F64)];
+
+pub(crate) const NUMBER_POINTS: &[Spec] = &[
+    id("id", Ty::U32),
+    id("parent_id", Ty::U16),
+    leaf("start_time_unix_nano", Ty::Ts),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("int_value", Ty::I64),
+    leaf("double_value", Ty::F64),
+    leaf("flags", Ty::U32),
+];
+
+pub(crate) const HISTOGRAM_POINTS: &[Spec] = &[
+    id("id", Ty::U32),
+    id("parent_id", Ty::U16),
+    leaf("start_time_unix_nano", Ty::Ts),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("count", Ty::U64),
+    leaf("sum", Ty::F64),
+    list("bucket_counts", Ty::U64),
+    list("explicit_bounds", Ty::F64),
+    leaf("flags", Ty::U32),
+    leaf("min", Ty::F64),
+    leaf("max", Ty::F64),
+];
+
+pub(crate) const EXP_HISTOGRAM_POINTS: &[Spec] = &[
+    id("id", Ty::U32),
+    id("parent_id", Ty::U16),
+    leaf("start_time_unix_nano", Ty::Ts),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("count", Ty::U64),
+    leaf("sum", Ty::F64),
+    leaf("scale", Ty::I32),
+    leaf("zero_count", Ty::U64),
+    nested("positive", BUCKETS),
+    nested("negative", BUCKETS),
+    leaf("flags", Ty::U32),
+    leaf("min", Ty::F64),
+    leaf("max", Ty::F64),
+    leaf("zero_threshold", Ty::F64),
+];
+
+pub(crate) const SUMMARY_POINTS: &[Spec] = &[
+    id("id", Ty::U32),
+    id("parent_id", Ty::U16),
+    leaf("start_time_unix_nano", Ty::Ts),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("count", Ty::U64),
+    leaf("sum", Ty::F64),
+    list_of("quantile", QUANTILE),
+    leaf("flags", Ty::U32),
+];
+
+pub(crate) const EXEMPLARS: &[Spec] = &[
+    id("id", Ty::U32),
+    parent("parent_id", Ty::U32),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("int_value", Ty::I64),
+    leaf("double_value", Ty::F64),
+    leaf("span_id", Ty::Fixed(8)),
+    leaf("trace_id", Ty::Fixed(16)),
+];
+
 pub(crate) const ATTRS: &[Spec] = &[
     parent("parent_id", Ty::UAny),
     leaf("key", Ty::Utf8),
@@ -174,6 +270,7 @@ fn native(ty: Ty) -> Option<DataType> {
         Ty::U8 => DataType::UInt8,
         Ty::U16 => DataType::UInt16,
         Ty::U32 => DataType::UInt32,
+        Ty::U64 => DataType::UInt64,
         Ty::UAny => return None,
         Ty::I32 => DataType::Int32,
         Ty::I64 => DataType::Int64,
@@ -329,6 +426,45 @@ impl Checker<'_> {
         }
         Ok(())
     }
+
+    fn bad(path: &str) -> Error {
+        invalid(format!(
+            "schema: column {path} has a type the model does not allow"
+        ))
+    }
+
+    /// A list of plain values of `ty`.
+    fn list(path: &str, f: &Field, ty: Ty) -> Result<(), Error> {
+        match f.data_type() {
+            DataType::List(item) if native(ty).as_ref() == Some(item.data_type()) => Ok(()),
+            _ => Err(Self::bad(path)),
+        }
+    }
+
+    /// A list of structs whose children are plain values the model knows.
+    fn list_of(path: &str, f: &Field, children: &[Spec]) -> Result<(), Error> {
+        let DataType::List(item) = f.data_type() else {
+            return Err(Self::bad(path));
+        };
+        let DataType::Struct(fields) = item.data_type() else {
+            return Err(Self::bad(path));
+        };
+        no_duplicates(fields.iter().map(|c| c.name().as_str()))?;
+        for c in fields {
+            let ty = children
+                .iter()
+                .find(|s| s.name == c.name())
+                .and_then(|s| match s.kind {
+                    Kind::Leaf(ty, _) => Some(ty),
+                    _ => None,
+                })
+                .ok_or_else(|| Self::bad(&format!("{path}.{}", c.name())))?;
+            if !plain_ok(ty, c.data_type()) {
+                return Err(Self::bad(&format!("{path}.{}", c.name())));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn no_duplicates<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
@@ -406,13 +542,18 @@ pub(crate) fn compile(
                             c.name()
                         )));
                     };
-                    let Kind::Leaf(ty, enc) = &cs.kind else {
-                        unreachable!("the model has no struct inside a struct")
-                    };
                     let path = format!("{}.{}", spec.name, cs.name);
-                    ck.leaf(&path, c, &fb_children.get(j), *ty, *enc)?;
+                    match &cs.kind {
+                        Kind::Leaf(ty, enc) => {
+                            ck.leaf(&path, c, &fb_children.get(j), *ty, *enc)?;
+                        }
+                        Kind::List(ty) => Checker::list(&path, c, *ty)?,
+                        _ => unreachable!("the model has no struct inside a struct"),
+                    }
                 }
             }
+            Kind::List(ty) => Checker::list(spec.name, f, *ty)?,
+            Kind::ListOfStruct(children) => Checker::list_of(spec.name, f, children)?,
         }
     }
     for id in skipped {

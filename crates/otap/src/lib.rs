@@ -13,6 +13,7 @@ mod cbor;
 mod cols;
 mod error;
 mod ipc;
+mod metrics;
 mod otlp;
 mod schema;
 mod tables;
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 
 pub use error::{Error, ErrorKind};
 
-use error::{invalid, unsupported};
+use error::invalid;
 use tables::{Tables, ty};
 
 /// Which telemetry a stream carries.
@@ -32,8 +33,7 @@ pub enum Signal {
     Traces,
     /// Log records.
     Logs,
-    /// Not built yet: every call on a metrics stream fails with
-    /// [`ErrorKind::Unsupported`].
+    /// Numbers, histograms, exponential histograms and summaries.
     Metrics,
 }
 
@@ -97,8 +97,31 @@ pub struct Stream {
 }
 
 fn root(signal: Signal, ty: i32) -> Option<&'static [schema::Spec]> {
-    use schema::{ATTRS, EVENTS, LINKS, LOGS, SPANS};
+    use schema::{
+        ATTRS, EVENTS, EXEMPLARS, EXP_HISTOGRAM_POINTS, HISTOGRAM_POINTS, LINKS, LOGS, METRICS,
+        NUMBER_POINTS, SPANS, SUMMARY_POINTS,
+    };
     Some(match (signal, ty) {
+        (Signal::Metrics, ty::METRICS) => METRICS,
+        (Signal::Metrics, ty::NUMBER_POINTS) => NUMBER_POINTS,
+        (Signal::Metrics, ty::SUMMARY_POINTS) => SUMMARY_POINTS,
+        (Signal::Metrics, ty::HISTOGRAM_POINTS) => HISTOGRAM_POINTS,
+        (Signal::Metrics, ty::EXP_HISTOGRAM_POINTS) => EXP_HISTOGRAM_POINTS,
+        (
+            Signal::Metrics,
+            ty::NUMBER_POINT_ATTRS
+            | ty::SUMMARY_POINT_ATTRS
+            | ty::HISTOGRAM_POINT_ATTRS
+            | ty::EXP_HISTOGRAM_POINT_ATTRS
+            | ty::NUMBER_EXEMPLAR_ATTRS
+            | ty::HISTOGRAM_EXEMPLAR_ATTRS
+            | ty::EXP_HISTOGRAM_EXEMPLAR_ATTRS
+            | ty::METRIC_ATTRS,
+        ) => ATTRS,
+        (
+            Signal::Metrics,
+            ty::NUMBER_EXEMPLARS | ty::HISTOGRAM_EXEMPLARS | ty::EXP_HISTOGRAM_EXEMPLARS,
+        ) => EXEMPLARS,
         (Signal::Traces, ty::SPANS) => SPANS,
         (Signal::Logs, ty::LOGS) => LOGS,
         (_, ty::RESOURCE_ATTRS | ty::SCOPE_ATTRS) => ATTRS,
@@ -122,9 +145,6 @@ impl Stream {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if self.signal == Signal::Metrics {
-            return Err(unsupported("metrics are not built yet"));
-        }
         if self.failed {
             return Err(invalid("the stream failed earlier and cannot be used"));
         }
@@ -143,14 +163,22 @@ impl Stream {
 
     fn declared(&self, m: &wire::Message<'_>) -> Result<u64, Error> {
         let mut total = 0u64;
+        let mut implausible = false;
         for p in &m.payloads {
-            total = total.saturating_add(ipc::declared_payload(p.record)?);
+            let (n, bad) = ipc::declared_payload(p.record)?;
+            total = total.saturating_add(n);
+            implausible |= bad;
             if total > self.limits.max_ipc_bytes {
                 return Err(error::too_large(format!(
                     "message declares more than {} bytes of IPC data",
                     self.limits.max_ipc_bytes
                 )));
             }
+        }
+        if implausible {
+            return Err(invalid(
+                "a compressed buffer declares more bytes than its frame can hold",
+            ));
         }
         Ok(total)
     }
@@ -181,8 +209,11 @@ impl Stream {
             }
             seen.push(p.ty);
         }
-        let spans = self.signal == Signal::Traces;
-        let root_ty = if spans { ty::SPANS } else { ty::LOGS };
+        let root_ty = match self.signal {
+            Signal::Traces => ty::SPANS,
+            Signal::Logs => ty::LOGS,
+            Signal::Metrics => ty::METRICS,
+        };
         let mut parts = HashMap::new();
         for p in &m.payloads {
             let table = root(self.signal, p.ty).expect("checked above");
@@ -196,7 +227,7 @@ impl Stream {
             )?;
             parts.insert(p.ty, d);
         }
-        let tables = tables::build(spans, parts, &self.limits)?;
+        let tables = tables::build(self.signal, parts, &self.limits)?;
         let (rows, otlp_len) = match &tables {
             None => (0, 0),
             Some(t) => (t.rows() as u64, t.total()?),
@@ -251,7 +282,7 @@ impl Batch {
         self.batch_id
     }
 
-    /// Root rows (spans or log records).
+    /// Root rows (spans, log records or metrics).
     pub fn rows(&self) -> u64 {
         self.rows
     }
@@ -266,7 +297,10 @@ impl Batch {
     /// The OTLP export requests of the batch, in row order. Each request holds
     /// whole rows and is the largest that does not pass `target` bytes, but a
     /// request always holds at least one row. A batch with no rows gives none.
-    /// After an error the iterator ends.
+    /// A metric is the one row that can be split: when it does not fit a request
+    /// of its own it is written again, with the same name, unit and type, once
+    /// per request, each holding a run of its data points (a data point is
+    /// never split). After an error the iterator ends.
     pub fn requests(self, target: usize) -> impl Iterator<Item = Result<Vec<u8>, Error>> {
         self.tables
             .into_iter()

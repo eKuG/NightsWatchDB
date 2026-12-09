@@ -18,7 +18,7 @@ arrow-ipc = { workspace = true, features = ["zstd"] }
 [dev-dependencies]
 nwdb-core = { path = "../core" }
 nwdb-otlp = { path = "../otlp" }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
 prost.workspace = true
 
 [lints]

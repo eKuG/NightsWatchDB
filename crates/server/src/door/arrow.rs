@@ -13,8 +13,8 @@
 use super::{
     CALLS_LIMIT, Chunks, DEADLINE_EXCEEDED, DECODE_FIXED, Encoding, Fail, INTERNAL,
     INVALID_ARGUMENT, MAX_MESSAGE, RESOURCE_EXHAUSTED, Reply, Shared, Signal, UNAVAILABLE,
-    UNIMPLEMENTED, WIRE_LIMIT, WORK_LIMIT, ZSTD_DECODE_FIXED, charge, claimed_size, decode_charge,
-    decompress, encoding_of, is_grpc, percent_encode, reply, reply_headers, take, varint,
+    WIRE_LIMIT, WORK_LIMIT, ZSTD_DECODE_FIXED, charge, claimed_size, decode_charge, decompress,
+    encoding_of, is_grpc, percent_encode, reply, reply_headers, take, varint,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response};
@@ -203,7 +203,6 @@ fn refused(e: nwdb_otap::Error) -> Refused {
     match e.kind() {
         ErrorKind::Invalid => Refused::Data(INVALID_ARGUMENT, e.to_string()),
         ErrorKind::TooLarge => Refused::Data(RESOURCE_EXHAUSTED, e.to_string()),
-        ErrorKind::Unsupported => Refused::End(Fail::new(UNIMPLEMENTED, e.to_string())),
     }
 }
 
@@ -349,8 +348,19 @@ impl Pipe {
 
         // Each request is charged, decoded and handed to the engine as the
         // unary door does with one export. Its charge is given back when its
-        // record is durable.
-        let mut requests = batch.requests(shared.request_bytes);
+        // record is durable. The door chooses where the batch is cut, so it
+        // cuts no wider than the decoding pool can still charge for one
+        // request while the batch holds its own charge. A request that needs
+        // more is then one row (a span, a log record or a data point) that
+        // needs more alone, and is too large for every signal: the unary
+        // door's way of running a large trace or log request alone does not
+        // apply to a request the door cut itself.
+        let room = shared
+            .work_cap
+            .saturating_sub(ipc.num_permits())
+            .saturating_sub(signal.fixed())
+            / signal.factor();
+        let mut requests = batch.requests(shared.request_bytes.min(room).max(1));
         loop {
             let (back, next) = tokio::task::spawn_blocking(move || {
                 let next = requests.next();

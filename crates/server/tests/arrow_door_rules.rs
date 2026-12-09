@@ -8,7 +8,11 @@ mod common;
 use arrow_common::*;
 use bytes::Bytes;
 use common::{Feed, connect, frame, hpack_str, opts, read_frame};
-use nwdb_server::{DECODE_FACTOR, DECODE_FIXED, Server, ServerOptions};
+use nwdb_otlp::METRICS_DECODE_FIXED;
+use nwdb_server::{
+    DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, METRICS_DOOR_FACTOR, Server, ServerOptions,
+};
+use serde_json::Value;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
@@ -114,19 +118,25 @@ async fn a_later_message_that_is_not_valid_ends_the_stream_without_its_status() 
     server.shutdown().await.unwrap();
 }
 
-/// What the decoding pool must grant at once for each message of a traces
-/// case: its declared IPC bytes, held while its largest request is charged
-/// as the OTLP door charges a request.
+/// What the decoding pool must grant at once for each message of a case: its
+/// declared IPC bytes, held while the largest request of one row (a span, a
+/// log record or a data point) is charged as the OTLP door charges a request.
+/// Requests the door cuts are never larger, unless one row is.
 fn needs(case: &Case) -> Vec<usize> {
-    let mut s = nwdb_otap::Stream::new(nwdb_otap::Signal::Traces, Default::default());
+    let (factor, fixed) = match case.signal {
+        Signal::Traces => (DECODE_FACTOR, DECODE_FIXED),
+        Signal::Logs => (LOGS_DECODE_FACTOR, DECODE_FIXED),
+        Signal::Metrics => (METRICS_DOOR_FACTOR, METRICS_DECODE_FIXED),
+    };
+    let mut s = nwdb_otap::Stream::new(case.signal, Default::default());
     case.messages
         .iter()
         .map(|m| {
             let declared = s.measure(m).unwrap() as usize;
             let batch = s.decode(m).unwrap();
             let request = batch
-                .requests(4 << 20)
-                .map(|r| DECODE_FACTOR * r.unwrap().len() + DECODE_FIXED)
+                .requests(1)
+                .map(|r| factor * r.unwrap().len() + fixed)
                 .max()
                 .unwrap_or(0);
             declared + request
@@ -136,26 +146,37 @@ fn needs(case: &Case) -> Vec<usize> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
-    // The first message: the pool is half of max_inflight_bytes.
-    let case = load("traces-basic");
-    let need = needs(&case)[0];
-    for (work, ok) in [(need, true), (need - 1, false)] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = start(&dir, |o| o.max_inflight_bytes = 2 * work).await;
-        let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
-        let (statuses, end) = run_case(&mut send, &case, None).await;
-        let want = if ok { OK } else { RESOURCE_EXHAUSTED };
-        assert_eq!(statuses.len(), 1, "{statuses:?}");
-        assert_eq!(statuses[0].status_code, want, "{work}: {statuses:?}");
-        assert_eq!((end.code, end.trailers_only), (OK, false));
-        assert_room_full(&server, "too large first").await;
-        server.shutdown().await.unwrap();
+    // The first message: the pool is half of max_inflight_bytes. Its batch
+    // is cut to fit the pool, so it is too large only when one row does not
+    // fit. As one request the metrics batch would need more than the pool,
+    // which the OTLP door refuses for metrics.
+    for name in ["traces-basic", "metrics-gauge-sum"] {
+        let case = load(name);
+        let need = needs(&case)[0];
+        if case.signal == Signal::Metrics {
+            let mut s = nwdb_otap::Stream::new(Signal::Metrics, Default::default());
+            let declared = s.measure(&case.messages[0]).unwrap() as usize;
+            let whole = s.decode(&case.messages[0]).unwrap().otlp_len() as usize;
+            assert!(declared + METRICS_DOOR_FACTOR * whole + METRICS_DECODE_FIXED > need);
+        }
+        for (work, ok) in [(need, true), (need - 1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = start(&dir, |o| o.max_inflight_bytes = 2 * work).await;
+            let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+            let (statuses, end) = run_case(&mut send, &case, None).await;
+            let want = if ok { OK } else { RESOURCE_EXHAUSTED };
+            assert_eq!(statuses.len(), 1, "{name}: {statuses:?}");
+            assert_eq!(statuses[0].status_code, want, "{name} {work}: {statuses:?}");
+            assert_eq!((end.code, end.trailers_only), (OK, false));
+            assert_room_full(&server, "too large first").await;
+            server.shutdown().await.unwrap();
+        }
     }
 
     // A later message: no status for it, and the stream ends UNAVAILABLE.
     let (case, n, needs) = cases()
         .into_iter()
-        .filter(|c| !c.logs)
+        .filter(|c| c.signal == Signal::Traces)
         .find_map(|c| {
             let needs = needs(&c);
             let n =
@@ -177,74 +198,109 @@ async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
     server.shutdown().await.unwrap();
 }
 
+/// Replies without what counts copies a merge has not dropped yet: the
+/// `points` of the list of metrics and the `points_read` of a query.
+fn without_copies(replies: Vec<Vec<u8>>) -> Vec<Value> {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove("points");
+                m.remove("points_read");
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    replies
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::from_slice(r).unwrap();
+            strip(&mut v);
+            v
+        })
+        .collect()
+}
+
 /// An engine without room answers the batch UNAVAILABLE and the stream goes
 /// on. The batch sent again on a new stream, from the start, is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_engine_without_room_answers_unavailable_and_the_stream_goes_on() {
-    let dir = tempfile::tempdir().unwrap();
-    // Below buffer_bytes: only an explicit flush empties the buffer.
-    let server = start(&dir, |o| o.engine.max_buffered_bytes = 1).await;
-    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
-    let case = load("traces-stream-dict-growth");
-    let ids = case.ids();
-    let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
-    s.send(&case.messages[0]);
-    let st = s.status(T).await;
-    assert_eq!((st.batch_id, st.status_code), (ids[0], OK));
-    s.send(&case.messages[1]);
-    let st = s.status(T).await;
-    assert_eq!(
-        (st.batch_id, st.status_code),
-        (ids[1], UNAVAILABLE),
-        "{st:?}"
-    );
-    flush(&server).await;
-    s.send(&case.messages[2]);
-    let st = s.status(T).await;
-    assert_eq!((st.batch_id, st.status_code), (ids[2], OK), "{st:?}");
-    s.end();
-    let (more, end) = s.finish(T).await;
-    assert!(more.is_empty());
-    assert_eq!(end.code, OK);
-    flush(&server).await;
-
-    // The sender sends the refused batch again on a new stream, where it
-    // needs the dictionaries of the one before it.
-    let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
-    for n in 0..=1 {
-        s.send(&case.messages[n]);
+    for name in ["traces-stream-dict-growth", "metrics-stream-dict-growth"] {
+        let dir = tempfile::tempdir().unwrap();
+        // Below buffer_bytes: only an explicit flush empties the buffer.
+        let server = start(&dir, |o| o.engine.max_buffered_bytes = 1).await;
+        let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+        let case = load(name);
+        let ids = case.ids();
+        let mut s = Arrow::open(&mut send, case.arrow_path(), None).await;
+        s.send(&case.messages[0]);
         let st = s.status(T).await;
-        assert_eq!((st.batch_id, st.status_code), (ids[n], OK), "{st:?}");
+        assert_eq!((st.batch_id, st.status_code), (ids[0], OK), "{name}");
+        s.send(&case.messages[1]);
+        let st = s.status(T).await;
+        assert_eq!(
+            (st.batch_id, st.status_code),
+            (ids[1], UNAVAILABLE),
+            "{name}: {st:?}"
+        );
         flush(&server).await;
-    }
-    s.end();
-    assert_eq!(s.finish(T).await.1.code, OK);
+        s.send(&case.messages[2]);
+        let st = s.status(T).await;
+        assert_eq!((st.batch_id, st.status_code), (ids[2], OK), "{st:?}");
+        s.end();
+        let (more, end) = s.finish(T).await;
+        assert!(more.is_empty());
+        assert_eq!(end.code, OK);
+        flush(&server).await;
 
-    // The spans of message 0, stored twice, are returned once by the view of
-    // each trace. (The list counts both copies until a merge drops one, as it
-    // does for any retry that crosses a flush.)
-    let dir2 = tempfile::tempdir().unwrap();
-    let otlp = start(&dir2, |_| {}).await;
-    for e in &case.expected[..3] {
-        let code = export(otlp.otlp_grpc_addr(), OTLP_TRACES, None, grpc(false, e)).await;
-        assert_eq!(code, OK);
+        // The sender sends the refused batch again on a new stream, where it
+        // needs the dictionaries of the one before it.
+        let mut s = Arrow::open(&mut send, case.arrow_path(), None).await;
+        for n in 0..=1 {
+            s.send(&case.messages[n]);
+            let st = s.status(T).await;
+            assert_eq!((st.batch_id, st.status_code), (ids[n], OK), "{st:?}");
+            flush(&server).await;
+        }
+        s.end();
+        assert_eq!(s.finish(T).await.1.code, OK);
+
+        // What message 0 holds, stored twice, is read once. For traces the
+        // view of each trace shows it once (the list counts both copies of a
+        // span until a merge drops one, as for any retry that crosses a
+        // flush); for metrics a point of the same series and time is one
+        // point (the counts of stored rows still include the copy).
+        let dir2 = tempfile::tempdir().unwrap();
+        let otlp = start(&dir2, |_| {}).await;
+        for e in &case.expected[..3] {
+            let code = export(
+                otlp.otlp_grpc_addr(),
+                case.otlp_path(),
+                None,
+                grpc(false, e),
+            )
+            .await;
+            assert_eq!(code, OK);
+        }
+        flush(&otlp).await;
+        let (got, want) = (
+            read_back(&server, &case).await,
+            read_back(&otlp, &case).await,
+        );
+        assert!(want.len() > 1, "{name}: nothing stored");
+        let (got, want) = match case.signal {
+            Signal::Metrics => (without_copies(got), without_copies(want)),
+            _ => (
+                without_copies(got[1..].to_vec()),
+                without_copies(want[1..].to_vec()),
+            ),
+        };
+        assert_eq!(got, want, "{name}");
+        assert_room_full(&server, "engine without room").await;
+        server.shutdown().await.unwrap();
+        otlp.shutdown().await.unwrap();
     }
-    flush(&otlp).await;
-    let text = |r: Vec<Vec<u8>>| -> Vec<String> {
-        r.into_iter()
-            .skip(1)
-            .map(|b| String::from_utf8(b).unwrap())
-            .collect()
-    };
-    let (got, want) = (
-        text(read_back(&server, false).await),
-        text(read_back(&otlp, false).await),
-    );
-    assert!(!want.is_empty());
-    assert_eq!(got, want);
-    assert_room_full(&server, "engine without room").await;
-    server.shutdown().await.unwrap();
-    otlp.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
