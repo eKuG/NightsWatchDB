@@ -303,7 +303,12 @@ fn item(out: &mut Vec<u8>, b: &[u8]) {
 }
 
 fn sorted(kvs: &[KeyValue]) -> Vec<u8> {
-    let mut v: Vec<Vec<u8>> = kvs.iter().map(|k| k.encode_to_vec()).collect();
+    // An empty key or an unset value takes no part in the identity.
+    let mut v: Vec<Vec<u8>> = kvs
+        .iter()
+        .filter(|k| !k.key.is_empty() && k.value.as_ref().is_some_and(|v| v.value.is_some()))
+        .map(|k| k.encode_to_vec())
+        .collect();
     v.sort();
     let mut out = (v.len() as u32).to_le_bytes().to_vec();
     for b in &v {

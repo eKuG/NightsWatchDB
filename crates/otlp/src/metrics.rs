@@ -47,6 +47,8 @@ pub(crate) struct MetricScratch {
     /// Where each attribute lies in the message being hashed.
     ranges: Vec<(u32, u32)>,
     canon: Vec<u8>,
+    /// The canonical encodings of the attributes being hashed.
+    kvs: Vec<u8>,
     /// The part of the canonical encoding that is the same for every point of
     /// a metric.
     prefix: Vec<u8>,
@@ -320,12 +322,203 @@ fn collect_attrs(msg: &[u8], field: u32, ranges: &mut Vec<(u32, u32)>) -> R<()> 
     Ok(())
 }
 
-/// A `u32` count, then the attributes in byte order, each as an item.
-fn put_sorted(out: &mut Vec<u8>, msg: &[u8], ranges: &mut [(u32, u32)]) {
-    ranges.sort_unstable_by(|a, b| at(msg, *a).cmp(at(msg, *b)));
-    put_u32(out, ranges.len());
+/// Appends `tag`, the length of what `f` appends, then that.
+fn put_len<T>(out: &mut Vec<u8>, tag: u8, f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    out.push(tag);
+    let start = out.len();
+    let r = f(out);
+    let mut n = (out.len() - start) as u64;
+    let mut len = [0u8; 10];
+    let mut used = 0;
+    loop {
+        len[used] = (n & 0x7f) as u8 | if n >= 0x80 { 0x80 } else { 0 };
+        used += 1;
+        n >>= 7;
+        if n == 0 {
+            break;
+        }
+    }
+    out.splice(start..start, len[..used].iter().copied());
+    r
+}
+
+fn put_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Appends `AnyValue` `body` in canonical form; false when no member is set.
+/// Of several members the last wins; unknown fields are dropped. Arrays and
+/// lists keep their order. Past [`MAX_DEPTH`](crate::MAX_DEPTH) the body is
+/// copied as it is.
+fn any_value_canonical(out: &mut Vec<u8>, body: &[u8], depth: usize) -> R<bool> {
+    if depth >= crate::MAX_DEPTH {
+        out.extend_from_slice(body);
+        return Ok(!body.is_empty());
+    }
+    let mut last = None;
+    let mut c = Cur::new(body);
+    while let Some((f, w)) = c.next_field()? {
+        match f {
+            1 | 5 | 6 | 7 => last = Some((f, 0, c.expect_len(w)?)),
+            2 | 3 | 8 => last = Some((f, c.expect_varint(w)?, &[][..])),
+            4 => last = Some((f, c.expect_fixed64(w)?, &[][..])),
+            _ => c.skip(w)?,
+        }
+    }
+    let Some((f, n, bytes)) = last else {
+        return Ok(false);
+    };
+    match f {
+        1 | 7 => put_item_tagged(out, if f == 1 { 0x0a } else { 0x3a }, bytes),
+        2 => out.extend_from_slice(&[0x10, u8::from(n != 0)]),
+        3 | 8 => {
+            out.push(if f == 3 { 0x18 } else { 0x40 });
+            put_varint(out, n);
+        }
+        4 => {
+            out.push(0x21);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        5 => put_len(out, 0x2a, |o| list_canonical(o, bytes, depth, false))?,
+        _ => put_len(out, 0x32, |o| list_canonical(o, bytes, depth, true))?,
+    }
+    Ok(true)
+}
+
+fn put_item_tagged(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    out.push(tag);
+    put_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// The values of an `ArrayValue` or the entries of a `KeyValueList`, in order.
+fn list_canonical(out: &mut Vec<u8>, body: &[u8], depth: usize, entries: bool) -> R<()> {
+    let mut c = Cur::new(body);
+    while let Some((f, w)) = c.next_field()? {
+        if f != 1 {
+            c.skip(w)?;
+            continue;
+        }
+        let item = c.expect_len(w)?;
+        if entries {
+            put_len(out, 0x0a, |o| {
+                key_value_canonical(o, item, depth + 1).map(drop)
+            })?;
+        } else {
+            put_len(out, 0x0a, |o| {
+                any_value_canonical(o, item, depth + 1).map(drop)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends `KeyValue` `kv` in canonical form: the key unless empty, then the
+/// value if there is one. Returns whether the key is non-empty and the value
+/// set.
+fn key_value_canonical(out: &mut Vec<u8>, kv: &[u8], depth: usize) -> R<bool> {
+    let (mut key, mut value) = (&[][..], None);
+    let mut c = Cur::new(kv);
+    while let Some((f, w)) = c.next_field()? {
+        match f {
+            1 => key = c.expect_len(w)?,
+            2 => value = Some(c.expect_len(w)?),
+            _ => c.skip(w)?,
+        }
+    }
+    if !key.is_empty() {
+        put_item_tagged(out, 0x0a, key);
+    }
+    let mut set = false;
+    if let Some(v) = value {
+        set = put_len(out, 0x12, |o| any_value_canonical(o, v, depth))?;
+    }
+    Ok(set && !key.is_empty())
+}
+
+/// True when `kv` is already its own canonical form because it is exactly
+/// `0a klen key 12 vlen member`, with a non-empty key, one-byte lengths and a
+/// member that is a string (`0a len bytes`, which may be empty) or an int
+/// (`18` and a minimal varint). Anything else takes the full path.
+fn is_canonical_scalar(kv: &[u8]) -> bool {
+    let [0x0a, klen, rest @ ..] = kv else {
+        return false;
+    };
+    let klen = usize::from(*klen);
+    if klen == 0 || klen >= 0x80 || rest.len() < klen + 2 {
+        return false;
+    }
+    let (_, rest) = rest.split_at(klen);
+    let [0x12, vlen, value @ ..] = rest else {
+        return false;
+    };
+    if usize::from(*vlen) != value.len() || value.len() >= 0x80 {
+        return false;
+    }
+    match value {
+        [0x0a, slen, s @ ..] => usize::from(*slen) == s.len(),
+        [0x18, varint @ ..] => {
+            let Some((last, init)) = varint.split_last() else {
+                return false;
+            };
+            *last < 0x80
+                && init.iter().all(|b| b & 0x80 != 0)
+                && (*last != 0 || init.is_empty())
+                && varint.len() <= 10
+        }
+        _ => false,
+    }
+}
+
+/// Appends the canonical form of a top-level attribute, or nothing when its
+/// key is empty or its value unset (the OpenTelemetry-Arrow encoder drops
+/// those). Bytes that do not parse are kept as received.
+fn put_canonical_attr(out: &mut Vec<u8>, kv: &[u8]) {
+    if is_canonical_scalar(kv) {
+        out.extend_from_slice(kv);
+        return;
+    }
+    let start = out.len();
+    match key_value_canonical(out, kv, 0) {
+        Ok(true) => {}
+        Ok(false) => out.truncate(start),
+        Err(_) => {
+            out.truncate(start);
+            out.extend_from_slice(kv);
+        }
+    }
+}
+
+/// A `u32` count, then the attributes as canonical encodings in byte order,
+/// each as an item.
+///
+/// The canonical encoding of an attribute is the ascending, minimal protobuf
+/// encoding of its decoded key and value (`KeyValue`: field 1, then field 2;
+/// the one member of an `AnyValue` with a minimal varint or length). That is
+/// the encoding most SDKs write, and it is the one chosen so that ids stored
+/// for data sent that way stay what they were. Other encodings of the same
+/// attribute (descending field order, long varints, repeated or unknown
+/// fields) give the same bytes here, so one series has one id.
+fn put_sorted(out: &mut Vec<u8>, msg: &[u8], ranges: &mut Vec<(u32, u32)>, canon: &mut Vec<u8>) {
+    canon.clear();
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let start = canon.len();
+        put_canonical_attr(canon, at(msg, ranges[i]));
+        if canon.len() > start {
+            ranges[kept] = (start as u32, canon.len() as u32);
+            kept += 1;
+        }
+    }
+    ranges.truncate(kept);
+    ranges.sort_unstable_by(|a, b| at(canon, *a).cmp(at(canon, *b)));
+    put_u32(out, kept);
     for r in ranges.iter() {
-        put_item(out, at(msg, *r));
+        put_item(out, at(canon, *r));
     }
 }
 
@@ -338,7 +531,7 @@ fn resource_digest_of(r: &mut ResourceCtx<'_>, s: &mut MetricScratch) -> R<(u128
     let msg = r.origin.resource.unwrap_or(&[]);
     collect_attrs(msg, 1, &mut s.ranges)?;
     s.canon.clear();
-    put_sorted(&mut s.canon, msg, &mut s.ranges);
+    put_sorted(&mut s.canon, msg, &mut s.ranges, &mut s.kvs);
     let id_prefix = (XxHash3_64::oneshot(&s.canon) >> 32) as u32;
     Ok(*r.digest.insert((XxHash3_128::oneshot(&s.canon), id_prefix)))
 }
@@ -355,7 +548,7 @@ fn scope_digest(sc: &mut ScopeCtx<'_>, s: &mut MetricScratch) -> R<u128> {
         &mut s.canon,
         sc.origin.scope_version.unwrap_or("").as_bytes(),
     );
-    put_sorted(&mut s.canon, msg, &mut s.ranges);
+    put_sorted(&mut s.canon, msg, &mut s.ranges, &mut s.kvs);
     Ok(*sc.digest.insert(XxHash3_128::oneshot(&s.canon)))
 }
 
@@ -367,7 +560,7 @@ fn scope_digest(sc: &mut ScopeCtx<'_>, s: &mut MetricScratch) -> R<u128> {
 fn series_id(s: &mut MetricScratch, dp: &[u8], resource_prefix: u32) -> [u8; 16] {
     s.canon.clear();
     s.canon.extend_from_slice(&s.prefix);
-    put_sorted(&mut s.canon, dp, &mut s.ranges);
+    put_sorted(&mut s.canon, dp, &mut s.ranges, &mut s.kvs);
     let hash = XxHash3_128::oneshot(&s.canon).to_be_bytes();
     let mut id = [0u8; 16];
     id[..4].copy_from_slice(&resource_prefix.to_be_bytes());

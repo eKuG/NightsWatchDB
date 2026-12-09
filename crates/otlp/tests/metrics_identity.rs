@@ -438,7 +438,9 @@ fn golden_requests() -> Vec<(&'static str, ExportMetricsServiceRequest)> {
     ]
 }
 
-/// Frozen: changing any of these splits every stored series in two.
+/// Frozen: changing any of these splits every stored series in two. (The
+/// series of every value type has an attribute with no value, which no longer
+/// takes part in the identity: the only value that moved.)
 const GOLDEN: [&str; 11] = [
     "48b2c9263ab24a7f39ca5d0d5cf2f4bd",
     "e6e8b38fa4bd80bb551168b3df57bbc2",
@@ -448,7 +450,7 @@ const GOLDEN: [&str; 11] = [
     "e6e8b38f9bd435387a872d8e40a1bc38",
     "e6e8b38f56743c1c06c54f4cc7e384a1",
     "e6e8b38fa37eade112287f7ba01c32bf",
-    "e6e8b38ff9896c855df64bc3f3f2a298",
+    "e6e8b38f0a5403020ab44a2bdd540285",
     "48b2c926abd6889b8f88260b31a9d82f",
     "e6e8b38fb78fa10094ef8ebea086cb5f",
 ];

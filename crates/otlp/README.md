@@ -486,8 +486,16 @@ pins eleven values. The rules, which are enough to build it again:
   `XXH3_128bits`). Numbers are little-endian, except where written big-endian.
 - `item(b)` is the length of `b` as a `u32`, then `b`.
 - `attrs(list)` is the number of attributes as a `u32`, then `item(kv)` for each
-  `KeyValue` message exactly as received, sorted by bytes (ascending, as byte
-  strings), duplicates kept. The order they arrived in does not matter.
+  attribute in canonical form, sorted by bytes (ascending, as byte strings),
+  duplicates kept. The order they arrived in does not matter. The canonical
+  form is the ascending, minimal protobuf encoding of the decoded key and value
+  (`KeyValue`: field 1, then field 2; an `AnyValue`: its one member, the last
+  on the wire, with a minimal varint or length; arrays and key-value lists
+  canonical inside, in the order sent), so field order, long varints, repeated
+  and unknown fields do not matter. An attribute with an empty key or an unset
+  value is left out (nested ones are kept). The stored attribute bytes are
+  still the ones received. Bytes of an attribute that do not parse are used as
+  received.
 - `RA` is `attrs` of the `Resource` attributes (field 1), and is the empty list
   (count 0) when there is no resource or no attributes. Dropped counts and the
   schema URL are not in it.
@@ -516,9 +524,6 @@ not two series share a resource. The id is built in one function
 `ResourceMetrics`, and the scope digest once per `ScopeMetrics`, not once per
 point.
 
-Two encodings of the same value, such as a packed and an unpacked array inside
-an `AnyValue` attribute, hash differently; one sender uses one encoding.
-
 Golden values (the requests are in `tests/metrics_identity.rs`):
 
 | Request | `series_id` |
@@ -531,7 +536,7 @@ Golden values (the requests are in `tests/metrics_identity.rs`):
 | the same as an exponential histogram | `e6e8b38f9bd435387a872d8e40a1bc38` |
 | the same as a summary | `e6e8b38f56743c1c06c54f4cc7e384a1` |
 | the same as a gauge with unit `By` | `e6e8b38fa37eade112287f7ba01c32bf` |
-| point attributes of every value type | `e6e8b38ff9896c855df64bc3f3f2a298` |
+| point attributes of every value type | `e6e8b38f0a5403020ab44a2bdd540285` |
 | no resource attributes, a scope with a name only | `48b2c926abd6889b8f88260b31a9d82f` |
 | non-ASCII metric and scope names | `e6e8b38fb78fa10094ef8ebea086cb5f` |
 

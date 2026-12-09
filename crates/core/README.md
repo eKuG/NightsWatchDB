@@ -146,8 +146,8 @@ the part and are not part of its identity.
 **Series identity.** `series_id` is 16 bytes built from a canonical encoding
 that does not depend on the order of attributes: a digest of the resource
 attributes, a digest of the scope (name, version, attributes), the name, unit,
-kind, temporality and monotonic flag, and the sorted attribute messages of the
-point. Bytes 4 to 15 are the high 96 bits of the XXH3-128 hash of that whole
+kind, temporality and monotonic flag, and the sorted canonical attribute
+encodings of the point (what an attribute means, not the bytes it arrived as). Bytes 4 to 15 are the high 96 bits of the XXH3-128 hash of that whole
 encoding, and they alone identify the series. Bytes 0 to 3 are the high 32 bits
 of the XXH3-64 hash of the resource attributes, so the series of one resource
 sort next to each other; two resources that share those four bytes are still
