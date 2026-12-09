@@ -301,3 +301,70 @@ the phase is skipped (`querybench -annotate=false`):
 - `open_trace_after` and `list_newest_50_after`: the requests of `open_trace`
   and `list_newest_50` again, to show what annotations cost the queries that do
   not ask for them.
+
+## compare-doors.sh
+
+Checks that the same data reads back equal whichever way it was sent. It
+builds the server image (`nightswatchdb:cmp`), the generator and the
+comparison program (`bench/compare`), and starts two servers with empty data
+and one OpenTelemetry Collector (`otel/opentelemetry-collector-contrib:0.166.0`)
+on a private network. The Collector takes OTLP gRPC from the generator and
+sends every signal to both servers: to A with the `otlp` exporter, to B with
+the `otlp` or the `otelarrow` exporter. The `otelarrow` configuration sets
+`disable_downgrade: true`, so the exporter cannot fall back to OTLP. Both
+exporters block instead of dropping and retry a failed send.
+
+```sh
+scripts/compare-doors.sh                    # door B = otelarrow (the default)
+scripts/compare-doors.sh --door-b otlp      # both doors OTLP: proves the script
+scripts/compare-doors.sh --door-b otlp --off attr-maps,sorted-lists
+scripts/compare-doors.sh --door-b otlp --plant   # self-test, must fail
+```
+
+The data is about 1500 traces (spans with large text attributes, a log record
+for every span), 40000 service log records and 27000 metric points: host
+series (cumulative in one run, delta in the other), explicit histograms, an
+exponential histogram and their exemplars. `CMP_TRACES`, `CMP_SERVICE_LOGS` and
+`CMP_METRIC_HOSTS` change the amounts. A probe of one trace goes first; if
+server B has not received it after 20 seconds the run stops with the Collector
+counters and its exporter error lines (this is what happens when the server has
+no Arrow service). Then the script waits, at most 10 minutes and stopping after
+60 seconds without progress, until the Collector's own counters show every
+span, log record and metric point sent to both servers with nothing queued.
+
+It reads `spans`, `logs`, `metric_series` and `metric_points` of both servers
+through the SQL port and compares them. Spans are matched by
+(`trace_id`, `span_id`), log records as a multiset of whole records, metric
+points by (series description, time); the series description is the resource,
+scope, name, unit, kind, temporality, monotonic flag and point attributes, not
+the stored series id. Counts per table are always printed. What is normalised
+before comparing (each step can be switched off with `--off` and its counts on
+each side are printed):
+
+- `null-empty`: a NULL text or JSON column equals an empty string.
+- `empty-resource-scope`: an empty resource or scope equals `{}` and NULL.
+- `attr-maps`: attributes, resource and scope are key to typed value maps at every
+  level, in any order (a repeated key: the last wins).
+- `sorted-lists`: span events, span links and exemplars are compared as sorted lists.
+- `drop-empty-attrs-a`: on side A, attributes with an empty key or an unset value are removed.
+- `drop-metadata-a`: on side A, metric metadata is removed.
+- `nan-equal`: NaN equals NaN.
+
+Resource grouping is not compared: each row carries its own resource and scope.
+
+Two kinds of difference are counted in their own section, "upstream loss", and
+do not fail the run: `zero-stat-loss` (a histogram or exponential histogram
+point whose sum, min or max is exactly 0 on A and absent on B) and
+`int-as-string-loss` (a resource or scope that is the same on both sides except
+that an int attribute value became the same digits as a string on B). The
+number of series that have an equal description and a different series id is
+printed as information. Anything else is a failure: up to 20 differing rows
+per table are printed with both sides, and the exit status is not zero.
+
+`--plant` puts a processor on the Collector's pipeline B only, which changes
+one attribute on about one span in sixteen, drops the log records of severity
+ERROR and alters one metric unit; the run must fail and show those rows.
+
+A run takes about 30 to 40 seconds once the images are built (the first build of the server image takes several minutes). Every container, network
+and volume it makes is named `nwdb-cmp-*` and is removed on exit; the images
+stay.

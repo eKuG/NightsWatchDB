@@ -1,0 +1,54 @@
+# Collector for scripts/compare-doors.sh with door B = OTLP. The same data goes
+# to server A and to server B through OTLP gRPC. B_TRACES, B_LOGS and B_METRICS
+# are the processors of the B pipelines; they are empty unless the script runs
+# with --plant.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+processors:
+  # Self-test only: changes that pipeline B makes and A does not.
+  transform/plant:
+    trace_statements:
+      - set(span.attributes["gen_ai.request.model"], "planted-model") where IsMatch(span.trace_id.string, "0$") and span.attributes["gen_ai.request.model"] != nil
+    metric_statements:
+      - set(metric.unit, "planted-unit") where metric.name == "system.memory.usage"
+  filter/plant:
+    logs:
+      log_record:
+        - severity_number >= SEVERITY_NUMBER_ERROR
+
+exporters:
+  otlp/a: &exporter
+    endpoint: nwdb-cmp-a:4317
+    tls:
+      insecure: true
+    sending_queue:
+      enabled: true
+      block_on_overflow: true
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+  otlp/b:
+    <<: *exporter
+    endpoint: nwdb-cmp-b:4317
+
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces/a: {receivers: [otlp], exporters: [otlp/a]}
+    logs/a: {receivers: [otlp], exporters: [otlp/a]}
+    metrics/a: {receivers: [otlp], exporters: [otlp/a]}
+    traces/b: {receivers: [otlp], processors: "${env:B_TRACES}", exporters: [otlp/b]}
+    logs/b: {receivers: [otlp], processors: "${env:B_LOGS}", exporters: [otlp/b]}
+    metrics/b: {receivers: [otlp], processors: "${env:B_METRICS}", exporters: [otlp/b]}
