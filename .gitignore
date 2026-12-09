@@ -5,3 +5,4 @@ target/
 /bench/corpusprep/corpusprep
 *.swp
 .claude/
+/crates/otap/tests/corpus/

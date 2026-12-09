@@ -4,7 +4,7 @@
 //! would buffer and decompress a whole message before any of our code ran.
 //! The OpenTelemetry Arrow streams on the same port are in [`arrow`].
 
-mod arrow;
+pub(crate) mod arrow;
 
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
@@ -75,7 +75,8 @@ pub const ZSTD_DECODE_FIXED: usize = 240 * 1024;
 const UNSIZED_RATIO: usize = 64;
 const UNSIZED_FLOOR: usize = 1 << 20;
 /// Zstd frames that ask for a window above 2^23 bytes (8 MiB) are refused:
-/// the decoder would allocate the window before we see any output.
+/// the decoder would allocate the window before we see any output, and
+/// [`ZSTD_DECODE_FIXED`] was measured with windows up to this size.
 const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
 /// Largest request accepted: 64 MiB, or less if the log cannot hold such a
@@ -184,6 +185,10 @@ pub(crate) struct Shared {
     pub max_age: Duration,
     /// The size of the OTLP requests an Arrow batch is stored as.
     pub request_bytes: usize,
+    /// The most OTLP one Arrow batch is stored as.
+    pub batch_bytes: usize,
+    /// The open Arrow streams, as each sees the others.
+    pub arrow: arrow::Streams,
 }
 
 /// A gRPC error: status code and message.
@@ -519,6 +524,20 @@ fn decompress(
                 .map_err(|_| bad("gzip"))?;
         }
         Encoding::Zstd => {
+            if let Some(window) = zstd_window(data)
+                && window > 1 << ZSTD_WINDOW_LOG_MAX
+            {
+                return Err(Fail::new(
+                    INVALID_ARGUMENT,
+                    format!(
+                        "the zstd frame asks for a window of {window} bytes, more than the {} \
+                         the server decodes; an OpenTelemetry Arrow exporter must set \
+                         arrow.zstd.window_size_mib to {} or less",
+                        1u64 << ZSTD_WINDOW_LOG_MAX,
+                        1u64 << (ZSTD_WINDOW_LOG_MAX - 20)
+                    ),
+                ));
+            }
             let mut d = zstd::stream::read::Decoder::with_buffer(&mut input)
                 .map_err(|_| bad("zstd"))?
                 .single_frame();
@@ -547,6 +566,22 @@ fn decompress(
         ));
     }
     Ok(Some(out))
+}
+
+/// The window a zstd frame states in its header, or `None` when it states
+/// none (a single-segment frame, whose window is its content size) or the
+/// header is cut short.
+fn zstd_window(frame: &[u8]) -> Option<u64> {
+    if frame.get(..4)? != [0x28, 0xb5, 0x2f, 0xfd] {
+        return None;
+    }
+    let descriptor = *frame.get(4)?;
+    if descriptor & 0x20 != 0 {
+        return None;
+    }
+    let w = *frame.get(5)?;
+    let base = 1u64 << (10 + (w >> 3));
+    Some(base + base / 8 * u64::from(w & 7))
 }
 
 /// What one run of the blocking task found.
@@ -837,6 +872,7 @@ mod tests {
         frame.push(7);
         let (claim, exact) = claimed_size(Encoding::Zstd, &frame).unwrap();
         assert!(!exact);
+        assert_eq!(zstd_window(&frame), Some(1 << 20));
         assert_eq!(claim, UNSIZED_FLOOR);
         // 64 times the frame, once that is above the floor, and never above
         // the limit.
@@ -857,6 +893,31 @@ mod tests {
             .collect();
         assert_eq!(pool.available_permits(), cap - 10 * charge as usize);
         drop(held);
+    }
+
+    /// A frame whose window is above the limit is refused before it is
+    /// expanded, with the exporter setting that chooses the window.
+    #[test]
+    fn a_zstd_window_above_the_limit_names_the_exporter_setting() {
+        use std::io::Write;
+        for (log, ok) in [(23, true), (24, false), (27, false)] {
+            let mut e = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+            e.window_log(log).unwrap();
+            e.write_all(&[7; 1000]).unwrap();
+            let frame = e.finish().unwrap();
+            assert_eq!(zstd_window(&frame), Some(1 << log));
+            match decompress(Encoding::Zstd, &frame, 1 << 20, false) {
+                Ok(out) => assert!(ok && out.unwrap().len() == 1000, "window 2^{log}"),
+                Err(Fail(code, why)) => {
+                    assert!(!ok, "window 2^{log}: {why}");
+                    assert_eq!(code, INVALID_ARGUMENT);
+                    assert!(
+                        why.contains("arrow.zstd.window_size_mib to 8 or less"),
+                        "{why}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

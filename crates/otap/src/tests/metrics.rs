@@ -733,7 +733,7 @@ fn metrics_stream() -> Stream {
 
 /// The requests of a batch decoded back, and their raw bytes.
 fn requests_of(b: Batch, target: usize) -> Vec<Vec<u8>> {
-    b.requests(target).map(Result::unwrap).collect()
+    built(b, target).map(Result::unwrap).collect()
 }
 
 fn out_metrics(b: Batch) -> ExportMetricsServiceRequest {
@@ -921,9 +921,7 @@ fn a_point_with_a_very_long_list_decodes_and_is_bounded_by_the_ipc_limit() {
     assert_eq!(h.data_points[0].bucket_counts.len(), n);
     assert_eq!(h.data_points[0].bucket_counts[n - 1], n as u64 - 1);
 
-    let declared = Stream::new(Signal::Metrics, Limits::default())
-        .measure(&m)
-        .unwrap();
+    let declared = ipc_bytes(&metrics_stream(), &m);
     metrics_bound(declared, |l, n| l.max_ipc_bytes = n, &m);
     // The row bound covers the list.
     let t = threshold(1 << 24, |n| {
@@ -938,6 +936,40 @@ fn a_point_with_a_very_long_list_decodes_and_is_bounded_by_the_ipc_limit() {
     });
     assert!(t >= (n * 2) as u64);
     metrics_bound(t, |l, n| l.max_row_bytes = n, &m);
+}
+
+#[test]
+fn thirty_two_bit_ids_and_parent_ids_wrap_at_thirty_two_bits() {
+    // Point ids u32::MAX and u32::MAX + 2, which wraps to 1; attribute
+    // parents the same: each point has one attribute.
+    let wrap = [u32::MAX, 2];
+    let points = rb(vec![
+        (fld("id", &u32s(&[])), u32s(&wrap)),
+        V.id16("parent_id", &[0, 0]),
+        col("time_unix_nano", tsn(&[Some(1), Some(2)])),
+        col("int_value", i64s(&[Some(0), Some(1)])),
+    ]);
+    let attrs = rb(vec![
+        (fld("parent_id", &u32s(&[])), u32s(&wrap)),
+        col("key", strs(&[Some("k"), Some("k")])),
+        col("type", u8s(&[1, 1])),
+        col("str", strs(&[Some("v"), Some("v")])),
+    ]);
+    let m = send(
+        &vec![
+            (ty::METRICS, root_of(&[1])),
+            (ty::NUMBER_POINTS, points),
+            (ty::NUMBER_POINT_ATTRS, attrs),
+        ],
+        false,
+    );
+    let d = out_metrics(mdec(&m, Limits::default()).unwrap());
+    let Some(metric::Data::Gauge(g)) = &d.resource_metrics[0].scope_metrics[0].metrics[0].data
+    else {
+        panic!("not a gauge")
+    };
+    let n: Vec<_> = g.data_points.iter().map(|p| p.attributes.len()).collect();
+    assert_eq!(n, [1, 1]);
 }
 
 // ---- bounds ----
@@ -967,15 +999,12 @@ fn metrics_bounds_pass_at_the_bound_and_fail_one_over() {
     let m = send(&metrics_tables(v).0, false);
     metrics_bound(18, |l, n| l.max_payloads = n as usize, &m);
     metrics_bound(6, |l, n| l.max_root_rows = n, &m);
-    let declared = Stream::new(Signal::Metrics, Limits::default())
-        .measure(&m)
-        .unwrap();
+    let declared = ipc_bytes(&metrics_stream(), &m);
     metrics_bound(declared, |l, n| l.max_ipc_bytes = n, &m);
     let mut s = Stream::new(Signal::Metrics, Limits::default());
     s.decode(&m).unwrap();
-    metrics_bound(s.dictionary_bytes(), |l, n| l.max_dictionary_bytes = n, &m);
-    let total = mdec(&m, Limits::default()).unwrap().otlp_len();
-    metrics_bound(total, |l, n| l.max_otlp_bytes = n, &m);
+    let held = s.ipc().dictionary_bytes();
+    metrics_bound(held, |l, n| l.max_dictionary_bytes = n, &m);
     // Dictionary chunks and CBOR depth and elements run through
     // signal-independent code (ipc.rs and the attribute values) that the logs
     // tests already cover at the bound.
@@ -1097,7 +1126,7 @@ fn every_metrics_truncation_is_an_error_or_valid_output() {
         let m = send(&metrics_tables(v).0, v.zstd);
         for cut in 0..m.len() {
             if let Ok(b) = mdec(&m[..cut], Limits::default()) {
-                for r in b.requests(100) {
+                for r in built(b, 100) {
                     let _ = r;
                 }
             }
@@ -1118,20 +1147,26 @@ fn every_flipped_metrics_byte_is_an_error_or_valid_output() {
         zstd: true,
         plain: true,
     };
-    for v in [dict, zstd] {
-        let m = send(&metrics_tables(v).0, v.zstd);
-        for at in 0..m.len() {
+    // One thread per message and mask: the cases are independent.
+    std::thread::scope(|sc| {
+        for v in [dict, zstd] {
+            let m = send(&metrics_tables(v).0, v.zstd);
             for mask in [0xffu8, 0x01] {
-                let mut x = m.clone();
-                x[at] ^= mask;
-                if let Ok(b) = mdec(&x, Limits::default()) {
-                    for r in b.requests(100) {
-                        let _ = r;
+                let m = m.clone();
+                sc.spawn(move || {
+                    for at in 0..m.len() {
+                        let mut x = m.clone();
+                        x[at] ^= mask;
+                        if let Ok(b) = mdec(&x, Limits::default()) {
+                            for r in built(b, 100) {
+                                let _ = r;
+                            }
+                        }
                     }
-                }
+                });
             }
         }
-    }
+    });
 }
 
 // ---- a compressed buffer that lies about its size ----

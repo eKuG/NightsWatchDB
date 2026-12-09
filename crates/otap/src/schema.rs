@@ -326,6 +326,125 @@ fn flat(dt: &DataType) -> bool {
     }
 }
 
+/// What converting one flatbuffer field to Arrow's form holds besides its
+/// name, metadata and children: the shared field, its type and its place in
+/// its parent's list of fields, and the copies that [`compile`] makes.
+const FIELD_BYTES: u64 = 128;
+/// What one metadata entry holds besides its key and value: its slot in a
+/// hash table that may be half empty, and two string handles.
+const ENTRY_BYTES: u64 = 128;
+/// What a dictionary-encoded field holds besides: its key and value types.
+const DICT_BYTES: u64 = 64;
+
+fn metadata<'a>(kvs: impl IntoIterator<Item = arrow_ipc::KeyValue<'a>>) -> u64 {
+    kvs.into_iter()
+        .map(|kv| {
+            let len = |s: Option<&str>| s.map_or(0, |s| s.len() as u64);
+            ENTRY_BYTES + len(kv.key()) + len(kv.value())
+        })
+        .sum()
+}
+
+fn field_cost(f: arrow_ipc::Field<'_>) -> u64 {
+    let mut n = FIELD_BYTES
+        + f.name().map_or(0, |s| s.len() as u64)
+        + metadata(f.custom_metadata().into_iter().flatten());
+    if f.dictionary().is_some() {
+        n += DICT_BYTES;
+    }
+    if let Some(z) = f.type_as_timestamp().and_then(|t| t.timezone()) {
+        n += z.len() as u64;
+    }
+    n.saturating_add(f.children().into_iter().flatten().map(field_cost).sum())
+}
+
+/// An upper bound of what the Arrow form of a schema holds once converted,
+/// read from the flatbuffer alone. The conversion copies a field each time
+/// the flatbuffer refers to it, so a field that many parents share is counted
+/// once per parent; the flatbuffer verifier bounds how many there are.
+pub(crate) fn cost(fb: &arrow_ipc::Schema<'_>) -> u64 {
+    let fields: u64 = fb.fields().into_iter().flatten().map(field_cost).sum();
+    fields.saturating_add(metadata(fb.custom_metadata().into_iter().flatten()))
+}
+
+/// Where the map and slice values (CBOR) of a table are.
+#[derive(Clone, Copy)]
+pub(crate) enum Ser {
+    /// In the record batch buffer with this index.
+    Buffer(usize),
+    /// In this dictionary.
+    Dict(i64),
+}
+
+/// What decoding a table of a schema costs besides its rows, read from the
+/// flatbuffer schema.
+#[derive(Clone, Default)]
+pub(crate) struct Layout {
+    /// Columns the model reads, struct children included.
+    pub columns: u64,
+    /// The dictionary of each of those that comes through one.
+    pub dicts: Vec<i64>,
+    /// The map and slice values; `None` when the table has none, or when a
+    /// field before them has a layout this crate does not decode.
+    pub ser: Option<Ser>,
+}
+
+/// The buffers of a field in a record batch body, without its children's;
+/// `None` for a layout this crate does not decode.
+fn buffers(f: &arrow_ipc::Field<'_>) -> Option<usize> {
+    use arrow_ipc::Type;
+    if f.dictionary().is_some() {
+        return Some(2);
+    }
+    Some(match f.type_type() {
+        Type::Null => 0,
+        Type::Struct_ | Type::FixedSizeList => 1,
+        Type::Utf8 | Type::Binary | Type::LargeUtf8 | Type::LargeBinary => 3,
+        Type::Union
+        | Type::BinaryView
+        | Type::Utf8View
+        | Type::ListView
+        | Type::LargeListView
+        | Type::RunEndEncoded => return None,
+        _ => 2,
+    })
+}
+
+fn visit(f: arrow_ipc::Field<'_>, spec: Option<&Spec>, at: &mut Option<usize>, l: &mut Layout) {
+    let first = *at;
+    *at = at.zip(buffers(&f)).map(|(a, n)| a + n);
+    if let Some(s) = spec {
+        l.columns += 1;
+        l.dicts.extend(f.dictionary().map(|d| d.id()));
+        if s.name == "ser" {
+            l.ser = match f.dictionary() {
+                Some(d) => Some(Ser::Dict(d.id())),
+                // Validity, offsets, values.
+                None => first.map(|a| Ser::Buffer(a + 2)),
+            };
+        }
+    }
+    let children: &[Spec] = match spec.map(|s| &s.kind) {
+        Some(Kind::Struct(c)) => c,
+        _ => &[],
+    };
+    for c in f.children().into_iter().flatten() {
+        let cs = c.name().and_then(|n| children.iter().find(|s| s.name == n));
+        visit(c, cs, at, l);
+    }
+}
+
+/// The layout of `table` in schema `fb`.
+pub(crate) fn layout(table: &[Spec], fb: &arrow_ipc::Schema<'_>) -> Layout {
+    let mut l = Layout::default();
+    let mut at = Some(0);
+    for f in fb.fields().into_iter().flatten() {
+        let spec = f.name().and_then(|n| table.iter().find(|s| s.name == n));
+        visit(f, spec, &mut at, &mut l);
+    }
+    l
+}
+
 /// Where a dictionary-encoded column gets its values.
 #[derive(Clone, Copy)]
 pub(crate) struct DictRef {
@@ -347,6 +466,7 @@ pub(crate) struct Plan {
     pub skip: HashSet<i64>,
     /// Paths of id columns whose `encoding` metadata says `plain`.
     pub plain: HashSet<String>,
+    pub layout: Layout,
 }
 
 fn replace_dict(f: &Field) -> Field {
@@ -502,6 +622,7 @@ pub(crate) fn compile(
         keep: HashMap::new(),
         skip: HashSet::new(),
         plain: HashSet::new(),
+        layout: layout(table, fb),
     };
     let mut skipped = Vec::new();
     let mut ck = Checker { plan: &mut plan };

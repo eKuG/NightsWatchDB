@@ -9,6 +9,8 @@
 //! request cannot hold whole, a run of its data points with the metric's
 //! header repeated.
 
+use std::sync::Arc;
+
 use crate::error::{Error, invalid};
 use crate::tables::Tables;
 use crate::wire::{Count, put_ld, wrap};
@@ -44,7 +46,7 @@ impl Tables {
     }
 
     /// Size of what a resource group holds apart from its scopes.
-    fn res_fixed(&self, i: usize) -> Result<u64, Error> {
+    pub(crate) fn res_fixed(&self, i: usize) -> Result<u64, Error> {
         let url = self.c.res_url(i);
         let mut c = Count(0);
         self.c.resource(i, &mut c)?;
@@ -56,7 +58,8 @@ impl Tables {
             })
     }
 
-    fn scope_fixed(&self, i: usize) -> Result<u64, Error> {
+    /// Size of what a scope group holds apart from its rows.
+    pub(crate) fn scope_fixed(&self, i: usize) -> Result<u64, Error> {
         let url = self.c.scope_url(i);
         let mut c = Count(0);
         self.c.scope(i, &mut c)?;
@@ -70,7 +73,7 @@ impl Tables {
 
     /// The plan after adding a piece of row `i` that takes `w` bytes in its
     /// scope, which follows row `prev` of the same request.
-    fn add(&self, a: Acc, prev: Option<usize>, i: usize, w: u64) -> Result<Acc, Error> {
+    fn add(&self, a: Acc, prev: Option<usize>, i: usize, w: u64) -> Acc {
         let mut a = a;
         if prev.is_none_or(|p| !self.same_res(p, i)) {
             a.closed = if a.open {
@@ -79,36 +82,29 @@ impl Tables {
                 0
             };
             a.open = true;
-            a.res_fixed = self.res_fixed(i)?;
+            a.res_fixed = u64::from(self.res_len[i]);
             a.scopes = 0;
-            a.scope_fixed = self.scope_fixed(i)?;
+            a.scope_fixed = u64::from(self.scope_len[i]);
             a.rows = w;
         } else if prev.is_some_and(|p| !self.same_scope(p, i)) {
             a.scopes += wrap(a.scope_fixed + a.rows);
-            a.scope_fixed = self.scope_fixed(i)?;
+            a.scope_fixed = u64::from(self.scope_len[i]);
             a.rows = w;
         } else {
             a.rows += w;
         }
-        Ok(a)
+        a
     }
 
     pub(crate) fn rows(&self) -> usize {
         self.row_len.len()
     }
 
-    /// Size of one request holding every row.
-    pub(crate) fn total(&self) -> Result<u64, Error> {
-        let mut a = Acc::default();
-        for i in 0..self.rows() {
-            a = self.add(a, i.checked_sub(1), i, wrap(self.row_len[i]))?;
-        }
-        Ok(a.size())
-    }
-
-    /// Writes the request that holds `pieces`.
+    /// Writes the request that holds `pieces`, which is `size` bytes long,
+    /// into an allocation of exactly that size.
     fn write(&self, pieces: &[Piece], size: u64) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::with_capacity(size as usize);
+        let cap = usize::try_from(size).map_err(|_| invalid("a request is too large to build"))?;
+        let mut out = Vec::with_capacity(cap);
         let row = |k: usize| pieces[k].row;
         let end = pieces.len();
         let mut i = 0;
@@ -130,9 +126,9 @@ impl Tables {
                 runs.push((k, m, rows));
                 k = m;
             }
-            let mut res_len = self.res_fixed(row(i))?;
+            let mut res_len = u64::from(self.res_len[row(i)]);
             for &(a, _, rows) in &runs {
-                res_len += wrap(self.scope_fixed(row(a))? + rows);
+                res_len += wrap(u64::from(self.scope_len[row(a)]) + rows);
             }
             put_ld(&mut out, 1, res_len);
             let before = out.len();
@@ -142,7 +138,7 @@ impl Tables {
                 out.extend_from_slice(url.as_bytes());
             }
             for &(a, b, rows) in &runs {
-                put_ld(&mut out, 2, self.scope_fixed(row(a))? + rows);
+                put_ld(&mut out, 2, u64::from(self.scope_len[row(a)]) + rows);
                 let url = self.c.scope_url(row(a));
                 if !url.is_empty() {
                     put_ld(&mut out, 3, url.len() as u64);
@@ -180,33 +176,40 @@ struct Piece {
     hi: u32,
 }
 
-/// The requests of a batch: each holds whole rows and is as large as possible
-/// without passing the target, except that a request always holds something.
-/// A metric too large for a request of its own is split between its data
-/// points.
-struct Requests {
-    t: Tables,
+/// Where the next request starts. Each request holds whole rows and is as
+/// large as possible without passing the target, except that a request
+/// always holds something. A metric too large for a request of its own is
+/// split between its data points.
+struct Cursor {
     next: usize,
-    /// The first data point of row `next` that is not written yet.
+    /// The first data point of row `next` that is not in a request yet.
     next_point: u32,
     target: u64,
 }
 
-impl Requests {
-    /// The pieces and the size of the next request.
-    fn plan(&mut self) -> Result<(Vec<Piece>, u64), Error> {
-        let t = &self.t;
+impl Cursor {
+    fn new(target: usize) -> Self {
+        Self {
+            next: 0,
+            next_point: 0,
+            target: target as u64,
+        }
+    }
+
+    /// The pieces and the size of the next request, or `None` after the last.
+    fn step(&mut self, t: &Tables) -> Option<(Vec<Piece>, u64)> {
         let n = t.rows();
+        if self.next >= n {
+            return None;
+        }
         let mut pieces: Vec<Piece> = Vec::new();
         let mut acc = Acc::default();
         while self.next < n {
             let row = self.next;
             let (lo, points) = (self.next_point, t.points(row));
             let prev = pieces.last().map(|p| p.row);
-            let with = |hi: u32| -> Result<Acc, Error> {
-                t.add(acc, prev, row, wrap(t.piece_len(row, lo, hi)))
-            };
-            let whole = with(points)?;
+            let with = |hi: u32| t.add(acc, prev, row, wrap(t.piece_len(row, lo, hi)));
+            let whole = with(points);
             // The rest of the row fits, or nothing could make it fit.
             let alone = pieces.is_empty();
             if whole.size() <= self.target || (alone && points - lo <= 1) {
@@ -222,7 +225,7 @@ impl Requests {
             }
             if !alone {
                 // Start a new request unless the metric would not fit one either.
-                let fresh = t.add(Acc::default(), None, row, wrap(t.piece_len(row, 0, points)))?;
+                let fresh = t.add(Acc::default(), None, row, wrap(t.piece_len(row, 0, points)));
                 if fresh.size() <= self.target || points - lo <= 1 {
                     break;
                 }
@@ -231,7 +234,7 @@ impl Requests {
             let (mut fit, mut over) = (0, points - lo);
             while over - fit > 1 {
                 let mid = fit + (over - fit) / 2;
-                if with(lo + mid)?.size() <= self.target {
+                if with(lo + mid).size() <= self.target {
                     fit = mid;
                 } else {
                     over = mid;
@@ -241,37 +244,70 @@ impl Requests {
                 break;
             }
             let hi = lo + fit.max(1);
-            acc = with(hi)?;
+            acc = with(hi);
             pieces.push(Piece { row, lo, hi });
             self.next_point = hi;
             break;
         }
-        Ok((pieces, acc.size()))
+        Some((pieces, acc.size()))
     }
 }
 
-impl Iterator for Requests {
-    type Item = Result<Vec<u8>, Error>;
+/// What [`crate::Batch::requests`] produces for a target, computed
+/// without building any bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Requests.
+    pub requests: u64,
+    /// Bytes of all of them, with the resource and scope every one repeats.
+    pub total_bytes: u64,
+    /// Bytes of the largest.
+    pub largest: u64,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.next >= self.t.rows() {
-            return None;
-        }
-        let r = self
-            .plan()
-            .and_then(|(pieces, size)| self.t.write(&pieces, size));
-        if r.is_err() {
-            self.next = self.t.rows();
-        }
-        Some(r)
+pub(crate) fn plan(t: &Tables, target: usize) -> Plan {
+    let mut c = Cursor::new(target);
+    let mut p = Plan::default();
+    while let Some((_, len)) = c.step(t) {
+        p.requests += 1;
+        p.total_bytes += len;
+        p.largest = p.largest.max(len);
+    }
+    p
+}
+
+/// One OTLP export request of a batch. Its length is known before its bytes
+/// exist; it holds the batch's tables, not its bytes, until it is built.
+pub struct Request {
+    t: Arc<Tables>,
+    pieces: Vec<Piece>,
+    len: u64,
+}
+
+// A request always holds at least one row, so it is never empty.
+#[allow(clippy::len_without_is_empty)]
+impl Request {
+    /// Bytes of the encoded request.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The encoded request, in one allocation of exactly [`Request::len`]
+    /// bytes.
+    pub fn build(self) -> Result<Vec<u8>, Error> {
+        self.t.write(&self.pieces, self.len)
     }
 }
 
-pub(crate) fn requests(t: Tables, target: usize) -> impl Iterator<Item = Result<Vec<u8>, Error>> {
-    Requests {
-        t,
-        next: 0,
-        next_point: 0,
-        target: target as u64,
-    }
+pub(crate) fn requests(t: Tables, target: usize) -> impl Iterator<Item = Result<Request, Error>> {
+    let t = Arc::new(t);
+    let mut c = Cursor::new(target);
+    std::iter::from_fn(move || {
+        let (pieces, len) = c.step(&t)?;
+        Some(Ok(Request {
+            t: t.clone(),
+            pieces,
+            len,
+        }))
+    })
 }

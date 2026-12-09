@@ -6,9 +6,11 @@ use arrow_array::StringArray;
 use std::collections::HashMap;
 
 use crate::cbor;
-use crate::cols::{Bin, Boolc, Dur, F64c, Fixed, I32c, I64c, Reader, Str, Ts, U8c, U32c, Uints};
+use crate::cols::{
+    Access, Bin, Boolc, Col, Dur, F64c, Fixed, I32c, I64c, Reader, Same, Str, Ts, U8c, U32c,
+};
 use crate::error::{Error, invalid, too_large};
-use crate::ipc::Decoded;
+use crate::ipc::{CHECKED_MIN, Decoded};
 use crate::metrics::MetricCols;
 use crate::wire::{Count, Sink, varint_len, wrap};
 use crate::{Limits, Signal};
@@ -43,11 +45,56 @@ pub(crate) mod ty {
     pub const SPAN_LINK_ATTRS: i32 = 45;
 }
 
+/// What one row of a table of payload type `ty` holds while its batch is
+/// decoded and held, besides its IPC buffers and the keys of its dictionary
+/// columns: the per-row vectors the readers of this crate build, at their
+/// exact capacity, with the largest temporary ones that live at the same time.
+pub(crate) fn row_bytes(ty: i32) -> u64 {
+    match ty {
+        // `Common`: id, resource id and scope id as `Option<u32>` (8 each);
+        // `Tables`: row, resource and scope lengths (8, 4, 4); and one id
+        // column read as `u32`, or the copy that checks ids are distinct (4).
+        ty::LOGS | ty::SPANS => 44,
+        // As above, and `MetricCols`: type (1), point range (8), header
+        // length (8) and data field length (8).
+        ty::METRICS => 69,
+        // `Attrs`: parent ids read (4) and resolved (4), `KeyValue` lengths
+        // (4), order (4), prefix sums (8) and the scratch of a stable sort (2).
+        ty::RESOURCE_ATTRS
+        | ty::SCOPE_ATTRS
+        | ty::SPAN_ATTRS
+        | ty::SPAN_EVENT_ATTRS
+        | ty::SPAN_LINK_ATTRS
+        | ty::LOG_ATTRS
+        | ty::METRIC_ATTRS
+        | ty::NUMBER_POINT_ATTRS
+        | ty::SUMMARY_POINT_ATTRS
+        | ty::HISTOGRAM_POINT_ATTRS
+        | ty::EXP_HISTOGRAM_POINT_ATTRS
+        | ty::NUMBER_EXEMPLAR_ATTRS
+        | ty::HISTOGRAM_EXEMPLAR_ATTRS
+        | ty::EXP_HISTOGRAM_EXEMPLAR_ATTRS => 26,
+        // `Children` of events, links and exemplars: parent ids read (4) and
+        // resolved (4), ids read (4) and resolved as `Option<u32>` (8), order
+        // (4), lengths (4) and sort scratch (2).
+        ty::SPAN_EVENTS
+        | ty::SPAN_LINKS
+        | ty::NUMBER_EXEMPLARS
+        | ty::HISTOGRAM_EXEMPLARS
+        | ty::EXP_HISTOGRAM_EXEMPLARS => 30,
+        // `Dps`: ids as `Option<u32>` (8), metric ids resolved (4), order (4),
+        // prefix sums (8), lengths (4) and sort scratch (2), and one id
+        // column read as `u32` (4).
+        _ => 34,
+    }
+}
+
 pub(crate) fn reader(d: &Decoded) -> Reader<'_> {
     Reader {
         batch: &d.batch,
         plan: &d.plan,
         dicts: &d.dicts,
+        checked: &d.checked,
     }
 }
 
@@ -70,9 +117,11 @@ pub(crate) fn checked_len(n: u64, l: &Limits, what: &str) -> Result<u32, Error> 
     Ok(n as u32)
 }
 
-/// A time that OTLP carries as an unsigned number.
-pub(crate) fn time(v: i64) -> Result<u64, Error> {
-    u64::try_from(v).map_err(|_| invalid("a time is before the epoch"))
+/// A time that OTLP carries as an unsigned number. The producer writes
+/// `int64(t)`, so a time of 2^63 or more arrives negative, and the reference
+/// consumer converts it back bit for bit.
+pub(crate) fn time(v: i64) -> u64 {
+    v as u64
 }
 
 /// `values` is true when no two rows have the same id (rows without one are not counted).
@@ -85,48 +134,24 @@ pub(crate) fn distinct(ids: &[Option<u32>]) -> bool {
     v.windows(2).all(|w| w[0] != w[1])
 }
 
-/// Resolves an id column: delta-encoded ids are summed (checked), plain ones
-/// taken as they are; nothing may pass `max`. A row with no id stays without.
-pub(crate) fn resolve(
-    raw: Option<Uints>,
-    plain: bool,
-    max: u32,
-    rows: usize,
-    what: &str,
-) -> Result<Vec<Option<u32>>, Error> {
-    let Some(raw) = raw else {
+/// Resolves an id column: delta-encoded ids are a running sum, plain ones are
+/// taken as they are. `mask` is the largest id of the column's width
+/// (`u16::MAX` or `u32::MAX`): the sum wraps there, as the reference's
+/// unsigned arithmetic does. A row with no id stays without.
+pub(crate) fn ids(r: &Reader<'_>, path: &str, mask: u32) -> Result<Vec<Option<u32>>, Error> {
+    let rows = r.batch.num_rows();
+    let Some(raw) = r.uints(path)? else {
         return Ok(vec![None; rows]);
     };
-    let mut out = Vec::with_capacity(rows);
-    let mut acc = 0u64;
-    for i in 0..rows {
-        out.push(match raw.get(i) {
-            None => None,
-            Some(v) => {
-                let id = if plain {
-                    u64::from(v)
-                } else {
-                    acc += u64::from(v);
-                    acc
-                };
-                if id > u64::from(max) {
-                    return Err(invalid(format!("{what}: an id passes {max}")));
-                }
-                Some(id as u32)
-            }
-        });
-    }
-    Ok(out)
-}
-
-pub(crate) fn ids(
-    r: &Reader<'_>,
-    path: &str,
-    max: u32,
-    what: &str,
-) -> Result<Vec<Option<u32>>, Error> {
     let plain = r.plan.plain.contains(path);
-    resolve(r.uints(path)?, plain, max, r.batch.num_rows(), what)
+    let mut acc = 0u32;
+    Ok((0..rows)
+        .map(|i| {
+            let v = raw.get(i)?;
+            acc = if plain { v } else { acc.wrapping_add(v) } & mask;
+            Some(acc)
+        })
+        .collect())
 }
 
 /// Rows indexed by parent id: `order` lists row numbers sorted by parent, rows
@@ -158,13 +183,20 @@ struct Vals {
     ser: Option<Bin>,
     depth: usize,
     items: usize,
+    /// The `AnyValue` body length of each dictionary entry of `ser` that a
+    /// map or slice row reads.
+    lens: HashMap<u32, u64>,
 }
 
 impl Vals {
     /// `prefix` is empty for attribute tables and `body.` for log bodies.
+    /// A map or slice value that rows share through a dictionary entry is
+    /// checked and measured here once, not once per row, so the time decoding
+    /// takes follows the input, not rows times the size of a shared value.
+    /// Every row's value is measured by the caller, which checks the others.
     fn read(r: &Reader<'_>, prefix: &str, l: &Limits) -> Result<Self, Error> {
         let p = |n: &str| format!("{prefix}{n}");
-        Ok(Self {
+        let mut v = Self {
             ty: r.col(&p("type"))?,
             str_: r.col(&p("str"))?,
             int: r.col(&p("int"))?,
@@ -174,7 +206,35 @@ impl Vals {
             ser: r.col(&p("ser"))?,
             depth: l.max_cbor_depth,
             items: l.max_cbor_elements,
-        })
+            lens: HashMap::new(),
+        };
+        let mut lens = HashMap::new();
+        let checked = r.checked(&p("ser"));
+        let mut checked = checked
+            .as_ref()
+            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+        for i in 0..r.batch.num_rows() {
+            if let (5 | 6, Some(k)) = (v.ty(i), v.ser.as_ref().and_then(|c| c.key(i)))
+                && !lens.contains_key(&k)
+            {
+                let n = match checked.as_ref().and_then(|c| c.get(&k)) {
+                    Some(n) => *n,
+                    None => {
+                        let n = cbor::body_len(&v.parse(i)?);
+                        let long = v.ser.as_ref().and_then(|c| c.get(i)).map_or(0, <[u8]>::len)
+                            >= CHECKED_MIN;
+                        if let (true, Some(c)) = (long, checked.as_mut()) {
+                            c.insert(k, n);
+                        }
+                        n
+                    }
+                };
+                lens.insert(k, n);
+            }
+        }
+        drop(checked);
+        v.lens = lens;
+        Ok(v)
     }
 
     fn ty(&self, i: usize) -> u8 {
@@ -228,11 +288,15 @@ impl Vals {
     /// header. It is always written; an empty value is a message of length 0.
     fn field<S: Sink>(&self, i: usize, field: u8, s: &mut S) -> Result<(), Error> {
         if matches!(self.ty(i), 5 | 6) {
-            let items = self.parse(i)?;
-            let n = cbor::body_len(&items);
+            let key = self.ser.as_ref().and_then(|c| c.key(i));
+            let n = match key.and_then(|k| self.lens.get(&k)) {
+                Some(n) => *n,
+                None => cbor::body_len(&self.parse(i)?),
+            };
             s.head(field, n);
+            // Only a writer runs this, for a value it writes.
             return s.nested(n, &mut |o| {
-                cbor::write_body(&items, o);
+                cbor::write_body(&self.parse(i)?, o);
                 Ok(())
             });
         }
@@ -258,9 +322,9 @@ pub(crate) struct Attrs {
 }
 
 impl Attrs {
-    /// `None` when the table has no rows. `max_parent` is the largest id the
-    /// table's parents may take.
-    pub(crate) fn read(d: &Decoded, max_parent: u32, l: &Limits) -> Result<Option<Self>, Error> {
+    /// `None` when the table has no rows. `mask` is the largest parent id of
+    /// the table's width: `u16::MAX` or `u32::MAX`.
+    pub(crate) fn read(d: &Decoded, mask: u32, l: &Limits) -> Result<Option<Self>, Error> {
         let n = d.batch.num_rows();
         if n == 0 {
             return Ok(None);
@@ -286,16 +350,16 @@ impl Attrs {
             kv_len: Vec::with_capacity(n),
         };
         let mut prev = 0u32;
+        let mut same: [Same; 3] = Default::default();
         for i in 0..n {
             let delta = raw.get(i).unwrap_or(0);
-            let p = if !plain && i > 0 && a.same(i - 1, i) {
-                prev.checked_add(delta)
+            // The reference reads the column at the table's width and sums in
+            // it, so a difference may wrap back to a smaller parent.
+            let p = if !plain && i > 0 && a.same(i - 1, i, &mut same) {
+                prev.wrapping_add(delta)
             } else {
-                Some(delta)
-            };
-            let p = p
-                .filter(|p| *p <= max_parent)
-                .ok_or_else(|| invalid("an attribute parent id passes its range"))?;
+                delta
+            } & mask;
             a.parent.push(p);
             prev = p;
             let mut c = Count(0);
@@ -319,37 +383,37 @@ impl Attrs {
 
     /// Whether row `b` continues the run of row `a` for quasi-delta decoding:
     /// the same type, key and value, for the kinds that have a comparable
-    /// value. Maps, slices, empty and null values never do.
-    fn same(&self, a: usize, b: usize) -> bool {
+    /// value. The reference compares values as it reads them, where a null or
+    /// absent column is the kind's zero (`""`, 0, 0.0, false, empty bytes), so
+    /// a null equals a null and equals that zero; a NaN equals nothing. Maps,
+    /// slices and empty values never continue a run.
+    /// `same` holds what comparisons of the key, string and bytes columns
+    /// learned so far in this table.
+    fn same(&self, a: usize, b: usize, same: &mut [Same; 3]) -> bool {
         let v = &self.vals;
         let t = v.ty(a);
-        if t != v.ty(b) || self.key(a) != self.key(b) {
+        if t != v.ty(b) || !self.key.same_bytes(a, b, &mut same[0]) {
             return false;
         }
-        fn eq<T: PartialEq>(x: Option<T>, y: Option<T>) -> bool {
-            matches!((x, y), (Some(x), Some(y)) if x == y)
+        fn eq<'c, A: Access>(c: &'c Option<Col<A>>, a: usize, b: usize, zero: A::Item<'c>) -> bool
+        where
+            A::Item<'c>: PartialEq,
+        {
+            let get = |i| c.as_ref().and_then(|c| c.get(i)).unwrap_or(zero);
+            get(a) == get(b)
         }
         match t {
-            1 => eq(
-                v.str_.as_ref().and_then(|c| c.get(a)),
-                v.str_.as_ref().and_then(|c| c.get(b)),
-            ),
-            2 => eq(
-                v.int.as_ref().and_then(|c| c.get(a)),
-                v.int.as_ref().and_then(|c| c.get(b)),
-            ),
-            3 => eq(
-                v.double.as_ref().and_then(|c| c.get(a)),
-                v.double.as_ref().and_then(|c| c.get(b)),
-            ),
-            4 => eq(
-                v.flag.as_ref().and_then(|c| c.get(a)),
-                v.flag.as_ref().and_then(|c| c.get(b)),
-            ),
-            7 => eq(
-                v.bytes.as_ref().and_then(|c| c.get(a)),
-                v.bytes.as_ref().and_then(|c| c.get(b)),
-            ),
+            1 => v
+                .str_
+                .as_ref()
+                .is_none_or(|c| c.same_bytes(a, b, &mut same[1])),
+            2 => eq(&v.int, a, b, 0),
+            3 => eq(&v.double, a, b, 0.0),
+            4 => eq(&v.flag, a, b, false),
+            7 => v
+                .bytes
+                .as_ref()
+                .is_none_or(|c| c.same_bytes(a, b, &mut same[2])),
             _ => false,
         }
     }
@@ -415,7 +479,7 @@ impl Children {
     fn read(
         d: &Decoded,
         attrs: Option<Attrs>,
-        same: impl Fn(usize) -> bool,
+        mut same: impl FnMut(usize) -> bool,
     ) -> Result<Self, Error> {
         let r = reader(d);
         let n = d.batch.num_rows();
@@ -425,23 +489,20 @@ impl Children {
         let plain = d.plan.plain.contains("parent_id");
         let mut parent: Vec<u32> = Vec::with_capacity(n);
         for i in 0..n {
+            // The column is 16 bits wide and the reference sums in 16 bits.
             let delta = raw.get(i).unwrap_or(0);
-            let p = if !plain && i > 0 && same(i) {
-                parent[i - 1].checked_add(delta)
+            parent.push(if !plain && i > 0 && same(i) {
+                parent[i - 1].wrapping_add(delta) & u32::from(u16::MAX)
             } else {
-                Some(delta)
-            };
-            parent.push(
-                p.filter(|p| *p <= u32::from(u16::MAX))
-                    .ok_or_else(|| invalid("a parent span id passes its range"))?,
-            );
+                delta
+            });
         }
         Self::new(d, attrs, parent)
     }
 
     /// A child table whose parent ids are already resolved.
     pub(crate) fn new(d: &Decoded, attrs: Option<Attrs>, parent: Vec<u32>) -> Result<Self, Error> {
-        let id = ids(&reader(d), "id", u32::MAX, "an id")?;
+        let id = ids(&reader(d), "id", u32::MAX)?;
         if !distinct(&id) {
             return Err(invalid("two rows of a child table have the same id"));
         }
@@ -470,8 +531,11 @@ impl Events {
         }
         let r = reader(d);
         let name = r.col::<StringArray>("name")?;
-        let nm = |i: usize| name.as_ref().and_then(|c| c.get(i)).unwrap_or("");
-        let ch = Children::read(d, attrs, |i| nm(i) == nm(i - 1))?;
+        let mut same = Same::default();
+        let ch = Children::read(d, attrs, |i| {
+            name.as_ref()
+                .is_none_or(|c| c.same_bytes(i - 1, i, &mut same))
+        })?;
         let mut e = Self {
             ch,
             time: r.col("time_unix_nano")?,
@@ -488,7 +552,7 @@ impl Events {
     }
 
     fn emit<S: Sink>(&self, i: usize, s: &mut S) -> Result<(), Error> {
-        let t = time(self.time.as_ref().and_then(|c| c.get(i)).unwrap_or(0))?;
+        let t = time(self.time.as_ref().and_then(|c| c.get(i)).unwrap_or(0));
         let dac = self.dac.as_ref().and_then(|c| c.get(i)).unwrap_or(0);
         if dac != 0 {
             s.num(4, u64::from(dac));
@@ -607,14 +671,14 @@ impl Common {
         scope_attrs: Option<Attrs>,
     ) -> Result<Self, Error> {
         let max = u32::from(u16::MAX);
-        let id = ids(r, "id", max, "a row id")?;
+        let id = ids(r, "id", max)?;
         if !distinct(&id) {
             return Err(invalid("two rows have the same id"));
         }
         Ok(Self {
             id,
-            res_id: ids(r, "resource.id", max, "a resource id")?,
-            scope_id: ids(r, "scope.id", max, "a scope id")?,
+            res_id: ids(r, "resource.id", max)?,
+            scope_id: ids(r, "scope.id", max)?,
             res_url: r.col("resource.schema_url")?,
             res_dropped: r.col("resource.dropped_attributes_count")?,
             scope_name: r.col("scope.name")?,
@@ -736,6 +800,12 @@ pub(crate) struct Tables {
     /// Length of each root row as OTLP: the span, log record or metric message
     /// (a metric with all its data points).
     pub row_len: Vec<u64>,
+    /// Length of the resource of each row as a resource group carries it,
+    /// with its schema url, but without the group's scopes.
+    pub res_len: Vec<u32>,
+    /// Length of the scope of each row as a scope group carries it, with its
+    /// schema url, but without the group's rows.
+    pub scope_len: Vec<u32>,
 }
 
 impl SpanCols {
@@ -774,14 +844,12 @@ impl SpanCols {
             s.num(10, u64::from(get(&self.dac)));
         }
         emit_attrs(&self.attrs, id, 9, s)?;
-        let start = time(self.start.as_ref().and_then(|c| c.get(i)).unwrap_or(0))?;
-        // A span may end before it starts; the duration is then negative.
+        let start = self.start.as_ref().and_then(|c| c.get(i)).unwrap_or(0);
+        // A span may end before it starts; the duration is then negative. The
+        // reference adds the two as 64-bit integers that wrap.
         let dur = self.dur.as_ref().and_then(|c| c.get(i)).unwrap_or(0);
-        let end = i64::try_from(start)
-            .ok()
-            .and_then(|s| s.checked_add(dur))
-            .and_then(|e| u64::try_from(e).ok())
-            .ok_or_else(|| invalid("a span ends outside the range of times"))?;
+        let end = time(start.wrapping_add(dur));
+        let start = time(start);
         if end != 0 {
             s.fixed64(8, end);
         }
@@ -812,10 +880,8 @@ impl SpanCols {
 
 impl LogCols {
     fn emit<S: Sink>(&self, c: &Common, i: usize, s: &mut S) -> Result<(), Error> {
-        let ts = |c: &Option<Ts>| -> Result<u64, Error> {
-            time(c.as_ref().and_then(|c| c.get(i)).unwrap_or(0))
-        };
-        let (t, observed) = (ts(&self.time)?, ts(&self.observed)?);
+        let ts = |c: &Option<Ts>| time(c.as_ref().and_then(|c| c.get(i)).unwrap_or(0));
+        let (t, observed) = (ts(&self.time), ts(&self.observed));
         let name = self
             .event_name
             .as_ref()
@@ -984,17 +1050,29 @@ pub(crate) fn build(signal: Signal, mut parts: Parts, l: &Limits) -> Result<Opti
         c,
         kind,
         row_len: Vec::with_capacity(rows),
+        res_len: Vec::with_capacity(rows),
+        scope_len: Vec::with_capacity(rows),
     };
     for i in 0..rows {
         let mut n = Count(0);
         t.emit_row(i, &mut n)?;
-        let n = if signal == Signal::Metrics {
-            // A metric's data points are each bounded on their own.
-            n.0
-        } else {
-            u64::from(checked_len(n.0, l, "a root row")?)
+        t.row_len.push(n.0);
+        let (res, scope) = (t.res_fixed(i)?, t.scope_fixed(i)?);
+        // The largest request a row needs alone: the row with the resource
+        // and scope it carries, or for a metric its largest data point with
+        // its header. A request of more than one row stays under the target.
+        let piece = match t.points(i) {
+            0 => t.piece_len(i, 0, 0),
+            n => (0..n).map(|p| t.piece_len(i, p, p + 1)).max().unwrap_or(0),
         };
-        t.row_len.push(n);
+        checked_len(
+            wrap(res + wrap(scope + wrap(piece))),
+            l,
+            "a request that holds one row",
+        )?;
+        // Both are parts of the request just checked, so they fit.
+        t.res_len.push(res as u32);
+        t.scope_len.push(scope as u32);
     }
     Ok(Some(t))
 }

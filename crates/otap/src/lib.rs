@@ -8,6 +8,12 @@
 //!
 //! A [`Stream`] holds the dictionaries of one gRPC stream. Dictionaries are
 //! kept as lists of chunks that delta messages extend, and are never copied.
+//!
+//! What the crate holds is known before it is held: [`Stream::measure`] is an
+//! upper bound of what decoding a message and holding its [`Batch`] take
+//! beyond the message, read from headers alone; [`Stream::held_bytes`] is what
+//! the stream keeps between messages; [`Batch::plan`] gives the exact sizes of
+//! the requests before any is built.
 
 mod cbor;
 mod cols;
@@ -22,6 +28,7 @@ mod wire;
 use std::collections::HashMap;
 
 pub use error::{Error, ErrorKind};
+pub use otlp::{Plan, Request};
 
 use error::invalid;
 use tables::{Tables, ty};
@@ -59,12 +66,14 @@ pub struct Limits {
     pub max_cbor_depth: usize,
     /// Values and keys in one map or slice attribute value.
     pub max_cbor_elements: usize,
-    /// Bytes of one root row as OTLP, with its events, links and attributes.
+    /// Bytes of the largest request one row needs: the row with its events,
+    /// links and attributes, under its resource and scope. For a metric it is
+    /// its largest data point with the metric's header, as a metric can be
+    /// split between its data points.
     pub max_row_bytes: u64,
-    /// Bytes of all the OTLP one batch becomes. Rows that share a resource or
-    /// scope copy it into each group they open, so this is not implied by the
-    /// other bounds.
-    pub max_otlp_bytes: u64,
+    /// Bytes one schema holds once converted, as the flatbuffer declares it,
+    /// counted per field visit; checked before the schema is converted.
+    pub max_schema_bytes: u64,
 }
 
 impl Default for Limits {
@@ -80,7 +89,7 @@ impl Default for Limits {
             max_cbor_depth: 32,
             max_cbor_elements: 100_000,
             max_row_bytes: 64 * MIB,
-            max_otlp_bytes: 2048 * MIB,
+            max_schema_bytes: 32 * MIB,
         }
     }
 }
@@ -94,6 +103,14 @@ pub struct Stream {
     limits: Limits,
     ipc: ipc::Ipc,
     failed: bool,
+}
+
+fn root_ty(signal: Signal) -> i32 {
+    match signal {
+        Signal::Traces => ty::SPANS,
+        Signal::Logs => ty::LOGS,
+        Signal::Metrics => ty::METRICS,
+    }
 }
 
 fn root(signal: Signal, ty: i32) -> Option<&'static [schema::Spec]> {
@@ -151,35 +168,55 @@ impl Stream {
         Ok(())
     }
 
-    /// The bytes the IPC buffers of the message declare once decompressed. It
-    /// reads only the message and the IPC headers and allocates nothing from
-    /// what they declare. A message over [`Limits::max_ipc_bytes`] is refused.
-    /// This does not change the stream.
+    /// An upper bound of the bytes that decoding `message` and holding its
+    /// [`Batch`] take beyond the message itself: copied and decompressed IPC
+    /// bodies, the bookkeeping of every row the IPC headers declare, schemas,
+    /// and what the message adds to [`Stream::held_bytes`]. It reads only the
+    /// message and the IPC headers and allocates nothing from what they
+    /// declare. A message that a limit refuses is refused here too. This does
+    /// not change the stream.
     pub fn measure(&self, message: &[u8]) -> Result<u64, Error> {
         self.check()?;
         let m = wire::parse(message, self.limits.max_payloads)?;
-        self.declared(&m)
+        Ok(self.declared(&m)?.held)
     }
 
-    fn declared(&self, m: &wire::Message<'_>) -> Result<u64, Error> {
-        let mut total = 0u64;
-        let mut implausible = false;
+    /// What the payloads of a message declare, all together.
+    fn declared(&self, m: &wire::Message<'_>) -> Result<ipc::Declared, Error> {
+        let mut total = ipc::Declared::default();
         for p in &m.payloads {
-            let (n, bad) = ipc::declared_payload(p.record)?;
-            total = total.saturating_add(n);
-            implausible |= bad;
-            if total > self.limits.max_ipc_bytes {
+            let table = root(self.signal, p.ty).ok_or_else(|| {
+                invalid(format!(
+                    "payload type {} does not belong to this signal",
+                    p.ty
+                ))
+            })?;
+            let d = self.ipc.declared(
+                p.ty,
+                p.schema_id,
+                p.record,
+                table,
+                p.ty == root_ty(self.signal),
+                &self.limits,
+            )?;
+            total.ipc = total.ipc.saturating_add(d.ipc);
+            total.held = total.held.saturating_add(d.held);
+            total.implausible |= d.implausible;
+            // Values are parsed one at a time.
+            total.scratch = total.scratch.max(d.scratch);
+            if total.ipc > self.limits.max_ipc_bytes {
                 return Err(error::too_large(format!(
                     "message declares more than {} bytes of IPC data",
                     self.limits.max_ipc_bytes
                 )));
             }
         }
-        if implausible {
+        if total.implausible {
             return Err(invalid(
                 "a compressed buffer declares more bytes than its frame can hold",
             ));
         }
+        total.held = total.held.saturating_add(total.scratch);
         Ok(total)
     }
 
@@ -209,11 +246,7 @@ impl Stream {
             }
             seen.push(p.ty);
         }
-        let root_ty = match self.signal {
-            Signal::Traces => ty::SPANS,
-            Signal::Logs => ty::LOGS,
-            Signal::Metrics => ty::METRICS,
-        };
+        let root_ty = root_ty(self.signal);
         let mut parts = HashMap::new();
         for p in &m.payloads {
             let table = root(self.signal, p.ty).expect("checked above");
@@ -228,27 +261,18 @@ impl Stream {
             parts.insert(p.ty, d);
         }
         let tables = tables::build(self.signal, parts, &self.limits)?;
-        let (rows, otlp_len) = match &tables {
-            None => (0, 0),
-            Some(t) => (t.rows() as u64, t.total()?),
-        };
-        if otlp_len > self.limits.max_otlp_bytes {
-            return Err(error::too_large(format!(
-                "the batch is {otlp_len} bytes as OTLP, more than {}",
-                self.limits.max_otlp_bytes
-            )));
-        }
         Ok(Batch {
             batch_id: m.batch_id,
-            rows,
-            otlp_len,
+            rows: tables.as_ref().map_or(0, |t| t.rows() as u64),
             tables,
         })
     }
 
-    /// Bytes of dictionary values the stream holds, as the buffers declared them.
-    pub fn dictionary_bytes(&self) -> u64 {
-        self.ipc.dictionary_bytes()
+    /// An upper bound of the bytes the stream keeps between messages: every
+    /// dictionary chunk as it is retained, with its bookkeeping, and the
+    /// schema and plan of every payload type.
+    pub fn held_bytes(&self) -> u64 {
+        self.ipc.held_bytes()
     }
 
     #[cfg(test)]
@@ -258,11 +282,11 @@ impl Stream {
 }
 
 /// A decoded message. It holds the Arrow arrays of the message and shares the
-/// dictionary chunks with the stream; the OTLP is built by [`Batch::requests`].
+/// dictionary chunks with the stream; the OTLP is built by
+/// [`Batch::requests`].
 pub struct Batch {
     batch_id: i64,
     rows: u64,
-    otlp_len: u64,
     tables: Option<Tables>,
 }
 
@@ -271,7 +295,6 @@ impl std::fmt::Debug for Batch {
         f.debug_struct("Batch")
             .field("batch_id", &self.batch_id)
             .field("rows", &self.rows)
-            .field("otlp_len", &self.otlp_len)
             .finish()
     }
 }
@@ -287,21 +310,31 @@ impl Batch {
         self.rows
     }
 
-    /// Bytes of the OTLP one request holding every row would have. Computed
-    /// when the batch was decoded, without building the output; the requests
-    /// of [`Batch::requests`] with an unbounded target add up to exactly this.
+    /// Bytes of the OTLP one request holding every row would have:
+    /// `plan(usize::MAX).total_bytes`.
     pub fn otlp_len(&self) -> u64 {
-        self.otlp_len
+        self.plan(usize::MAX).total_bytes
     }
 
-    /// The OTLP export requests of the batch, in row order. Each request holds
-    /// whole rows and is the largest that does not pass `target` bytes, but a
-    /// request always holds at least one row. A batch with no rows gives none.
-    /// A metric is the one row that can be split: when it does not fit a request
-    /// of its own it is written again, with the same name, unit and type, once
-    /// per request, each holding a run of its data points (a data point is
-    /// never split). After an error the iterator ends.
-    pub fn requests(self, target: usize) -> impl Iterator<Item = Result<Vec<u8>, Error>> {
+    /// The requests [`Batch::requests`] gives for `target`, their total
+    /// and the largest, exactly, without building any. It takes time in
+    /// proportion to the rows.
+    pub fn plan(&self, target: usize) -> Plan {
+        self.tables
+            .as_ref()
+            .map_or_else(Plan::default, |t| otlp::plan(t, target))
+    }
+
+    /// The OTLP export requests of the batch, in row order, each with its
+    /// length known before it is built. Each request holds whole rows and is
+    /// the largest that does not pass `target` bytes, but a request always
+    /// holds at least one row, and no request is larger than
+    /// [`Limits::max_row_bytes`] unless it is under `target`. A batch with no
+    /// rows gives none. A metric is the one row that can be split: when it
+    /// does not fit a request of its own it is written again, with the same
+    /// name, unit and type, once per request, each holding a run of its data
+    /// points (a data point is never split).
+    pub fn requests(self, target: usize) -> impl Iterator<Item = Result<Request, Error>> {
         self.tables
             .into_iter()
             .flat_map(move |t| otlp::requests(t, target))

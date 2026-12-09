@@ -90,11 +90,14 @@ pub fn load(name: &str) -> Case {
     let expected = (0..messages.len())
         .map(|n| std::fs::read(dir.join(format!("expected-{n}.otlp"))).unwrap())
         .collect();
+    // The signal is the first word of the name, after `min-` for the
+    // smallest cases.
+    let kind = name.strip_prefix("min-").unwrap_or(name);
     Case {
         name: name.to_owned(),
-        signal: if name.starts_with("logs-") {
+        signal: if kind.starts_with("logs-") {
             Signal::Logs
-        } else if name.starts_with("metrics-") {
+        } else if kind.starts_with("metrics-") {
             Signal::Metrics
         } else {
             Signal::Traces
@@ -169,7 +172,7 @@ impl Case {
             .iter()
             .map(|m| {
                 let b = s.decode(m).unwrap();
-                (b.batch_id(), s.dictionary_bytes())
+                (b.batch_id(), s.held_bytes())
             })
             .collect()
     }
@@ -580,6 +583,12 @@ pub async fn read_back(server: &Server, case: &Case) -> Vec<Vec<u8>> {
 }
 
 async fn read_metrics(server: &Server, times: &[u64]) -> Vec<Vec<u8>> {
+    // A point filed above `i64::MAX` is not stored, and no query reaches it.
+    let times: Vec<u64> = times
+        .iter()
+        .copied()
+        .filter(|t| *t <= i64::MAX as u64)
+        .collect();
     let (Some(&first), Some(&last)) = (times.iter().min(), times.iter().max()) else {
         return Vec::new();
     };

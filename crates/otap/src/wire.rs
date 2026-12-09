@@ -142,11 +142,6 @@ pub(crate) fn put_ld(out: &mut Vec<u8>, field: u8, len: u64) {
     put_varint(out, len);
 }
 
-pub(crate) fn put_str(out: &mut Vec<u8>, field: u8, s: &[u8]) {
-    put_ld(out, field, s.len() as u64);
-    out.extend_from_slice(s);
-}
-
 pub(crate) fn put_fixed64(out: &mut Vec<u8>, field: u8, v: u64) {
     out.push(field << 3 | 1);
     out.extend_from_slice(&v.to_le_bytes());

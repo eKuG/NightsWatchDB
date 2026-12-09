@@ -1,0 +1,6 @@
+{
+  "signal": "logs",
+  "description": "a log record at time 2^64 - 1; the producer writes int64(t)",
+  "messages": 1,
+  "upstream_loss": []
+}

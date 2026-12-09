@@ -1,0 +1,6 @@
+{
+  "signal": "metrics",
+  "description": "a gauge point at time 2^63 + 1; the producer writes int64(t)",
+  "messages": 1,
+  "upstream_loss": []
+}

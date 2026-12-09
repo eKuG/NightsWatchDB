@@ -1,0 +1,6 @@
+{
+  "signal": "metrics",
+  "description": "the smallest list of exemplar values (none, NaN, 1) whose producer order makes an exemplar parent id difference wrap in 32 bits",
+  "messages": 1,
+  "upstream_loss": []
+}

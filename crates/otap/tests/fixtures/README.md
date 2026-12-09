@@ -51,6 +51,13 @@ same content as `input`, possibly in a different order.
 - `*-compression-none` and `traces-compression-zstd`: IPC compression off and
   on (on is the producer default and is used by all other cases).
 - `*-stream-zero-rows`: a message with zero rows in the stream.
+- `min-*`: the smallest streams that show one behaviour of the reference
+  consumer each (no IPC compression, as the Collector's exporter sends):
+  empty bytes values written as null that continue a parent id run
+  (`*-empty-bytes`), times of 2^63 and above (`*-time-past-i64`), a negative
+  span duration (`min-traces-end-before-start`) and parent id differences that
+  wrap in unsigned arithmetic (`min-metrics-exemplar-wrap`,
+  `min-traces-attr-wrap`, found by searching seeded value lists).
 
 A 16 to 32 bit index upgrade is not included: it needs more than 65,535
 distinct values, which is about 2.4 MB of fixtures even with 3-byte strings.

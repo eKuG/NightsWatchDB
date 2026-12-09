@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "a span that ends before it starts: a negative duration",
+  "messages": 1,
+  "upstream_loss": []
+}

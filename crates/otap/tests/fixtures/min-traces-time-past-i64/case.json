@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "a span that starts at 2^63 + 1 and ends 5 ns later; the producer writes int64(t)",
+  "messages": 1,
+  "upstream_loss": []
+}

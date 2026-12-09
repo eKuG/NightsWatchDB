@@ -44,6 +44,10 @@ type caseJSON struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-random" {
+		randomMain(os.Args[2:])
+		return
+	}
 	out := "../fixtures"
 	if len(os.Args) > 1 {
 		out = os.Args[1]
@@ -62,6 +66,7 @@ func main() {
 	cases = append(cases, tracesCases()...)
 	cases = append(cases, logsCases()...)
 	cases = append(cases, metricsCases()...)
+	cases = append(cases, minimalCases()...)
 	sort.Slice(cases, func(i, j int) bool { return cases[i].Name < cases[j].Name })
 	for _, c := range cases {
 		if err := run(out, c); err != nil {

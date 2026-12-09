@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "three spans whose attribute k is empty bytes, which the producer writes as null; parent ids are differences between equal nulls",
+  "messages": 1,
+  "upstream_loss": []
+}

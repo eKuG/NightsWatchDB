@@ -78,10 +78,13 @@ pub struct ServerOptions {
     pub otlp_max_connections: usize,
     /// Open connections the API serves at once. Default 256.
     pub api_max_connections: usize,
-    /// OpenTelemetry Arrow streams open at once, all connections together;
-    /// one more is refused with `UNAVAILABLE`. Default 64.
+    /// OpenTelemetry Arrow streams open at once, all connections together.
+    /// One more asks the open stream that has owed no status the longest to
+    /// end, and is refused with `UNAVAILABLE` if no place is free within
+    /// `budget_wait`. Default 64.
     pub max_arrow_streams: usize,
-    /// Bytes of dictionaries all Arrow streams hold together. Default 256 MiB.
+    /// Bytes of dictionaries all Arrow streams hold together; one stream may
+    /// hold all of it. Default 256 MiB.
     pub arrow_dictionary_bytes: usize,
     /// Batches of one Arrow stream that may wait for their status; the door
     /// reads no further message of the stream until a status has been sent.
@@ -96,6 +99,9 @@ pub struct ServerOptions {
     /// The size an Arrow batch is cut into to be stored, as OTLP requests of
     /// whole rows. Default 4 MiB.
     pub arrow_request_bytes: usize,
+    /// The most bytes of OTLP requests one Arrow batch is stored as; a larger
+    /// batch is refused before any of it is stored. Default 256 MiB.
+    pub arrow_batch_bytes: usize,
 }
 
 impl ServerOptions {
@@ -126,6 +132,7 @@ impl ServerOptions {
             arrow_idle_timeout: Duration::from_secs(60),
             arrow_max_age: Duration::from_secs(600),
             arrow_request_bytes: 4 * 1024 * 1024,
+            arrow_batch_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -216,6 +223,8 @@ impl Server {
             idle: options.arrow_idle_timeout,
             max_age: options.arrow_max_age,
             request_bytes: options.arrow_request_bytes.max(1),
+            batch_bytes: options.arrow_batch_bytes,
+            arrow: Default::default(),
         });
         let door_state = shared.clone();
         let service = service_fn(move |req| door::handle(shared.clone(), req));

@@ -78,10 +78,15 @@ fn without_ids(replies: &mut [Value]) {
     }
 }
 
-/// A case of which the OTLP decoder refuses every point (a metric without a
-/// name, points at time zero): both doors store nothing, and the Arrow batch
-/// is still answered OK.
-const NOTHING_STORED: [&str; 1] = ["metrics-edge-attributes"];
+/// Cases of which the OTLP decoder refuses every row (a metric without a
+/// name, points at time zero; a row filed at a time above `i64::MAX`): both
+/// doors store nothing, and the Arrow batch is still answered OK.
+const NOTHING_STORED: [&str; 4] = [
+    "metrics-edge-attributes",
+    "min-logs-time-past-i64",
+    "min-metrics-time-past-i64",
+    "min-traces-time-past-i64",
+];
 
 fn assert_same(case: &Case, got: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
     let stored = want.iter().any(|r| r.len() > 40);
@@ -105,7 +110,7 @@ fn assert_same(case: &Case, got: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_fixture_stores_what_the_otlp_door_stores() {
     let cases = cases();
-    assert_eq!(cases.len(), 32);
+    assert_eq!(cases.len(), 40);
     for case in &cases {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
         let plain = start(opts(dirs[0].path())).await;
@@ -208,8 +213,9 @@ async fn pipelined_batches_are_answered_once_durable_after_a_half_close() {
     server.shutdown().await.unwrap();
 }
 
-/// A batch cut into many requests is answered once, after all of them are
-/// durable, and reads back as the same batch stored as one request. For
+/// A batch cut into many requests is stored one request at a time, each
+/// once the one before it is durable, is answered once, after all of them
+/// are durable, and reads back as the same batch stored as one request. For
 /// metrics the cut falls between the data points of one metric, whose
 /// pieces each repeat the metric.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -228,7 +234,7 @@ async fn a_batch_cut_into_requests_is_answered_once_all_are_durable() {
         let mut s = nwdb_otap::Stream::new(Signal::Metrics, Default::default());
         let batch = s.decode(&case.messages[0]).unwrap();
         let metrics = batch.rows();
-        let pieces = batch.requests(1).count() as u64;
+        let pieces = batch.plan(1).requests;
         (pieces > metrics).then_some((case, metrics + 1))
     })
     .expect("a metric of several points");
@@ -244,18 +250,29 @@ async fn a_batch_cut_into_requests_is_answered_once_all_are_durable() {
         let mut s = Arrow::open(&mut send, case.arrow_path(), None).await;
         s.send(&case.messages[0]);
         let deadline = tokio::time::Instant::now() + T;
-        while ingested(&server) < before + cut {
+        while ingested(&server) < before + 1 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{}: the batch was not cut",
+                "{}: nothing was stored",
                 case.name
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         s.quiet(Duration::from_millis(300)).await;
+        assert_eq!(
+            ingested(&server),
+            before + 1,
+            "{}: a request was stored before the one before it was durable",
+            case.name
+        );
         held.store(false, Ordering::SeqCst);
         let status = s.status(T).await;
         assert_eq!((status.batch_id, status.status_code), (case.ids()[0], OK));
+        assert!(
+            ingested(&server) >= before + cut,
+            "{}: the batch was not cut",
+            case.name
+        );
         s.end();
         let (more, end) = s.finish(T).await;
         assert!(more.is_empty(), "{more:?}");

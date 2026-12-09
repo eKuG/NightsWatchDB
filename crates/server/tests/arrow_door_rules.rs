@@ -121,7 +121,7 @@ async fn a_later_message_that_is_not_valid_ends_the_stream_without_its_status() 
 /// What the decoding pool must grant at once for each message of a case: its
 /// declared IPC bytes, held while the largest request of one row (a span, a
 /// log record or a data point) is charged as the OTLP door charges a request.
-/// Requests the door cuts are never larger, unless one row is.
+/// With `arrow_request_bytes` 1 every request the door cuts is one row.
 fn needs(case: &Case) -> Vec<usize> {
     let (factor, fixed) = match case.signal {
         Signal::Traces => (DECODE_FACTOR, DECODE_FIXED),
@@ -133,13 +133,8 @@ fn needs(case: &Case) -> Vec<usize> {
         .iter()
         .map(|m| {
             let declared = s.measure(m).unwrap() as usize;
-            let batch = s.decode(m).unwrap();
-            let request = batch
-                .requests(1)
-                .map(|r| factor * r.unwrap().len() + fixed)
-                .max()
-                .unwrap_or(0);
-            declared + request
+            let largest = s.decode(m).unwrap().plan(1).largest as usize;
+            declared + factor * largest + fixed
         })
         .collect()
 }
@@ -147,9 +142,9 @@ fn needs(case: &Case) -> Vec<usize> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
     // The first message: the pool is half of max_inflight_bytes. Its batch
-    // is cut to fit the pool, so it is too large only when one row does not
-    // fit. As one request the metrics batch would need more than the pool,
-    // which the OTLP door refuses for metrics.
+    // is cut into requests of one row, so it is too large only when one row
+    // does not fit beside its IPC bytes. As one request the metrics batch
+    // would need more than the pool, which the OTLP door refuses for metrics.
     for name in ["traces-basic", "metrics-gauge-sum"] {
         let case = load(name);
         let need = needs(&case)[0];
@@ -161,7 +156,11 @@ async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
         }
         for (work, ok) in [(need, true), (need - 1, false)] {
             let dir = tempfile::tempdir().unwrap();
-            let server = start(&dir, |o| o.max_inflight_bytes = 2 * work).await;
+            let server = start(&dir, |o| {
+                o.max_inflight_bytes = 2 * work;
+                o.arrow_request_bytes = 1;
+            })
+            .await;
             let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
             let (statuses, end) = run_case(&mut send, &case, None).await;
             let want = if ok { OK } else { RESOURCE_EXHAUSTED };
@@ -185,7 +184,11 @@ async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
         })
         .expect("a message that needs more than every one before it");
     let dir = tempfile::tempdir().unwrap();
-    let server = start(&dir, |o| o.max_inflight_bytes = 2 * (needs[n] - 1)).await;
+    let server = start(&dir, |o| {
+        o.max_inflight_bytes = 2 * (needs[n] - 1);
+        o.arrow_request_bytes = 1;
+    })
+    .await;
     let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
     let (statuses, end) = run_case(&mut send, &case, None).await;
     assert_all_ok(&statuses, &case.ids()[..n], "before the large one");
@@ -200,6 +203,72 @@ async fn a_batch_larger_than_the_decoding_pool_is_too_large() {
 
 /// Replies without what counts copies a merge has not dropped yet: the
 /// `points` of the list of metrics and the `points_read` of a query.
+/// A first message whose decoding alone needs more than the decoding pool
+/// can ever grant gets a permanent status that names what to change, and
+/// nothing of it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_message_that_needs_more_than_the_decoding_pool_names_the_remedy() {
+    let case = load("traces-basic");
+    let declared = case.declared(0) as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, |o| o.max_inflight_bytes = 2 * (declared - 1)).await;
+    let before = ingested(&server);
+    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+    let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    s.send(&case.messages[0]);
+    s.end();
+    let (statuses, end) = s.finish(T).await;
+    assert_eq!(statuses.len(), 1, "{statuses:?} {end:?}");
+    let st = &statuses[0];
+    assert_eq!(st.status_code, RESOURCE_EXHAUSTED, "{st:?}");
+    for remedy in ["exporter's batch size", "max_inflight_bytes"] {
+        assert!(st.status_message.contains(remedy), "{st:?}");
+    }
+    assert_eq!((end.code, end.trailers_only), (OK, false), "{end:?}");
+    assert_eq!(ingested(&server), before);
+    assert_room_full(&server, "decoding needs more than the pool").await;
+    server.shutdown().await.unwrap();
+}
+
+/// `arrow_batch_bytes` bounds the OTLP one batch is stored as. A first
+/// message over it gets a permanent status that names the exporter's batch
+/// size, and nothing of it is stored; one at the bound is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_over_arrow_batch_bytes_is_too_large_and_nothing_of_it_is_stored() {
+    let case = load("traces-basic");
+    let mut d = nwdb_otap::Stream::new(nwdb_otap::Signal::Traces, Default::default());
+    let total = d
+        .decode(&case.messages[0])
+        .unwrap()
+        .plan(4 << 20)
+        .total_bytes as usize;
+    for (bound, ok) in [(total, true), (total - 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = start(&dir, |o| o.arrow_batch_bytes = bound).await;
+        let before = ingested(&server);
+        let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+        let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
+        s.send(&case.messages[0]);
+        s.end();
+        let (statuses, end) = s.finish(T).await;
+        assert_eq!(statuses.len(), 1, "{bound}: {statuses:?} {end:?}");
+        let st = &statuses[0];
+        if ok {
+            assert_eq!(st.status_code, OK, "{bound}: {st:?}");
+            assert!(ingested(&server) > before);
+        } else {
+            assert_eq!(st.status_code, RESOURCE_EXHAUSTED, "{bound}: {st:?}");
+            for remedy in ["arrow_batch_bytes", "exporter's batch size"] {
+                assert!(st.status_message.contains(remedy), "{st:?}");
+            }
+            assert_eq!(ingested(&server), before);
+        }
+        assert_eq!((end.code, end.trailers_only), (OK, false), "{end:?}");
+        assert_room_full(&server, "arrow_batch_bytes").await;
+        server.shutdown().await.unwrap();
+    }
+}
+
 fn without_copies(replies: Vec<Vec<u8>>) -> Vec<Value> {
     fn strip(v: &mut Value) {
         match v {
@@ -332,8 +401,9 @@ async fn the_dictionary_pool_bounds_streams_and_not_otlp_calls() {
         server.shutdown().await.unwrap();
     }
 
-    // One stream holds the whole pool: the next is refused, OTLP calls are
-    // not, and the pool is free again once the first stream ends.
+    // One idle stream holds the whole pool. The next stream that needs room
+    // asks it to end: it owes no status, so it ends UNAVAILABLE without one,
+    // and the newcomer is served. OTLP calls never wait for the pool.
     let dir = tempfile::tempdir().unwrap();
     let server = start(&dir, |o| o.arrow_dictionary_bytes = first).await;
     let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
@@ -341,18 +411,20 @@ async fn the_dictionary_pool_bounds_streams_and_not_otlp_calls() {
     a.send(&case.messages[0]);
     assert_eq!(a.status(T).await.status_code, OK);
     assert_eq!(server.door_room()[3], (0, first));
+    otlp_works(&server).await;
     let mut b = Arrow::open(&mut send, ARROW_TRACES, None).await;
     b.send(&case.messages[0]);
-    let (statuses, end) = b.finish(T).await;
-    assert!(statuses.is_empty());
+    assert_eq!(b.status(T).await.status_code, OK);
+    let (statuses, end) = a.finish(T).await;
+    assert!(statuses.is_empty(), "{statuses:?}");
     assert_eq!(
         (end.code, end.trailers_only),
-        (UNAVAILABLE, true),
+        (UNAVAILABLE, false),
         "{end:?}"
     );
-    otlp_works(&server).await;
-    a.end();
-    assert_eq!(a.finish(T).await.1.code, OK);
+    assert!(end.message.contains("arrow_dictionary_bytes"), "{end:?}");
+    b.end();
+    assert_eq!(b.finish(T).await.1.code, OK);
     assert_room_full(&server, "pool given back").await;
     let (statuses, _) = run_case(&mut send, &case, None).await;
     assert!(statuses.iter().all(|s| s.status_code == OK) && !statuses.is_empty());
@@ -476,6 +548,10 @@ async fn a_stream_ends_at_its_maximum_age() {
     server.shutdown().await.unwrap();
 }
 
+/// `max_arrow_streams` bounds the open streams. A stream that finds every
+/// place taken asks the stream that has owed no status for the longest to
+/// end; that one owes none, so it ends UNAVAILABLE without a status, and the
+/// newcomer is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn open_streams_are_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -490,24 +566,126 @@ async fn open_streams_are_bounded() {
         open.push(s);
     }
     let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
-    let (statuses, end) = s.finish(T).await;
-    assert!(statuses.is_empty());
+    let mut first = open.remove(0);
+    let (statuses, end) = first.finish(T).await;
+    assert!(statuses.is_empty(), "{statuses:?}");
     assert_eq!(
         (end.code, end.trailers_only),
-        (UNAVAILABLE, true),
+        (UNAVAILABLE, false),
         "{end:?}"
     );
-    otlp_works(&server).await;
-    let mut first = open.remove(0);
-    first.end();
-    assert_eq!(first.finish(T).await.1.code, OK);
-    let (statuses, end) = run_case(&mut send, &case, None).await;
-    assert_all_ok(&statuses, &case.ids(), "after one ended");
+    assert!(end.message.contains("max_arrow_streams"), "{end:?}");
+    for m in &case.messages {
+        s.send(m);
+    }
+    s.end();
+    let (statuses, end) = s.finish(T).await;
+    assert_all_ok(&statuses, &case.ids(), "the newcomer");
     assert_eq!(end.code, OK);
+    otlp_works(&server).await;
     let mut second = open.remove(0);
     second.end();
     assert_eq!(second.finish(T).await.1.code, OK);
     assert_room_full(&server, "open streams").await;
+    server.shutdown().await.unwrap();
+}
+
+/// A newcomer asks a stream that owes no status to end before one that owes
+/// one. When every stream owes one, the stream that has owed none for the
+/// longest is asked: it reads nothing more, sends the statuses it owes as
+/// their batches become durable, then ends UNAVAILABLE; the newcomer waits
+/// for its place up to `budget_wait`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_asks_a_quiet_stream_to_end_and_its_batches_are_answered_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = None;
+    let server = start(&dir, |o| {
+        o.max_arrow_streams = 2;
+        o.budget_wait = Duration::from_secs(3);
+        gate = Some(sync_gate(o));
+    })
+    .await;
+    let gate = gate.unwrap();
+    let case = load("traces-basic");
+    let ids = case.ids();
+    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+
+    let mut quiet = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    quiet.send(&case.messages[0]);
+    assert_eq!(quiet.status(T).await.status_code, OK);
+    let before = ingested(&server);
+    gate.store(true, Ordering::SeqCst);
+    let mut busy = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    busy.send(&case.messages[0]);
+    wait_ingested(&server, before + 1).await;
+
+    // The quiet stream makes room; the busy one goes on.
+    let mut c = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    let (statuses, end) = quiet.finish(T).await;
+    assert!(statuses.is_empty(), "{statuses:?}");
+    assert_eq!(
+        (end.code, end.trailers_only),
+        (UNAVAILABLE, false),
+        "{end:?}"
+    );
+    c.send(&case.messages[0]);
+    wait_ingested(&server, before + 2).await;
+
+    // Both owe a status. The busy stream has owed one since before the
+    // newcomer opened: it is asked, and ends once its batch is answered.
+    let mut d = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    busy.quiet(Duration::from_millis(300)).await;
+    gate.store(false, Ordering::SeqCst);
+    let (statuses, end) = busy.finish(T).await;
+    assert_all_ok(&statuses, &ids, "asked while it owed a status");
+    assert_eq!(
+        (end.code, end.trailers_only),
+        (UNAVAILABLE, false),
+        "{end:?}"
+    );
+    d.send(&case.messages[0]);
+    d.end();
+    let (statuses, end) = d.finish(T).await;
+    assert_all_ok(&statuses, &ids, "the second newcomer");
+    assert_eq!(end.code, OK, "{end:?}");
+    c.end();
+    let (statuses, end) = c.finish(T).await;
+    assert_all_ok(&statuses, &ids, "the first newcomer");
+    assert_eq!(end.code, OK, "{end:?}");
+    assert_room_full(&server, "asked to end").await;
+    server.shutdown().await.unwrap();
+}
+
+/// A batch id used again while the batch that has it is not answered breaks
+/// a rule the exporter keeps: the stream ends UNAVAILABLE, as for a later
+/// message it cannot store. The first batch is answered once; the second is
+/// not stored and gets no status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_id_used_again_before_its_status_ends_the_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = None;
+    let server = start(&dir, |o| gate = Some(sync_gate(o))).await;
+    let gate = gate.unwrap();
+    let case = load("traces-basic");
+    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+    let before = ingested(&server);
+    gate.store(true, Ordering::SeqCst);
+    let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    s.send(&case.messages[0]);
+    wait_ingested(&server, before + 1).await;
+    s.send(&case.messages[0]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.store(false, Ordering::SeqCst);
+    let (statuses, end) = s.finish(T).await;
+    assert_all_ok(&statuses, &case.ids(), "the first of the two");
+    assert_eq!(
+        (end.code, end.trailers_only),
+        (UNAVAILABLE, false),
+        "{end:?}"
+    );
+    assert!(end.message.contains("batch id"), "{end:?}");
+    assert_eq!(ingested(&server), before + 1);
+    assert_room_full(&server, "id used again").await;
     server.shutdown().await.unwrap();
 }
 
@@ -570,6 +748,10 @@ async fn failures_below_the_protocol_end_the_stream_as_the_otlp_door_answers_the
     let (statuses, end) = s.finish(T).await;
     assert!(statuses.is_empty());
     assert_eq!((end.code, end.trailers_only), (unary, true), "{end:?}");
+    assert!(
+        end.message.contains("arrow.zstd.window_size_mib"),
+        "{end:?}"
+    );
 
     // The same after a status was sent: in the trailers.
     let mut s = Arrow::open(&mut send, ARROW_TRACES, None).await;

@@ -9,6 +9,12 @@
 //! used, and given back when the work they cover is done or durable. A stream
 //! that waits for its next message holds none of them. What it keeps between
 //! messages is its decoder's dictionaries, charged to a pool of their own.
+//!
+//! A stream never waits for a pool while it holds a part of that pool: what a
+//! message needs of the decoding pool beyond its expansion is taken at once,
+//! or everything is given back and taken again in one wait. And no stream can
+//! keep the others out: one that finds every place taken, or the dictionary
+//! pool full, asks a quiet stream to end.
 
 use super::{
     CALLS_LIMIT, Chunks, DEADLINE_EXCEEDED, DECODE_FIXED, Encoding, Fail, INTERNAL,
@@ -23,10 +29,10 @@ use hyper::body::{Frame, Incoming};
 use nwdb_otap::ErrorKind;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -37,6 +43,9 @@ const METRICS_PATH: &str =
     "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics";
 
 const OK: u8 = 0;
+
+const STREAMS_LIMIT: &str = "the open Arrow streams (max_arrow_streams)";
+const DICTS_LIMIT: &str = "the Arrow streams' dictionaries (arrow_dictionary_bytes)";
 
 /// The signal of an Arrow stream, or `None` when `req` is not one.
 pub(super) fn route(shared: &Shared, req: &Request<Incoming>) -> Option<Signal> {
@@ -51,7 +60,9 @@ pub(super) fn route(shared: &Shared, req: &Request<Incoming>) -> Option<Signal> 
 
 /// Serves one Arrow stream. The work runs in a task of its own, which sends
 /// the response headers with the first status: a stream that ends before it
-/// has a status to send gets a trailers-only reply.
+/// has a status to send gets a trailers-only reply. When every place among
+/// the open streams is taken, the stream that has owed no status the longest
+/// is asked to end, and this one waits for a place up to `budget_wait`.
 pub(super) async fn serve(
     shared: Arc<Shared>,
     req: Request<Incoming>,
@@ -61,11 +72,15 @@ pub(super) async fn serve(
         Ok(enc) => enc,
         Err(fail) => return reply(Err(fail)),
     };
-    let Ok(open) = shared.streams.clone().try_acquire_owned() else {
-        return reply(Err(Fail::new(
-            UNAVAILABLE,
-            "the server has max_arrow_streams Arrow streams open; retry with back-off",
-        )));
+    let open = match shared.streams.clone().try_acquire_owned() {
+        Ok(open) => open,
+        Err(_) => {
+            shared.arrow.make_room();
+            match take(&shared.streams, 1, shared.budget_wait, STREAMS_LIMIT).await {
+                Ok(open) => open,
+                Err(fail) => return reply(Err(fail)),
+            }
+        }
     };
     let (head, response) = oneshot::channel();
     tokio::spawn(run(shared, req.into_body(), signal, enc, open, head));
@@ -75,18 +90,28 @@ pub(super) async fn serve(
 }
 
 /// The decoder's bounds, cut to what the pools can hold: the dictionaries of
-/// one stream to the dictionary pool, the IPC data of one message to the
-/// decoding pool, and one row to what the decoding pool can charge for a
-/// request that holds it.
+/// one stream to the dictionary pool (the only bound on them: a stream may
+/// hold the whole pool), and the request of one row to what the decoding pool
+/// can charge for it. What decoding one message takes is bounded by the
+/// door's own check of [`nwdb_otap::Stream::measure`] against the decoding
+/// pool.
 fn limits(shared: &Shared, signal: Signal) -> nwdb_otap::Limits {
     let d = nwdb_otap::Limits::default();
     let row = (shared.work_cap.saturating_sub(signal.fixed()) / signal.factor()).min(MAX_MESSAGE);
     nwdb_otap::Limits {
-        max_dictionary_bytes: d.max_dictionary_bytes.min(shared.dicts_cap as u64),
-        max_ipc_bytes: d.max_ipc_bytes.min(shared.work_cap as u64),
+        max_dictionary_bytes: shared.dicts_cap as u64,
         max_row_bytes: d.max_row_bytes.min(row as u64),
         ..d
     }
+}
+
+/// The size the requests of a batch are cut to: `arrow_request_bytes`, or
+/// less when a request that large could never be charged. It depends on the
+/// options only, never on what a sender sends.
+fn target(shared: &Shared, signal: Signal) -> usize {
+    (shared.work_cap.saturating_sub(signal.fixed()) / signal.factor())
+        .min(shared.request_bytes)
+        .max(1)
 }
 
 async fn run(
@@ -103,6 +128,8 @@ async fn run(
         Signal::Metrics(_) => nwdb_otap::Signal::Metrics,
     };
     let mut stop = shared.stop.clone();
+    let live = shared.arrow.join();
+    let target = target(&shared, signal);
     let mut p = Pipe {
         decoder: Some(nwdb_otap::Stream::new(otap, limits(&shared, signal))),
         dict: None,
@@ -119,20 +146,25 @@ async fn run(
         waiters: JoinSet::new(),
         first: true,
         born: Instant::now(),
-        shared,
+        live: live.clone(),
+        target,
+        reserve: decode_charge(signal, Encoding::Identity, target),
+        shared: shared.clone(),
         signal,
         enc,
     };
-    let end = loop {
+    let mut end = loop {
         while p.waiters.try_join_next().is_some() {}
-        // On shutdown the stream stops reading. A message that was read whole
-        // is stored and answered; one that was not is dropped with its charges.
+        // On shutdown, or when asked to end, the stream stops reading. A
+        // message that was read whole is stored and answered; one that was
+        // not is dropped with its charges.
         let read = tokio::select! {
             biased;
             () = stopped(&mut stop) => Err(Fail::new(
                 UNAVAILABLE,
                 "the server is shutting down; send the batches without a status again",
             )),
+            () = live.end.notified() => Err(Fail::new(UNAVAILABLE, live.why())),
             read = p.read() => read,
         };
         match read {
@@ -147,7 +179,16 @@ async fn run(
     // owed is sent as its batch becomes durable.
     p.decoder = None;
     p.dict = None;
+    live.seen().dict = 0;
     while p.waiters.join_next().await.is_some() {}
+    // A batch left without a status while the stream was ending (its sender
+    // had half-closed) still ends the stream UNAVAILABLE, with the reason.
+    if end.0 == OK
+        && let Some(why) = live.seen().asked.clone()
+    {
+        end = Fail::new(UNAVAILABLE, why);
+    }
+    shared.arrow.leave(&live);
     drop(open);
     p.out.finish(end);
 }
@@ -170,11 +211,18 @@ struct Pipe {
     /// One permit for each batch read and not yet answered.
     unacked: Arc<Semaphore>,
     out: Out,
-    /// One task for each batch that waits for its records to be durable.
+    /// One task for each batch that is being stored or waits for its records
+    /// to be durable.
     waiters: JoinSet<()>,
     /// No message has been stored yet.
     first: bool,
     born: Instant,
+    /// What the other streams see of this one.
+    live: Arc<Live>,
+    /// The size requests are cut to.
+    target: usize,
+    /// The charge of one request of `target` bytes.
+    reserve: usize,
 }
 
 /// A message read off the stream, and what its batch holds.
@@ -206,6 +254,16 @@ fn refused(e: nwdb_otap::Error) -> Refused {
     }
 }
 
+/// The later-message rule: a batch that cannot be stored, or not stored
+/// whole, gets no status; the stream ends and its sender sends the batch
+/// again on a new stream.
+fn not_acknowledged(why: &str) -> String {
+    format!(
+        "a batch could not be stored ({why}); it is not acknowledged: send it again on a new \
+         stream"
+    )
+}
+
 impl Pipe {
     /// Reads the next message: its header, then, holding a place among the
     /// un-acknowledged batches, a call slot and its length in the bytes-read
@@ -219,6 +277,7 @@ impl Pipe {
             (s.idle, "no message within arrow_idle_timeout")
         };
         let (compressed, len) = self.body.head(wait, why, s.stall, self.enc).await?;
+        let mark = Mark::new(self.live.clone());
         // While a stream is not read, what its sender has pushed fills the
         // connection's flow-control window, which is no larger than one
         // stream's (serve.rs): the other streams of the connection stall with
@@ -251,16 +310,15 @@ impl Pipe {
                 unacked,
                 slot,
                 wire,
-                id: None,
-                durable: Vec::new(),
-                refused: None,
+                mark,
             },
         })
     }
 
-    /// Decodes and stores one message. The batch is answered by a task of its
-    /// own once its records are durable, so the next message is read without
-    /// waiting for that. `Err` ends the stream with that status.
+    /// Decodes one message and stores the first request of its batch. A task
+    /// of its own stores the rest and answers the batch once its records are
+    /// durable, so the next message is read without waiting for that. `Err`
+    /// ends the stream with that status.
     async fn store(&mut self, read: Read) -> Result<(), Fail> {
         let Read {
             compressed,
@@ -268,9 +326,10 @@ impl Pipe {
             mut owed,
         } = read;
         match self.ingest(compressed, data, &mut owed).await {
-            Ok(id) => {
+            Ok(rest) => {
                 let tx = self.out.start();
-                self.waiters.spawn(owed.answer(self.shared.clone(), id, tx));
+                self.waiters
+                    .spawn(rest.finish(owed, self.shared.clone(), self.signal, tx));
                 Ok(())
             }
             Err(Refused::End(end)) => Err(end),
@@ -278,13 +337,13 @@ impl Pipe {
         }
     }
 
-    /// Ends the stream for a message whose data is at fault. On the first
-    /// message nothing earlier can be to blame: the batch gets a permanent
-    /// status. On a later one the stream's own state might be, so the batch
-    /// gets none and its sender sends it again on a new stream, where it is
-    /// the first message.
+    /// Ends the stream for a message whose data is at fault; nothing of its
+    /// batch is stored. On the first message nothing earlier can be to blame:
+    /// the batch gets a permanent status. On a later one the stream's own
+    /// state might be, so the batch gets none and its sender sends it again on
+    /// a new stream, where it is the first message.
     fn refuse(&mut self, owed: Owed, code: u8, why: String) -> Fail {
-        match owed.id.filter(|_| self.first) {
+        match owed.mark.id.filter(|_| self.first) {
             Some(id) => {
                 let tx = self.out.start();
                 let _ = tx.send((Frame::data(status(id, code, &why)), Some(owed.unacked)));
@@ -292,143 +351,167 @@ impl Pipe {
             }
             // Not a protobuf message: there is no batch id to answer.
             None if self.first => Fail::new(code, why),
-            None => Fail::new(
-                UNAVAILABLE,
-                format!(
-                    "a batch could not be stored ({why}); it is not acknowledged: send it again \
-                     on a new stream"
-                ),
-            ),
+            None => Fail::new(UNAVAILABLE, not_acknowledged(&why)),
         }
     }
 
-    /// Expands, decodes and hands one message to the engine, request by
-    /// request. Returns its batch id.
+    /// Expands and decodes one message under one charge of the decoding pool
+    /// that covers the expanded message, its decoding and the requests of its
+    /// batch, decides from the batch's plan whether it can be stored, then
+    /// stores the batch's first request. A refusal returned here comes before
+    /// anything of the batch is stored.
     async fn ingest(
         &mut self,
         compressed: bool,
         data: Vec<u8>,
         owed: &mut Owed,
-    ) -> Result<i64, Refused> {
+    ) -> Result<Rest, Refused> {
         let shared = self.shared.clone();
-        let signal = self.signal;
-        let (message, expanded) = if compressed {
-            let (message, permit) = expand(&shared, self.enc, data).await?;
-            (message, Some(permit))
+        let s = &*shared;
+        let (mut message, mut work, mut frame) = if compressed {
+            let (message, work, frame) = expand(s, self.enc, data).await?;
+            (message, work, Some(frame))
         } else {
-            (data, None)
+            let none = s
+                .work
+                .clone()
+                .try_acquire_many_owned(0)
+                .expect("no permits");
+            (data, none, None)
         };
-        owed.id = batch_id(&message);
+        if let Some(id) = batch_id(&message)
+            && !owed.mark.claim(id)
+        {
+            return Err(Fail::new(
+                UNAVAILABLE,
+                format!(
+                    "batch id {id} is used again while a batch with that id has no status; send \
+                     the batches without a status again on a new stream"
+                ),
+            )
+            .into());
+        }
         let Some(decoder) = self.decoder.as_ref() else {
             return Err(Fail::new(INTERNAL, "the stream's decoder failed").into());
         };
-        let declared = decoder.measure(&message).map_err(refused)?;
-        let held = expanded
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits);
-        let ipc = take_more(
-            &shared,
-            held,
-            usize::try_from(declared).unwrap_or(usize::MAX),
-        )
-        .await?;
+        let declared =
+            usize::try_from(decoder.measure(&message).map_err(refused)?).unwrap_or(usize::MAX);
+
+        // Beside the message: what decoding it and holding its batch take
+        // (`measure`, an upper bound), and the requests its batch is stored
+        // as, charged as one request of the full size until the batch's plan
+        // shows the largest. All of it is taken at once from what is free,
+        // or, if it is not there, the message and its charge are given back
+        // and everything is taken in one wait: a stream never waits for this
+        // pool while it holds a part of it.
+        let held = work.num_permits();
+        let room = s.work_cap.saturating_sub(held);
+        if declared > room {
+            return Err(too_large(held.saturating_add(declared), s.work_cap));
+        }
+        let want = declared.saturating_add(self.reserve).min(room);
+        match try_take(&s.work, want) {
+            Some(more) => work.merge(more),
+            None => {
+                drop(work);
+                work = match frame.take() {
+                    None => take(&s.work, want as u32, s.budget_wait, WORK_LIMIT).await?,
+                    Some(input) => {
+                        let len = message.len();
+                        drop(message);
+                        let all = expand_charge(self.enc, len).saturating_add(want);
+                        let mut all =
+                            charge(&s.work, s.work_cap, all, s.budget_wait, WORK_LIMIT).await?;
+                        let enc = self.enc;
+                        let (out, input) = tokio::task::spawn_blocking(move || {
+                            (decompress(enc, &input, len, true), input)
+                        })
+                        .await
+                        .map_err(|_| Fail::new(INTERNAL, "decompression failed"))?;
+                        message = out?.ok_or_else(|| {
+                            Fail::new(INVALID_ARGUMENT, "the message expands differently")
+                        })?;
+                        frame = Some(input);
+                        let keep = message.capacity().saturating_add(want);
+                        drop(all.split(all.num_permits().saturating_sub(keep)));
+                        all
+                    }
+                };
+            }
+        }
+
         let mut decoder = self.decoder.take().expect("checked above");
+        let target = self.target;
         let (decoder, decoded) = tokio::task::spawn_blocking(move || {
-            let decoded = decoder.decode(&message);
+            let decoded = decoder.decode(&message).map(|batch| {
+                let plan = batch.plan(target);
+                (batch, plan)
+            });
             drop(message);
             (decoder, decoded)
         })
         .await
         .map_err(|_| Fail::new(INTERNAL, "decoding failed"))?;
         self.decoder = Some(decoder);
-        drop(expanded);
-        let batch = decoded.map_err(refused)?;
-        self.charge_dictionaries()?;
-        let id = batch.batch_id();
+        drop(frame);
+        let (batch, plan) = decoded.map_err(refused)?;
+        self.charge_dictionaries().await?;
 
-        // Each request is charged, decoded and handed to the engine as the
-        // unary door does with one export. Its charge is given back when its
-        // record is durable. The door chooses where the batch is cut, so it
-        // cuts no wider than the decoding pool can still charge for one
-        // request while the batch holds its own charge. A request that needs
-        // more is then one row (a span, a log record or a data point) that
-        // needs more alone, and is too large for every signal: the unary
-        // door's way of running a large trace or log request alone does not
-        // apply to a request the door cut itself.
-        let room = shared
-            .work_cap
-            .saturating_sub(ipc.num_permits())
-            .saturating_sub(signal.fixed())
-            / signal.factor();
-        let mut requests = batch.requests(shared.request_bytes.min(room).max(1));
-        loop {
-            let (back, next) = tokio::task::spawn_blocking(move || {
-                let next = requests.next();
-                (requests, next)
-            })
-            .await
-            .map_err(|_| Fail::new(INTERNAL, "building a request failed"))?;
-            requests = back;
-            let Some(request) = next else { break };
-            let request = request.map_err(refused)?;
-            let want = decode_charge(signal, Encoding::Identity, request.len());
-            let work = take_more(&shared, ipc.num_permits(), want).await?;
-            let (request, decoded) = tokio::task::spawn_blocking(move || {
-                let decoded = signal.decode_with_stats(&request);
-                (request, decoded)
-            })
-            .await
-            .map_err(|_| Fail::new(INTERNAL, "decoding failed"))?;
-            let (batches, _) =
-                decoded.map_err(|e| Refused::Data(INVALID_ARGUMENT, e.to_string()))?;
-            if batches.iter().all(|b| b.num_rows() == 0) {
-                continue;
-            }
-            let (tx, rx) = oneshot::channel();
-            let stored = shared
-                .engine
-                .ingest(signal.tag(), request, batches, move |result| {
-                    drop(work);
-                    let _ = tx.send(result);
-                });
-            match stored {
-                Ok(()) => owed.durable.push(rx),
-                Err(e) => {
-                    let fail = shared.fail(&e);
-                    if fail.0 != UNAVAILABLE {
-                        return Err(fail.into());
-                    }
-                    // No room: the batch is answered UNAVAILABLE once what was
-                    // taken is durable, and the stream goes on, its decoder
-                    // intact.
-                    owed.refused = Some(fail.1);
-                    break;
-                }
-            }
+        // The message is gone: what it held stays with the batch's requests.
+        let held = work
+            .split(declared.min(work.num_permits()))
+            .expect("within what is held");
+        let mut rest = Rest::new(batch, target, held, work);
+        rest.fit(s, self.signal, &plan)?;
+        // The first request: nothing of the batch is stored before it, so a
+        // refusal here is the batch's own.
+        if let Some(request) = rest.build().await? {
+            rest.send(s, self.signal, request).await?;
         }
-        Ok(id)
+        Ok(rest)
     }
 
-    /// Takes what the decoder's dictionaries grew by from the dictionary pool,
-    /// without waiting, and gives back what they shrank by.
-    fn charge_dictionaries(&mut self) -> Result<(), Fail> {
-        let now = self.decoder.as_ref().map_or(0, |d| d.dictionary_bytes());
+    /// Takes what the decoder keeps between messages grew by from the
+    /// dictionary pool and gives back what it shrank by. More than the whole
+    /// pool is too large. When the pool does not have it, idle streams that
+    /// hold enough are asked to end and their room is waited for, up to
+    /// `budget_wait`; otherwise the stream ends.
+    async fn charge_dictionaries(&mut self) -> Result<(), Refused> {
+        let now = self.decoder.as_ref().map_or(0, |d| d.held_bytes());
         let now = usize::try_from(now).unwrap_or(usize::MAX);
+        if now > self.shared.dicts_cap {
+            return Err(Refused::Data(
+                RESOURCE_EXHAUSTED,
+                format!(
+                    "the stream's dictionaries and schemas take {now} bytes, more than \
+                     arrow_dictionary_bytes ({}); send smaller dictionaries or raise \
+                     arrow_dictionary_bytes",
+                    self.shared.dicts_cap
+                ),
+            ));
+        }
         let had = self
             .dict
             .as_ref()
             .map_or(0, OwnedSemaphorePermit::num_permits);
         if now > had {
-            let more = u32::try_from(now - had)
-                .ok()
-                .and_then(|n| self.shared.dicts.clone().try_acquire_many_owned(n).ok())
-                .ok_or_else(|| {
-                    Fail::new(
-                        UNAVAILABLE,
-                        "the Arrow streams' dictionaries fill arrow_dictionary_bytes; send the \
-                         batches without a status again on a new stream",
-                    )
-                })?;
+            let s = &self.shared;
+            let n = now - had;
+            let more = match try_take(&s.dicts, n) {
+                Some(more) => more,
+                None => {
+                    let short = n.saturating_sub(s.dicts.available_permits());
+                    if !s.arrow.free_dictionaries(&self.live, short) {
+                        return Err(Fail::new(
+                            UNAVAILABLE,
+                            "the Arrow streams' dictionaries fill arrow_dictionary_bytes; send \
+                             the batches without a status again on a new stream",
+                        )
+                        .into());
+                    }
+                    take(&s.dicts, n as u32, s.budget_wait, DICTS_LIMIT).await?
+                }
+            };
             match &mut self.dict {
                 Some(dict) => dict.merge(more),
                 None => self.dict = Some(more),
@@ -436,8 +519,273 @@ impl Pipe {
         } else if let Some(dict) = &mut self.dict {
             drop(dict.split(had - now));
         }
+        self.live.seen().dict = now;
         Ok(())
     }
+}
+
+/// The decoder's requests of one batch, each built when its turn comes.
+type Requests = Box<dyn Iterator<Item = Result<nwdb_otap::Request, nwdb_otap::Error>> + Send>;
+
+/// A decoded batch whose requests are stored one after another, each built
+/// when its turn comes and stored once the one before it is durable, under
+/// one charge of the decoding pool for the largest of them, taken before any
+/// is built.
+struct Rest {
+    requests: Option<Requests>,
+    /// The decoding pool for the decoded batch, given back with it.
+    decoded: Option<OwnedSemaphorePermit>,
+    /// The decoding pool for one request: here between requests, with the
+    /// engine while a request is on its way to the log.
+    reserve: Option<OwnedSemaphorePermit>,
+    /// The request on its way to the log, which hands the charge back.
+    flight: Option<oneshot::Receiver<(nwdb_core::Result<()>, OwnedSemaphorePermit)>>,
+    /// Rows the OTLP decoder left out, and its reason for the first.
+    skipped: u64,
+    first_skipped: Option<String>,
+    /// Why the batch is answered `UNAVAILABLE`.
+    unavailable: Option<String>,
+}
+
+impl Rest {
+    fn new(
+        batch: nwdb_otap::Batch,
+        target: usize,
+        decoded: OwnedSemaphorePermit,
+        reserve: OwnedSemaphorePermit,
+    ) -> Self {
+        Rest {
+            requests: Some(Box::new(batch.requests(target))),
+            decoded: Some(decoded),
+            reserve: Some(reserve),
+            flight: None,
+            skipped: 0,
+            first_skipped: None,
+            unavailable: None,
+        }
+    }
+
+    fn decoded(&self) -> usize {
+        self.decoded
+            .as_ref()
+            .map_or(0, OwnedSemaphorePermit::num_permits)
+    }
+
+    /// Decides from the batch's plan, before any request is built or stored,
+    /// whether the batch can be stored: its requests together at most
+    /// `arrow_batch_bytes`, and its largest request one the decoding pool can
+    /// charge beside the decoded batch; otherwise it is too large. Then the
+    /// batch's charge for its requests becomes what the largest needs: what
+    /// is held beyond it is given back, what is missing is taken if it is
+    /// free now, and if it is not the batch is answered `UNAVAILABLE` with
+    /// nothing stored.
+    fn fit(
+        &mut self,
+        shared: &Shared,
+        signal: Signal,
+        plan: &nwdb_otap::Plan,
+    ) -> Result<(), Refused> {
+        if plan.total_bytes > shared.batch_bytes as u64 {
+            return Err(Refused::Data(
+                RESOURCE_EXHAUSTED,
+                format!(
+                    "the batch is {} bytes as OTLP, more than arrow_batch_bytes ({}); lower the \
+                     exporter's batch size",
+                    plan.total_bytes, shared.batch_bytes
+                ),
+            ));
+        }
+        let want = if plan.requests == 0 {
+            0
+        } else {
+            let largest = usize::try_from(plan.largest).unwrap_or(usize::MAX);
+            decode_charge(signal, Encoding::Identity, largest)
+        };
+        let ever = shared.work_cap.saturating_sub(self.decoded());
+        if want > ever {
+            return Err(Refused::Data(
+                RESOURCE_EXHAUSTED,
+                format!(
+                    "the largest request of the batch ({} bytes as OTLP) needs {want} bytes to be \
+                     decoded beside the batch's {} bytes, more than the decoding half of \
+                     max_inflight_bytes ({}); lower the exporter's batch size, or raise \
+                     max_inflight_bytes",
+                    plan.largest,
+                    self.decoded(),
+                    shared.work_cap
+                ),
+            ));
+        }
+        let reserve = self.reserve.as_mut().expect("nothing is stored yet");
+        let have = reserve.num_permits();
+        if want <= have {
+            drop(reserve.split(have - want));
+        } else if let Some(more) = try_take(&shared.work, want - have) {
+            reserve.merge(more);
+        } else {
+            self.unavailable = Some(format!(
+                "the server is busy: no room for a request of {} bytes in {WORK_LIMIT}; retry \
+                 with back-off",
+                plan.largest
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds the next request on a blocking thread. `None` once every
+    /// request is built, or the batch is `UNAVAILABLE`.
+    async fn build(&mut self) -> Result<Option<Vec<u8>>, Refused> {
+        if self.unavailable.is_some() {
+            return Ok(None);
+        }
+        let Some(mut requests) = self.requests.take() else {
+            return Ok(None);
+        };
+        let (requests, next) = tokio::task::spawn_blocking(move || {
+            let next = requests
+                .next()
+                .map(|request| request.and_then(nwdb_otap::Request::build));
+            (requests, next)
+        })
+        .await
+        .map_err(|_| Fail::new(INTERNAL, "building a request failed"))?;
+        match next {
+            Some(request) => {
+                self.requests = Some(requests);
+                Ok(Some(request.map_err(refused)?))
+            }
+            None => {
+                // Every request is built: the decoded batch is given back.
+                drop(requests);
+                self.decoded = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Decodes `request` as an `Export` request, under the batch's charge for
+    /// its largest request, and hands it to the engine.
+    async fn send(
+        &mut self,
+        shared: &Shared,
+        signal: Signal,
+        request: Vec<u8>,
+    ) -> Result<(), Refused> {
+        let (request, decoded) = tokio::task::spawn_blocking(move || {
+            let decoded = signal.decode_with_stats(&request);
+            (request, decoded)
+        })
+        .await
+        .map_err(|_| Fail::new(INTERNAL, "decoding failed"))?;
+        let (batches, stats) =
+            decoded.map_err(|e| Refused::Data(INVALID_ARGUMENT, e.to_string()))?;
+        self.skipped += stats.rejected;
+        if self.first_skipped.is_none() {
+            self.first_skipped = stats.rejected_reason;
+        }
+        if batches.iter().all(|b| b.num_rows() == 0) {
+            return Ok(());
+        }
+        let reserve = self.reserve.take().expect("here between requests");
+        let (tx, rx) = oneshot::channel();
+        let stored = shared
+            .engine
+            .ingest(signal.tag(), request, batches, move |result| {
+                let _ = tx.send((result, reserve));
+            });
+        match stored {
+            Ok(()) => self.flight = Some(rx),
+            Err(e) => {
+                let fail = shared.fail(&e);
+                if fail.0 != UNAVAILABLE {
+                    return Err(fail.into());
+                }
+                // No room: the batch is answered UNAVAILABLE once what was
+                // taken is durable, and the stream goes on, its decoder
+                // intact.
+                self.unavailable = Some(fail.1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until the request on its way to the log is durable; its charge
+    /// comes back for the next one.
+    async fn land(&mut self, shared: &Shared) {
+        let Some(rx) = self.flight.take() else { return };
+        let failed = match rx.await {
+            Ok((Ok(()), reserve)) => {
+                self.reserve = Some(reserve);
+                return;
+            }
+            Ok((Err(e), _)) => shared.fail(&e).1,
+            Err(_) => "the engine dropped the request".to_owned(),
+        };
+        self.unavailable.get_or_insert(failed);
+    }
+
+    /// Stores the rest of the batch and sends its status: OK, with the rows
+    /// the OTLP decoder left out, or UNAVAILABLE when a request was refused
+    /// or failed. Between requests, shutdown and a sender that is gone stop
+    /// the batch without a status; a request the decoder refuses ends the
+    /// stream without one.
+    async fn finish(mut self, owed: Owed, shared: Arc<Shared>, signal: Signal, tx: Sender) {
+        loop {
+            self.land(&shared).await;
+            let request = match self.build().await {
+                Ok(Some(request)) => request,
+                Ok(None) => break,
+                Err(e) => {
+                    owed.mark.live.ask(not_acknowledged(&reason(e)));
+                    return;
+                }
+            };
+            if *shared.stop.borrow() || tx.is_closed() {
+                return;
+            }
+            if let Err(e) = self.send(&shared, signal, request).await {
+                owed.mark.live.ask(not_acknowledged(&reason(e)));
+                return;
+            }
+        }
+        let (code, message) = match self.unavailable.take() {
+            Some(why) => (UNAVAILABLE, why),
+            None => (OK, skipped(signal, self.skipped, self.first_skipped.take())),
+        };
+        drop(self);
+        let Owed {
+            unacked,
+            slot,
+            wire,
+            mark,
+        } = owed;
+        drop((slot, wire));
+        let id = mark.id.unwrap_or(0);
+        let _ = tx.send((Frame::data(status(id, code, &message)), Some(unacked)));
+    }
+}
+
+fn reason(e: Refused) -> String {
+    match e {
+        Refused::Data(_, why) | Refused::End(Fail(_, why)) => why,
+    }
+}
+
+/// The text of an OK status: empty, or how many rows the OTLP decoder left
+/// out and why it left out the first.
+fn skipped(signal: Signal, n: u64, first: Option<String>) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    let rows = match signal {
+        Signal::Traces(_) => "spans",
+        Signal::Logs(_) => "log records",
+        Signal::Metrics(_) => "data points",
+    };
+    format!(
+        "{n} {rows} of the batch were not stored; the first: {}",
+        first.unwrap_or_default()
+    )
 }
 
 /// A batch whose status is owed, and what it holds until the status is sent:
@@ -448,39 +796,36 @@ struct Owed {
     unacked: OwnedSemaphorePermit,
     slot: OwnedSemaphorePermit,
     wire: OwnedSemaphorePermit,
-    id: Option<i64>,
-    durable: Vec<oneshot::Receiver<nwdb_core::Result<()>>>,
-    /// The engine had no room for a record of the batch.
-    refused: Option<String>,
+    mark: Mark,
 }
 
-impl Owed {
-    /// Waits until every record of the batch is durable, then sends its
-    /// status: OK, or UNAVAILABLE when a record was refused or failed.
-    async fn answer(self, shared: Arc<Shared>, id: i64, tx: Sender) {
-        let mut why = self.refused;
-        for rx in self.durable {
-            let failed = match rx.await {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => shared.fail(&e).1,
-                Err(_) => "the engine dropped the request".to_owned(),
-            };
-            why.get_or_insert(failed);
-        }
-        let (code, message) = why.map_or((OK, String::new()), |w| (UNAVAILABLE, w));
-        drop((self.slot, self.wire));
-        let _ = tx.send((Frame::data(status(id, code, &message)), Some(self.unacked)));
-    }
+fn too_large(need: usize, cap: usize) -> Refused {
+    Refused::Data(
+        RESOURCE_EXHAUSTED,
+        format!(
+            "the batch needs {need} bytes at once to be decoded, more than the decoding half of \
+             max_inflight_bytes ({cap}); lower the exporter's batch size, or raise \
+             max_inflight_bytes"
+        ),
+    )
+}
+
+/// `n` permits of `pool` if they are free now.
+fn try_take(pool: &Arc<Semaphore>, n: usize) -> Option<OwnedSemaphorePermit> {
+    u32::try_from(n)
+        .ok()
+        .and_then(|n| pool.clone().try_acquire_many_owned(n).ok())
 }
 
 /// Expands a compressed message as the unary door does: under a charge for
 /// the size it states, or the size assumed for a zstd frame that states none,
 /// and once more under the whole limit if it turns out larger than assumed.
+/// Returns the message, its charge and the compressed frame.
 async fn expand(
     shared: &Shared,
     enc: Encoding,
     data: Vec<u8>,
-) -> Result<(Vec<u8>, OwnedSemaphorePermit), Fail> {
+) -> Result<(Vec<u8>, OwnedSemaphorePermit, Vec<u8>), Fail> {
     let (mut claim, mut exact) = claimed_size(enc, &data)?;
     let mut input = data;
     loop {
@@ -503,7 +848,7 @@ async fn expand(
                 // From here on the charge covers the expanded message only.
                 let mut work = work;
                 drop(work.split(work.num_permits().saturating_sub(message.capacity())));
-                return Ok((message, work));
+                return Ok((message, work, input));
             }
             None if exact => {
                 return Err(Fail::new(
@@ -540,38 +885,19 @@ fn expand_charge(enc: Encoding, claim: usize) -> usize {
         .saturating_add(zstd)
 }
 
-/// Takes `want` bytes of the decoding pool for a message that holds `held` of
-/// it already. A charge the pool can never grant while the message holds what
-/// it holds is the data's fault (too large), not the server being busy.
-async fn take_more(
-    shared: &Shared,
-    held: usize,
-    want: usize,
-) -> Result<OwnedSemaphorePermit, Refused> {
-    let need = held.saturating_add(want);
-    if need > shared.work_cap {
-        return Err(Refused::Data(
-            RESOURCE_EXHAUSTED,
-            format!(
-                "the batch needs {need} bytes at once to be decoded, more than the decoding half \
-                 of max_inflight_bytes ({}); send smaller batches",
-                shared.work_cap
-            ),
-        ));
-    }
-    let n = u32::try_from(want).unwrap_or(u32::MAX);
-    Ok(take(&shared.work, n, shared.budget_wait, WORK_LIMIT).await?)
-}
-
 /// The `batch_id` (field 1) of a `BatchArrowRecords` message: the last one,
 /// as a protobuf decoder takes it, or 0 when there is none. `None` when the
-/// message is not protobuf.
+/// message is not protobuf as the decoder reads it.
 fn batch_id(m: &[u8]) -> Option<i64> {
     fn read(m: &[u8], at: &mut usize) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = *m.get(*at)?;
             *at += 1;
+            // The tenth byte holds the 64th bit only.
+            if shift == 63 && b > 1 {
+                return None;
+            }
             v |= u64::from(b & 0x7f) << shift;
             if b < 0x80 {
                 return Some(v);
@@ -622,6 +948,184 @@ fn status(id: i64, code: u8, message: &str) -> Bytes {
     framed.extend_from_slice(&(m.len() as u32).to_be_bytes());
     framed.extend_from_slice(&m);
     framed.into()
+}
+
+// ---- the open streams ----
+
+/// The open Arrow streams as each one sees the others, so that a stream that
+/// needs a place or dictionary room can ask another to end.
+#[derive(Default)]
+pub(crate) struct Streams(Mutex<Vec<Arc<Live>>>);
+
+/// What the other streams see of one stream.
+struct Live {
+    state: Mutex<Seen>,
+    /// Told once, when the stream is asked to end.
+    end: Notify,
+}
+
+struct Seen {
+    /// Batches read and not answered.
+    owed: usize,
+    /// The ids of those whose id is known.
+    ids: Vec<i64>,
+    /// Since when the stream owes no status.
+    quiet: Instant,
+    /// The stream has read a message.
+    read: bool,
+    /// What the stream holds of the dictionary pool.
+    dict: usize,
+    /// Why the stream was asked to end.
+    asked: Option<String>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Streams {
+    fn join(&self) -> Arc<Live> {
+        let live = Arc::new(Live {
+            state: Mutex::new(Seen {
+                owed: 0,
+                ids: Vec::new(),
+                quiet: Instant::now(),
+                read: false,
+                dict: 0,
+                asked: None,
+            }),
+            end: Notify::new(),
+        });
+        locked(&self.0).push(live.clone());
+        live
+    }
+
+    fn leave(&self, live: &Arc<Live>) {
+        locked(&self.0).retain(|l| !Arc::ptr_eq(l, live));
+    }
+
+    /// Asks the stream that has owed no status for the longest to end. A
+    /// stream that owes none comes before every stream that owes one, and a
+    /// stream that has not read a message yet comes last: a stream that has
+    /// just got its place keeps it while it reads its first message.
+    fn make_room(&self) {
+        let all = locked(&self.0);
+        let quietest = all
+            .iter()
+            .filter_map(|l| {
+                let s = l.seen();
+                let rank = if !s.read {
+                    2
+                } else if s.owed > 0 {
+                    1
+                } else {
+                    0
+                };
+                s.asked.is_none().then_some(((rank, s.quiet), l))
+            })
+            .min_by_key(|(key, _)| *key);
+        if let Some((_, live)) = quietest {
+            live.ask(
+                "the server needs this stream's place (max_arrow_streams) for another stream; \
+                 open a new one",
+            );
+        }
+    }
+
+    /// Asks streams that owe no status and hold dictionaries to end, those
+    /// that hold most first, until they hold `need` bytes. `false`, asking
+    /// none, when all of them together hold less.
+    fn free_dictionaries(&self, me: &Arc<Live>, need: usize) -> bool {
+        let all = locked(&self.0);
+        let mut idle: Vec<(usize, &Arc<Live>)> = all
+            .iter()
+            .filter(|l| !Arc::ptr_eq(l, me))
+            .filter_map(|l| {
+                let s = l.seen();
+                (s.asked.is_none() && s.owed == 0 && s.dict > 0).then_some((s.dict, l))
+            })
+            .collect();
+        if idle.iter().map(|(dict, _)| dict).sum::<usize>() < need {
+            return false;
+        }
+        idle.sort_by_key(|(dict, _)| std::cmp::Reverse(*dict));
+        let mut freed = 0;
+        for (dict, live) in idle {
+            if freed >= need {
+                break;
+            }
+            live.ask(
+                "the server needs this stream's dictionary room (arrow_dictionary_bytes) for \
+                 another stream; open a new one",
+            );
+            freed += dict;
+        }
+        true
+    }
+}
+
+impl Live {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        locked(&self.state)
+    }
+
+    /// Asks the stream to end: it reads no further message, answers the
+    /// batches it has read and ends with `UNAVAILABLE` and `why`.
+    fn ask(&self, why: impl Into<String>) {
+        let mut s = self.seen();
+        if s.asked.is_none() {
+            s.asked = Some(why.into());
+            drop(s);
+            self.end.notify_one();
+        }
+    }
+
+    fn why(&self) -> String {
+        self.seen().asked.clone().unwrap_or_default()
+    }
+}
+
+/// A batch read and not yet answered, as the other streams see it.
+struct Mark {
+    live: Arc<Live>,
+    id: Option<i64>,
+}
+
+impl Mark {
+    fn new(live: Arc<Live>) -> Self {
+        let mut s = live.seen();
+        s.owed += 1;
+        s.read = true;
+        drop(s);
+        Mark { live, id: None }
+    }
+
+    /// Records the batch's id; `false` if a batch of the stream that has no
+    /// status yet has it already.
+    fn claim(&mut self, id: i64) -> bool {
+        let mut s = self.live.seen();
+        if s.ids.contains(&id) {
+            return false;
+        }
+        s.ids.push(id);
+        self.id = Some(id);
+        true
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let mut s = self.live.seen();
+        s.owed -= 1;
+        if let Some(id) = self.id
+            && let Some(at) = s.ids.iter().position(|i| *i == id)
+        {
+            s.ids.swap_remove(at);
+        }
+        if s.owed == 0 {
+            s.quiet = Instant::now();
+        }
+    }
 }
 
 // ---- reading ----
@@ -848,5 +1352,21 @@ mod tests {
         assert_eq!(batch_id(&ld(2, b"payload")[..4]), None);
         assert_eq!(batch_id(&[0x08, 0x80]), None);
         assert_eq!(batch_id(b"\x0fgarbage"), None);
+    }
+
+    /// The door reads the batch id with the decoder's rules: a varint of ten
+    /// bytes whose last byte holds more than the 64th bit is refused by both.
+    #[test]
+    fn the_batch_id_scan_refuses_what_the_decoder_refuses() {
+        let ten = |last: u8| [&[0x08][..], &[0xff; 9], &[last]].concat();
+        assert_eq!(batch_id(&ten(0x01)), Some(-1));
+        for last in [0x02, 0x7f] {
+            let m = ten(last);
+            assert_eq!(batch_id(&m), None, "last byte {last:#x}");
+            let s = nwdb_otap::Stream::new(nwdb_otap::Signal::Traces, Default::default());
+            assert!(s.measure(&m).is_err(), "last byte {last:#x}");
+        }
+        // Eleven bytes.
+        assert_eq!(batch_id(&[&[0x08][..], &[0x80; 10], &[0]].concat()), None);
     }
 }

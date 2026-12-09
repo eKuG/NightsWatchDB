@@ -6,20 +6,58 @@
 //! byte strings, booleans and null. Anything else (tags, non-text keys,
 //! integers outside `i64`, simple values) is refused, as the reference
 //! consumer does. Nothing here allocates from a length the input declares:
-//! items are pushed one at a time as they are read.
-
-use std::borrow::Cow;
+//! items are pushed one at a time as they are read, and strings are never
+//! copied, so a parse holds at most [`scratch_bytes`].
 
 use crate::error::{Error, invalid, too_large};
-use crate::wire::{put_fixed64, put_ld, put_str, put_uint, varint_len, wrap};
+use crate::wire::{put_fixed64, put_ld, put_uint, varint_len, wrap};
+
+/// A string as it is in the input: one definite-length string, or the chunks
+/// of an indefinite-length one with their heads, which are written one after
+/// another. Text is checked as UTF-8 chunk by chunk, so the whole is too.
+#[derive(Clone, Copy)]
+pub(crate) struct Text<'a> {
+    raw: &'a [u8],
+    len: u32,
+    chunked: bool,
+}
+
+impl Text<'_> {
+    fn len(&self) -> u64 {
+        u64::from(self.len)
+    }
+
+    /// The string as field `field`.
+    fn put(&self, out: &mut Vec<u8>, field: u8) {
+        put_ld(out, field, self.len());
+        if !self.chunked {
+            out.extend_from_slice(self.raw);
+            return;
+        }
+        let mut p = Parser {
+            rest: self.raw,
+            items: Vec::new(),
+            max_depth: 0,
+            max_items: 0,
+        };
+        // Every chunk head was read once already, so none of these fail.
+        while let Ok(b) = p.byte() {
+            if let Ok(Some(n)) = p.arg(b & 31)
+                && let Ok(s) = p.take(n as usize)
+            {
+                out.extend_from_slice(s);
+            }
+        }
+    }
+}
 
 pub(crate) enum Node<'a> {
     Empty,
-    Str(Cow<'a, str>),
+    Str(Text<'a>),
     Int(i64),
     Double(f64),
     Bool(bool),
-    Bytes(Cow<'a, [u8]>),
+    Bytes(Text<'a>),
     /// Element count; the elements follow.
     Arr(u32),
     /// Pair count; each pair is a `Str` key followed by the value's subtree.
@@ -117,7 +155,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A byte or text string (`major` 2 or 3) whose initial byte is read.
-    fn string(&mut self, major: u8, info: u8) -> Result<Cow<'a, [u8]>, Error> {
+    fn string(&mut self, major: u8, info: u8) -> Result<Text<'a>, Error> {
+        let start = self.rest;
         match self.arg(info)? {
             Some(n) => {
                 let n = usize::try_from(n)
@@ -128,32 +167,38 @@ impl<'a> Parser<'a> {
                 if major == 3 && std::str::from_utf8(s).is_err() {
                     return Err(invalid("cbor: text is not UTF-8"));
                 }
-                Ok(Cow::Borrowed(s))
+                Ok(Text {
+                    raw: s,
+                    len: length(n as u64)?,
+                    chunked: false,
+                })
             }
             None => {
-                let mut all = Vec::new();
+                let mut len = 0u64;
                 while !self.at_break()? {
                     let b = self.byte()?;
                     let info = b & 31;
                     if b >> 5 != major || info == 31 {
                         return Err(invalid("cbor: bad chunk in an indefinite string"));
                     }
-                    all.extend_from_slice(&self.string(major, info)?);
+                    len += self.string(major, info)?.len();
                 }
-                Ok(Cow::Owned(all))
+                // The chunks, without the break that ends them.
+                let used = start.len() - self.rest.len() - 1;
+                Ok(Text {
+                    raw: &start[..used],
+                    len: length(len)?,
+                    chunked: true,
+                })
             }
         }
     }
 
-    fn text(&mut self, b: u8) -> Result<Cow<'a, str>, Error> {
+    fn text(&mut self, b: u8) -> Result<Text<'a>, Error> {
         if b >> 5 != 3 {
             return Err(invalid("cbor: map key is not text"));
         }
-        Ok(match self.string(3, b & 31)? {
-            // Validated as UTF-8 chunk by chunk, so the whole is too.
-            Cow::Borrowed(s) => Cow::Borrowed(std::str::from_utf8(s).unwrap_or_default()),
-            Cow::Owned(v) => Cow::Owned(String::from_utf8(v).unwrap_or_default()),
-        })
+        self.string(3, b & 31)
     }
 
     fn value(&mut self, depth: usize) -> Result<usize, Error> {
@@ -177,16 +222,11 @@ impl<'a> Parser<'a> {
             }
             2 => {
                 let s = self.string(2, info)?;
-                let len = wrap(s.len() as u64);
-                self.push(Node::Bytes(s), len, 0)
+                self.push(Node::Bytes(s), wrap(s.len()), 0)
             }
             3 => {
-                let s = match self.string(3, info)? {
-                    Cow::Borrowed(s) => Cow::Borrowed(std::str::from_utf8(s).unwrap_or_default()),
-                    Cow::Owned(v) => Cow::Owned(String::from_utf8(v).unwrap_or_default()),
-                };
-                let len = wrap(s.len() as u64);
-                self.push(Node::Str(s), len, 0)
+                let s = self.string(3, info)?;
+                self.push(Node::Str(s), wrap(s.len()), 0)
             }
             4 | 5 => {
                 if depth + 1 > self.max_depth {
@@ -216,7 +256,7 @@ impl<'a> Parser<'a> {
                     } else {
                         let kb = self.byte()?;
                         let key = self.text(kb)?;
-                        let klen = key.len() as u64;
+                        let klen = key.len();
                         self.push(Node::Str(key), 0, 0)?;
                         let child = self.value(depth + 1)?;
                         let vlen = u64::from(self.items[child].len);
@@ -258,6 +298,15 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The most one parse of a value of `bytes` bytes holds at a time with
+/// `max_items` items: its item list, sized once, as an item takes at least
+/// one byte.
+pub(crate) fn scratch_bytes(bytes: u64, max_items: usize) -> u64 {
+    bytes
+        .min(max_items as u64)
+        .saturating_mul(std::mem::size_of::<Item<'_>>() as u64)
+}
+
 /// Parses exactly one CBOR data item. `max_depth` bounds the nesting of arrays
 /// and maps; `max_items` bounds the number of values and keys in all.
 pub(crate) fn parse(
@@ -267,7 +316,7 @@ pub(crate) fn parse(
 ) -> Result<Vec<Item<'_>>, Error> {
     let mut p = Parser {
         rest: data,
-        items: Vec::new(),
+        items: Vec::with_capacity(max_items.min(data.len())),
         max_depth,
         max_items,
     };
@@ -289,7 +338,7 @@ fn write_at(items: &[Item<'_>], i: usize, out: &mut Vec<u8>) -> usize {
     match &it.node {
         Node::Empty => i + 1,
         Node::Str(s) => {
-            put_str(out, 1, s.as_bytes());
+            s.put(out, 1);
             i + 1
         }
         Node::Bool(b) => {
@@ -305,7 +354,7 @@ fn write_at(items: &[Item<'_>], i: usize, out: &mut Vec<u8>) -> usize {
             i + 1
         }
         Node::Bytes(b) => {
-            put_str(out, 7, b);
+            b.put(out, 7);
             i + 1
         }
         Node::Arr(n) => {
@@ -325,7 +374,7 @@ fn write_at(items: &[Item<'_>], i: usize, out: &mut Vec<u8>) -> usize {
                     unreachable!("a map key is always text")
                 };
                 let vlen = u64::from(items[next + 1].len);
-                let klen = key.len() as u64;
+                let klen = key.len();
                 let kv = if klen > 0 { wrap(klen) } else { 0 } + wrap(vlen);
                 put_ld(out, 1, kv);
                 // The reference marshaller writes fields from the highest
@@ -333,7 +382,7 @@ fn write_at(items: &[Item<'_>], i: usize, out: &mut Vec<u8>) -> usize {
                 put_ld(out, 2, vlen);
                 next = write_at(items, next + 1, out);
                 if klen > 0 {
-                    put_str(out, 1, key.as_bytes());
+                    key.put(out, 1);
                 }
             }
             next

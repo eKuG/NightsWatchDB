@@ -27,6 +27,17 @@ use prost::Message;
 use super::*;
 use crate::tables::ty;
 
+/// The requests of `target`, built.
+fn built(b: Batch, target: usize) -> impl Iterator<Item = Result<Vec<u8>, Error>> {
+    b.requests(target).map(|r| r.and_then(Request::build))
+}
+
+/// The bytes the IPC buffers of a message declare once decompressed, as
+/// [`Limits::max_ipc_bytes`] counts them.
+fn ipc_bytes(s: &Stream, m: &[u8]) -> u64 {
+    s.declared(&wire::parse(m, 32).unwrap()).unwrap().ipc
+}
+
 // ---- building streams ----
 
 fn fld(name: &str, a: &ArrayRef) -> Field {
@@ -182,13 +193,13 @@ fn msg(batch_id: u64, ps: &[Sent]) -> Vec<u8> {
 }
 
 fn out_logs(b: Batch) -> ExportLogsServiceRequest {
-    let all: Vec<_> = b.requests(usize::MAX).map(Result::unwrap).collect();
+    let all: Vec<_> = built(b, usize::MAX).map(Result::unwrap).collect();
     assert!(all.len() <= 1);
     ExportLogsServiceRequest::decode(all.first().map_or(&[][..], |v| v)).unwrap()
 }
 
 fn out_traces(b: Batch) -> ExportTraceServiceRequest {
-    let all: Vec<_> = b.requests(usize::MAX).map(Result::unwrap).collect();
+    let all: Vec<_> = built(b, usize::MAX).map(Result::unwrap).collect();
     assert!(all.len() <= 1);
     ExportTraceServiceRequest::decode(all.first().map_or(&[][..], |v| v)).unwrap()
 }
@@ -351,7 +362,7 @@ fn logs_decode_for_every_column_variant() {
         assert_eq!((b.batch_id(), b.rows()), (7, 3));
         let n = b.otlp_len();
         let mut all = Vec::new();
-        for r in b.requests(usize::MAX) {
+        for r in built(b, usize::MAX) {
             all.push(r.unwrap());
         }
         assert_eq!(all.len(), 1);
@@ -565,7 +576,7 @@ fn attribute_bytes_follow_the_reference_marshaller() {
         ],
     );
     let b = logs_stream().decode(&m).unwrap();
-    let bytes = b.requests(usize::MAX).next().unwrap().unwrap();
+    let bytes = built(b, usize::MAX).next().unwrap().unwrap();
     let find = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
     assert!(find(&[
         0x32, 0x07, 0x12, 0x02, 0x0a, 0x00, 0x0a, 0x01, b'k'
@@ -634,7 +645,7 @@ fn delta_dictionaries_append_chunks_and_never_copy_earlier_ones() {
         }
         before = now;
     }
-    assert!(s.dictionary_bytes() > 0);
+    assert!(s.ipc().dictionary_bytes() > 0);
 }
 
 #[test]
@@ -643,12 +654,12 @@ fn replacement_dictionaries_drop_the_old_chunks() {
     let mut tx = Tx::new(ty::LOGS, "1");
     let m = dict_message(&mut tx, &["a", "b", "c"], 1);
     s.decode(&m).unwrap();
-    let big = s.dictionary_bytes();
+    let big = s.ipc().dictionary_bytes();
     // Not an extension of the old values, so the writer replaces them.
     let m = dict_message(&mut tx, &["z"], 2);
     assert_eq!(bodies(s.decode(&m).unwrap()), ["z", "z"]);
     assert_eq!(s.ipc().chunks(ty::LOGS, 0).len(), 1);
-    assert!(s.dictionary_bytes() < big);
+    assert!(s.ipc().dictionary_bytes() < big);
     // A writer that always replaces.
     let mut s = logs_stream();
     let mut tx = Tx::new(ty::LOGS, "1").replacing();
@@ -664,7 +675,7 @@ fn a_new_schema_id_starts_the_payload_type_again() {
     let mut s = logs_stream();
     let mut tx = Tx::new(ty::LOGS, "1");
     s.decode(&dict_message(&mut tx, &["a", "b"], 1)).unwrap();
-    assert!(s.dictionary_bytes() > 0);
+    assert!(s.ipc().dictionary_bytes() > 0);
     // Same type, new schema id, and a schema without a dictionary.
     let root = rb(vec![(fld("id", &u16s(&[0])), u16s(&[0])), {
         let a = strct(cols(&[("type", u8s(&[1])), ("str", strs(&[Some("n")]))]));
@@ -672,7 +683,7 @@ fn a_new_schema_id_starts_the_payload_type_again() {
     }]);
     let m = msg(2, &[Tx::new(ty::LOGS, "2").send(&root)]);
     assert_eq!(bodies(s.decode(&m).unwrap()), ["n"]);
-    assert_eq!(s.dictionary_bytes(), 0);
+    assert_eq!(s.ipc().dictionary_bytes(), 0);
     // Back to the first schema id: a stream that starts again, with its schema.
     let m = dict_message(&mut Tx::new(ty::LOGS, "1"), &["q"], 3);
     assert_eq!(bodies(s.decode(&m).unwrap()), ["q", "q"]);
@@ -868,7 +879,7 @@ fn measure_otlp_len_and_requests_agree() {
     assert!(declared > 0);
     let b = traces_stream().decode(&m).unwrap();
     let total = b.otlp_len();
-    let one: Vec<_> = b.requests(usize::MAX).map(Result::unwrap).collect();
+    let one: Vec<_> = built(b, usize::MAX).map(Result::unwrap).collect();
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].len() as u64, total);
 
@@ -877,7 +888,7 @@ fn measure_otlp_len_and_requests_agree() {
     // every row.
     for target in [0usize, 1, 100, 150, 200, 1000] {
         let b = traces_stream().decode(&m).unwrap();
-        let reqs: Vec<_> = b.requests(target).map(Result::unwrap).collect();
+        let reqs: Vec<_> = built(b, target).map(Result::unwrap).collect();
         let mut spans = 0;
         for r in &reqs {
             let d = ExportTraceServiceRequest::decode(&**r).unwrap();
@@ -904,7 +915,7 @@ fn rows_of_a_split_batch_keep_their_order() {
     });
     let b = logs_stream().decode(&m).unwrap();
     let mut times = Vec::new();
-    for r in b.requests(1) {
+    for r in built(b, 1) {
         let d = ExportLogsServiceRequest::decode(&*r.unwrap()).unwrap();
         for rl in &d.resource_logs {
             for sl in &rl.scope_logs {
@@ -937,14 +948,14 @@ fn an_empty_batch_has_no_requests() {
     };
     let b = s.decode(&only_attrs).unwrap();
     assert_eq!((b.batch_id(), b.rows(), b.otlp_len()), (5, 0, 0));
-    assert_eq!(b.requests(10).count(), 0);
+    assert_eq!(built(b, 10).count(), 0);
     // A root with zero rows is the same.
     let root = rb(vec![(fld("id", &u16s(&[])), u16s(&[]))]);
     let b = logs_stream()
         .decode(&msg(6, &[Tx::new(ty::LOGS, "1").send(&root)]))
         .unwrap();
     assert_eq!((b.rows(), b.otlp_len()), (0, 0));
-    assert_eq!(b.requests(10).count(), 0);
+    assert_eq!(built(b, 10).count(), 0);
     // And a message with no payloads.
     let b = logs_stream().decode(&msg(8, &[])).unwrap();
     assert_eq!((b.batch_id(), b.rows()), (8, 0));
@@ -1028,12 +1039,17 @@ fn wrong_types_and_ranges_are_invalid() {
         ts(&[1], Some("Europe/Paris")),
     )]);
     assert_eq!(kind(logs_stream().decode(&m)), ErrorKind::Invalid);
-    // A time before the epoch.
+    // A time before the epoch is the time 2^64 - 1, bit for bit, as the
+    // reference reads it.
     let m = one(vec![(
         fld("time_unix_nano", &ts(&[-1], None)),
         ts(&[-1], None),
     )]);
-    assert_eq!(kind(logs_stream().decode(&m)), ErrorKind::Invalid);
+    let logs = out_logs(logs_stream().decode(&m).unwrap());
+    assert_eq!(
+        logs.resource_logs[0].scope_logs[0].log_records[0].time_unix_nano,
+        u64::MAX
+    );
     // Two rows with the same id.
     let m = one(vec![(plain("id", &u16s(&[1, 1])), u16s(&[1, 1]))]);
     assert_eq!(kind(logs_stream().decode(&m)), ErrorKind::Invalid);
@@ -1161,9 +1177,9 @@ fn counted_bounds_pass_at_the_bound_and_fail_one_over() {
 #[test]
 fn byte_bounds_pass_at_the_bound_and_fail_one_over() {
     let m = plain_logs();
-    let declared = logs_stream().measure(&m).unwrap();
+    let declared = ipc_bytes(&logs_stream(), &m);
     bound(declared, |l, n| l.max_ipc_bytes = n, &m);
-    // The measure is also what the limit is compared with, before decoding.
+    // measure refuses what the limit refuses, before decoding.
     let l = Limits {
         max_ipc_bytes: declared - 1,
         ..Limits::default()
@@ -1175,13 +1191,21 @@ fn byte_bounds_pass_at_the_bound_and_fail_one_over() {
 
     let mut s = logs_stream();
     s.decode(&m).unwrap();
-    let held = s.dictionary_bytes();
+    let held = s.ipc().dictionary_bytes();
     assert!(held > 0);
     bound(held, |l, n| l.max_dictionary_bytes = n, &m);
 
-    // The OTLP of the whole batch.
-    let total = logs_stream().decode(&m).unwrap().otlp_len();
-    bound(total, |l, n| l.max_otlp_bytes = n, &m);
+    // The largest schema of the message.
+    let ok = |n: u64| {
+        let l = Limits {
+            max_schema_bytes: n,
+            ..Limits::default()
+        };
+        Stream::new(Signal::Logs, l).decode(&m).is_ok()
+    };
+    let t = threshold(1 << 20, ok);
+    assert!(t > 0);
+    bound(t, |l, n| l.max_schema_bytes = n, &m);
 }
 
 #[test]
@@ -1282,7 +1306,7 @@ fn a_cbor_container_cannot_claim_more_than_the_input_holds() {
 }
 
 #[test]
-fn shared_resources_cannot_multiply_the_output_past_its_bound() {
+fn shared_resources_are_in_the_plan_before_anything_is_built() {
     // Rows alternate between two resources, so each row opens a group that
     // carries the resource and its large attribute again.
     let n = 40usize;
@@ -1312,14 +1336,141 @@ fn shared_resources_cannot_multiply_the_output_past_its_bound() {
         ],
     );
     let b = logs_stream().decode(&m).unwrap();
-    assert!(b.otlp_len() > 20_000);
+    let p = b.plan(usize::MAX);
+    assert_eq!(p.requests, 1);
+    assert!(p.total_bytes > 20 * 1000);
+    let all: Vec<_> = built(b, usize::MAX).map(Result::unwrap).collect();
+    assert_eq!(all[0].len() as u64, p.total_bytes);
+}
+
+#[test]
+fn a_schema_over_its_limit_is_refused_before_it_is_converted() {
+    let m = plain_logs();
     let l = Limits {
-        max_otlp_bytes: 20_000,
+        max_schema_bytes: 100,
         ..Limits::default()
     };
+    let s = || Stream::new(Signal::Logs, l.clone());
+    assert_eq!(kind(s().measure(&m)), ErrorKind::TooLarge);
+    assert_eq!(kind(s().decode(&m)), ErrorKind::TooLarge);
+}
+
+#[test]
+fn the_default_schema_limit_is_far_above_every_reference_schema() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut largest = 0;
+    for e in std::fs::read_dir(dir).unwrap() {
+        let Ok(stream) = std::fs::read(e.unwrap().path().join("stream.bin")) else {
+            continue;
+        };
+        let mut rest = &stream[..];
+        while !rest.is_empty() {
+            let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            for p in wire::parse(&rest[4..4 + n], 64).unwrap().payloads {
+                let mut r = p.record;
+                while let Some(f) = ipc::next_frame(&mut r).unwrap() {
+                    if let Some(fb) = f.msg.header_as_schema() {
+                        largest = largest.max(schema::cost(&fb));
+                    }
+                }
+            }
+            rest = &rest[4 + n..];
+        }
+    }
+    eprintln!("the largest schema of the fixtures holds {largest} bytes as counted");
+    assert!(largest > 0 && 100 * largest < Limits::default().max_schema_bytes);
+}
+
+// ---- what the reference reads ----
+
+/// Logs with ids `ids` and two attribute rows with parent ids `parents`, each
+/// with `cols` for the value; the parent ids are quasi-delta coded. Returns
+/// the number of attributes of each log record, in row order.
+fn attributes_per_record(
+    ids: &[u16],
+    parents: &[u16],
+    t: u8,
+    cols: &[(&str, ArrayRef)],
+) -> Vec<usize> {
+    let root = rb(vec![(fld("id", &u16s(&[])), u16s(ids))]);
+    let mut c = vec![
+        (fld("parent_id", &u16s(&[])), u16s(parents)),
+        (fld("key", &strs(&[])), strs(&[Some("k"), Some("k")])),
+        (fld("type", &u8s(&[])), u8s(&[t, t])),
+    ];
+    c.extend(cols.iter().map(|(n, a)| (fld(n, a), a.clone())));
+    let m = msg(
+        1,
+        &[
+            Tx::new(ty::LOGS, "1").send(&root),
+            Tx::new(ty::LOG_ATTRS, "1").send(&rb(c)),
+        ],
+    );
+    let logs = out_logs(logs_stream().decode(&m).unwrap());
+    logs.resource_logs[0].scope_logs[0]
+        .log_records
+        .iter()
+        .map(|r| r.attributes.len())
+        .collect()
+}
+
+#[test]
+fn a_null_value_equals_a_null_and_the_zero_of_its_kind() {
+    // The second row stores a difference of 0: when its key, type and value
+    // equal the first row's it has the same parent, log record 1; otherwise
+    // the 0 is a parent id of its own, log record 0.
+    let none: Option<&[u8]> = None;
+    let cases = vec![
+        (1, vec![("str", strs(&[None, None]))], true),
+        (1, vec![("str", strs(&[None, Some("")]))], true),
+        (1, vec![], true),
+        (1, vec![("str", strs(&[None, Some("x")]))], false),
+        (2, vec![("int", i64s(&[None, None]))], true),
+        (2, vec![("int", i64s(&[None, Some(0)]))], true),
+        (2, vec![], true),
+        (2, vec![("int", i64s(&[None, Some(1)]))], false),
+        (3, vec![("double", f64s(&[None, None]))], true),
+        (3, vec![("double", f64s(&[Some(0.0), None]))], true),
+        (3, vec![], true),
+        (
+            3,
+            vec![("double", f64s(&[Some(f64::NAN), Some(f64::NAN)]))],
+            false,
+        ),
+        (4, vec![("bool", bools(&[None, None]))], true),
+        (4, vec![("bool", bools(&[None, Some(false)]))], true),
+        (4, vec![], true),
+        (4, vec![("bool", bools(&[None, Some(true)]))], false),
+        (7, vec![("bytes", bins(&[none, none]))], true),
+        (7, vec![("bytes", bins(&[Some(&[][..]), none]))], true),
+        (7, vec![], true),
+        (7, vec![("bytes", bins(&[none, Some(&[0][..])]))], false),
+        // Maps, slices and empty values never continue a run.
+        (0, vec![], false),
+    ];
+    for (t, cols, same) in cases {
+        let want = if same { vec![0, 2] } else { vec![1, 1] };
+        let what = format!(
+            "type {t}, {:?}",
+            cols.iter().map(|c| c.0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            attributes_per_record(&[0, 1], &[1, 0], t, &cols),
+            want,
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn sixteen_bit_ids_and_parent_ids_wrap_at_sixteen_bits() {
+    // Log ids 1 and 1 + 65535, which wraps to 0; attribute parents 65535 and
+    // 65535 + 2, which wraps to 1: the second attribute is on the first log
+    // record, the first is on none.
+    let cols = [("str", strs(&[Some("v"), Some("v")]))];
     assert_eq!(
-        kind(Stream::new(Signal::Logs, l).decode(&m)),
-        ErrorKind::TooLarge
+        attributes_per_record(&[1, 65535], &[65535, 2], 1, &cols),
+        [1, 0]
     );
 }
 
@@ -1331,7 +1482,7 @@ fn every_truncation_is_an_error_or_valid_output() {
     for cut in 0..m.len() {
         let mut s = traces_stream();
         if let Ok(b) = s.decode(&m[..cut]) {
-            for r in b.requests(100) {
+            for r in built(b, 100) {
                 let _ = r;
             }
         }
@@ -1344,7 +1495,7 @@ fn every_truncation_is_an_error_or_valid_output() {
     });
     for cut in 0..m.len() {
         if let Ok(b) = logs_stream().decode(&m[..cut]) {
-            for r in b.requests(100) {
+            for r in built(b, 100) {
                 let _ = r;
             }
         }
@@ -1364,20 +1515,25 @@ fn every_flipped_byte_is_an_error_or_valid_output() {
         .0,
         attr_kinds_message(&[0xbf, 0x61, b'a', 0x01, 0xff], &[0x9f, 0x01, 0xff]),
     ];
-    for (k, m) in msgs.iter().enumerate() {
-        let signal = if k < 2 { Signal::Traces } else { Signal::Logs };
-        for at in 0..m.len() {
+    // One thread per message and mask: the cases are independent.
+    std::thread::scope(|sc| {
+        for (k, m) in msgs.iter().enumerate() {
+            let signal = if k < 2 { Signal::Traces } else { Signal::Logs };
             for mask in [0xffu8, 0x01, 0x80] {
-                let mut x = m.clone();
-                x[at] ^= mask;
-                if let Ok(b) = Stream::new(signal, Limits::default()).decode(&x) {
-                    for r in b.requests(100) {
-                        let _ = r;
+                sc.spawn(move || {
+                    for at in 0..m.len() {
+                        let mut x = m.clone();
+                        x[at] ^= mask;
+                        if let Ok(b) = Stream::new(signal, Limits::default()).decode(&x) {
+                            for r in built(b, 100) {
+                                let _ = r;
+                            }
+                        }
                     }
-                }
+                });
             }
         }
-    }
+    });
 }
 
 #[test]

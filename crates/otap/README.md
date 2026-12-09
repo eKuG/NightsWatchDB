@@ -7,25 +7,56 @@ gRPC or protobuf library; the caller hands it the bytes of each
 
 ```rust
 let mut stream = Stream::new(Signal::Traces, Limits::default());
-let declared = stream.measure(&message)?;   // cheap: headers only
-let batch = stream.decode(&message)?;       // keeps the stream's dictionaries
-let (id, rows, len) = (batch.batch_id(), batch.rows(), batch.otlp_len());
-for request in batch.requests(4 << 20) {    // OTLP bytes, built one at a time
-    send(request?);
+let need = stream.measure(&message)?;         // headers only
+let batch = stream.decode(&message)?;         // keeps the stream's dictionaries
+let kept = stream.held_bytes();               // kept until the next message
+let plan = batch.plan(4 << 20);               // exact, nothing built
+for request in batch.requests(4 << 20) {
+    let bytes = request?.build()?;            // one allocation of request.len()
+    send(bytes);
 }
 ```
 
 - A `Stream` holds the Arrow dictionaries of one gRPC stream. After any error
   from `decode` the stream cannot be used again, and every later call returns
   an error, because its dictionaries may be half updated.
-- `measure` reads only the message and the IPC headers. It returns the bytes the
-  message declares once decompressed, and refuses a message over the bound
-  before anything is decompressed.
-- `Batch::otlp_len` is known at decode time without building the output. The
-  requests of `requests(usize::MAX)` add up to exactly that.
-- `requests(target)` splits between root rows (spans or log records), never
-  inside one. A request holds at least one row, so one row larger than the
-  target is a request on its own. For metrics see "Metrics" below.
+- `measure` reads the message and its IPC headers (and, in an uncompressed
+  body, the offsets of the map and slice values) and allocates nothing from
+  what they declare. Together with 64 KiB for each message, it is an upper
+  bound of the heap that decoding the message and holding its `Batch` take
+  beyond the message:
+  - the IPC bodies, copied, and decompressed or realigned where they need it;
+    the values of a dictionary are copied out of their body;
+  - for every row the headers declare, the vectors this crate builds for its
+    table (44 bytes for spans and logs, 69 for metrics, 26 for attributes, 30
+    for events, links and exemplars, 34 for data points; `tables::row_bytes`
+    lists them), and 4 bytes for each column that comes through a dictionary;
+  - 320 bytes for each column the model reads and 2 KiB for each payload;
+    192 bytes for each dictionary chunk a column reads; 4 KiB for each new
+    payload type and each schema twice;
+  - the CBOR item list of the longest map or slice value (40 bytes a byte,
+    at most `max_cbor_elements` items) and the classes of long dictionary
+    entries (100 bytes each);
+  - what the message adds to `held_bytes`.
+  On the reference streams (fixtures and corpus) `measure` is 0.6 to 5.6 times
+  the real peak, 2.2 at the median; it is highest for messages that replace a
+  schema, whose old state is freed while the new one is built.
+- `held_bytes` is an upper bound of what the stream keeps between messages:
+  every dictionary chunk at the size its buffers declare plus 512 bytes (a
+  chunk is copied out of its IPC body, so bytes that no buffer uses are not
+  kept), every schema as counted for `max_schema_bytes`, 4 KiB for each
+  payload type, and 40 bytes for each map or slice value of at least 1 KiB in
+  a dictionary that a message checked, so that later messages do not parse it
+  again.
+- `Batch::plan(target)` gives the number of requests, their total bytes and the
+  largest, exactly, without building any. `otlp_len()` is
+  `plan(usize::MAX).total_bytes`. `requests(target)` gives each request
+  with its `len()` known; `build()` writes it into one allocation of exactly
+  that size.
+- Requests split between root rows (spans or log records), never inside one.
+  A request holds at least one row, so one row larger than the target is a
+  request on its own, and no larger than `max_row_bytes`. For metrics see
+  "Metrics" below.
 
 ## How a message is decoded
 
@@ -85,8 +116,9 @@ the reference does not read it, so this is an extension.
   checked, then left out. A metric with no data points is written with its data
   field only if its type has one.
 - `max_root_rows` counts metrics. `max_child_rows` applies to each data point,
-  exemplar and attribute table separately. `max_row_bytes` bounds one data point
-  with its attributes and exemplars, and the header of a metric on its own.
+  exemplar and attribute table separately. `max_row_bytes` bounds the request
+  that holds one data point with its attributes and exemplars under the
+  metric's header, resource and scope, or a metric without points.
   The length of a list is bounded only by `max_ipc_bytes`, since its elements
   are in the IPC body.
 - `Batch::rows()` counts metrics. A metric with many points is split between
@@ -124,16 +156,36 @@ Every value is accepted at the bound and refused above it with
 | `max_child_rows` | 16,000,000 | rows of one attribute, event, link, data point or exemplar table of one batch |
 | `max_cbor_depth` | 32 | nesting of a map or slice value |
 | `max_cbor_elements` | 100,000 | values and keys in one map or slice value |
-| `max_row_bytes` | 64 MiB | one root row as OTLP, with its attributes, events and links; for metrics one data point with its attributes and exemplars |
-| `max_otlp_bytes` | 2 GiB | all the OTLP of one batch; rows that share a resource but are not next to each other repeat it, so the other bounds do not imply this one |
+| `max_row_bytes` | 64 MiB | the request one root row needs alone: the row as OTLP, with its attributes, events and links, under its resource and scope; for metrics one data point with its attributes and exemplars under the metric's header |
+| `max_schema_bytes` | 32 MiB | what one schema holds once converted, counted from the flatbuffer before it is converted: 128 bytes a field plus its name and timezone, 64 more if it is dictionary-encoded, 128 bytes a metadata entry plus its key and value, each field counted every time the flatbuffer refers to it; the largest schema of the reference fixtures counts 6,429 bytes |
 
 Other checks that do not have a setting: a `schema_id` over 1 KiB; ids of root
-rows, events and links must be distinct; ids and parent ids stay inside the
-range of their column; times may not be before the epoch; value types above 7,
+rows, events and links must be distinct; value types above 7,
 CBOR tags, non-text map keys and integers above the `i64` range are invalid;
 bytes after a CBOR value or after the end-of-stream marker are invalid; only
 zstd buffer compression is accepted; big-endian data and IPC metadata older than
 version 4 are refused.
+
+## What the reference consumer does that this crate mirrors
+
+- A null value, or an absent value column, is the zero of its kind when two
+  attribute rows are compared for a quasi-delta parent id: a null equals a null
+  and `""`, 0, 0.0, false or empty bytes; a NaN equals nothing; maps, slices and
+  empty values never continue a run.
+- Id and parent id sums are unsigned and wrap at the width the reference reads
+  them in: 16 bits for resource, scope, span, log and metric ids, for event,
+  link and data point parents, and for resource, scope, span, log and metric
+  attribute parents; 32 bits for event, link, data point and exemplar ids, for
+  exemplar parents and for their attribute parents.
+- A time is its `int64` column read bit for bit as `uint64`, so a time of 2^63
+  or more, which arrives negative, is kept.
+- A span ends at its start plus its duration, wrapping in 64 bits, so a
+  negative duration gives an end before the start.
+
+Values of consecutive rows are compared as the reference does, by bytes, but
+two dictionary entries longer than 256 bytes are compared once per message:
+each is hashed once and joined to the class of the first entry with the same
+hash and bytes.
 
 ## What it does not do
 
@@ -149,7 +201,11 @@ version 4 are refused.
 
 `tests/fixtures/` holds streams produced by the reference implementation, with
 the OTLP its consumer returned (see `tests/fixtures/README.md`);
-`tests/fixtures.rs` compares this crate's output with them byte for byte. The
+`tests/fixtures.rs` compares this crate's output with them byte for byte.
+`tests/decode_reference.rs` does the same for the streams of `tests/corpus/`
+when it is there (it is not committed; `tests/gen/README.md` says how to make
+it) and checks the plan and the splitting of every stream at hand.
+`tests/decode_hold.rs` counts the heap against `measure` and `held_bytes`. The
 unit tests in `src/tests.rs` and `src/tests/metrics.rs` build streams with the Arrow IPC writer and cover
 the variants the fixtures cannot show: every limit at and over its bound,
 truncation at every byte offset, flipped bytes, replacement and delta

@@ -76,20 +76,18 @@ fn put_varint_list<S: Sink>(
     })
 }
 
-/// The id of each data point's metric, resolved: a running sum, or the value
-/// itself under `plain`. A null reads as zero, as in the reference consumer.
-fn metric_ids(raw: Option<Uints>, plain: bool, rows: usize) -> Result<Vec<u32>, Error> {
-    let mut out = Vec::with_capacity(rows);
-    let mut acc = 0u64;
-    for i in 0..rows {
-        let v = u64::from(raw.as_ref().and_then(|r| r.get(i)).unwrap_or(0));
-        acc = if plain { v } else { acc + v };
-        if acc > u64::from(u16::MAX) {
-            return Err(invalid("a data point's metric id passes its range"));
-        }
-        out.push(acc as u32);
-    }
-    Ok(out)
+/// The id of each data point's metric, resolved: a running sum in 16 bits
+/// that wraps as the reference's does, or the value itself under `plain`. A
+/// null reads as zero, as in the reference consumer.
+fn metric_ids(raw: Option<Uints>, plain: bool, rows: usize) -> Vec<u32> {
+    let mut acc = 0u32;
+    (0..rows)
+        .map(|i| {
+            let v = raw.as_ref().and_then(|r| r.get(i)).unwrap_or(0);
+            acc = if plain { v } else { acc.wrapping_add(v) } & u32::from(u16::MAX);
+            acc
+        })
+        .collect()
 }
 
 // ---- exemplars ----
@@ -127,15 +125,13 @@ impl Exemplars {
         let (mut prev, mut last) = (0u32, Last::Nothing);
         for i in 0..n {
             let v = raw.as_ref().and_then(|c| c.get(i)).unwrap_or(0);
-            let delta = |prev: u32| {
-                prev.checked_add(v)
-                    .ok_or_else(|| invalid("an exemplar parent id passes its range"))
-            };
+            // The reference sums in 32 bits, so a difference may wrap back to
+            // a smaller parent.
             let p = if plain {
                 v
             } else if let Some(x) = get(&int, i) {
                 if last == Last::Int(x) {
-                    delta(prev)?
+                    prev.wrapping_add(v)
                 } else {
                     last = Last::Int(x);
                     v
@@ -143,13 +139,13 @@ impl Exemplars {
             } else if let Some(x) = get(&double, i) {
                 // Equal as numbers: a NaN never continues a run.
                 if matches!(last, Last::Double(y) if y == x) {
-                    delta(prev)?
+                    prev.wrapping_add(v)
                 } else {
                     last = Last::Double(x);
                     v
                 }
             } else {
-                delta(prev)?
+                prev.wrapping_add(v)
             };
             parent.push(p);
             prev = p;
@@ -182,7 +178,7 @@ impl Exemplars {
         } else if let Some(v) = get(&self.double, i) {
             s.fixed64(3, v.to_bits());
         }
-        let t = time(get(&self.time, i).unwrap_or(0))?;
+        let t = time(get(&self.time, i).unwrap_or(0));
         if t != 0 {
             s.fixed64(2, t);
         }
@@ -340,11 +336,11 @@ impl Dps {
             return Ok(None);
         }
         let r = reader(&d);
-        let id = ids(&r, "id", u32::MAX, "a data point id")?;
+        let id = ids(&r, "id", u32::MAX)?;
         if !distinct(&id) {
             return Err(invalid("two data points have the same id"));
         }
-        let parent = metric_ids(r.uints("parent_id")?, d.plan.plain.contains("parent_id"), n)?;
+        let parent = metric_ids(r.uints("parent_id")?, d.plan.plain.contains("parent_id"), n);
         let cols = match kind {
             Kind::Number => Cols::Number {
                 int: r.col("int_value")?,
@@ -417,8 +413,8 @@ impl Dps {
     /// highest first except that the attributes come last for most kinds.
     fn emit<S: Sink>(&self, i: usize, s: &mut S) -> Result<(), Error> {
         let flags = get(&self.flags, i).unwrap_or(0);
-        let t = time(get(&self.time, i).unwrap_or(0))?;
-        let start = time(get(&self.start, i).unwrap_or(0))?;
+        let t = time(get(&self.time, i).unwrap_or(0));
+        let start = time(get(&self.start, i).unwrap_or(0));
         let times = |s: &mut S| {
             if t != 0 {
                 s.fixed64(3, t);

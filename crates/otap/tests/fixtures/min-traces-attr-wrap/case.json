@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "the smallest list of double attribute values (1, NaN, 2) whose producer order makes a span attribute parent id difference wrap in 16 bits",
+  "messages": 1,
+  "upstream_loss": []
+}

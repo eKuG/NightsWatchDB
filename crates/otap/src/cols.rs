@@ -4,6 +4,7 @@
 //! dictionary value is ever copied.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -17,6 +18,7 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 
 use crate::error::{Error, invalid};
+use crate::ipc::Checked;
 use crate::schema::Plan;
 
 /// An array type whose element a row can read.
@@ -58,6 +60,21 @@ impl<T: ArrowPrimitiveType> Access for PrimitiveArray<T> {
     }
 }
 
+/// String and binary arrays, read as bytes.
+pub(crate) trait Bytes: Access {
+    fn bytes(&self, i: usize) -> &[u8];
+}
+impl Bytes for StringArray {
+    fn bytes(&self, i: usize) -> &[u8] {
+        self.value(i).as_bytes()
+    }
+}
+impl Bytes for BinaryArray {
+    fn bytes(&self, i: usize) -> &[u8] {
+        self.value(i)
+    }
+}
+
 pub(crate) type Str = Col<StringArray>;
 pub(crate) type Bin = Col<BinaryArray>;
 pub(crate) type Fixed = Col<FixedSizeBinaryArray>;
@@ -80,12 +97,18 @@ struct Chunks<A> {
 }
 
 impl<A: Access> Chunks<A> {
-    fn at(&self, g: usize) -> A::Item<'_> {
+    /// The chunk that holds value `g`, and the index of the value in it.
+    fn find(&self, g: usize) -> (usize, usize) {
         if self.arrs.len() == 1 {
-            return self.arrs[0].at(g);
+            return (0, g);
         }
         let c = self.starts.partition_point(|&s| s as usize <= g) - 1;
-        self.arrs[c].at(g - self.starts[c] as usize)
+        (c, g - self.starts[c] as usize)
+    }
+
+    fn at(&self, g: usize) -> A::Item<'_> {
+        let (c, j) = self.find(g);
+        self.arrs[c].at(j)
     }
 }
 
@@ -110,6 +133,96 @@ impl<A: Access> Col<A> {
             Src::Plain(a) => a.at(i),
             Src::Dict { keys, chunks } => chunks.at(keys[i] as usize),
         })
+    }
+
+    /// The dictionary entry row `i` reads, if the column is dictionary-coded
+    /// and the row is not null: rows with the same entry have the same value.
+    pub(crate) fn key(&self, i: usize) -> Option<u32> {
+        match &self.src {
+            Src::Dict { keys, .. } if self.nulls.as_ref().is_none_or(|n| n.is_valid(i)) => {
+                Some(keys[i])
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Values up to this length are compared byte by byte.
+pub(crate) const SHORT: usize = 256;
+
+/// Which entries of one dictionary hold equal values, learned while one
+/// table is read. Each long entry that a comparison meets is hashed once,
+/// with a key chosen per process, and compared by bytes with at most the
+/// first entry of equal hash; entries with equal bytes share a class. So rows
+/// that alternate between long entries cost the entries once, not once per
+/// row. It holds about 100 bytes per long entry met.
+#[derive(Default)]
+pub(crate) struct Same {
+    /// Entry: its hash and its class (the first entry with equal bytes).
+    class: HashMap<u32, (u64, u32)>,
+    /// The first entry met with each hash.
+    first: HashMap<u64, u32>,
+    keys: RandomState,
+}
+
+impl Same {
+    fn class<'v>(&mut self, e: u32, v: &[u8], entry: impl Fn(u32) -> &'v [u8]) -> (u64, u32) {
+        if let Some(c) = self.class.get(&e) {
+            return *c;
+        }
+        let h = self.keys.hash_one(v);
+        let c = match self.first.get(&h) {
+            Some(&f) if entry(f) == v => f,
+            Some(_) => e,
+            None => {
+                self.first.insert(h, e);
+                e
+            }
+        };
+        self.class.insert(e, (h, c));
+        (h, c)
+    }
+}
+
+impl<A: Bytes> Col<A> {
+    /// The bytes of row `i`; a null is empty.
+    fn bytes(&self, i: usize) -> &[u8] {
+        match &self.src {
+            _ if self.nulls.as_ref().is_some_and(|n| n.is_null(i)) => &[],
+            Src::Plain(a) => a.bytes(i),
+            Src::Dict { keys, .. } => self.entry(keys[i]),
+        }
+    }
+
+    fn entry(&self, e: u32) -> &[u8] {
+        match &self.src {
+            Src::Dict { chunks, .. } => {
+                let (c, j) = chunks.find(e as usize);
+                chunks.arrs[c].bytes(j)
+            }
+            Src::Plain(_) => &[],
+        }
+    }
+
+    /// Whether rows `a` and `b` hold equal bytes, a null being empty. Rows
+    /// that read one dictionary entry are equal at once, and two long entries
+    /// are compared through `same`, so the cost per row does not grow with
+    /// the length of a shared value.
+    pub(crate) fn same_bytes(&self, a: usize, b: usize, same: &mut Same) -> bool {
+        let (x, y) = (self.bytes(a), self.bytes(b));
+        if x.len() != y.len() {
+            return false;
+        }
+        match (self.key(a), self.key(b)) {
+            (Some(p), Some(q)) if p == q => true,
+            (Some(p), Some(q)) if x.len() > SHORT => {
+                let entry = |e| self.entry(e);
+                let (hp, cp) = same.class(p, x, entry);
+                let (hq, cq) = same.class(q, y, entry);
+                cp == cq || (hp == hq && x == y)
+            }
+            _ => x == y,
+        }
     }
 }
 
@@ -202,6 +315,7 @@ pub(crate) struct Reader<'a> {
     pub batch: &'a RecordBatch,
     pub plan: &'a Plan,
     pub dicts: &'a HashMap<i64, Vec<ArrayRef>>,
+    pub checked: &'a HashMap<i64, Checked>,
 }
 
 fn union(a: Option<&NullBuffer>, b: Option<&NullBuffer>) -> Option<NullBuffer> {
@@ -209,6 +323,13 @@ fn union(a: Option<&NullBuffer>, b: Option<&NullBuffer>) -> Option<NullBuffer> {
 }
 
 impl Reader<'_> {
+    /// What earlier messages learned of the dictionary of the column at
+    /// `path`, if it comes through one.
+    pub(crate) fn checked(&self, path: &str) -> Option<Checked> {
+        let r = self.plan.dict_of.get(path)?;
+        self.checked.get(&r.id).cloned()
+    }
+
     fn find(&self, path: &str) -> Result<Option<(ArrayRef, Option<NullBuffer>)>, Error> {
         let Some((outer, inner)) = path.split_once('.') else {
             return Ok(self.batch.column_by_name(path).map(|c| (c.clone(), None)));

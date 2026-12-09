@@ -188,13 +188,15 @@ const DUPLICATE_KEYS: &[&str] = &[
 ];
 
 /// Messages in which the workspace's metric decoder rejects points, from the
-/// reference output as much as from this crate's: the metric has no name, or
-/// a histogram or sum has no aggregation temporality. Both are in the inputs.
+/// reference output as much as from this crate's: the metric has no name, a
+/// histogram or sum has no aggregation temporality, or a time is 2^63 or more.
+/// All are in the inputs.
 const REJECTED_BY_THE_STORE: &[&str] = &[
     "metrics-edge-attributes/0",
     "metrics-exemplars-flags-metadata/0",
     "metrics-exp-histogram/0",
     "metrics-histogram/0",
+    "min-metrics-time-past-i64/0",
 ];
 
 #[test]
@@ -234,6 +236,7 @@ fn every_case_matches_the_reference_output() {
             let otlp_len = batch.otlp_len();
             let got: Vec<Vec<u8>> = batch
                 .requests(usize::MAX)
+                .map(|r| r.and_then(|r| r.build()))
                 .collect::<Result<_, _>>()
                 .unwrap_or_else(|e| panic!("{case} message {n}: {e}"));
             assert!(got.len() <= 1, "{case} message {n}: one request expected");
@@ -268,7 +271,7 @@ fn every_case_matches_the_reference_output() {
             }
         }
     }
-    assert_eq!(cases, 32);
+    assert_eq!(cases, 40);
     assert_eq!(map_order, MAP_ORDER);
     assert_eq!(duplicate_keys, DUPLICATE_KEYS);
     assert_eq!(rejected, REJECTED_BY_THE_STORE);
