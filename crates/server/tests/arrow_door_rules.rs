@@ -15,7 +15,8 @@ use nwdb_server::{
 use serde_json::Value;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const T: Duration = Duration::from_secs(30);
@@ -267,6 +268,121 @@ async fn a_batch_over_arrow_batch_bytes_is_too_large_and_nothing_of_it_is_stored
         assert_room_full(&server, "arrow_batch_bytes").await;
         server.shutdown().await.unwrap();
     }
+}
+
+/// The first message of logs-basic as the door cuts it with
+/// `arrow_request_bytes` 1: its rows and its requests.
+fn logs_basic_cut() -> (Case, u64, u64) {
+    let case = load("logs-basic");
+    let mut d = nwdb_otap::Stream::new(nwdb_otap::Signal::Logs, Default::default());
+    let batch = d.decode(&case.messages[0]).unwrap();
+    let (rows, requests) = (batch.rows(), batch.plan(1).requests);
+    assert!(requests > 2, "{requests} requests");
+    (case, rows, requests)
+}
+
+/// The store refuses a request while its buffer is full, which clears as it
+/// flushes. A request of a batch that the store refuses for a moment is
+/// offered again until it is taken: the batch is answered OK once, every row
+/// is stored once (log records have no identity that would hide a second
+/// copy), and the stream goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_store_refuses_for_a_moment_is_stored_once_when_there_is_room() {
+    let (case, rows, requests) = logs_basic_cut();
+    let dir = tempfile::tempdir().unwrap();
+    // Below buffer_bytes: only a flush empties the buffer, so every request
+    // after the first is refused until the test flushes.
+    let server = start(&dir, |o| {
+        o.engine.max_buffered_bytes = 1;
+        o.arrow_request_bytes = 1;
+        o.budget_wait = Duration::from_secs(5);
+    })
+    .await;
+    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+    let mut s = Arrow::open(&mut send, ARROW_LOGS, None).await;
+    s.send(&case.messages[0]);
+    let done = Arc::new(AtomicBool::new(false));
+    let flusher = {
+        let (engine, done) = (server.engine().clone(), done.clone());
+        tokio::spawn(async move {
+            let mut flushes = 0;
+            while !done.load(Ordering::SeqCst) && flushes < 1000 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let e = engine.clone();
+                tokio::task::spawn_blocking(move || e.flush().unwrap())
+                    .await
+                    .unwrap();
+                flushes += 1;
+            }
+        })
+    };
+    let st = s.status(T).await;
+    done.store(true, Ordering::SeqCst);
+    flusher.await.unwrap();
+    assert_eq!((st.batch_id, st.status_code), (case.ids()[0], OK), "{st:?}");
+    s.end();
+    let (more, end) = s.finish(T).await;
+    assert!(more.is_empty(), "{more:?}");
+    assert_eq!((end.code, end.trailers_only), (OK, false), "{end:?}");
+    flush(&server).await;
+    let engine = server.engine().stats();
+    assert_eq!(engine.records_ingested, requests);
+    assert_eq!(engine.log_rows, rows, "rows stored");
+    let c = stats(&server).await;
+    for (name, want) in [
+        ("arrow_batches_ok", 1),
+        ("arrow_batches_without_status", 0),
+        ("arrow_batches_without_status_partly_stored", 0),
+        ("arrow_requests_stored", requests),
+        ("arrow_streams_opened", 1),
+        ("arrow_streams_ended_sender_closed", 1),
+    ] {
+        assert_eq!(c[name], want, "{name}: {c}");
+    }
+    assert_room_full(&server, "refused for a moment").await;
+    server.shutdown().await.unwrap();
+}
+
+/// A later request that the store still refuses after `budget_wait` ends the
+/// stream without a status for its batch, as for any later request that
+/// cannot be stored: the sender sends the batch again, and what was stored
+/// of it is stored twice. The counters say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_the_store_refuses_beyond_budget_wait_ends_the_stream_without_a_status() {
+    let (case, _, _) = logs_basic_cut();
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, |o| {
+        o.engine.max_buffered_bytes = 1;
+        o.arrow_request_bytes = 1;
+        o.budget_wait = Duration::from_millis(300);
+    })
+    .await;
+    let mut send = connect::<Feed>(server.otlp_grpc_addr()).await;
+    let mut s = Arrow::open(&mut send, ARROW_LOGS, None).await;
+    s.send(&case.messages[0]);
+    let (statuses, end) = s.finish(T).await;
+    assert!(statuses.is_empty(), "{statuses:?}");
+    assert_eq!(
+        (end.code, end.trailers_only),
+        (UNAVAILABLE, false),
+        "{end:?}"
+    );
+    assert!(end.message.contains("buffered"), "{end:?}");
+    assert_eq!(server.engine().stats().records_ingested, 1);
+    let c = stats(&server).await;
+    for (name, want) in [
+        ("arrow_batches_ok", 0),
+        ("arrow_batches_unavailable", 0),
+        ("arrow_batches_without_status", 1),
+        ("arrow_batches_without_status_partly_stored", 1),
+        ("arrow_requests_stored", 1),
+        ("arrow_streams_ended_error", 1),
+    ] {
+        assert_eq!(c[name], want, "{name}: {c}");
+    }
+    flush(&server).await;
+    assert_room_full(&server, "refused beyond budget_wait").await;
+    server.shutdown().await.unwrap();
 }
 
 fn without_copies(replies: Vec<Vec<u8>>) -> Vec<Value> {
@@ -575,6 +691,8 @@ async fn open_streams_are_bounded() {
         "{end:?}"
     );
     assert!(end.message.contains("max_arrow_streams"), "{end:?}");
+    let c = stats(&server).await;
+    assert_eq!(c["arrow_streams_ended_asked"], 1, "{c}");
     for m in &case.messages {
         s.send(m);
     }

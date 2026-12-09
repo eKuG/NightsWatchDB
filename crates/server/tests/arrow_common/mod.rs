@@ -533,6 +533,11 @@ pub async fn export_expected(server: &Server, case: &Case) {
 
 // ---- reading back ----
 
+/// The counters of `/api/v1/stats`.
+pub async fn stats(server: &Server) -> serde_json::Value {
+    serde_json::from_slice(&get(server, "/api/v1/stats").await).unwrap()
+}
+
 async fn get(server: &Server, target: &str) -> Vec<u8> {
     let r = common::http(server.api_addr(), "GET", target, "").await;
     assert_eq!(

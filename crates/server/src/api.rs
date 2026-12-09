@@ -70,6 +70,8 @@ struct Api {
     engine: Engine,
     fatal: Arc<Notify>,
     body: BodyLimits,
+    /// What the OpenTelemetry Arrow streams of the door did.
+    arrow: Arc<crate::door::arrow::Counts>,
 }
 
 /// Which `Host` headers the API answers to. A web page can make a browser send
@@ -224,6 +226,7 @@ pub(crate) fn router(
     fatal: Arc<Notify>,
     hosts: HostCheck,
     body: BodyLimits,
+    arrow: Arc<crate::door::arrow::Counts>,
 ) -> Router {
     let guard_state = Arc::new(Guard {
         hosts,
@@ -251,6 +254,7 @@ pub(crate) fn router(
             engine,
             fatal,
             body,
+            arrow,
         })
         .layer(from_fn_with_state(guard_state, guard))
 }
@@ -555,50 +559,51 @@ async fn healthz(State(api): State<Api>) -> Response {
 
 async fn stats(State(api): State<Api>) -> Response {
     let s = api.engine.stats();
-    json_response(
-        StatusCode::OK,
-        &json!({
-            "records_ingested": s.records_ingested,
-            "bytes_ingested": s.bytes_ingested,
-            "acked_lsn": s.acked_lsn,
-            "flushed_lsn": s.flushed_lsn,
-            "buffered_bytes": s.buffered_bytes,
-            "parts": s.parts,
-            "flushes": s.flushes,
-            "flushing": s.flushing,
-            "fatal": s.fatal,
-            "last_error": s.last_error,
-            "payload_logical_bytes": s.payload_logical_bytes,
-            "payload_unique_bytes": s.payload_unique_bytes,
-            "payload_stored_bytes": s.payload_stored_bytes,
-            "maintenance_passes": s.maintenance_passes,
-            "retention_parts_removed": s.retention_parts_removed,
-            "last_maintenance_error": s.last_maintenance_error,
-            "merges_done": s.merges_done,
-            "parts_merged_away": s.parts_merged_away,
-            "duplicate_spans_dropped": s.duplicate_spans_dropped,
-            "merge_input_bytes": s.merge_input_bytes,
-            "merge_output_bytes": s.merge_output_bytes,
-            "annotations_superseded": s.annotations_superseded,
-            "windows_with_many_parts": s.windows_with_many_parts,
-            "merging": s.merging,
-            "last_compaction_error": s.last_compaction_error,
-            "annotations_buffered": s.annotations_buffered,
-            "annotation_parts": s.annotation_parts,
-            "annotation_bytes": s.annotation_bytes,
-            "annotations_written": s.annotations_written,
-            "annotations_dropped": s.annotations_dropped,
-            "logs_buffered": s.logs_buffered,
-            "log_parts": s.log_parts,
-            "log_bytes": s.log_bytes,
-            "log_rows": s.log_rows,
-            "metrics_buffered": s.metrics_buffered,
-            "metric_parts": s.metric_parts,
-            "metric_bytes": s.metric_bytes,
-            "metric_points": s.metric_points,
-            "metric_points_deduplicated": s.metric_points_deduplicated,
-        }),
-    )
+    let mut body = json!({
+        "records_ingested": s.records_ingested,
+        "bytes_ingested": s.bytes_ingested,
+        "acked_lsn": s.acked_lsn,
+        "flushed_lsn": s.flushed_lsn,
+        "buffered_bytes": s.buffered_bytes,
+        "parts": s.parts,
+        "flushes": s.flushes,
+        "flushing": s.flushing,
+        "fatal": s.fatal,
+        "last_error": s.last_error,
+        "payload_logical_bytes": s.payload_logical_bytes,
+        "payload_unique_bytes": s.payload_unique_bytes,
+        "payload_stored_bytes": s.payload_stored_bytes,
+        "maintenance_passes": s.maintenance_passes,
+        "retention_parts_removed": s.retention_parts_removed,
+        "last_maintenance_error": s.last_maintenance_error,
+        "merges_done": s.merges_done,
+        "parts_merged_away": s.parts_merged_away,
+        "duplicate_spans_dropped": s.duplicate_spans_dropped,
+        "merge_input_bytes": s.merge_input_bytes,
+        "merge_output_bytes": s.merge_output_bytes,
+        "annotations_superseded": s.annotations_superseded,
+        "windows_with_many_parts": s.windows_with_many_parts,
+        "merging": s.merging,
+        "last_compaction_error": s.last_compaction_error,
+        "annotations_buffered": s.annotations_buffered,
+        "annotation_parts": s.annotation_parts,
+        "annotation_bytes": s.annotation_bytes,
+        "annotations_written": s.annotations_written,
+        "annotations_dropped": s.annotations_dropped,
+        "logs_buffered": s.logs_buffered,
+        "log_parts": s.log_parts,
+        "log_bytes": s.log_bytes,
+        "log_rows": s.log_rows,
+        "metrics_buffered": s.metrics_buffered,
+        "metric_parts": s.metric_parts,
+        "metric_bytes": s.metric_bytes,
+        "metric_points": s.metric_points,
+        "metric_points_deduplicated": s.metric_points_deduplicated,
+    });
+    for (name, n) in api.arrow.fields() {
+        body[name] = n.into();
+    }
+    json_response(StatusCode::OK, &body)
 }
 
 async fn get_trace(
@@ -1456,6 +1461,7 @@ mod tests {
         let engine = Engine::open(EngineOptions::new(dir.path()), Vec::new()).unwrap();
         let api = Api {
             engine: engine.clone(),
+            arrow: Default::default(),
             fatal: Arc::new(Notify::new()),
             body: BodyLimits {
                 max: 0,

@@ -531,6 +531,18 @@ For each message:
    the engine; a task of the batch stores the others. The decoded batch is
    given back once its last request is built. Between two requests, shutdown
    and a sender that is gone stop the batch, which then gets no status.
+9. When the engine has no room for a request (its memory buffer or its log
+   has too much waiting, which clears as it flushes: the refusal that the
+   `Export` door turns into `UNAVAILABLE` for the sender to retry), the door
+   keeps the request it built, under its charge, and offers it again every
+   50 ms until the engine takes it, for up to `budget_wait`, while the server
+   is not stopping and the sender is there. The stream reads nothing more
+   while its first request waits; a later request waits in the task of its
+   batch, and the stream goes on reading. Neither takes more of any pool than
+   it holds. If the engine still has no room after that, a batch of which
+   nothing is stored is answered `UNAVAILABLE`, and a batch of which a request
+   is stored gets no status and the stream ends `UNAVAILABLE` (the
+   later-message rule).
 
 Requests are cut at `arrow_request_bytes`, or smaller when a request that size
 could never be charged; never smaller because of what a sender sends. A
@@ -542,9 +554,9 @@ request the door cut itself is never run alone with the whole pool.
 | Situation | Answer |
 |---|---|
 | Every request of the batch durable | status `OK`; its `status_message` says how many rows the OTLP decoder left out, if any |
-| The engine has no room (`Unavailable`), a request fails to become durable, or the charge for the largest request is not free at once | status `UNAVAILABLE`; the stream goes on |
+| The engine has no room for the first request of the batch within `budget_wait` (step 9), a request fails to become durable, or the charge for the largest request is not free at once | status `UNAVAILABLE`; the stream goes on |
 | First message of the stream, nothing of its batch stored: not valid OTAP, over a decoder limit, more than the decoding pool, or more than `arrow_batch_bytes` | status `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`, then the stream ends with `grpc-status: 0`; a message that is not protobuf has no batch id and ends the stream with that code instead |
-| The same on a later message; a request the decoder refuses after the first request of its batch; a batch id used again while the batch that has it has no status; no budget, call slot or place among the un-acknowledged batches within `budget_wait`; no dictionary room (see Dictionaries) | no status for that batch; the statuses owed are sent, then `grpc-status: 14` (`UNAVAILABLE`) |
+| The same on a later message; a request the decoder refuses after the first request of its batch; a later request of a batch that the engine has no room for within `budget_wait` (step 9); a batch id used again while the batch that has it has no status; no budget, call slot or place among the un-acknowledged batches within `budget_wait`; no dictionary room (see Dictionaries) | no status for that batch; the statuses owed are sent, then `grpc-status: 14` (`UNAVAILABLE`) |
 | Below the protocol: bad framing, unknown `grpc-encoding`, zstd window, a message over the limit or over the bytes-read pool, `stall_timeout`, `receive_timeout` | the code `Export` gives for it, after the statuses owed; no status for that message |
 | The sender half-closes; no message within `arrow_idle_timeout`; the stream is older than `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
 | Shutdown | the stream stops reading; a batch stops between two requests without a status; the statuses owed are sent as their batches become durable, then `grpc-status: 14` |
@@ -579,14 +591,25 @@ the whole pool is too large, which on a first message is a permanent
 was answered `UNAVAILABLE` and every batch whose status it did not get before
 the stream ended. Everything the plan decides comes before the first request is
 stored, so a batch refused for its size, or answered `UNAVAILABLE` because its
-request charge was not free, has nothing stored. Requests of a re-sent batch
-that were already stored are stored again in exactly these cases: the engine had
-no room for a later request of the batch, or a request failed to become
-durable (those before it); the OTLP decoder refused a later request (those
-before it); shutdown or a sender that is gone stopped the batch between two
-requests (those before the stop); the status was lost on the way (all of
-them). Spans and metric points de-duplicate (a merge drops the copy; until then
-counts can include it); log records have no identity and are stored twice.
+request charge was not free or the engine had no room for its first request,
+has nothing stored. Requests of a re-sent batch that were already stored are
+stored again in exactly these cases, and no other:
+
+- the engine had no room for a later request of the batch for all of
+  `budget_wait` (the requests before it);
+- a request failed to become durable, which is a failure of the log (the
+  requests before it);
+- the OTLP decoder refused a later request (the requests before it);
+- shutdown or a sender that is gone stopped the batch between two requests
+  (the requests before the stop);
+- the status was lost on the way: the connection broke after the batch was
+  stored (all of them).
+
+`arrow_batches_without_status_partly_stored` counts the batches of the first,
+third and fourth case (the server cannot see the last one; the second is
+answered `UNAVAILABLE`). Spans and metric points de-duplicate (a merge drops
+the copy: `duplicate_spans_dropped` counts it; until then counts can include
+it); log records have no identity and are stored twice.
 
 Bounds, set in `ServerOptions`:
 
@@ -715,7 +738,21 @@ size and their rows), and for metrics `metrics_buffered` (points in the memory
 buffers), `metric_parts`, `metric_bytes` and `metric_points` (the live metric
 parts, their size and their points) and `metric_points_deduplicated` (points
 that flushes dropped because the same series and time came earlier in the same
-flush, and that merges dropped because an earlier input held them). The three `payload_*`
+flush, and that merges dropped because an earlier input held them), and
+what the OpenTelemetry Arrow streams did since the start: the streams that
+got a place (`arrow_streams_opened`) and why each ended
+(`arrow_streams_ended_sender_closed`, `arrow_streams_ended_asked`: asked to
+end for another stream's place or dictionary room,
+`arrow_streams_ended_age`, `arrow_streams_ended_idle`,
+`arrow_streams_ended_stopped`: shutdown, and `arrow_streams_ended_error`:
+everything else, a batch that ended the stream included); every batch read by
+its status (`arrow_batches_ok`, `arrow_batches_unavailable`,
+`arrow_batches_invalid_argument`, `arrow_batches_resource_exhausted`) or
+without one (`arrow_batches_without_status`), and of those the batches with
+one or more requests stored (`arrow_batches_without_status_partly_stored`,
+which their sender sends again: see "What a re-send can store twice"); and
+the requests the engine took (`arrow_requests_stored`; each is one record of
+`records_ingested`). The three `payload_*`
 fields are for the flushed parts: the large text (prompts, completions, tool definitions and
 results, and other long values) their spans hold, counting every use; the same
 text with each distinct piece counted once per part; and what that takes on

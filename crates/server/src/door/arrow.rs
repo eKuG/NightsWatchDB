@@ -29,6 +29,7 @@ use hyper::body::{Frame, Incoming};
 use nwdb_otap::ErrorKind;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -45,6 +46,11 @@ const METRICS_PATH: &str =
 const OK: u8 = 0;
 
 const STREAMS_LIMIT: &str = "the open Arrow streams (max_arrow_streams)";
+const AGE: &str = "the stream reached arrow_max_age; open a new one";
+/// How long a request the store refused for lack of room waits before it is
+/// offered again.
+const STORE_PAUSE: Duration = Duration::from_millis(50);
+const IDLE: &str = "no message within arrow_idle_timeout";
 const DICTS_LIMIT: &str = "the Arrow streams' dictionaries (arrow_dictionary_bytes)";
 
 /// The signal of an Arrow stream, or `None` when `req` is not one.
@@ -129,6 +135,8 @@ async fn run(
     };
     let mut stop = shared.stop.clone();
     let live = shared.arrow.join();
+    let counts = shared.arrow.counts.clone();
+    add(&counts.streams_opened);
     let target = target(&shared, signal);
     let mut p = Pipe {
         decoder: Some(nwdb_otap::Stream::new(otap, limits(&shared, signal))),
@@ -153,26 +161,36 @@ async fn run(
         signal,
         enc,
     };
-    let mut end = loop {
+    let (mut end, mut ended) = loop {
         while p.waiters.try_join_next().is_some() {}
         // On shutdown, or when asked to end, the stream stops reading. A
         // message that was read whole is stored and answered; one that was
         // not is dropped with its charges.
         let read = tokio::select! {
             biased;
-            () = stopped(&mut stop) => Err(Fail::new(
+            () = stopped(&mut stop) => break (Fail::new(
                 UNAVAILABLE,
                 "the server is shutting down; send the batches without a status again",
-            )),
-            () = live.end.notified() => Err(Fail::new(UNAVAILABLE, live.why())),
+            ), &counts.ended_stopped),
+            () = live.end.notified() => {
+                break (Fail::new(UNAVAILABLE, live.why()), live.asked_why(&counts));
+            }
             read = p.read() => read,
         };
         match read {
             Ok(read) => match p.store(read).await {
                 Ok(()) => p.first = false,
-                Err(end) => break end,
+                Err(end) => break (end, &counts.ended_error),
             },
-            Err(end) => break end,
+            Err(end) => {
+                let ended = match (end.0, end.1.as_str()) {
+                    (OK, "") => &counts.ended_sender_closed,
+                    (OK, AGE) => &counts.ended_age,
+                    (OK, IDLE) => &counts.ended_idle,
+                    _ => &counts.ended_error,
+                };
+                break (end, ended);
+            }
         }
     };
     // What the stream kept between messages goes first, then every status
@@ -187,7 +205,9 @@ async fn run(
         && let Some(why) = live.seen().asked.clone()
     {
         end = Fail::new(UNAVAILABLE, why);
+        ended = live.asked_why(&counts);
     }
+    add(ended);
     shared.arrow.leave(&live);
     drop(open);
     p.out.finish(end);
@@ -272,9 +292,9 @@ impl Pipe {
         let s = self.shared.clone();
         let left = s.max_age.saturating_sub(self.born.elapsed());
         let (wait, why) = if left < s.idle {
-            (left, "the stream reached arrow_max_age; open a new one")
+            (left, AGE)
         } else {
-            (s.idle, "no message within arrow_idle_timeout")
+            (s.idle, IDLE)
         };
         let (compressed, len) = self.body.head(wait, why, s.stall, self.enc).await?;
         let mark = Mark::new(self.live.clone());
@@ -346,7 +366,15 @@ impl Pipe {
         match owed.mark.id.filter(|_| self.first) {
             Some(id) => {
                 let tx = self.out.start();
-                let _ = tx.send((Frame::data(status(id, code, &why)), Some(owed.unacked)));
+                let Owed {
+                    unacked, mut mark, ..
+                } = owed;
+                if tx
+                    .send((Frame::data(status(id, code, &why)), Some(unacked)))
+                    .is_ok()
+                {
+                    mark.answer(code);
+                }
                 Fail::new(OK, "")
             }
             // Not a protobuf message: there is no batch id to answer.
@@ -466,7 +494,9 @@ impl Pipe {
         // The first request: nothing of the batch is stored before it, so a
         // refusal here is the batch's own.
         if let Some(request) = rest.build().await? {
-            rest.send(s, self.signal, request).await?;
+            let out = &self.out;
+            rest.send(s, self.signal, request, &mut owed.mark, || out.gone())
+                .await?;
         }
         Ok(rest)
     }
@@ -664,12 +694,21 @@ impl Rest {
     }
 
     /// Decodes `request` as an `Export` request, under the batch's charge for
-    /// its largest request, and hands it to the engine.
+    /// its largest request, and hands it to the engine. When the engine has no
+    /// room (its buffer or its log is full, which clears as it flushes), the
+    /// request is offered again every [`STORE_PAUSE`] until it is taken, for
+    /// up to `budget_wait`, while the server is not stopping and the sender
+    /// is there (`gone`). If it is still refused then, a first request makes
+    /// the batch `UNAVAILABLE`, as nothing of it is stored; a later one is
+    /// refused (`Err`): the batch gets no status and the stream ends, by the
+    /// later-message rule.
     async fn send(
         &mut self,
         shared: &Shared,
         signal: Signal,
         request: Vec<u8>,
+        mark: &mut Mark,
+        gone: impl Fn() -> bool,
     ) -> Result<(), Refused> {
         let (request, decoded) = tokio::task::spawn_blocking(move || {
             let decoded = signal.decode_with_stats(&request);
@@ -686,27 +725,48 @@ impl Rest {
         if batches.iter().all(|b| b.num_rows() == 0) {
             return Ok(());
         }
-        let reserve = self.reserve.take().expect("here between requests");
-        let (tx, rx) = oneshot::channel();
-        let stored = shared
-            .engine
-            .ingest(signal.tag(), request, batches, move |result| {
-                let _ = tx.send((result, reserve));
-            });
-        match stored {
-            Ok(()) => self.flight = Some(rx),
-            Err(e) => {
-                let fail = shared.fail(&e);
-                if fail.0 != UNAVAILABLE {
+        let mut refused_since = None;
+        loop {
+            // The charge goes with the request while it is on its way to the
+            // log, and stays here if the engine does not take it.
+            let charge = Arc::new(Mutex::new(self.reserve.take()));
+            let back = charge.clone();
+            let (tx, rx) = oneshot::channel();
+            let stored = shared.engine.ingest(
+                signal.tag(),
+                request.clone(),
+                batches.clone(),
+                move |result| {
+                    let reserve = locked(&back).take().expect("given once");
+                    let _ = tx.send((result, reserve));
+                },
+            );
+            let e = match stored {
+                Ok(()) => {
+                    mark.stored += 1;
+                    add(&shared.arrow.counts.requests_stored);
+                    self.flight = Some(rx);
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            self.reserve = locked(&charge).take();
+            let fail = shared.fail(&e);
+            if fail.0 != UNAVAILABLE {
+                return Err(fail.into());
+            }
+            let since = *refused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= shared.budget_wait || *shared.stop.borrow() || gone() {
+                if mark.stored > 0 {
                     return Err(fail.into());
                 }
-                // No room: the batch is answered UNAVAILABLE once what was
-                // taken is durable, and the stream goes on, its decoder
-                // intact.
+                // Nothing of the batch is stored: it is answered UNAVAILABLE
+                // and the stream goes on, its decoder intact.
                 self.unavailable = Some(fail.1);
+                return Ok(());
             }
+            tokio::time::sleep(STORE_PAUSE).await;
         }
-        Ok(())
     }
 
     /// Waits until the request on its way to the log is durable; its charge
@@ -725,26 +785,30 @@ impl Rest {
     }
 
     /// Stores the rest of the batch and sends its status: OK, with the rows
-    /// the OTLP decoder left out, or UNAVAILABLE when a request was refused
-    /// or failed. Between requests, shutdown and a sender that is gone stop
-    /// the batch without a status; a request the decoder refuses ends the
+    /// the OTLP decoder left out, or UNAVAILABLE when a request failed to
+    /// become durable. Between requests, shutdown and a sender that is gone
+    /// stop the batch without a status; a request the decoder refuses, or
+    /// that the engine still has no room for after `budget_wait`, ends the
     /// stream without one.
-    async fn finish(mut self, owed: Owed, shared: Arc<Shared>, signal: Signal, tx: Sender) {
+    async fn finish(mut self, mut owed: Owed, shared: Arc<Shared>, signal: Signal, tx: Sender) {
         loop {
             self.land(&shared).await;
             let request = match self.build().await {
                 Ok(Some(request)) => request,
                 Ok(None) => break,
                 Err(e) => {
-                    owed.mark.live.ask(not_acknowledged(&reason(e)));
+                    owed.mark.live.fail(not_acknowledged(&reason(e)));
                     return;
                 }
             };
             if *shared.stop.borrow() || tx.is_closed() {
                 return;
             }
-            if let Err(e) = self.send(&shared, signal, request).await {
-                owed.mark.live.ask(not_acknowledged(&reason(e)));
+            if let Err(e) = self
+                .send(&shared, signal, request, &mut owed.mark, || tx.is_closed())
+                .await
+            {
+                owed.mark.live.fail(not_acknowledged(&reason(e)));
                 return;
             }
         }
@@ -757,11 +821,16 @@ impl Rest {
             unacked,
             slot,
             wire,
-            mark,
+            mut mark,
         } = owed;
         drop((slot, wire));
         let id = mark.id.unwrap_or(0);
-        let _ = tx.send((Frame::data(status(id, code, &message)), Some(unacked)));
+        if tx
+            .send((Frame::data(status(id, code, &message)), Some(unacked)))
+            .is_ok()
+        {
+            mark.answer(code);
+        }
     }
 }
 
@@ -953,15 +1022,86 @@ fn status(id: i64, code: u8, message: &str) -> Bytes {
 // ---- the open streams ----
 
 /// The open Arrow streams as each one sees the others, so that a stream that
-/// needs a place or dictionary room can ask another to end.
+/// needs a place or dictionary room can ask another to end, and what all of
+/// them did.
 #[derive(Default)]
-pub(crate) struct Streams(Mutex<Vec<Arc<Live>>>);
+pub(crate) struct Streams {
+    open: Mutex<Vec<Arc<Live>>>,
+    pub counts: Arc<Counts>,
+}
+
+/// What the Arrow streams did since the server started, as `/api/v1/stats`
+/// reports it. Every stream that got a place counts once as opened and once
+/// by why it ended; every batch read counts once by its answer, or as
+/// without a status.
+#[derive(Default)]
+pub(crate) struct Counts {
+    streams_opened: AtomicU64,
+    ended_sender_closed: AtomicU64,
+    ended_asked: AtomicU64,
+    ended_age: AtomicU64,
+    ended_idle: AtomicU64,
+    ended_stopped: AtomicU64,
+    ended_error: AtomicU64,
+    batches_ok: AtomicU64,
+    batches_unavailable: AtomicU64,
+    batches_invalid_argument: AtomicU64,
+    batches_resource_exhausted: AtomicU64,
+    batches_without_status: AtomicU64,
+    /// Batches without a status of which one or more requests were stored:
+    /// their sender sends them again, and those requests are stored twice.
+    batches_without_status_partly_stored: AtomicU64,
+    /// Requests handed to the engine and taken by it.
+    requests_stored: AtomicU64,
+}
+
+impl Counts {
+    pub(crate) fn fields(&self) -> [(&'static str, u64); 14] {
+        let n = |c: &AtomicU64| c.load(Relaxed);
+        [
+            ("arrow_streams_opened", n(&self.streams_opened)),
+            (
+                "arrow_streams_ended_sender_closed",
+                n(&self.ended_sender_closed),
+            ),
+            ("arrow_streams_ended_asked", n(&self.ended_asked)),
+            ("arrow_streams_ended_age", n(&self.ended_age)),
+            ("arrow_streams_ended_idle", n(&self.ended_idle)),
+            ("arrow_streams_ended_stopped", n(&self.ended_stopped)),
+            ("arrow_streams_ended_error", n(&self.ended_error)),
+            ("arrow_batches_ok", n(&self.batches_ok)),
+            ("arrow_batches_unavailable", n(&self.batches_unavailable)),
+            (
+                "arrow_batches_invalid_argument",
+                n(&self.batches_invalid_argument),
+            ),
+            (
+                "arrow_batches_resource_exhausted",
+                n(&self.batches_resource_exhausted),
+            ),
+            (
+                "arrow_batches_without_status",
+                n(&self.batches_without_status),
+            ),
+            (
+                "arrow_batches_without_status_partly_stored",
+                n(&self.batches_without_status_partly_stored),
+            ),
+            ("arrow_requests_stored", n(&self.requests_stored)),
+        ]
+    }
+}
+
+fn add(c: &AtomicU64) {
+    c.fetch_add(1, Relaxed);
+}
 
 /// What the other streams see of one stream.
 struct Live {
     state: Mutex<Seen>,
     /// Told once, when the stream is asked to end.
     end: Notify,
+    counts: Arc<Counts>,
 }
 
 struct Seen {
@@ -977,6 +1117,8 @@ struct Seen {
     dict: usize,
     /// Why the stream was asked to end.
     asked: Option<String>,
+    /// A batch of the stream asked it to end: it ends for an error.
+    failed: bool,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -993,15 +1135,17 @@ impl Streams {
                 read: false,
                 dict: 0,
                 asked: None,
+                failed: false,
             }),
             end: Notify::new(),
+            counts: self.counts.clone(),
         });
-        locked(&self.0).push(live.clone());
+        locked(&self.open).push(live.clone());
         live
     }
 
     fn leave(&self, live: &Arc<Live>) {
-        locked(&self.0).retain(|l| !Arc::ptr_eq(l, live));
+        locked(&self.open).retain(|l| !Arc::ptr_eq(l, live));
     }
 
     /// Asks the stream that has owed no status for the longest to end. A
@@ -1009,7 +1153,7 @@ impl Streams {
     /// stream that has not read a message yet comes last: a stream that has
     /// just got its place keeps it while it reads its first message.
     fn make_room(&self) {
-        let all = locked(&self.0);
+        let all = locked(&self.open);
         let quietest = all
             .iter()
             .filter_map(|l| {
@@ -1036,7 +1180,7 @@ impl Streams {
     /// that hold most first, until they hold `need` bytes. `false`, asking
     /// none, when all of them together hold less.
     fn free_dictionaries(&self, me: &Arc<Live>, need: usize) -> bool {
-        let all = locked(&self.0);
+        let all = locked(&self.open);
         let mut idle: Vec<(usize, &Arc<Live>)> = all
             .iter()
             .filter(|l| !Arc::ptr_eq(l, me))
@@ -1080,8 +1224,24 @@ impl Live {
         }
     }
 
+    /// Ends the stream for an error of one of its batches, as [`Live::ask`]
+    /// does.
+    fn fail(&self, why: impl Into<String>) {
+        self.seen().failed = true;
+        self.ask(why);
+    }
+
     fn why(&self) -> String {
         self.seen().asked.clone().unwrap_or_default()
+    }
+
+    /// The count of a stream that ends because it was asked to.
+    fn asked_why<'a>(&self, counts: &'a Counts) -> &'a AtomicU64 {
+        if self.seen().failed {
+            &counts.ended_error
+        } else {
+            &counts.ended_asked
+        }
     }
 }
 
@@ -1089,6 +1249,9 @@ impl Live {
 struct Mark {
     live: Arc<Live>,
     id: Option<i64>,
+    /// Its requests the engine took.
+    stored: u64,
+    answered: bool,
 }
 
 impl Mark {
@@ -1097,7 +1260,24 @@ impl Mark {
         s.owed += 1;
         s.read = true;
         drop(s);
-        Mark { live, id: None }
+        Mark {
+            live,
+            id: None,
+            stored: 0,
+            answered: false,
+        }
+    }
+
+    /// Counts the status sent for the batch.
+    fn answer(&mut self, code: u8) {
+        self.answered = true;
+        let c = &self.live.counts;
+        add(match code {
+            OK => &c.batches_ok,
+            UNAVAILABLE => &c.batches_unavailable,
+            INVALID_ARGUMENT => &c.batches_invalid_argument,
+            _ => &c.batches_resource_exhausted,
+        });
     }
 
     /// Records the batch's id; `false` if a batch of the stream that has no
@@ -1115,6 +1295,12 @@ impl Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
+        if !self.answered {
+            add(&self.live.counts.batches_without_status);
+            if self.stored > 0 {
+                add(&self.live.counts.batches_without_status_partly_stored);
+            }
+        }
         let mut s = self.live.seen();
         s.owed -= 1;
         if let Some(id) = self.id
@@ -1270,6 +1456,14 @@ impl Out {
             let _ = head.send(response);
         }
         self.tx.clone()
+    }
+
+    /// The sender is gone: the reply can no longer reach it.
+    fn gone(&self) -> bool {
+        match &self.head {
+            Some((head, _)) => head.is_closed(),
+            None => self.tx.is_closed(),
+        }
     }
 
     /// Ends the response with `end` in its trailers, or as a trailers-only

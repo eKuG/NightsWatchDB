@@ -227,6 +227,7 @@ impl Server {
             arrow: Default::default(),
         });
         let door_state = shared.clone();
+        let arrow_counts = shared.arrow.counts.clone();
         let service = service_fn(move |req| door::handle(shared.clone(), req));
         let h2 = serve::h2_builder();
         let grpc = tokio::spawn(serve::run(
@@ -251,6 +252,7 @@ impl Server {
                 max: options.api_max_body_bytes,
                 timeout: options.api_body_timeout,
             },
+            arrow_counts,
         ));
         let h1 = serve::h1_builder();
         let write_timeout = options.api_write_timeout;
