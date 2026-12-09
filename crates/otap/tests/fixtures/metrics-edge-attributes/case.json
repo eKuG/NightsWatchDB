@@ -1,0 +1,12 @@
+{
+  "signal": "metrics",
+  "description": "Empty keys, Empty values, falsy values, empty containers and duplicate keys at every attribute level, in metadata and in exemplars; empty metric name.",
+  "messages": 1,
+  "upstream_loss": [
+    "Attributes whose key is the empty string are dropped by the producer; they are missing after the round trip.",
+    "Attributes whose value is Empty (no value set) are dropped by the producer; they are missing after the round trip.",
+    "Duplicate keys in one attribute list: the stream keeps every row, but the reference consumer returns one attribute per key, the last row of the attribute table (rows are ordered by value type, then key), so only dup~1 = int 3 comes back.",
+    "Empty values and empty keys inside nested map and slice values are kept.",
+    "Metric metadata is not carried by the reference producer; it is missing after the round trip."
+  ]
+}

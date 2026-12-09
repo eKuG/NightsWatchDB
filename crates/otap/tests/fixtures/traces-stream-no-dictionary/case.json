@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "Producer option WithNoDictionary: every string column is plain.",
+  "messages": 3,
+  "upstream_loss": []
+}

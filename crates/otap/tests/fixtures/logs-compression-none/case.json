@@ -1,0 +1,8 @@
+{
+  "signal": "logs",
+  "description": "IPC compression off (WithNoZstd); same data as logs-basic.",
+  "messages": 1,
+  "upstream_loss": [
+    "Attributes whose value is Empty (no value set) are dropped by the producer; they are missing after the round trip."
+  ]
+}

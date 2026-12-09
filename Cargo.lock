@@ -2213,6 +2213,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nwdb-otap"
+version = "0.0.1"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "nwdb-core",
+ "nwdb-otlp",
+ "opentelemetry-proto",
+ "prost",
+]
+
+[[package]]
 name = "nwdb-otlp"
 version = "0.0.1"
 dependencies = [

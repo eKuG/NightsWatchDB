@@ -1,0 +1,8 @@
+{
+  "signal": "metrics",
+  "description": "Histograms with and without min, max and sum, zero-valued sum, min and max, negative values, empty bounds and empty buckets.",
+  "messages": 1,
+  "upstream_loss": [
+    "A sum, min or max of exactly 0.0 is written as null by the producer and comes back as not set."
+  ]
+}

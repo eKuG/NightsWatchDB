@@ -1,0 +1,9 @@
+{
+  "signal": "traces",
+  "description": "Resources and scopes that differ only in value type, separators inside values or insertion order.",
+  "messages": 1,
+  "upstream_loss": [
+    "Resources whose attributes differ only in an int 1 versus a string \"1\" are merged into one resource that carries the string (the int is lost); an Empty value versus an empty string likewise merge into the empty string; the same attributes in a different insertion order merge too. Values containing , : | and a double 1.0 stay separate.",
+    "Two scopes that differ only in an int 1 versus a string \"1\" attribute are merged into one scope that carries the string. Scopes that differ by version, or by version \"1\" versus no version, stay separate."
+  ]
+}

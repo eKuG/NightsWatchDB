@@ -1,0 +1,8 @@
+{
+  "signal": "metrics",
+  "description": "Resources that differ only in value type, separators inside values or by being empty.",
+  "messages": 1,
+  "upstream_loss": [
+    "Resources whose attributes differ only in an int 1 versus a string \"1\" are merged into one resource that carries the string (the int is lost); an Empty value versus an empty string likewise merge into the empty string; the same attributes in a different insertion order merge too. Values containing , : | and a double 1.0 stay separate."
+  ]
+}

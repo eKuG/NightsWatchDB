@@ -1,0 +1,8 @@
+{
+  "signal": "metrics",
+  "description": "A stream with an empty export request between two normal ones.",
+  "messages": 3,
+  "upstream_loss": [
+    "An empty export request produces a message with one zero-row metrics batch; the consumer returns no data and expected is an empty request."
+  ]
+}

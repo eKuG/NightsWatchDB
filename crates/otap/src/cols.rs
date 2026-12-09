@@ -1,0 +1,277 @@
+//! Typed access to the columns of a decoded record batch, with dictionary
+//! columns resolved lazily: a row of a dictionary column holds an index into
+//! the dictionary's chunks, and the value is read from the chunk on demand. No
+//! dictionary value is ever copied.
+
+use std::collections::HashMap;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    ArrowPrimitiveType, DurationNanosecondType, Float64Type, Int32Type, Int64Type,
+    TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type,
+};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, PrimitiveArray, RecordBatch,
+    StringArray,
+};
+use arrow_buffer::NullBuffer;
+
+use crate::error::{Error, invalid};
+use crate::schema::Plan;
+
+/// An array type whose element a row can read.
+pub(crate) trait Access: Array + Clone + 'static {
+    type Item<'a>: Copy
+    where
+        Self: 'a;
+    fn at(&self, i: usize) -> Self::Item<'_>;
+}
+
+impl Access for StringArray {
+    type Item<'a> = &'a str;
+    fn at(&self, i: usize) -> &str {
+        self.value(i)
+    }
+}
+impl Access for BinaryArray {
+    type Item<'a> = &'a [u8];
+    fn at(&self, i: usize) -> &[u8] {
+        self.value(i)
+    }
+}
+impl Access for FixedSizeBinaryArray {
+    type Item<'a> = &'a [u8];
+    fn at(&self, i: usize) -> &[u8] {
+        self.value(i)
+    }
+}
+impl Access for BooleanArray {
+    type Item<'a> = bool;
+    fn at(&self, i: usize) -> bool {
+        self.value(i)
+    }
+}
+impl<T: ArrowPrimitiveType> Access for PrimitiveArray<T> {
+    type Item<'a> = T::Native;
+    fn at(&self, i: usize) -> T::Native {
+        self.value(i)
+    }
+}
+
+pub(crate) type Str = Col<StringArray>;
+pub(crate) type Bin = Col<BinaryArray>;
+pub(crate) type Fixed = Col<FixedSizeBinaryArray>;
+pub(crate) type U8c = Col<PrimitiveArray<UInt8Type>>;
+pub(crate) type U32c = Col<PrimitiveArray<UInt32Type>>;
+pub(crate) type I32c = Col<PrimitiveArray<Int32Type>>;
+pub(crate) type I64c = Col<PrimitiveArray<Int64Type>>;
+pub(crate) type F64c = Col<PrimitiveArray<Float64Type>>;
+pub(crate) type Boolc = Col<BooleanArray>;
+pub(crate) type Ts = Col<PrimitiveArray<TimestampNanosecondType>>;
+pub(crate) type Dur = Col<PrimitiveArray<DurationNanosecondType>>;
+
+/// The chunks of one dictionary and the index of the first value of each.
+struct Chunks<A> {
+    arrs: Vec<A>,
+    /// `starts[c]` is the index of the first value of chunk `c`; one more entry
+    /// holds the total.
+    starts: Vec<u32>,
+}
+
+impl<A: Access> Chunks<A> {
+    fn at(&self, g: usize) -> A::Item<'_> {
+        if self.arrs.len() == 1 {
+            return self.arrs[0].at(g);
+        }
+        let c = self.starts.partition_point(|&s| s as usize <= g) - 1;
+        self.arrs[c].at(g - self.starts[c] as usize)
+    }
+}
+
+enum Src<A> {
+    Plain(A),
+    Dict { keys: Vec<u32>, chunks: Chunks<A> },
+}
+
+/// One column: values or dictionary indices, and which rows are null.
+pub(crate) struct Col<A> {
+    nulls: Option<NullBuffer>,
+    src: Src<A>,
+}
+
+impl<A: Access> Col<A> {
+    /// The value of row `i`, or `None` when it is null.
+    pub(crate) fn get(&self, i: usize) -> Option<A::Item<'_>> {
+        if self.nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            return None;
+        }
+        Some(match &self.src {
+            Src::Plain(a) => a.at(i),
+            Src::Dict { keys, chunks } => chunks.at(keys[i] as usize),
+        })
+    }
+}
+
+/// Unsigned values read at whatever width the sender used, nulls kept.
+pub(crate) struct Uints {
+    vals: Vec<u32>,
+    nulls: Option<NullBuffer>,
+}
+
+impl Uints {
+    pub(crate) fn get(&self, i: usize) -> Option<u32> {
+        if self.nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            return None;
+        }
+        Some(self.vals[i])
+    }
+}
+
+/// Reads the columns of one decoded payload.
+pub(crate) struct Reader<'a> {
+    pub batch: &'a RecordBatch,
+    pub plan: &'a Plan,
+    pub dicts: &'a HashMap<i64, Vec<ArrayRef>>,
+}
+
+fn union(a: Option<&NullBuffer>, b: Option<&NullBuffer>) -> Option<NullBuffer> {
+    NullBuffer::union(a, b)
+}
+
+impl Reader<'_> {
+    fn find(&self, path: &str) -> Result<Option<(ArrayRef, Option<NullBuffer>)>, Error> {
+        let Some((outer, inner)) = path.split_once('.') else {
+            return Ok(self.batch.column_by_name(path).map(|c| (c.clone(), None)));
+        };
+        let Some(s) = self.batch.column_by_name(outer) else {
+            return Ok(None);
+        };
+        let s = s
+            .as_struct_opt()
+            .ok_or_else(|| invalid(format!("column {outer} is not a struct")))?;
+        Ok(s.column_by_name(inner)
+            .map(|c| (c.clone(), s.nulls().cloned())))
+    }
+
+    /// The column at `path` (`name` or `struct.child`), or `None` if the
+    /// schema does not have it.
+    pub(crate) fn col<A: Access>(&self, path: &str) -> Result<Option<Col<A>>, Error> {
+        let Some((arr, outer)) = self.find(path)? else {
+            return Ok(None);
+        };
+        let nulls = union(arr.nulls(), outer.as_ref());
+        let wrong = || invalid(format!("column {path} has an unexpected type"));
+        let Some(dict) = self.plan.dict_of.get(path) else {
+            let a = arr.as_any().downcast_ref::<A>().ok_or_else(wrong)?;
+            return Ok(Some(Col {
+                nulls,
+                src: Src::Plain(a.clone()),
+            }));
+        };
+        let chunk_arrs = self.dicts.get(&dict.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut arrs = Vec::with_capacity(chunk_arrs.len());
+        let mut starts = Vec::with_capacity(chunk_arrs.len() + 1);
+        let mut total = 0usize;
+        for c in chunk_arrs {
+            starts.push(u32::try_from(total).map_err(|_| invalid("dictionary is too long"))?);
+            arrs.push(c.as_any().downcast_ref::<A>().ok_or_else(wrong)?.clone());
+            total += c.len();
+        }
+        starts.push(u32::try_from(total).map_err(|_| invalid("dictionary is too long"))?);
+        let keys = dictionary_keys(&arr, nulls.as_ref(), total, path)?;
+        Ok(Some(Col {
+            nulls,
+            src: Src::Dict {
+                keys,
+                chunks: Chunks { arrs, starts },
+            },
+        }))
+    }
+
+    /// An unsigned column of any width, as `u32`; a value past `u32` is refused.
+    pub(crate) fn uints(&self, path: &str) -> Result<Option<Uints>, Error> {
+        if self.plan.dict_of.contains_key(path) {
+            let Some(c) = self.col::<PrimitiveArray<UInt32Type>>(path)? else {
+                return Ok(None);
+            };
+            let n = self.batch.num_rows();
+            let vals = (0..n).map(|i| c.get(i).unwrap_or(0)).collect();
+            return Ok(Some(Uints {
+                vals,
+                nulls: c.nulls,
+            }));
+        }
+        let Some((arr, outer)) = self.find(path)? else {
+            return Ok(None);
+        };
+        let nulls = union(arr.nulls(), outer.as_ref());
+        let big = || {
+            invalid(format!(
+                "column {path} has a value that does not fit 32 bits"
+            ))
+        };
+        let vals: Vec<u32> = match arr.data_type() {
+            arrow_schema::DataType::UInt8 => arr
+                .as_primitive::<UInt8Type>()
+                .values()
+                .iter()
+                .map(|v| u32::from(*v))
+                .collect(),
+            arrow_schema::DataType::UInt16 => arr
+                .as_primitive::<UInt16Type>()
+                .values()
+                .iter()
+                .map(|v| u32::from(*v))
+                .collect(),
+            arrow_schema::DataType::UInt32 => arr.as_primitive::<UInt32Type>().values().to_vec(),
+            arrow_schema::DataType::UInt64 => {
+                let a = arr.as_primitive::<arrow_array::types::UInt64Type>();
+                let mut v = Vec::with_capacity(a.len());
+                for (i, x) in a.values().iter().enumerate() {
+                    let valid = nulls.as_ref().is_none_or(|n| n.is_valid(i));
+                    v.push(if valid {
+                        u32::try_from(*x).map_err(|_| big())?
+                    } else {
+                        0
+                    });
+                }
+                v
+            }
+            _ => return Err(invalid(format!("column {path} has an unexpected type"))),
+        };
+        Ok(Some(Uints { vals, nulls }))
+    }
+}
+
+/// The dictionary indices of a key column, every valid one checked against the
+/// dictionary's size.
+fn dictionary_keys(
+    arr: &ArrayRef,
+    nulls: Option<&NullBuffer>,
+    total: usize,
+    path: &str,
+) -> Result<Vec<u32>, Error> {
+    let valid = |i: usize| nulls.is_none_or(|n| n.is_valid(i));
+    let bad = || invalid(format!("column {path} has a dictionary index out of range"));
+    let mut out = Vec::with_capacity(arr.len());
+    macro_rules! keys {
+        ($t:ty) => {
+            for (i, k) in arr.as_primitive::<$t>().values().iter().enumerate() {
+                if !valid(i) {
+                    out.push(0);
+                } else if (*k as usize) < total {
+                    out.push(*k as u32);
+                } else {
+                    return Err(bad());
+                }
+            }
+        };
+    }
+    match arr.data_type() {
+        arrow_schema::DataType::UInt8 => keys!(UInt8Type),
+        arrow_schema::DataType::UInt16 => keys!(UInt16Type),
+        arrow_schema::DataType::UInt32 => keys!(UInt32Type),
+        _ => return Err(invalid(format!("column {path} has an unexpected key type"))),
+    }
+    Ok(out)
+}

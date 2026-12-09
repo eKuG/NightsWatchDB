@@ -1,0 +1,8 @@
+{
+  "signal": "traces",
+  "description": "Several resources and scopes; full and minimal spans; every attribute kind; events, links, status, trace state, flags, dropped counts, schema URLs.",
+  "messages": 1,
+  "upstream_loss": [
+    "Attributes whose value is Empty (no value set) are dropped by the producer; they are missing after the round trip."
+  ]
+}

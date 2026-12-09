@@ -1,0 +1,6 @@
+{
+  "signal": "metrics",
+  "description": "Resources, metrics, points, attributes and exemplars supplied in descending order, to show what the producer reorders.",
+  "messages": 1,
+  "upstream_loss": []
+}

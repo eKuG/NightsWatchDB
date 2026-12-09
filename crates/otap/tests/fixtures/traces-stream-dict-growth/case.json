@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "Six messages; the dictionaries gain new entries in every message while two entries repeat.",
+  "messages": 6,
+  "upstream_loss": []
+}

@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "Spans for every kind, every status code and several flag values.",
+  "messages": 1,
+  "upstream_loss": []
+}

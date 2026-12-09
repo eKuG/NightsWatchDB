@@ -1,0 +1,424 @@
+//! What the data model allows in each payload type, and the check of a sender's
+//! schema against it before any buffer of the body is decoded.
+//!
+//! Columns are found by name, as the reference consumer does: a column the
+//! model knows must have one of its allowed types; a flat column it does not
+//! know is ignored without being decoded; anything nested or exotic that is not
+//! in the model is refused.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+
+use crate::error::{Error, invalid};
+
+/// The value type of a column.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Ty {
+    U8,
+    U16,
+    U32,
+    /// An id column read at any unsigned width (parent ids of attributes).
+    UAny,
+    I32,
+    I64,
+    F64,
+    Bool,
+    Utf8,
+    Bin,
+    Fixed(i32),
+    /// Nanoseconds since the epoch, with no zone or UTC.
+    Ts,
+    /// A duration in nanoseconds.
+    Dur,
+}
+
+/// Which values the `encoding` field metadata of an id column may take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Enc {
+    None,
+    /// `plain` or `delta`.
+    Id,
+    /// `plain` or `quasidelta`.
+    Parent,
+}
+
+pub(crate) enum Kind {
+    Leaf(Ty, Enc),
+    Struct(&'static [Spec]),
+}
+
+pub(crate) struct Spec {
+    pub name: &'static str,
+    pub kind: Kind,
+}
+
+const fn leaf(name: &'static str, ty: Ty) -> Spec {
+    Spec {
+        name,
+        kind: Kind::Leaf(ty, Enc::None),
+    }
+}
+const fn id(name: &'static str, ty: Ty) -> Spec {
+    Spec {
+        name,
+        kind: Kind::Leaf(ty, Enc::Id),
+    }
+}
+const fn parent(name: &'static str, ty: Ty) -> Spec {
+    Spec {
+        name,
+        kind: Kind::Leaf(ty, Enc::Parent),
+    }
+}
+const fn nested(name: &'static str, fields: &'static [Spec]) -> Spec {
+    Spec {
+        name,
+        kind: Kind::Struct(fields),
+    }
+}
+
+const RESOURCE: &[Spec] = &[
+    id("id", Ty::U16),
+    leaf("schema_url", Ty::Utf8),
+    leaf("dropped_attributes_count", Ty::U32),
+];
+const SCOPE: &[Spec] = &[
+    id("id", Ty::U16),
+    leaf("name", Ty::Utf8),
+    leaf("version", Ty::Utf8),
+    leaf("dropped_attributes_count", Ty::U32),
+];
+const STATUS: &[Spec] = &[leaf("code", Ty::I32), leaf("status_message", Ty::Utf8)];
+const BODY: &[Spec] = &[
+    leaf("type", Ty::U8),
+    leaf("str", Ty::Utf8),
+    leaf("int", Ty::I64),
+    leaf("double", Ty::F64),
+    leaf("bool", Ty::Bool),
+    leaf("bytes", Ty::Bin),
+    leaf("ser", Ty::Bin),
+];
+
+pub(crate) const SPANS: &[Spec] = &[
+    id("id", Ty::U16),
+    nested("resource", RESOURCE),
+    nested("scope", SCOPE),
+    leaf("schema_url", Ty::Utf8),
+    leaf("start_time_unix_nano", Ty::Ts),
+    leaf("duration_time_unix_nano", Ty::Dur),
+    leaf("trace_id", Ty::Fixed(16)),
+    leaf("span_id", Ty::Fixed(8)),
+    leaf("trace_state", Ty::Utf8),
+    leaf("parent_span_id", Ty::Fixed(8)),
+    leaf("flags", Ty::U32),
+    leaf("name", Ty::Utf8),
+    leaf("kind", Ty::I32),
+    leaf("dropped_attributes_count", Ty::U32),
+    leaf("dropped_events_count", Ty::U32),
+    leaf("dropped_links_count", Ty::U32),
+    nested("status", STATUS),
+];
+
+pub(crate) const LOGS: &[Spec] = &[
+    id("id", Ty::U16),
+    nested("resource", RESOURCE),
+    nested("scope", SCOPE),
+    leaf("schema_url", Ty::Utf8),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("observed_time_unix_nano", Ty::Ts),
+    leaf("trace_id", Ty::Fixed(16)),
+    leaf("span_id", Ty::Fixed(8)),
+    leaf("severity_number", Ty::I32),
+    leaf("severity_text", Ty::Utf8),
+    nested("body", BODY),
+    leaf("dropped_attributes_count", Ty::U32),
+    leaf("flags", Ty::U32),
+    leaf("event_name", Ty::Utf8),
+];
+
+pub(crate) const ATTRS: &[Spec] = &[
+    parent("parent_id", Ty::UAny),
+    leaf("key", Ty::Utf8),
+    leaf("type", Ty::U8),
+    leaf("str", Ty::Utf8),
+    leaf("int", Ty::I64),
+    leaf("double", Ty::F64),
+    leaf("bool", Ty::Bool),
+    leaf("bytes", Ty::Bin),
+    leaf("ser", Ty::Bin),
+];
+
+pub(crate) const EVENTS: &[Spec] = &[
+    id("id", Ty::U32),
+    parent("parent_id", Ty::U16),
+    leaf("time_unix_nano", Ty::Ts),
+    leaf("name", Ty::Utf8),
+    leaf("dropped_attributes_count", Ty::U32),
+];
+
+pub(crate) const LINKS: &[Spec] = &[
+    id("id", Ty::U32),
+    parent("parent_id", Ty::U16),
+    leaf("trace_id", Ty::Fixed(16)),
+    leaf("span_id", Ty::Fixed(8)),
+    leaf("trace_state", Ty::Utf8),
+    leaf("dropped_attributes_count", Ty::U32),
+    leaf("flags", Ty::U32),
+];
+
+/// The arrow type a leaf has when it is not dictionary-encoded.
+fn native(ty: Ty) -> Option<DataType> {
+    Some(match ty {
+        Ty::U8 => DataType::UInt8,
+        Ty::U16 => DataType::UInt16,
+        Ty::U32 => DataType::UInt32,
+        Ty::UAny => return None,
+        Ty::I32 => DataType::Int32,
+        Ty::I64 => DataType::Int64,
+        Ty::F64 => DataType::Float64,
+        Ty::Bool => DataType::Boolean,
+        Ty::Utf8 => DataType::Utf8,
+        Ty::Bin => DataType::Binary,
+        Ty::Fixed(n) => DataType::FixedSizeBinary(n),
+        Ty::Ts => return None,
+        Ty::Dur => DataType::Duration(TimeUnit::Nanosecond),
+    })
+}
+
+/// Whether `dt` is an allowed plain type for `ty`.
+fn plain_ok(ty: Ty, dt: &DataType) -> bool {
+    match ty {
+        Ty::UAny => matches!(
+            dt,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        ),
+        // The reference consumer accepts an unset zone, UTC and +00:00.
+        Ty::Ts => matches!(
+            dt,
+            DataType::Timestamp(TimeUnit::Nanosecond, tz)
+                if tz.as_deref().is_none_or(|z| matches!(z, "" | "UTC" | "+00:00"))
+        ),
+        _ => native(ty).as_ref() == Some(dt),
+    }
+}
+
+/// The value type of a dictionary-encoded column of type `ty`, for the types
+/// the reference consumer reads through a dictionary.
+fn dict_value(ty: Ty) -> Option<DataType> {
+    match ty {
+        Ty::UAny => Some(DataType::UInt32),
+        Ty::U32 | Ty::I32 | Ty::I64 | Ty::Utf8 | Ty::Bin | Ty::Fixed(_) | Ty::Dur => native(ty),
+        _ => None,
+    }
+}
+
+fn key_ok(dt: &DataType) -> bool {
+    matches!(dt, DataType::UInt8 | DataType::UInt16 | DataType::UInt32)
+}
+
+/// Types of a column the model does not know that can be skipped.
+fn flat(dt: &DataType) -> bool {
+    use DataType::*;
+    match dt {
+        Dictionary(k, v) => k.is_integer() && !matches!(**v, Dictionary(..)) && flat(v),
+        Boolean | Float16 | Float32 | Float64 | Utf8 | LargeUtf8 | Binary | LargeBinary
+        | FixedSizeBinary(_) | Timestamp(..) | Duration(_) | Date32 | Date64 => true,
+        t => t.is_integer(),
+    }
+}
+
+/// Where a dictionary-encoded column gets its values.
+#[derive(Clone, Copy)]
+pub(crate) struct DictRef {
+    pub id: i64,
+}
+
+/// The outcome of checking one schema: how to decode and read bodies.
+pub(crate) struct Plan {
+    /// The schema the bodies are decoded with: every dictionary-typed field
+    /// replaced by its key type.
+    pub schema: SchemaRef,
+    /// Indices of the top-level columns to decode; the others are skipped.
+    pub proj: Vec<usize>,
+    /// Dictionary columns by path (`name` or `struct.child`).
+    pub dict_of: HashMap<String, DictRef>,
+    /// Dictionaries to keep, with the type of their values.
+    pub keep: HashMap<i64, DataType>,
+    /// Dictionaries only ignored columns use: their batches are accepted and dropped.
+    pub skip: HashSet<i64>,
+    /// Paths of id columns whose `encoding` metadata says `plain`.
+    pub plain: HashSet<String>,
+}
+
+fn replace_dict(f: &Field) -> Field {
+    let dt = match f.data_type() {
+        DataType::Dictionary(k, _) => (**k).clone(),
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(|c| Arc::new(replace_dict(c)))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        t => t.clone(),
+    };
+    // The reference consumer reads a null as the default whatever the field says.
+    f.clone().with_data_type(dt).with_nullable(true)
+}
+
+/// The dictionary id of field `i` of a flatbuffer field list.
+fn fb_dict_id(fb: &arrow_ipc::Field<'_>) -> Result<i64, Error> {
+    fb.dictionary()
+        .map(|d| d.id())
+        .ok_or_else(|| invalid("schema: a dictionary field has no dictionary id"))
+}
+
+struct Checker<'a> {
+    plan: &'a mut Plan,
+}
+
+impl Checker<'_> {
+    fn leaf(
+        &mut self,
+        path: &str,
+        f: &Field,
+        fb: &arrow_ipc::Field<'_>,
+        ty: Ty,
+        enc: Enc,
+    ) -> Result<(), Error> {
+        match f.data_type() {
+            DataType::Dictionary(k, v) => {
+                if !key_ok(k) || dict_value(ty).as_ref() != Some(&**v) {
+                    return Err(invalid(format!(
+                        "schema: column {path} has a type the model does not allow"
+                    )));
+                }
+                let id = fb_dict_id(fb)?;
+                if let Some(old) = self.plan.keep.insert(id, (**v).clone())
+                    && old != **v
+                {
+                    return Err(invalid(format!(
+                        "schema: dictionary {id} is used with two value types"
+                    )));
+                }
+                self.plan.dict_of.insert(path.to_string(), DictRef { id });
+            }
+            dt if plain_ok(ty, dt) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "schema: column {path} has a type the model does not allow"
+                )));
+            }
+        }
+        if enc == Enc::None {
+            return Ok(());
+        }
+        match (enc, f.metadata().get("encoding").map(String::as_str)) {
+            (_, None) => {}
+            (Enc::Id, Some("plain" | "delta")) | (Enc::Parent, Some("plain" | "quasidelta")) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "schema: column {path} has an encoding the model does not allow"
+                )));
+            }
+        }
+        if f.metadata().get("encoding").map(String::as_str) == Some("plain") {
+            self.plan.plain.insert(path.to_string());
+        }
+        Ok(())
+    }
+}
+
+fn no_duplicates<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for n in names {
+        if !seen.insert(n) {
+            return Err(invalid(format!("schema: column {n} appears twice")));
+        }
+    }
+    Ok(())
+}
+
+/// Checks `schema` (and its flatbuffer form, which carries the dictionary
+/// ids) against `table`.
+pub(crate) fn compile(
+    table: &'static [Spec],
+    schema: &Schema,
+    fb: &arrow_ipc::Schema<'_>,
+) -> Result<Plan, Error> {
+    let fb_fields = fb.fields().ok_or_else(|| invalid("schema: no fields"))?;
+    if fb_fields.len() != schema.fields().len() {
+        return Err(invalid("schema: field count mismatch"));
+    }
+    no_duplicates(schema.fields().iter().map(|f| f.name().as_str()))?;
+    let mut plan = Plan {
+        schema: Arc::new(Schema::new(
+            schema
+                .fields()
+                .iter()
+                .map(|f| replace_dict(f))
+                .collect::<Vec<_>>(),
+        )),
+        proj: Vec::new(),
+        dict_of: HashMap::new(),
+        keep: HashMap::new(),
+        skip: HashSet::new(),
+        plain: HashSet::new(),
+    };
+    let mut skipped = Vec::new();
+    let mut ck = Checker { plan: &mut plan };
+    for (i, f) in schema.fields().iter().enumerate() {
+        let ffb = fb_fields.get(i);
+        let Some(spec) = table.iter().find(|s| s.name == f.name()) else {
+            if !flat(f.data_type()) {
+                return Err(invalid(format!(
+                    "schema: unknown column {} is not flat",
+                    f.name()
+                )));
+            }
+            if matches!(f.data_type(), DataType::Dictionary(..)) {
+                skipped.push(fb_dict_id(&ffb)?);
+            }
+            continue;
+        };
+        ck.plan.proj.push(i);
+        match &spec.kind {
+            Kind::Leaf(ty, enc) => ck.leaf(spec.name, f, &ffb, *ty, *enc)?,
+            Kind::Struct(children) => {
+                let DataType::Struct(fields) = f.data_type() else {
+                    return Err(invalid(format!(
+                        "schema: column {} is not a struct",
+                        spec.name
+                    )));
+                };
+                let fb_children = ffb
+                    .children()
+                    .filter(|c| c.len() == fields.len())
+                    .ok_or_else(|| invalid("schema: struct children mismatch"))?;
+                no_duplicates(fields.iter().map(|c| c.name().as_str()))?;
+                for (j, c) in fields.iter().enumerate() {
+                    let Some(cs) = children.iter().find(|s| s.name == c.name()) else {
+                        return Err(invalid(format!(
+                            "schema: unknown column {}.{}",
+                            spec.name,
+                            c.name()
+                        )));
+                    };
+                    let Kind::Leaf(ty, enc) = &cs.kind else {
+                        unreachable!("the model has no struct inside a struct")
+                    };
+                    let path = format!("{}.{}", spec.name, cs.name);
+                    ck.leaf(&path, c, &fb_children.get(j), *ty, *enc)?;
+                }
+            }
+        }
+    }
+    for id in skipped {
+        if !plan.keep.contains_key(&id) {
+            plan.skip.insert(id);
+        }
+    }
+    Ok(plan)
+}

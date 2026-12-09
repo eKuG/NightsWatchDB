@@ -1,0 +1,6 @@
+{
+  "signal": "logs",
+  "description": "A message with 300 distinct values moves dictionary indices from 8 to 16 bits mid-stream.",
+  "messages": 3,
+  "upstream_loss": []
+}

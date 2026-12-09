@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "Dictionary index limit lowered to 8 bits; a message with 395 distinct values makes the producer fall back from a dictionary to plain strings.",
+  "messages": 3,
+  "upstream_loss": []
+}

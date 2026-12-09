@@ -1,0 +1,6 @@
+{
+  "signal": "traces",
+  "description": "Default producer; a message with 300 distinct values moves dictionary indices from 8 to 16 bits mid-stream.",
+  "messages": 4,
+  "upstream_loss": []
+}

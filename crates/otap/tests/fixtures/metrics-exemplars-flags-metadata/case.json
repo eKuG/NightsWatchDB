@@ -1,0 +1,8 @@
+{
+  "signal": "metrics",
+  "description": "Exemplars with attributes on number, histogram and exponential histogram points; no-recorded-value flags on every point kind; metric metadata.",
+  "messages": 1,
+  "upstream_loss": [
+    "Metric metadata is not carried by the reference producer; it is missing after the round trip."
+  ]
+}

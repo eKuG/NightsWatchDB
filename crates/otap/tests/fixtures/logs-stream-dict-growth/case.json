@@ -1,0 +1,6 @@
+{
+  "signal": "logs",
+  "description": "Six messages with dictionaries that gain entries every message.",
+  "messages": 6,
+  "upstream_loss": []
+}

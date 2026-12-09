@@ -1,0 +1,25 @@
+[package]
+name = "nwdb-otap"
+description = "OpenTelemetry Arrow (OTAP) stream decoding for NightsWatchDB: BatchArrowRecords messages to OTLP export requests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-schema.workspace = true
+# The sender compresses IPC buffers with zstd by default.
+arrow-ipc = { workspace = true, features = ["zstd"] }
+
+[dev-dependencies]
+nwdb-core = { path = "../core" }
+nwdb-otlp = { path = "../otlp" }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs"] }
+prost.workspace = true
+
+[lints]
+workspace = true

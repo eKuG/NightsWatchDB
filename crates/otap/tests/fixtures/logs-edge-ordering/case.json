@@ -1,0 +1,6 @@
+{
+  "signal": "logs",
+  "description": "Resources, scopes, records and attributes supplied in descending order, to show what the producer reorders.",
+  "messages": 1,
+  "upstream_loss": []
+}

@@ -1,0 +1,6 @@
+{
+  "signal": "metrics",
+  "description": "Summaries with quantiles including 0.0, a zero-valued quantile point and a point with no quantiles.",
+  "messages": 1,
+  "upstream_loss": []
+}

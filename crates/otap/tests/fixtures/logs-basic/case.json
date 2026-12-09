@@ -1,0 +1,8 @@
+{
+  "signal": "logs",
+  "description": "Every body kind, severity, event name, trace and span ids present and absent, observed time, flags, attributes at all three levels.",
+  "messages": 1,
+  "upstream_loss": [
+    "Attributes whose value is Empty (no value set) are dropped by the producer; they are missing after the round trip."
+  ]
+}

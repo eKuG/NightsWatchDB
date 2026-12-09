@@ -1,0 +1,9 @@
+{
+  "signal": "traces",
+  "description": "A stream that includes an empty export request and a resource with a scope but no spans.",
+  "messages": 4,
+  "upstream_loss": [
+    "An empty export request produces a message with one zero-row span record; the consumer returns no data and expected is an empty request.",
+    "A resource and scope that hold no spans produce the same zero-row message and are not returned."
+  ]
+}
