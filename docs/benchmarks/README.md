@@ -1076,3 +1076,175 @@ two large tables; many statements at once; a sort over a large selection of
 `spans` (the limits refuse it, as the checkpoint notes say); one laptop in
 Docker, so the figures compare the statements with each other and with the
 HTTP API on the same machine and are not product numbers.
+
+### Results at checkpoint 11
+
+Run on 2026-12-09 and 2026-12-10 with the `small` profile (2 CPUs, 4 GB) on the
+same machine as checkpoint 10 (Apple M4 Pro, Docker). Checkpoint 11 adds the
+OpenTelemetry Arrow (OTAP) door on the OTLP port. The question here is what the
+Arrow door costs or saves against the OTLP door when the same Collector
+(0.166.0) sends the same data. The method is `scripts/bench-doors.sh`
+(`scripts/README.md`); files are in [server/](server/), named
+`20261209T…-93c2a1b19a-dirty-<data set>-small-doors`. **The tree had uncommitted
+changes** (the Arrow door and its tests were not committed; the image was built
+from the working tree), so the commit `93c2a1b19a` in the names does not
+identify the server that was measured, which is why `dirty` is in them.
+
+**Method.** One run is one data set through one door: a new server container
+(2 CPUs, 4 GB), one Collector in front of it with a single exporter, and
+`bench/tracegen` feeding the Collector over OTLP gRPC without compression at a
+fixed rate (below). For the OTLP door the exporter is `otlp` with its default
+gzip; for the Arrow door it is `otelarrow` with `arrow.disable_downgrade: true`
+and the defaults for compression, streams and stream lifetime. Both have the
+same `batch` processor (512 items, 32 for `d1`; 200 ms) and a sending queue
+that blocks instead of dropping. The doors were measured in separate runs, never
+fanned out together, three runs each, alternating the door that went first
+(OTLP, Arrow, Arrow, OTLP, OTLP, Arrow). A run counts only if the server stored
+every item sent and the Collector reported no failed item and no retry; the
+server's `duplicate_spans_dropped` and `last_error` and its `arrow_` counters
+were read too. All 27 runs below counted, and the Arrow runs show no refused,
+unavailable or partly stored batch.
+
+- *Wire bytes:* `rx_bytes` of the server's network interface before the load and
+  after everything was stored. This includes HTTP/2 and TCP framing and the few
+  API requests of the script. The Collector's own `otelcol_exporter_sent_wire`
+  exists only for the Arrow exporter; it was 0.4% to 1.9% under the interface
+  figure on every Arrow run (the framing), so it is not used.
+- *Server CPU:* container cgroup `cpu.stat` from before the load until the
+  server stored everything (compaction runs on its own while data arrives, as
+  in the other results). What compaction then used until it settled is in the
+  second table. *Peak memory:* `memory.peak` at the same moment, a fresh
+  container each run. *Collector CPU:* the Collector's own
+  `otelcol_process_cpu_seconds`.
+- *Wall:* from the start of the generator until the server held everything. The
+  generator is rate limited, so wall time is mostly the rate; the part that
+  belongs to the door is the drain after the last send.
+
+**Data sets (size `small` is the server profile; the data are those of
+checkpoint 4 onwards).**
+
+| Data set | Items | What it is | Rate |
+|---|---|---|---|
+| `d1` | 91,419 spans | 8.02 GB of OTLP, 87.7 KB a span; agent traces, text-heavy (93% of the text repeated) | 600 spans a second |
+| `d2` | 10,000,039 spans | 3.62 GB, 362 bytes a span; no text, many small attributes | 25,000 spans a second |
+| `l1` | 30,194 spans, 5,060,388 log records | 10.9 MB of spans and 697.6 MB of log requests, about 138 bytes a record; short messages | 100,000 items a second per signal |
+| `m1` | 365,207 spans, 14,434,560 metric points | 132.3 MB of spans and 1,079.0 MB of metric requests, about 75 bytes a point; cumulative sums and 34,560 histogram points, 10,024 series | 60,000 items a second per signal |
+
+The rates are below what the server takes (checkpoint 10: `d2` 37,000 spans a
+second, `l1` 165,000 records, `m1` 138,000 points); see the unthrottled pilot
+below for why they are fixed. Median of 3 runs, with the range in brackets:
+
+| Data set | Door | Items stored | Wire bytes to the server | Server CPU s | Server peak memory MiB | Collector CPU s | Wall s |
+|---|---|---|---|---|---|---|---|
+| `d1` | OTLP gzip | 91,419 | 1,410,710,522 (1,410,709,669 to 1,410,712,772) | 26.87 (26.80 to 27.20) | 1,019.6 (1,018.7 to 1,059.0) | 49.43 (49.34 to 49.62) | 153.0 (153.0 to 153.0) |
+| `d1` | Arrow | 91,419 | 80,294,868 (80,206,658 to 80,300,644) | 17.88 (17.56 to 17.89) | 1,401.5 (1,328.2 to 1,434.9) | 24.10 (23.38 to 24.21) | 153.9 (153.9 to 154.0) |
+| | Arrow / OTLP | | 0.06 | 0.67 | 1.37 | 0.49 | 1.01 |
+| `d2` | OTLP gzip | 10,000,039 | 474,514,448 (474,512,171 to 474,531,595) | 59.76 (58.54 to 61.84) | 1,161.1 (1,141.1 to 1,161.9) | 64.27 (62.92 to 65.48) | 400.8 (400.8 to 401.1) |
+| `d2` | Arrow | 10,000,039 | 372,681,625 (372,653,578 to 372,742,423) | 56.04 (54.15 to 56.52) | 1,171.1 (1,169.9 to 1,175.0) | 88.95 (88.44 to 89.45) | 402.0 (401.7 to 402.1) |
+| | Arrow / OTLP | | 0.79 | 0.94 | 1.01 | 1.38 | 1.00 |
+| `l1` | OTLP gzip | 5,090,582 | 127,357,940 (127,357,807 to 127,358,244) | 13.12 (13.05 to 13.26) | 868.8 (867.9 to 878.3) | 10.58 (10.16 to 10.71) | 51.1 (51.1 to 51.2) |
+| `l1` | Arrow | 5,090,582 | 104,137,183 (104,134,973 to 104,153,896) | 15.22 (15.21 to 15.68) | 843.4 (838.2 to 908.3) | 16.42 (16.35 to 16.83) | 52.1 (52.1 to 52.2) |
+| | Arrow / OTLP | | 0.82 | 1.16 | 0.97 | 1.55 | 1.02 |
+| `m1` | OTLP gzip | 14,799,767 | 181,525,508 (181,524,139 to 181,526,792) | 32.50 (32.39 to 33.25) | 802.2 (785.7 to 823.6) | 34.64 (34.46 to 34.97) | 241.2 (241.1 to 241.2) |
+| `m1` | Arrow | 14,799,767 | 118,958,557 (118,955,218 to 118,960,876) | 42.34 (42.24 to 42.43) | 869.6 (857.4 to 872.7) | 46.61 (45.96 to 47.10) | 241.9 (241.9 to 242.0) |
+| | Arrow / OTLP | | 0.66 | 1.30 | 1.08 | 1.35 | 1.00 |
+
+Items are what the server stored: spans, log records and metric points.
+
+| Data set | Server CPU s settling, OTLP / Arrow | Drain after the last send, s, OTLP / Arrow | Volume after settling, bytes, OTLP / Arrow |
+|---|---|---|---|
+| `d1` | 0.51 / 0.50 | 0.4 / 1.3 | 87,939,552 / 88,607,384 |
+| `d2` | 0.84 / 0.92 | 0.6 / 1.7 | 432,165,066 / 433,853,656 |
+| `l1` | 1.80 / 2.85 | 0.3 / 1.3 | 174,611,124 / 176,685,105 |
+| `m1` | 0.82 / 1.03 | 0.4 / 1.1 | 59,238,148 / 59,315,558 |
+
+Medians of the three runs; the volume is the median run's `du` while the server
+ran, so it holds the log not yet folded into parts, and the three runs of a door
+differ by up to 0.2%. The Arrow volume is larger in every data set, by 77,410
+to 2,073,981 bytes (0.1% to 1.2%); not looked into.
+
+**`d2` with zstd on the OTLP exporter** (three runs, `--otlp-compression zstd`,
+same rate): wire 457,695,011 bytes (457,693,448 to 457,703,125), server CPU
+60.01 s (59.45 to 60.21), peak memory 1,151.2 MiB, Collector CPU 59.66 s
+(58.73 to 60.11), wall 400.8 s. Against OTLP with gzip: 3.5% fewer bytes, server
+CPU 0.4% more (inside the range of the gzip runs), Collector CPU 7.2% less.
+Arrow sends 18.6% fewer bytes than OTLP with zstd (0.81 of them) and 21.5% fewer
+than with gzip. Only `d2` was run with zstd.
+
+**What the numbers say.**
+
+- Bytes: Arrow sent 6% of the OTLP bytes on `d1` (80.3 MB against 1,410.7 MB:
+  Arrow keeps string dictionaries across the batches of a stream, gzip sees one
+  request at a time; the cause was not isolated), 66% on `m1`, 79% on `d2`, 82% on `l1`. The saving is
+  large only where text repeats across requests; on short logs and small spans
+  gzip already does most of it.
+- Server CPU: the expectation was that Arrow costs more at the receiver. It did
+  on `m1` (1.30 times) and `l1` (1.16 times), was 6% lower on `d2` (a small
+  difference, but the ranges do not overlap: 54.15 to 56.52 s against 58.54 to
+  61.84 s) and 33% lower on `d1`, where the OTLP door spends its
+  time inflating 1.41 GB of gzip. Counting the settling CPU the ratios are 0.67,
+  0.94, 1.21 and 1.30.
+- Server peak memory: 1.37 times on `d1` (1,401.5 against 1,019.6 MiB; the
+  three Arrow runs were 1,328 to 1,435 MiB; the cause was not looked into), and within 8% on the other three.
+- Collector CPU: Arrow cost the sender more on `d2`, `l1` and `m1` (1.38, 1.55
+  and 1.35 times) and half as much on `d1` (0.49: gzip of 8 GB of text costs
+  more than Arrow encoding).
+- Time to drain after the last send was 1.1 to 1.7 s on Arrow and 0.3 to 0.6 s
+  on OTLP; both are small beside the rate-limited send.
+
+**Unthrottled pilot, not kept as files.** Before the rates were fixed, `l1` was
+run without a rate limit, three runs per door with the final configuration. The
+OTLP door was refused ten times in every run with `Unavailable` ("536870647
+bytes are buffered, the limit is 536870912", the server's in-flight byte limit),
+and the exporter waited out its back-off, so the runs took 16.7, 19.1 and
+21.7 s against 11.5 to 11.7 s for Arrow, which was not refused; everything was
+stored in all six. Server CPU for the load was 10.25 to 12.30 s (OTLP) and
+11.05 to 11.08 s (Arrow). That measures back-pressure and the exporters'
+back-off, not the doors, so the results above use a fixed rate.
+
+**Runs not counted.** (1) Two smoke runs and some manual runs while the
+Collector configuration was fixed. (2) A first `l1` attempt without a rate
+limit and with the Collector's default queue: 4,698,582 of 5,090,582 items were
+stored and nothing changed for 180 s (the Collector's full queue is the likely
+place the rest went; not confirmed); it was stopped after its first runs. (3) The `otelarrow` exporter with the queue size set to
+1,000 sent 30,000 spans in 44 s against under one second with the default queue
+size and a blocking queue; the size was removed from both configurations. No run
+of the final configuration was left out.
+
+**Weaknesses.**
+
+- One machine, a Docker virtual machine; three runs per cell. The runs of a cell
+  are close to each other (CPU within 4% of the median), but a different
+  machine or Collector version will give different CPU figures.
+- Nothing else was running in Docker during any counted run (`docker stats`
+  before each run is in the `-machine.txt` file next to each result, and lists
+  only the run's own containers). Three other containers (an idle application
+  server, its database and its helper, each under 2% CPU) were present when the
+  work began and were gone before the first counted run. The host itself was
+  not idle, which cannot be seen from the containers.
+- The rates are chosen, and CPU a second depends on them (an idle gap is not
+  free). They were set under what both doors can take, so CPU seconds for the
+  whole load are comparable; they are not the doors' limits.
+- The Collector had 4 CPUs and 6 GB and was not a limit. The `otelarrow`
+  exporter batches on its own as well as behind the `batch` processor ("double
+  batching" in the Collector's log); that is its default and is in the
+  configuration a user would have, but it means the Arrow side has two batching
+  steps and the OTLP side one.
+- Wire bytes include protocol framing and are one machine's HTTP/2 behaviour.
+  Server peak memory is the container's peak since it started (it includes
+  start-up). The Arrow door was measured with the Collector's own encoder, as
+  the comparison script does; another sender would give other byte counts.
+- The data are synthetic. Text repeated across requests is what makes `d1`
+  small on the wire, and how much repeats in real agent traces varies.
+- Compaction CPU is measured apart (the second table) and not in the first
+  table's server CPU; in the first table it runs concurrently with the load.
+
+**Reproducing.**
+
+```sh
+BENCH_CORPUS_DIR=<corpus> scripts/bench-doors.sh --dataset d1 --runs 3 --rate 600 --out docs/benchmarks/server
+BENCH_CORPUS_DIR=<corpus> scripts/bench-doors.sh --dataset d2 --runs 3 --rate 25000 --out docs/benchmarks/server
+scripts/bench-doors.sh --dataset l1 --runs 3 --rate 100000 --out docs/benchmarks/server
+scripts/bench-doors.sh --dataset m1 --runs 3 --rate 60000 --out docs/benchmarks/server
+BENCH_CORPUS_DIR=<corpus> scripts/bench-doors.sh --dataset d2 --runs 3 --rate 25000 --doors otlp --otlp-compression zstd --out docs/benchmarks/server
+```

@@ -1,0 +1,42 @@
+# Collector for scripts/bench-doors.sh, OTLP door: one exporter, the otlp
+# exporter over gRPC. BD_BATCH, BD_COMPRESSION and BD_SERVER come from the
+# script (compression is the exporter's default, gzip, unless a run asks for
+# zstd).
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 64
+
+processors:
+  batch:
+    send_batch_size: ${env:BD_BATCH}
+    timeout: 200ms
+
+exporters:
+  otlp:
+    endpoint: ${env:BD_SERVER}:4317
+    compression: ${env:BD_COMPRESSION}
+    tls:
+      insecure: true
+    sending_queue:
+      block_on_overflow: true
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces: {receivers: [otlp], processors: [batch], exporters: [otlp]}
+    logs: {receivers: [otlp], processors: [batch], exporters: [otlp]}
+    metrics: {receivers: [otlp], processors: [batch], exporters: [otlp]}

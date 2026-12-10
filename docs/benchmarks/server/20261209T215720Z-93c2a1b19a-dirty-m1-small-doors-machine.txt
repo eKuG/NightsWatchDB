@@ -1,0 +1,18 @@
+--- otlp run 1, docker stats before the load
+nwdb-bd-23551-otlp-1-coll cpu 0.21% mem 47.98MiB / 6GiB
+nwdb-bd-23551-otlp-1-server cpu 0.04% mem 14.92MiB / 4GiB
+--- arrow run 1, docker stats before the load
+nwdb-bd-23551-arrow-1-coll cpu 0.18% mem 64.7MiB / 6GiB
+nwdb-bd-23551-arrow-1-server cpu 0.03% mem 6.922MiB / 4GiB
+--- arrow run 2, docker stats before the load
+nwdb-bd-23551-arrow-2-coll cpu 0.19% mem 69.45MiB / 6GiB
+nwdb-bd-23551-arrow-2-server cpu 0.03% mem 6.457MiB / 4GiB
+--- otlp run 2, docker stats before the load
+nwdb-bd-23551-otlp-2-coll cpu 0.18% mem 48.36MiB / 6GiB
+nwdb-bd-23551-otlp-2-server cpu 0.04% mem 5.926MiB / 4GiB
+--- otlp run 3, docker stats before the load
+nwdb-bd-23551-otlp-3-coll cpu 0.16% mem 46.16MiB / 6GiB
+nwdb-bd-23551-otlp-3-server cpu 0.03% mem 5.953MiB / 4GiB
+--- arrow run 3, docker stats before the load
+nwdb-bd-23551-arrow-3-coll cpu 0.17% mem 64.71MiB / 6GiB
+nwdb-bd-23551-arrow-3-server cpu 0.03% mem 6.203MiB / 4GiB

@@ -1,0 +1,216 @@
+{"dataset":"m1","commit":"93c2a1b19a","tree_dirty":true,"batch":512,"otlp_compression":"gzip","rate":60000,"runs":[
+{"door":"otlp","run":1,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":181524139,"collector_exporter_sent_wire":0,"server_cpu_s":32.39,"server_settle_cpu_s":0.83,"server_peak_memory_bytes_at_stored":863596544,"server_peak_memory_bytes_after_settle":863596544,"collector_cpu_s":34.64,"load_s":240.8,"drain_s":0.3,"wall_s":241.1,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59238148,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:0 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:0 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:0 arrow_streams_ended_stopped:0 arrow_streams_opened:0"},
+{"door":"arrow","run":1,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":118958557,"collector_exporter_sent_wire":116742073,"server_cpu_s":42.43,"server_settle_cpu_s":1.05,"server_peak_memory_bytes_at_stored":915095552,"server_peak_memory_bytes_after_settle":915095552,"collector_cpu_s":45.96,"load_s":240.8,"drain_s":1.2,"wall_s":241.9,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59315558,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:10492 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:10492 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:189 arrow_streams_ended_stopped:0 arrow_streams_opened:210"},
+{"door":"arrow","run":2,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":118960876,"collector_exporter_sent_wire":116747129,"server_cpu_s":42.34,"server_settle_cpu_s":1.03,"server_peak_memory_bytes_at_stored":899059712,"server_peak_memory_bytes_after_settle":899059712,"collector_cpu_s":47.10,"load_s":240.9,"drain_s":1.1,"wall_s":242.0,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59315558,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:10492 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:10492 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:189 arrow_streams_ended_stopped:0 arrow_streams_opened:210"},
+{"door":"otlp","run":2,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":181525508,"collector_exporter_sent_wire":0,"server_cpu_s":32.50,"server_settle_cpu_s":0.79,"server_peak_memory_bytes_at_stored":841187328,"server_peak_memory_bytes_after_settle":841187328,"collector_cpu_s":34.97,"load_s":240.8,"drain_s":0.4,"wall_s":241.2,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59238142,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:0 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:0 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:0 arrow_streams_ended_stopped:0 arrow_streams_opened:0"},
+{"door":"otlp","run":3,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":181526792,"collector_exporter_sent_wire":0,"server_cpu_s":33.25,"server_settle_cpu_s":0.82,"server_peak_memory_bytes_at_stored":823873536,"server_peak_memory_bytes_after_settle":823873536,"collector_cpu_s":34.46,"load_s":240.8,"drain_s":0.4,"wall_s":241.2,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59238148,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:0 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:0 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:0 arrow_streams_ended_stopped:0 arrow_streams_opened:0"},
+{"door":"arrow","run":3,"status":"ok","items":14799767,"spans":365207,"log_records":0,"metric_points":14434560,"wire_bytes_rx_server":118955218,"collector_exporter_sent_wire":116739381,"server_cpu_s":42.24,"server_settle_cpu_s":1.02,"server_peak_memory_bytes_at_stored":911872000,"server_peak_memory_bytes_after_settle":911872000,"collector_cpu_s":46.61,"load_s":240.8,"drain_s":1.1,"wall_s":241.9,"collector_failed_items":0,"collector_retries":0,"duplicate_spans_dropped":0,"volume_bytes":59315558,"arrow_counters":"arrow_batches_invalid_argument:0 arrow_batches_ok:10492 arrow_batches_resource_exhausted:0 arrow_batches_unavailable:0 arrow_batches_without_status:0 arrow_batches_without_status_partly_stored:0 arrow_requests_stored:10492 arrow_streams_ended_age:0 arrow_streams_ended_asked:0 arrow_streams_ended_error:0 arrow_streams_ended_idle:0 arrow_streams_ended_sender_closed:189 arrow_streams_ended_stopped:0 arrow_streams_opened:210"}
+],
+"generator":{
+  "elapsed_seconds": 240.546,
+  "encoded_bytes": 132319434,
+  "mb_per_second": 0.6,
+  "metrics": {
+    "exemplars": 65619,
+    "points": {
+      "exponential_histogram": 0,
+      "histogram": 34560,
+      "number": 14400000
+    },
+    "rejected": 0,
+    "requests": 7236,
+    "series": 10024,
+    "wire_bytes": 1079036991
+  },
+  "overall": {
+    "bytes_by_class": {
+      "input_messages": 0,
+      "other": 131046777,
+      "output_messages": 0,
+      "system_instructions": 0,
+      "tool_arguments_results": 0,
+      "tool_definitions": 0
+    },
+    "bytes_per_trace": {
+      "max": 115563,
+      "p50": 1312,
+      "p90": 20992,
+      "p99": 64512
+    },
+    "chat_span_payload_bytes": {
+      "max": 118,
+      "p50": 86,
+      "p90": 94,
+      "p99": 106
+    },
+    "payload_bytes_per_span": {
+      "max": 133,
+      "p50": 66,
+      "p90": 94,
+      "p99": 132
+    },
+    "repeated_fraction": 0.9432,
+    "spans_per_trace": {
+      "max": 343,
+      "p50": 3,
+      "p90": 61,
+      "p99": 188
+    },
+    "traces": 20000
+  },
+  "profiles": {
+    "chat": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 14192340,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 4840,
+        "p50": 2880,
+        "p90": 4032,
+        "p99": 4224
+      },
+      "chat_span_payload_bytes": {
+        "max": 118,
+        "p50": 86,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 86,
+        "p90": 118,
+        "p99": 132
+      },
+      "repeated_fraction": 0.8079,
+      "spans_per_trace": {
+        "max": 12,
+        "p50": 7,
+        "p90": 9,
+        "p99": 10
+      },
+      "traces": 4921
+    },
+    "coding": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 60703323,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 107396,
+        "p50": 35840,
+        "p90": 62464,
+        "p99": 92160
+      },
+      "chat_span_payload_bytes": {
+        "max": 118,
+        "p50": 86,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 63,
+        "p90": 94,
+        "p99": 110
+      },
+      "repeated_fraction": 0.9721,
+      "spans_per_trace": {
+        "max": 300,
+        "p50": 102,
+        "p90": 180,
+        "p99": 264
+      },
+      "traces": 1577
+    },
+    "simple": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 10520190,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 1382,
+        "p50": 880,
+        "p90": 1312,
+        "p99": 1312
+      },
+      "chat_span_payload_bytes": {
+        "max": 118,
+        "p50": 86,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 94,
+        "p90": 132,
+        "p99": 132
+      },
+      "repeated_fraction": 0.3324,
+      "spans_per_trace": {
+        "max": 3,
+        "p50": 2,
+        "p90": 3,
+        "p99": 3
+      },
+      "traces": 10074
+    },
+    "task": {
+      "bytes_by_class": {
+        "input_messages": 0,
+        "other": 45630924,
+        "output_messages": 0,
+        "system_instructions": 0,
+        "tool_arguments_results": 0,
+        "tool_definitions": 0
+      },
+      "bytes_per_trace": {
+        "max": 115563,
+        "p50": 8448,
+        "p90": 29184,
+        "p99": 83968
+      },
+      "chat_span_payload_bytes": {
+        "max": 118,
+        "p50": 86,
+        "p90": 94,
+        "p99": 106
+      },
+      "payload_bytes_per_span": {
+        "max": 133,
+        "p50": 55,
+        "p90": 94,
+        "p99": 126
+      },
+      "repeated_fraction": 0.9489,
+      "spans_per_trace": {
+        "max": 343,
+        "p50": 25,
+        "p90": 86,
+        "p99": 252
+      },
+      "traces": 3428
+    }
+  },
+  "repeated_across_traces": {
+    "system_instructions": 0.9991,
+    "tool_definitions": 0.9987
+  },
+  "seed": 1,
+  "sessions": 6729,
+  "spans": 365207,
+  "traces": 20000
+}
+}

@@ -1,0 +1,44 @@
+# Collector for scripts/bench-doors.sh, Arrow door: one exporter, otelarrow,
+# with the settings of a user except that it may not fall back to OTLP. Its
+# compression, stream count and stream lifetime are the defaults. BD_BATCH and
+# BD_SERVER come from the script; the batch processor is the one of the OTLP
+# configuration.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 64
+
+processors:
+  batch:
+    send_batch_size: ${env:BD_BATCH}
+    timeout: 200ms
+
+exporters:
+  otelarrow:
+    endpoint: ${env:BD_SERVER}:4317
+    tls:
+      insecure: true
+    arrow:
+      disable_downgrade: true
+    sending_queue:
+      block_on_overflow: true
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0
+
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces: {receivers: [otlp], processors: [batch], exporters: [otelarrow]}
+    logs: {receivers: [otlp], processors: [batch], exporters: [otelarrow]}
+    metrics: {receivers: [otlp], processors: [batch], exporters: [otelarrow]}

@@ -449,3 +449,62 @@ makes is named `nwdb-cmp-*` and is removed on exit; the images stay.
 - Only one stream lifetime of 30 seconds and the default stream count are
   exercised, and the script does not capture the headers of the Arrow calls; it
   reads the Collector's counters and log.
+
+## bench-doors.sh
+
+Measures what the server pays to receive the same data through the OTLP door
+and through the OpenTelemetry Arrow door. One data set per invocation; the
+data sets and the `small` profile (2 CPUs, 4 GB) are those of `bench.sh`.
+
+```sh
+scripts/bench-doors.sh --dataset d1|d2|l1|m1|smoke [--runs N] [--rate N]
+                       [--doors otlp,arrow] [--otlp-compression gzip|zstd]
+                       [--batch N] [--out DIR]
+```
+
+- Each run is a fresh server (container, network and data volume of its own),
+  one Collector (`otel/opentelemetry-collector-contrib:0.166.0`, 4 CPUs, 6 GB)
+  in front of it with one exporter, and the generator (`bench/tracegen`) sending
+  to the Collector over OTLP gRPC without compression. The doors are measured in
+  separate runs, never fanned out together. With the default `--doors otlp,arrow`
+  the order alternates: otlp first in odd runs, arrow first in even runs.
+- The Collector configurations are `scripts/bench-doors/collector-otlp.yaml`
+  (`otlp` exporter, compression `gzip`, the exporter's default, unless
+  `--otlp-compression zstd`) and `collector-arrow.yaml` (`otelarrow` exporter
+  with `arrow.disable_downgrade: true`, compression, streams and stream lifetime
+  at their defaults). Both have the same `batch` processor (`--batch` items,
+  default 512, 32 for `d1` whose spans are large; timeout 200 ms) and a sending
+  queue that blocks instead of dropping, and retry without end. Nothing else is
+  set; the `otelarrow` exporter also batches on its own by default, so the
+  Collector warns about double batching.
+- `--rate` is the generator's rate limit in items a second per signal (0 is
+  unlimited). Without a limit the generator sends faster than the server takes
+  data and the OTLP door is refused for a while by the server's in-flight byte
+  limit (the exporter retries with a back-off), which measures the back-pressure
+  and not the door; the results use a rate both doors keep up with.
+- Measured per run: items sent (spans, log records, metric points) and items
+  stored (the server's counts; the run waits for them, at most `BD_TIMEOUT`
+  seconds, default 1800, and 180 seconds without a change); wire bytes as the
+  server's `eth0` `rx_bytes` before and after (this includes HTTP/2 and TCP
+  framing and the generator's few API polls); server CPU seconds from the
+  container's cgroup `cpu.stat` from before the load to the moment everything is
+  stored, and, as "settling", from then until compaction has settled (the wait
+  of `bench.sh`); server peak memory from `memory.peak` (at the moment
+  everything is stored; the value after settling is in the json); Collector CPU
+  seconds from the Collector's own `otelcol_process_cpu_seconds`; generator send
+  seconds, drain seconds (from the end of the generator to everything stored)
+  and wall seconds (their sum); the Collector's failed items and retries, the
+  server's `duplicate_spans_dropped` and `last_error`, and the `arrow_`
+  counters. A run with any failed item, retry, duplicate or error is marked in
+  its status and is left out of the table's median and range; a run that does
+  not finish is marked `FAILED`.
+- Output: `<stamp>-<commit>[-dirty]-<dataset>-small-doors[-otlp-zstd].md` and
+  `.json` in `--out` (default `.data/bench-doors/`), and a `-machine.txt` with
+  `docker stats --no-stream` of every container before each run and the first
+  retry lines of the Collector when there were retries. `-dirty` in the name
+  means the working tree had uncommitted changes.
+- `d1` and `d2` need the text corpus (`BENCH_CORPUS_DIR`, default `.data/corpus`),
+  copied into a volume of the run. Containers, networks and volumes are named
+  `nwdb-bd-*` and removed on every exit path; the images (`nightswatchdb:bd`,
+  `nwdb-bd-tracegen:bd`) stay. It refuses to start while another `nwdb-bd-*` or
+  `nwdb-bench-*` container runs, and stops a run with under 45 GB free.

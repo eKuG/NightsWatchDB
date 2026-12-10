@@ -1,0 +1,9 @@
+--- otlp run 1, docker stats before the load
+nwdb-bd-30776-otlp-1-coll cpu 0.23% mem 48.63MiB / 6GiB
+nwdb-bd-30776-otlp-1-server cpu 0.03% mem 15.17MiB / 4GiB
+--- otlp run 2, docker stats before the load
+nwdb-bd-30776-otlp-2-coll cpu 0.16% mem 46.17MiB / 6GiB
+nwdb-bd-30776-otlp-2-server cpu 0.02% mem 6.176MiB / 4GiB
+--- otlp run 3, docker stats before the load
+nwdb-bd-30776-otlp-3-coll cpu 0.14% mem 46.17MiB / 6GiB
+nwdb-bd-30776-otlp-3-server cpu 0.02% mem 6.461MiB / 4GiB

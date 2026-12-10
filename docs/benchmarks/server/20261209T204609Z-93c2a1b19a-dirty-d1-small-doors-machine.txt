@@ -1,0 +1,18 @@
+--- otlp run 1, docker stats before the load
+nwdb-bd-8753-otlp-1-coll cpu 0.18% mem 133.9MiB / 6GiB
+nwdb-bd-8753-otlp-1-server cpu 0.03% mem 16.3MiB / 4GiB
+--- arrow run 1, docker stats before the load
+nwdb-bd-8753-arrow-1-coll cpu 0.21% mem 71.91MiB / 6GiB
+nwdb-bd-8753-arrow-1-server cpu 0.02% mem 13.59MiB / 4GiB
+--- arrow run 2, docker stats before the load
+nwdb-bd-8753-arrow-2-coll cpu 0.16% mem 86.37MiB / 6GiB
+nwdb-bd-8753-arrow-2-server cpu 0.03% mem 14.64MiB / 4GiB
+--- otlp run 2, docker stats before the load
+nwdb-bd-8753-otlp-2-coll cpu 0.21% mem 79.3MiB / 6GiB
+nwdb-bd-8753-otlp-2-server cpu 0.05% mem 5.66MiB / 4GiB
+--- otlp run 3, docker stats before the load
+nwdb-bd-8753-otlp-3-coll cpu 0.20% mem 48.28MiB / 6GiB
+nwdb-bd-8753-otlp-3-server cpu 0.03% mem 6.699MiB / 4GiB
+--- arrow run 3, docker stats before the load
+nwdb-bd-8753-arrow-3-coll cpu 0.26% mem 75.66MiB / 6GiB
+nwdb-bd-8753-arrow-3-server cpu 0.04% mem 6.453MiB / 4GiB
