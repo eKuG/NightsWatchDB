@@ -21,7 +21,7 @@ Progress  [███████████░░░░░]  11 of 16 checkpoin
 | 8 | Logs | done |
 | 9 | Metrics | done |
 | 10 | SQL and a Postgres-compatible endpoint | done |
-| 11 | OTel-Arrow door | |
+| 11 | OTel-Arrow door | done |
 | 12 | Semantic-convention mapping | |
 | 13 | Object-store backend | |
 | 14 | Entity graph | |
@@ -1519,3 +1519,581 @@ What was learned about method:
 - A spike measured the cost of the dependency before the design was fixed. It
   is why the SQL library is in one crate outside the server library, so that the
   44 server test binaries stay small.
+
+
+## Checkpoint 11: OTel-Arrow door
+
+The server accepts OpenTelemetry Arrow (OTAP) streams of traces, logs and
+metrics on the gRPC port, the protocol the Collector's `otelarrow` exporter
+speaks. Each batch is translated at the door into ordinary OTLP export requests,
+and those take the path an `Export` request takes. The engine, the log, replay
+and the part formats are unchanged.
+
+The pass mark, as set before the work: a real Collector 0.166.0 with the
+`otelarrow` exporter, downgrade disabled and compression at its defaults, sends
+traces, logs and metrics to the server; every record arrives, and reads back
+equal to the same data sent through OTLP by the same Collector to a second
+server. "Equal" is defined in writing (below) and checked by a script, not by
+eye. Result: met. Three runs of `scripts/compare-doors.sh` on the final tree,
+with the Collector `otel/opentelemetry-collector-contrib:0.166.0`:
+
+- `--door-b otlp`, the control, strict (the loss steps are off): `OK: door B
+  (otlp) reads back equal to door A`, exit status 0.
+- `--door-b otelarrow`, the pass mark: `OK: door B (otelarrow) reads back equal
+  to door A`, exit status 0. Rows on A and on B alike: spans 28,442, log records
+  68,367, metric series 835, metric points 27,202. Of these the generated load
+  is 27,949 spans, 67,949 log records, 448 series and 26,769 points. The
+  decoder's fixture inputs (the `input-<n>.otlp` files of the 40 fixture cases,
+  75 request files, 75 posted and 75 accepted over OTLP/HTTP to the same
+  Collector) carry 922 spans, 425 log records and 461 points, of which both
+  servers keep 493, 418 and 433, identically; the rest reuse ids or are refused
+  by the store at both doors.
+- `--door-b otelarrow --plant`: `NOT EQUAL: 8432 differing rows in total`, exit
+  status 1. The differences are exactly the three planted ones: a model name
+  changed on 1,137 spans, 3,423 ERROR log records dropped, and one metric unit
+  changed. The rows add up: 8,432 = 1,137 spans + 3,423 log records + 32 metric
+  series + 3,840 metric points (the series and points of the metric whose unit
+  was changed).
+
+What the Collector did in the Arrow run: no downgrade to OTLP and no Arrow
+errors; `grpc-encoding: zstdarrow5`; 7 streams for each signal, 21 in all, each
+replaced about every 28.5 s (the exporter's stream lifetime of 30 s) and ended
+with gRPC status 0; 40 "arrow stream shutdown" lines, all EOF; 169 batches over
+Arrow, 13,912,056 bytes on the wire for the whole run (a figure that is not to
+be compared with OTLP here; the measurements section does that); no retry
+logged for the Arrow exporter (the Collector's counter does not see a batch
+the exporter sends again, see below). The door's own counters on B in that run:
+streams opened 105, ended because the sender closed 84 (21 still open when
+read), batches answered `OK` 169, `UNAVAILABLE` 0, ended without a status 0, of
+those partly stored 0, requests stored 267; `duplicate_spans_dropped` 0 on A and
+0 on B. Server A printed 8 partial-success warnings for refused fixture items
+(for example a trace id that is not 16 bytes, a time past the year 2262, an
+unspecified aggregation temporality). Over Arrow the sender gets no such reply
+(the door puts the count of skipped rows in the status message); the stored rows
+are the same.
+
+What was built:
+
+- **The door** (`crates/server/src/door/arrow.rs`, on the same HTTP/2 front end
+  as the OTLP door, with no gRPC library). Three bidirectional streaming
+  methods on the same port, `ArrowTracesService/ArrowTraces`,
+  `ArrowLogsService/ArrowLogs` and `ArrowMetricsService/ArrowMetrics` of the
+  package `opentelemetry.proto.experimental.arrow.v1`. The sender writes
+  `BatchArrowRecords` messages; the door answers each with one uncompressed
+  `BatchStatus`, after every request the batch became is in the log and synced.
+  The next message is read without waiting for the previous batch to be durable,
+  at most `arrow_max_unacked` batches deep. `grpc-encoding` `zstdarrow1` to
+  `zstdarrow10` (the exporter's per-message compression) is read as zstd on all
+  three routes. The step-by-step order of a message and every answer are in the
+  server README, "OpenTelemetry Arrow streams".
+- **The decoder** (`nwdb-otap`, layer 3, `crates/otap`). Bytes in, OTLP request
+  bytes out, with no network code, no async runtime and no gRPC or protobuf
+  library. It parses the stream framing itself (the messages, and the schema and
+  dictionary bookkeeping) with a bounds check on every length, and decodes
+  column data with the `arrow-ipc` library's record batch decoder; keeps the dictionaries of a stream as chunks
+  (a delta batch appends a chunk and is never copied again), checks each schema
+  against the data model before any buffer is decoded, resolves ids in the
+  three encodings (`plain`, delta and quasi-delta) at the width the reference
+  reads them, and reads the CBOR of map and slice values with bounds. Every
+  variant the reference producer makes is decoded: dictionary or plain columns,
+  absent optional columns, replacement and delta dictionaries, schema changes,
+  zstd buffers. Metrics read 16 payload types (metrics, number, summary,
+  histogram and exponential histogram points, exemplars, and the attributes of
+  each). A batch is planned before it is built: the number of requests, their
+  total bytes and the largest are known exactly, and each request is built at
+  its turn in one allocation of its exact length. A metric with many points is
+  cut between points; each piece repeats the metric header, resource and scope.
+- **Translation, not a second path.** The OTLP bytes are written in the field
+  order and with the always-written fields of the reference marshaller. They go
+  to the decoder `Export` uses, with the same tag and the same record format. A
+  log record still decodes on its own, which replay needs; OTAP messages depend
+  on the stream's state and could not do that.
+- **Test material made with the reference implementation.** A small Go program
+  (`crates/otap/tests/gen`, otel-arrow Go module v0.60.2, the version Collector
+  0.166.0 uses; pdata v1.70.0) runs the reference producer on fixed OTLP data,
+  feeds the stream to the reference consumer, and writes the stream and what the
+  consumer returned. 40 fixture cases are committed
+  (`crates/otap/tests/fixtures`): the fields of each signal, edge attributes and
+  resource ids, ordering, dictionary growth and upgrade (8 to 16 bits),
+  dictionary fallback to plain, compression on and off, zero-row messages, and
+  eight minimal streams that each show one behaviour of the reference consumer.
+  The decoder's output equals the reference consumer's, byte for byte, with two
+  exceptions pinned by name: the key order inside nested map values (the
+  consumer's order is random, so the generator sorts it) and repeated attribute
+  keys (the reference consumer keeps the last row of a repeated key; the decoder
+  keeps all). The generator's output is byte-identical from run to run.
+- **Options** of the server for the door: `max_arrow_streams`,
+  `arrow_dictionary_bytes`, `arrow_max_unacked`, `arrow_idle_timeout`,
+  `arrow_max_age`, `arrow_request_bytes` and `arrow_batch_bytes`; the decoder
+  limits are in the table below.
+
+### Equal
+
+The reference encoder changes the data before any receiver sees it (see the
+next section), so the comparison is between the two doors, not with the
+original. `scripts/compare-doors.sh` builds the server image from the working
+tree, starts two servers with empty data and one Collector, which sends every
+signal to server A with the `otlp` exporter and to server B with the `otlp` or
+the `otelarrow` exporter. The `otelarrow` configuration sets
+`disable_downgrade: true`, so it cannot fall back to OTLP, and leaves
+compression, streams and stream lifetime at their defaults. Both exporters block
+instead of dropping and retry a failed send.
+
+Two sources go through the same Collector, so both reach both exporters. The
+generated load, over OTLP gRPC: about 1,500 traces (spans with large text
+attributes, a log record for every span), 40,000 service log records and 27,000
+metric points (host series, cumulative in one run and delta in the other,
+explicit histograms, an exponential histogram and their exemplars). And the
+inputs of the decoder's fixtures, 75 serialized OTLP requests posted to the
+Collector's OTLP/HTTP receiver, which carry what the generator does not: span
+events and links; bool, double, bytes, array and map attribute values; empty
+keys, unset values and repeated keys; summaries; metric metadata; and records
+that both doors refuse. Fixture requests are delivered to both servers one at a
+time, because the store keeps one span for a trace and span id and which one
+stays depends on arrival order. The script waits until the Collector's counters
+show everything sent to both servers or failed for good, with nothing queued.
+
+The comparison reads `spans`, `logs`, `metric_series` and `metric_points` of
+both servers through the SQL port:
+
+- spans by (`trace_id`, `span_id`); log records as a multiset of whole records;
+  metric points by (series description, time), where the description is the
+  resource, scope, name, unit, kind, temporality, monotonic flag and point
+  attributes, not the stored series id. Counts per table are always printed;
+- the SQL surface writes attributes as JSON in stored order, keeps a repeated key
+  as many times as it was sent, and writes an int as `1` and a double as `1.0`.
+  So objects are compared as multisets of key and typed value, and number text
+  is compared as it is;
+- steps applied before comparing, each switched off with `--off` and counted on
+  each side: `null-empty` (a NULL text or JSON column equals an empty string);
+  `empty-resource-scope` (an empty resource or scope equals `{}` and NULL);
+  `attr-maps` (attributes, resource, scope and the attributes of events, links
+  and exemplars are multisets of entries, in any order); `sorted-lists` (span
+  events, span links and exemplars are compared as sorted lists); `nan-equal`;
+- steps for what the Arrow encoder loses, used with `--door-b otelarrow` and off
+  with `--door-b otlp`, where the comparison is strict, applied only at the
+  attribute-list level where the encoder drops them: `drop-empty-attrs-a`
+  (on side A, attributes with an empty key or an unset value are removed),
+  `drop-metadata-a` (on side A, metric metadata is removed), and two counted
+  as upstream loss in a section of their own that does not fail the run:
+  `zero-stat-loss` (a histogram or exponential histogram point whose sum, min
+  or max is exactly 0 on A and absent on B) and `resource-merge-loss` (a
+  resource or scope that is the same on both sides except that an int or an
+  unset attribute value became the same text as a string on B);
+- resource grouping is not compared: each row carries its own resource and scope;
+- the number of series with an equal description and a different series id is
+  printed as information.
+
+Every table prints its number of differing rows. With none, the script ends
+`OK: door B (...) reads back equal to door A`; otherwise it prints `NOT EQUAL`,
+up to 20 differing rows per table with both values, and ends with exit status 1.
+`--plant` puts a processor on the Collector's pipeline B only, which changes
+one attribute on about one span in sixteen, drops the log records of severity
+ERROR and alters one metric unit; that run must fail and show those rows.
+
+The comparison cannot tell bytes from a string of the same text, or a NaN or
+infinite double from the string of the same name, in the JSON the SQL surface
+returns. It does not cover concurrent arrival of colliding span ids, dictionary
+state across stream restarts beyond one stream lifetime of 30 s, or very large
+batches beyond what the generated load does.
+
+### What the reference encoder changes before any receiver
+
+The reference producer, which the Collector's exporter uses, changes or drops
+the following. A receiver cannot restore any of it.
+
+- It drops top-level attributes with an empty key or an empty value.
+- It drops `Metric.metadata`.
+- A histogram or exponential histogram `sum`, `min` or `max` of exactly 0.0 is
+  sent as null and arrives unset.
+- It re-sorts: spans by name and then trace id, resources and scopes grouped,
+  attributes by value type and then key, events by name, links by trace id,
+  exemplars ascending, metrics by name. Log records and data points keep their
+  order.
+- It merges resources, and scopes, whose identity strings collide. Their
+  identity is built from the text of the values with no type and no escaping, so
+  an int `1` and a string `"1"`, `""` and an empty value, `true` and `"true"`,
+  attribute order, and one attribute `a="1,b:2"` against two attributes `a="1"`
+  and `b="2"` all give one resource, and the second resource's attributes are
+  lost. Reported as `open-telemetry/otel-arrow#5081`; a fix is proposed in
+  `open-telemetry/otel-arrow#5082`. Until it is released, a Collector that sends
+  OTAP can merge two resources that OTLP keeps apart.
+- An empty export request is sent as one zero-row batch and arrives as an empty
+  request.
+- A producer message holds at most 65,535 rows.
+
+Repeated keys within one attribute list reach the stream as rows; the
+reference consumer keeps the last, the decoder keeps all, and the producer
+re-sorts them.
+
+### The series id
+
+A metric series id now depends on what the attributes mean, not on their bytes.
+It was built from each attribute's protobuf bytes as received. One attribute has
+more than one valid encoding: a Collector writes the value before the key, most
+SDKs the key before the value. The same series sent directly and through a
+Collector got two ids. The id is built from a canonical encoding of the decoded
+key and value (ascending, minimal; arrays and key-value lists canonical inside,
+in the order sent), so field order, long varints, repeated and unknown fields do
+not matter.
+
+An attribute with an empty key or an unset value no longer takes part in the
+identity, because the Arrow encoder drops it. Without this, a series that
+carries one would get a second id through OTel-Arrow, a split that cannot be
+fixed at the receiver and that the two doors could not read back equal. The
+stored attribute bytes are still the ones received.
+
+Cost: ids already stored do not change for data in the common ascending
+encoding; they change for series that arrived with the value written first (a
+Collector's) and for series with an empty-key or unset-value attribute. One
+pinned id in the tests moved for the second reason (a fixture with an unset
+value); the other ten did not move, and a golden value computed with the old
+code was added. Decoding 100,000 points with 3 attributes each took 421 ms
+before and 448 ms after in a debug build, 6% more; the release build was not
+measured. The rules are in the README of `nwdb-otlp`.
+
+### Status rules
+
+The exporter understands four statuses. `OK` is done. `UNAVAILABLE` is retried.
+`INVALID_ARGUMENT` and `RESOURCE_EXHAUSTED` are permanent: the exporter drops
+the batch. Any other code breaks the stream. A stream that ends without a
+status for a batch makes the exporter send that batch again on a new stream,
+where it is the first message. The door follows from that:
+
+| Situation | Answer |
+|---|---|
+| Every request of the batch durable | `OK`; the `status_message` says how many rows the OTLP decoder left out, if any |
+| The engine has no room for the first request of the batch within `budget_wait`, a request fails to become durable, or the charge for the largest request is not free at once | `UNAVAILABLE`; the stream goes on |
+| First message of a stream, nothing of its batch stored: invalid OTAP, over a decoder limit, over the decoding pool or over `arrow_batch_bytes` | `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`, then the stream ends; the text names what to change |
+| Any later fault, a later request that the engine has no room for within `budget_wait`, and anything that leaves the stream's state unknown | no status for that batch; the statuses owed are sent, then the stream ends with `grpc-status: 14` |
+| Half-close by the sender, silence over `arrow_idle_timeout`, age over `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
+
+The permanent statuses are sent only while nothing of the batch is stored. On
+a later message the fault can lie in the state the stream built from earlier
+messages, not in the batch, and a permanent status would make the exporter drop
+data that a clean stream could take. Everything that makes a batch too large is
+decided from the plan, before the first request is stored.
+
+When the engine has no room for a request (its buffer or log has too much
+waiting, which clears as it flushes), the door does not answer. It keeps the
+request it built, with its charge, and offers it again every 50 ms until the
+engine takes it, for up to `budget_wait`, while the server is not stopping and
+the sender is there. A status after part of a batch was stored would make the
+exporter send the stored part again. Only when the wait runs out does a batch
+of which nothing is stored get `UNAVAILABLE`, and a batch of which a request is
+stored get no status, which is counted.
+
+### Bounds
+
+Every decoder limit is accepted at its bound and refused above it
+(`TooLarge`); anything else wrong with the bytes is `Invalid`. Door options are
+in `ServerOptions`.
+
+| Bound | Default | What it limits |
+|---|---|---|
+| `max_dictionary_bytes` (decoder) | 64 MiB | dictionary values held by one stream, as the buffers declare them |
+| `max_dictionary_chunks` | 4,096 | chunks of one dictionary |
+| `max_payloads` | 32 | payloads in one message |
+| `max_ipc_bytes` | 256 MiB | decompressed size one message declares, checked before decompressing |
+| `max_root_rows` | 1,000,000 | rows of the spans, logs or metrics table of a batch |
+| `max_child_rows` | 16,000,000 | rows of one attribute, event, link, data point or exemplar table of a batch |
+| `max_cbor_depth` | 32 | nesting of a map or slice value |
+| `max_cbor_elements` | 100,000 | values and keys in one map or slice value |
+| `max_row_bytes` | 64 MiB | the request one root row needs alone, with its resource and scope |
+| `max_schema_bytes` | 32 MiB | one schema once converted, counted before it is converted |
+| zstd length prefix | 32,768 times its frame | a larger prefix is `Invalid` before anything is decompressed |
+| `max_arrow_streams` (door) | 64 | open Arrow streams, all connections together |
+| `arrow_dictionary_bytes` | 256 MiB | dictionaries of all streams, a pool of its own; one stream may hold all of it |
+| `arrow_max_unacked` | 32 | un-acknowledged batches of one stream |
+| `arrow_idle_timeout` | 60 s | silence between messages |
+| `arrow_max_age` | 10 min | age of a stream, checked between messages |
+| `arrow_request_bytes` | 4 MiB | size the requests of a batch are cut to, or less when one that size could never be charged |
+| `arrow_batch_bytes` | 256 MiB | the OTLP one batch may become, all requests together; larger is refused before any of it is stored |
+
+The door replaces the decoder's `max_dictionary_bytes` with the dictionary pool
+(`arrow_dictionary_bytes`) and lowers `max_row_bytes` to what the decoding pool
+can charge for one row; the other decoder limits run at the defaults shown.
+
+Other checks with no setting: a `schema_id` over 1 KiB; ids of root rows,
+events and links must be distinct; value types above 7, CBOR tags, non-text map
+keys and integers beyond `i64` are invalid; only zstd buffer compression is
+accepted; big-endian data is refused; a zstd window above 8 MiB is refused.
+
+What the decoder says it needs is what it holds. `Stream::measure` reads the
+message headers and gives an upper bound of the heap that decoding and holding
+the batch take beyond the message; `Stream::held_bytes` bounds what the stream
+keeps between messages. The door charges both, plus the requests of the batch
+counted from the plan, before it does the work, and never waits for a pool
+while it holds part of it. On the reference streams `measure` is 0.6 to 5.6
+times the real peak, 2.2 at the median. When every stream place or the
+dictionary pool is taken, the stream that has owed no status for the longest is
+asked to end and the newcomer waits its turn, up to `budget_wait`.
+
+### The independent examinations
+
+Two independent examinations were made, one of the door and one of the
+decoder. Each finding below was proved by a test that failed for its stated
+reason before the fix and passes after.
+
+In all, 17 findings (7 at the door, 10 in the decoder), all fixed, each with a
+test that failed before the fix. The zstd window above 8 MiB is a separate
+protocol limit and not one of them. The live Collector run found one more
+problem (next subsection), so 18 problems were fixed in all.
+
+**The door** (7 findings, 9 failing tests):
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| A request was built whole before it was charged, and `max_row_bytes` did not count the resource and scope copied into each request | A message of 2,721 bytes (one log record, a resource of 512 attributes that all point at one 1 MB dictionary value) made one 512 MB allocation under a 64 MiB budget | A batch is planned first and each request is charged before it is built; a request's bound counts its resource and scope |
+| What the decoder held was not covered by what the door charged | A message of 190 bytes declaring 1,000,000 rows without columns held 32 MB and was charged 0; 16 such streams (3,040 bytes in all) held 465 MB, measured; 8 million attribute rows declaring 48 MB held 240 MB | `measure` counts the per-row vectors from the row counts in the headers, and the door charges it before decoding |
+| Amplification | A message of 2,034 bytes became 32 records and 268 MB in the log in about 0.75 s (debug), heap up 294 MB; the bound of 2 GiB allowed about 2.1 GB and 6 s from 2 KB; the work could not be interrupted | The OTLP total of a batch is capped (`arrow_batch_bytes`, from the plan, before anything is stored); stop and a gone sender are checked between requests |
+| One client could keep the others out | A client that held all `max_arrow_streams` with an empty message a minute, or 4 streams with 64 MiB of dictionaries each, kept every other client out; the exporter retries `UNAVAILABLE` for ever | A full pool asks the quiet stream to end and the newcomer waits its turn; the per-stream dictionary cap is gone (the limit is the pool) |
+| Deadlock in the decoding pool | Two streams that each hold their IPC charge and wait for the request charge both ended `UNAVAILABLE` after `budget_wait`, nothing stored, both sent again; the README said it cannot happen | The IPC charge and one request-sized reservation are taken in one acquisition; a stream that cannot get it gives back what it holds and waits for all of it at once |
+| A permanent status after part of the batch was stored | Request 1 of 17 stored, request 2 over the pool: `RESOURCE_EXHAUSTED`, so the sender dropped the batch; the status was also sent before request 1 was durable | Everything that makes a batch too large is decided from the plan before the first store; later faults give no status |
+| Rows the OTLP decoder skips were not reported | A batch with skipped rows was `OK` with nothing said | The count and the first reason are in the `status_message` of the `OK` |
+
+The same examination confirmed as sound: replacement dictionaries are covered by
+the charges, the exporter sends before the response headers arrive, a
+trailers-only reply and `grpc-status: 0` make it restart and send again, a
+header split across frames, tiny frames, zero-length messages and the
+compressed flag with identity all work, and a status is sent only after the
+batch is durable.
+
+Kept as a protocol limit, not fixed: a zstd window above 8 MiB. The exporter's
+window is 4 MiB at levels 1 and 2 and 8 MiB at 3 to 10, but its
+`arrow.zstd.window_size_mib` setting can be larger, and the reference receiver
+takes up to 32 MiB. The door refuses a larger window with a plain message that
+names the setting; the exporter then retries.
+
+**The decoder** (10 findings, 6 failing hold tests, a failing random
+comparison and 8 minimal fixtures, of which 7 failed):
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| Two absent attribute values were never equal | Wrong data stored: three records with an empty bytes value, the second got the key twice and the third none | A null or absent value is the zero of its kind when parents are compared; a NaN equals nothing |
+| An exemplar parent id out of range refused the batch | The reference wraps in unsigned arithmetic; 25 of 36 random metrics streams hit it | Ids wrap at their width |
+| The same for attribute parent ids | 14 spans with a double attribute, one of them NaN, were refused | Wrapped as above |
+| A time of 2^63 or more refused the batch | Every signal | The time keeps its bits, as the reference reads it |
+| Dictionary chunks kept their whole IPC body | 64 deltas of one value, each in a 1 MiB body: the stream held 67 MB and counted 694 bytes | A chunk is copied out of its body |
+| The record batch body was kept and not counted | A 33.5 MB message with one record and 32 MiB unused: `measure` 9 bytes, 33.5 MB held | `measure` counts copied bodies |
+| Schemas were not counted | 100,000 ignored columns, zero rows, a 10 MB message: 10.2 MB held, `measure` 0 | `max_schema_bytes`; schemas are counted in `measure` and `held_bytes` |
+| Per-chunk overhead was counted at about 12 bytes | 3 x 4,096 one-value deltas: 4.1 MB held against 144 KB declared | 512 bytes a chunk |
+| A CBOR value shared through one dictionary entry was parsed once per row | 102 KB over 40 rows 0.38 s, 104 KB over 400 rows 3.79 s (debug); output 16 bytes | Parsed once per message; a kept value of 1 KiB or more is checked once (40 bytes each in `held_bytes`): a 6.7 KB message that took 4.6 to 4.9 s now takes 0.001 s |
+| Write amplification in `requests()` | 2,000 rows under a 256 KiB resource: `otlp_len` 278 KB, `requests(1)` wrote 524 MB (1,885 times); a client could force a target of 1 by inflating a declared size | The plan gives the exact total with the repeated resource; the door cuts only to its option; `arrow_batch_bytes` caps the total |
+
+The fixes also tightened two things that, as first built, were taken on trust.
+`measure` is 0.6 to 5.6 times the peak; it was 105 times the peak at the median
+and 778 at the worst on the same streams, and 6 to 8 times on row-heavy input
+(1,000,000 rows now measure 44.0 MB against a peak of 40.0 MB). Two long,
+nearly equal dictionary entries are compared by their bytes at most once per
+message (20,000 rows took 1.52 s before, 0.03 s after).
+
+The same examination confirmed as sound: the length of the OTLP a batch becomes
+is exact on every message, the split into requests loses and duplicates nothing
+(5,316 split messages at 12 targets), a failed stream stays failed, a schema
+reset affects only its own payload type, a delta without a base is refused, a
+batch keeps the dictionary chunks it read so a replacement is safe, and one
+dictionary id with two value types is refused. Against the reference
+implementation, 381 random messages before the fixes differed in only 7 of
+the 8 minimal cases (the eighth, a span that ends before it starts, already
+agreed); after them, 346 messages of 108 streams (made
+without leaving out the known triggers) differ in none. Two further random cases
+were dropped because the reference itself failed on them (one with "Too many
+consecutive schema updates", one with a nil pointer).
+
+### What the live Collector run found
+
+The examinations and the tests did not find this one. Only real load did.
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| The door answered a batch `UNAVAILABLE` after it had stored some of its requests, when the store had no room for a later one | In six Arrow runs under the generated load, the server fed over Arrow counted 1,297, 1,781, 1,314, 498, 385 and 1,657 in `duplicate_spans_dropped`, against 0 on the OTLP-fed server every time; a lighter run (400 spans a second for 75 s) gave 0 and 0. The comparison still said equal, because the store keeps one span for a trace and span id; log records and metric points have no such identity and would have stayed doubled | The door keeps the request it built, with its charge, and offers it again every 50 ms until the store takes it, `budget_wait` has passed, the server stops or the sender is gone. Only when the wait runs out does a first request make the batch `UNAVAILABLE` (nothing stored) and a later one end the stream without a status, which is counted |
+
+The cause was proven in one instrumented run. The store refused a later request
+of a trace batch that the door had cut into several requests, for lack of room
+(`bytes are buffered, the limit is 536870912`), and the door answered the batch
+`UNAVAILABLE` although its earlier requests were stored; the exporter sent the
+whole batch again. 27 batches were answered `UNAVAILABLE` in that run: 24 with
+nothing stored, and 3 after 2, 2 and 3 of their requests were stored. Those 7
+requests appear a second time, identified by a hash of their content, under new
+batch ids; their rows are 247 + 218 + 263 + 252 + 211 + 209 + 289 = 1,689, and
+`duplicate_spans_dropped` in that run was 1,689. Log batches of this load fit in
+one request, which is why logs never doubled.
+
+Two tests that failed before the fix cover it:
+`a_request_the_store_refuses_for_a_moment_is_stored_once_when_there_is_room` (one
+of them on log records) and
+`a_request_the_store_refuses_beyond_budget_wait_ends_the_stream_without_a_status`.
+After the fix, the runs above: 0 and 0 in `duplicate_spans_dropped`, no batch
+`UNAVAILABLE`, none partly stored.
+
+Two things were learnt. The Collector's retry counter does not see a batch the
+`otelarrow` exporter sends again, so only the server's counters show it. And the
+door had no counters at all before this; they are now in `/api/v1/stats`
+(`arrow_streams_opened`, `arrow_streams_ended_sender_closed`,
+`arrow_streams_ended_asked`, `arrow_streams_ended_age`,
+`arrow_streams_ended_idle`, `arrow_streams_ended_stopped`,
+`arrow_streams_ended_error`, `arrow_batches_ok`, `arrow_batches_unavailable`,
+`arrow_batches_invalid_argument`, `arrow_batches_resource_exhausted`,
+`arrow_batches_without_status`, `arrow_batches_without_status_partly_stored` and
+`arrow_requests_stored`).
+
+Not explained: `metric_points_deduplicated` varied between 3 and 17 from run to
+run on the OTLP-fed server, and was 17 on both servers in the final runs. It
+does not come from re-sent batches.
+
+### Measurements
+
+Measured with the benchmark harness (2 CPUs, 4 GB; full results, ranges, rates
+and limits in [benchmarks](benchmarks/README.md), "Results at checkpoint 11"),
+on the machine of checkpoint 10. One Collector 0.166.0 in front of one server,
+with a single exporter: `otlp` with its default gzip, or `otelarrow` with its
+defaults and downgrade disabled. The two doors were measured in separate runs,
+never fanned out together, at a fixed rate for each data set. Median of 3 runs
+for each cell. All 27 counted runs were clean: everything stored, no failed
+item, no retry, no duplicate, no refused or partly stored batch. The server
+code measured is the code of commit `d1e91aa`; the benchmark's result files
+carry `93c2a1b19a-dirty` in their names because the tree had uncommitted
+changes when they were made.
+
+| Data set | Door | Wire bytes to the server | Server CPU s | Server peak memory MiB | Collector CPU s |
+|---|---|---|---|---|---|
+| `d1`: 91,419 spans of 87.7 KB, text-heavy | OTLP gzip | 1,410,710,522 | 26.87 | 1,019.6 | 49.43 |
+| | Arrow | 80,294,868 | 17.88 | 1,401.5 | 24.10 |
+| | Arrow / OTLP | 0.06 | 0.67 | 1.37 | 0.49 |
+| `d2`: 10,000,039 spans of 362 bytes, no text | OTLP gzip | 474,514,448 | 59.76 | 1,161.1 | 64.27 |
+| | Arrow | 372,681,625 | 56.04 | 1,171.1 | 88.95 |
+| | Arrow / OTLP | 0.79 | 0.94 | 1.01 | 1.38 |
+| `l1`: 30,194 spans and 5,060,388 log records of about 138 bytes | OTLP gzip | 127,357,940 | 13.12 | 868.8 | 10.58 |
+| | Arrow | 104,137,183 | 15.22 | 843.4 | 16.42 |
+| | Arrow / OTLP | 0.82 | 1.16 | 0.97 | 1.55 |
+| `m1`: 365,207 spans and 14,434,560 metric points of about 75 bytes | OTLP gzip | 181,525,508 | 32.50 | 802.2 | 34.64 |
+| | Arrow | 118,958,557 | 42.34 | 869.6 | 46.61 |
+| | Arrow / OTLP | 0.66 | 1.30 | 1.08 | 1.35 |
+
+With the OTLP exporter on zstd instead of gzip (`d2` only): 3.5% fewer bytes than
+gzip, the same server CPU (0.4% more, inside the range of the gzip runs), and
+7.2% less Collector CPU. Arrow sent 0.81 of the zstd bytes.
+
+What the numbers say against what was expected. The design had assumed (decision
+11, from the earlier experiment) about a fifth of the bytes on text-heavy traces
+and more CPU at the receiver. Measured:
+
+- Bytes: on text-heavy traces Arrow sent about a seventeenth of the OTLP bytes
+  (0.06), far below the fifth expected. Arrow keeps string dictionaries across
+  the batches of a stream, and gzip sees one request at a time; 93% of the text
+  of `d1` repeats, so a repeated value travels once for a stream. That favours
+  Arrow, and data with less repetition would save less; the cause was not
+  separated further. On small rows Arrow sent 18 to 34% fewer bytes (0.79, 0.82
+  and 0.66), where gzip already does most of the work.
+- Server CPU was lower, not higher, on text-heavy traces (0.67, because the OTLP
+  door spends its time inflating 1.41 GB of gzip) and on small spans (0.94, with
+  ranges that do not overlap), and higher on log records (1.16) and metric
+  points (1.30). With the CPU used while parts settled afterwards the ratios
+  are 0.67, 0.94, 1.21 and 1.30.
+- The cost of encoding moves to the sender: Collector CPU was 1.38, 1.55 and
+  1.35 times on small spans, logs and points, and 0.49 on text-heavy traces,
+  where gzip of 8 GB of text costs more than Arrow encoding.
+
+What is not explained or not good:
+
+- Server peak memory was 1.37 times on `d1` (1,328 to 1,435 MiB over three Arrow
+  runs against about 1,019 to 1,059 for OTLP). The cause was not investigated.
+  On the other three data sets it was within 8%.
+- The stored volume after settling was 0.1% to 1.2% larger through Arrow on
+  every data set (77,410 to 2,073,981 bytes). The cause was not investigated.
+- Three runs per cell, on one shared machine, with CPU within 4% of the median
+  inside a cell. A different machine or Collector version will give different
+  CPU figures.
+- Wire bytes are the server's network counter, so they include HTTP/2 and TCP
+  framing.
+- The Arrow side batches twice (the exporter's own batching and the `batch`
+  processor); the OTLP side once. That is the default configuration a user would
+  have.
+- The rates were chosen, below what both doors take, so CPU seconds for the whole
+  load are comparable; they are not the doors' limits. The data are synthetic.
+- The drain after the last send was 1.1 to 1.7 s on Arrow and 0.3 to 0.6 s on
+  OTLP.
+- An observation, not a result: an unthrottled pilot on `l1` (not kept as
+  files) had the OTLP door refused ten times in each of three runs by the
+  server's in-flight byte limit, and the exporter waited out its back-off (16.7,
+  19.1 and 21.7 s against 11.5 to 11.7 s for Arrow, which was not refused and
+  waits). Everything was stored in all six. That measures back-pressure and
+  back-off, not the doors, so the results use a fixed rate.
+
+### What was cut, and why
+
+A second ingest path with its own log record kind that stores OTAP batches
+directly: it would save little and add a second row producer, while a log record
+has to replay on its own (decision 34). The upstream Rust crate as the decoder
+(decision 35). Reading the `headers` field: the protocol says a server may
+ignore it, and it is never decoded.
+
+### Known limits at this checkpoint
+
+- Every batch is decoded to OTLP and decoded again by the OTLP decoder, so the
+  receiver does more work than the OTLP door for the same data. What the door
+  buys is bytes on the wire.
+- A batch can be stored twice when the exporter sends it again, in exactly these
+  cases, and no other: the engine had no room for a later request of the batch
+  for all of `budget_wait` (the requests before it); a request failed to become
+  durable, a failure of the log (the requests before it); the OTLP decoder
+  refused a later request (the requests before it); shutdown or a sender that is
+  gone stopped the batch between two requests (the requests before the stop);
+  the status was lost on the way, the connection breaking after the batch was
+  stored (all of them). The door counts the batches of the first, third and
+  fourth case in `arrow_batches_without_status_partly_stored`; it cannot see the
+  last, and the second is answered `UNAVAILABLE`. Spans and metric points
+  de-duplicate (a merge drops the copy and counts it in
+  `duplicate_spans_dropped`; until then counts can include it). Log records have
+  no identity and are stored twice.
+- The Collector's retry counter does not see a batch the `otelarrow` exporter
+  sends again; only the door's counters show it.
+- `metric_points_deduplicated` varied from run to run on the OTLP-fed server in
+  the comparison; the cause is not known and is not re-sent batches.
+- A zstd window above 8 MiB is refused and the exporter retries (see above).
+- Repeated attribute keys are kept, where the reference consumer keeps the last.
+  The order of keys inside nested map values is the one in the data; the
+  reference consumer's is random.
+- The reference encoder's changes and drops (above) cannot be restored, and
+  until `open-telemetry/otel-arrow#5081` is fixed and released a Collector can
+  merge resources that differ only as listed.
+- `measure` is an upper bound within a small multiple of the real peak, not
+  exact: at most 5.6 times above it on the reference streams, and an upper bound
+  only with a 64 KiB allowance for each message.
+- A first message whose bound alone is more than the decoding pool is refused
+  permanently with a status that names the exporter's batch size and
+  `max_inflight_bytes`.
+- Payload 26 (metric attributes) is read as `Metric.metadata`, which the
+  reference does not read; the reference producer never sends it.
+- The random corpus (27 MB) is not in the repository; the test that reads it
+  runs only when it is there.
+- Stored series ids change for series that arrived with the value written first
+  and for series with an empty-key or unset-value attribute.
+- The 16 to 32 bit dictionary index upgrade has no fixture: it needs more than
+  65,535 distinct values, about 2.4 MB of files.
+- The fixes of the examinations have not had a further independent examination.
+- No authentication or TLS, as on the other listeners.
+
+### How to run it
+
+```sh
+scripts/test.sh                       # format, lints and every test, in a Linux container
+scripts/compare-doors.sh              # the live comparison: Collector, otelarrow to server B
+scripts/compare-doors.sh --door-b otlp
+scripts/compare-doors.sh --door-b otlp --plant   # self-test, must fail
+cd crates/otap/tests/gen && go run .             # regenerate the fixtures (Go 1.26 or newer)
+cd crates/otap/tests/gen && go run . -random ../corpus 36 101   # the random corpus: 36 streams per signal from seed 101
+```
+
+`crates/otap/tests/decode_reference.rs` reads the corpus when it is there;
+`OTAPGEN_AVOID_KNOWN=1` leaves out the inputs that the minimal fixtures already
+show. The last comparison over the corpus was 108 streams, 346 messages, 0
+differ; 2 generated cases are left out because the reference implementation
+itself fails on them. The tests of the stage are the decoder's unit tests, `fixtures.rs`,
+`decode_hold.rs` and `decode_reference.rs` in `crates/otap`, and
+`arrow_door.rs`, `arrow_door_rules.rs`, `arrow_door_order.rs` and
+`arrow_door_hold.rs` in `crates/server`. The whole workspace at the final code:
+
+1,936 tests passed and none failed, with 12 ignored, in 239 test binaries;
+the format and lint checks were clean.

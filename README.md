@@ -6,7 +6,8 @@ store.
 
 > **Status: early development.** The design has been tested with throwaway
 > experiments and the engine is being built in checkpoints. Today it runs as a
-> single process that accepts traces, logs and metrics over OTLP gRPC and
+> single process that accepts traces, logs and metrics over OTLP gRPC and OpenTelemetry
+> Arrow (the Collector's `otelarrow` exporter) and
 > answers over HTTP: open a trace, list traces, token totals and full-text
 > search of message text, attach scores and annotations to traces afterwards,
 > list and search logs, and query metrics (last, min, max, avg, sum, count,
@@ -36,7 +37,7 @@ NightsWatchDB is built around that shape:
   never touch the text.
 - **Its own text index, over distinct messages** instead of over spans, so the
   index is small and a phrase is checked once however many spans repeat it.
-- **OTLP and OTel-Arrow at the door**, with its own receivers.
+- **OTLP and OTel-Arrow at the door**, with its own receivers, on one gRPC port. An OTel-Arrow batch is translated at the door into ordinary OTLP requests, so both protocols take the same path to the log.
 - **SQL from any PostgreSQL client.** A read-only endpoint over the wire
   protocol, with the stored data as six tables.
 - **One process and nothing beside it.** No coordinator, queue or second
@@ -252,6 +253,40 @@ curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=system.cpu.time&fn=rate&by
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=gen_ai.client.operation.duration&fn=quantile&q=0.99'
 curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operation.duration'
 ```
+
+### Sending with OpenTelemetry Arrow
+
+The same port serves the OpenTelemetry Arrow streaming methods. A Collector
+with the `otelarrow` exporter sends to it with this configuration, which is the
+core of the one the comparison script uses (`scripts/compare-doors/collector-otelarrow.yaml`;
+that file also sets queue and retry options):
+
+```yaml
+exporters:
+  otelarrow:
+    endpoint: 127.0.0.1:4317
+    tls:
+      insecure: true
+    arrow:
+      disable_downgrade: true
+```
+
+`disable_downgrade` keeps the exporter from falling back to plain OTLP if the
+Arrow service is not there; leave it out if you want that fallback. Compression
+and the number of streams stay at the exporter's defaults. This is the
+Collector's `otelarrow` exporter, which sends columnar batches over long-lived
+streams; the receiver decodes each batch and writes it as OTLP again. The
+measured comparison of bytes on the wire and CPU is in
+[docs/benchmarks](docs/benchmarks/README.md). In that measurement, on text-heavy
+traces Arrow sent a small fraction of the bytes (0.06 of OTLP with gzip) and
+used less CPU at both the server (0.67) and the Collector (0.49). On small
+rows it sent 18 to 34% fewer bytes for more CPU at the Collector and, for logs
+and metric points, at the server (1.16 and 1.30 times). The Collector's encoder drops or changes some data
+before it sends (empty attributes, metric metadata, zero histogram sums, and
+resources whose identity strings collide), so data that came through it reads
+back equal to the same data sent through OTLP by the same Collector, not to the
+original. The details and the limits are in
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 11.
 
 A log listing and every metric route show the last hour unless `from` is given, and a search with `q` covers flushed logs only. A metric query names one stream: if a name has several (two kinds or units), the reply says which parameters tell them apart.
 
