@@ -1942,6 +1942,34 @@ Not explained: `metric_points_deduplicated` varied between 3 and 17 from run to
 run on the OTLP-fed server, and was 17 on both servers in the final runs. It
 does not come from re-sent batches.
 
+### What the hosted test run found after the tag
+
+The same commit passed on the main branch and failed on the tag, in
+`a_client_that_reopens_at_once_cannot_keep_other_clients_streams_out`: one of
+the other client's five streams ended `UNAVAILABLE` after 8 ms with no status.
+No data was lost, since the exporter sends such a batch again, but the door did
+not do what the design document says. The test written for that fix then hung
+in two of ten runs, and the hang was a second, older problem.
+
+| Finding | Effect | What was done |
+|---|---|---|
+| A stream that had just got its place could be asked to end before its first message was read whole, when every other stream had already been asked or had not read a message either | It lost that message without a status, and its sender sent it again | A stream that has not read a whole message is not asked at all for half of `budget_wait` after it got its place, and "has read" now means a whole message, not its first five bytes. A stream that waits for a place and finds nobody to ask keeps its turn and looks again every 50 ms |
+| A stream that ended because its sender had closed, and that had been asked to end in the meantime, took the lock on its own state twice on one thread | The stream never ended and its place was never given back. Its task stayed blocked on a runtime thread, holding the lock that every later search for a stream to ask must take | The state is read before the condition that acts on it, so the lock is released first |
+
+The second finding needs only a full set of stream places and a sender that
+closes its stream while one of its batches is not durable yet. In the hung
+test process
+one runtime thread was left waiting on a lock. A ten-line program showed the
+cause: in this edition of the language a lock taken in an `if let` condition
+is still held inside the block.
+
+Two tests that failed before cover them.
+`a_stream_keeps_its_place_while_its_first_message_is_read` ended `UNAVAILABLE`
+with no status. `a_stream_asked_to_end_after_its_sender_closed_still_ends` got
+its status and then no end of the stream, in two runs of two. With both fixes
+the seven tests of that file passed in 20 runs of 20. The tag stays where it
+is; the fixes are on the main branch.
+
 ### Measurements
 
 Measured with the benchmark harness (2 CPUs, 4 GB; full results, ranges, rates
