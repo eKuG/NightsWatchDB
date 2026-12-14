@@ -325,6 +325,106 @@ async fn one_client_cannot_keep_other_clients_streams_out_longer_than_budget_wai
     server.shutdown().await.unwrap();
 }
 
+/// A stream's sender has half-closed while its batch is not durable yet, and
+/// another stream asks for its place. Once the batch is durable the stream
+/// sends the status it owes and ends `UNAVAILABLE` with the reason, and the
+/// other stream is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_asked_to_end_after_its_sender_closed_still_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = None;
+    let server = start(&dir, |o| {
+        o.max_arrow_streams = 1;
+        o.budget_wait = Duration::from_secs(8);
+        gate = Some(sync_gate(o));
+    })
+    .await;
+    let gate = gate.unwrap();
+    let addr = server.otlp_grpc_addr();
+    let case = load("traces-basic");
+    let before = ingested(&server);
+
+    gate.store(true, Ordering::SeqCst);
+    let mut send = connect::<Feed>(addr).await;
+    let mut first = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    first.send(&case.messages[0]);
+    first.end();
+    let t0 = Instant::now();
+    while ingested(&server) == before {
+        assert!(t0.elapsed() < T, "the batch was never taken");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The stream has seen its sender's half-close and waits for its batch.
+    first.quiet(Duration::from_millis(300)).await;
+
+    let mut other_send = connect::<Feed>(addr).await;
+    let mut other = Arrow::open(&mut other_send, ARROW_TRACES, None).await;
+    first.quiet(Duration::from_millis(300)).await;
+    gate.store(false, Ordering::SeqCst);
+
+    let (statuses, end) = first.finish(Duration::from_secs(10)).await;
+    assert_all_ok(&statuses, &case.ids()[..1], "asked after its sender closed");
+    assert_eq!(end.code, UNAVAILABLE, "{end:?}");
+    assert!(end.message.contains("max_arrow_streams"), "{end:?}");
+
+    other.send(&case.messages[0]);
+    other.end();
+    let (later, later_end) = other.finish(T).await;
+    assert!(
+        later.iter().any(|st| st.status_code == OK),
+        "the stream that waited was not served: {later:?} {later_end:?}"
+    );
+    assert_room_full(&server, "a stream asked after its sender closed").await;
+    let c = stats(&server).await;
+    assert_eq!(c["arrow_streams_ended_asked"], 1, "{c}");
+    server.shutdown().await.unwrap();
+}
+
+/// A stream has just got the only place and has not sent its first message
+/// when another stream asks for the place. The first keeps it while its first
+/// message is read: the message is stored and answered. The other is served
+/// after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_keeps_its_place_while_its_first_message_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(&dir, |o| {
+        o.max_arrow_streams = 1;
+        o.budget_wait = Duration::from_secs(8);
+    })
+    .await;
+    let addr = server.otlp_grpc_addr();
+    let case = load("traces-basic");
+    let mut send = connect::<Feed>(addr).await;
+    let mut first = Arrow::open(&mut send, ARROW_TRACES, None).await;
+    let t0 = Instant::now();
+    while stats(&server).await["arrow_streams_opened"] != 1 {
+        assert!(t0.elapsed() < T, "the first stream never got its place");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut other_send = connect::<Feed>(addr).await;
+    let mut other = Arrow::open(&mut other_send, ARROW_TRACES, None).await;
+    // Long enough for the other stream's request to reach the door.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.send(&case.messages[0]);
+    first.end();
+    let (statuses, end) = first.finish(T).await;
+    other.send(&case.messages[0]);
+    other.end();
+    let (later, later_end) = other.finish(T).await;
+    eprintln!("first: {statuses:?} {end:?}; other: {later:?} {later_end:?}");
+    assert_room_full(&server, "a place kept for a first message").await;
+    assert!(
+        statuses.iter().any(|st| st.status_code == OK),
+        "the stream that had the place lost it before its first message was read: \
+         {statuses:?} {end:?}"
+    );
+    assert!(
+        later.iter().any(|st| st.status_code == OK),
+        "the stream that waited was not served: {later:?} {later_end:?}"
+    );
+    server.shutdown().await.unwrap();
+}
+
 /// One client keeps `max_arrow_streams` streams open and opens a new one at
 /// once each time one of them ends, for as long as the test runs. Another
 /// client's streams are still served, each within `budget_wait`: a stream
@@ -378,7 +478,7 @@ async fn a_client_that_reopens_at_once_cannot_keep_other_clients_streams_out() {
         s.end();
         let (statuses, end) = s.finish(T).await;
         let ok = statuses.iter().any(|st| st.status_code == OK);
-        tries.push((ok, t0.elapsed(), end.code));
+        tries.push((ok, t0.elapsed(), end.code, end.message));
     }
     stop.store(true, Ordering::SeqCst);
     let mut opened = 0;
@@ -387,10 +487,10 @@ async fn a_client_that_reopens_at_once_cannot_keep_other_clients_streams_out() {
     }
     eprintln!("the holding client opened {opened} streams; the other client's tries: {tries:?}");
     assert_room_full(&server, "streams reopened at once").await;
-    for (ok, took, end) in &tries {
+    for (ok, took, end, why) in &tries {
         assert!(
             *ok && *took < budget_wait + Duration::from_millis(500),
-            "a stream of another client was answered {ok} after {took:?} (end {end}); \
+            "a stream of another client was answered {ok} after {took:?} (end {end} {why:?}); \
              budget_wait is {budget_wait:?}: {tries:?}"
         );
     }

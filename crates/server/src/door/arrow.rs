@@ -50,6 +50,9 @@ const AGE: &str = "the stream reached arrow_max_age; open a new one";
 /// How long a request the store refused for lack of room waits before it is
 /// offered again.
 const STORE_PAUSE: Duration = Duration::from_millis(50);
+/// How long a stream that waits for a place and found no stream to ask waits
+/// before it looks again.
+const ROOM_PAUSE: Duration = Duration::from_millis(50);
 const IDLE: &str = "no message within arrow_idle_timeout";
 const DICTS_LIMIT: &str = "the Arrow streams' dictionaries (arrow_dictionary_bytes)";
 
@@ -81,10 +84,21 @@ pub(super) async fn serve(
     let open = match shared.streams.clone().try_acquire_owned() {
         Ok(open) => open,
         Err(_) => {
-            shared.arrow.make_room();
-            match take(&shared.streams, 1, shared.budget_wait, STREAMS_LIMIT).await {
-                Ok(open) => open,
-                Err(fail) => return reply(Err(fail)),
+            // The stream keeps its turn among those that wait. While there
+            // is no stream to ask (each has just got its place), it looks
+            // again now and then.
+            let wait = take(&shared.streams, 1, shared.budget_wait, STREAMS_LIMIT);
+            tokio::pin!(wait);
+            let mut asked = false;
+            loop {
+                asked = asked || shared.arrow.make_room(shared.budget_wait / 2);
+                tokio::select! {
+                    open = &mut wait => match open {
+                        Ok(open) => break open,
+                        Err(fail) => return reply(Err(fail)),
+                    },
+                    () = tokio::time::sleep(ROOM_PAUSE), if !asked => {}
+                }
             }
         }
     };
@@ -201,8 +215,11 @@ async fn run(
     while p.waiters.join_next().await.is_some() {}
     // A batch left without a status while the stream was ending (its sender
     // had half-closed) still ends the stream UNAVAILABLE, with the reason.
+    // The state is read in a statement of its own: a lock taken in the
+    // condition would still be held in the block, which locks it again.
+    let asked = live.seen().asked.clone();
     if end.0 == OK
-        && let Some(why) = live.seen().asked.clone()
+        && let Some(why) = asked
     {
         end = Fail::new(UNAVAILABLE, why);
         ended = live.asked_why(&counts);
@@ -323,6 +340,7 @@ impl Pipe {
         }
         let wire = charge(&s.wire, s.wire_cap, len, s.budget_wait, WIRE_LIMIT).await?;
         let data = self.body.payload(len, s.stall, s.receive).await?;
+        self.live.seen().read = true;
         Ok(Read {
             compressed,
             data,
@@ -1111,7 +1129,7 @@ struct Seen {
     ids: Vec<i64>,
     /// Since when the stream owes no status.
     quiet: Instant,
-    /// The stream has read a message.
+    /// The stream has read a whole message.
     read: bool,
     /// What the stream holds of the dictionary pool.
     dict: usize,
@@ -1148,11 +1166,14 @@ impl Streams {
         locked(&self.open).retain(|l| !Arc::ptr_eq(l, live));
     }
 
-    /// Asks the stream that has owed no status for the longest to end. A
-    /// stream that owes none comes before every stream that owes one, and a
-    /// stream that has not read a message yet comes last: a stream that has
-    /// just got its place keeps it while it reads its first message.
-    fn make_room(&self) {
+    /// Asks the stream that has owed no status for the longest to end;
+    /// `false` when there is none to ask. A stream that owes none comes
+    /// before every stream that owes one. A stream that has not read a whole
+    /// message yet comes last, and for `grace` after it got its place it is
+    /// not asked at all: a stream that has just got its place keeps it while
+    /// its first message is read, and a message read whole is stored and
+    /// answered.
+    fn make_room(&self, grace: Duration) -> bool {
         let all = locked(&self.open);
         let quietest = all
             .iter()
@@ -1165,7 +1186,8 @@ impl Streams {
                 } else {
                     0
                 };
-                s.asked.is_none().then_some(((rank, s.quiet), l))
+                let kept = !s.read && s.quiet.elapsed() < grace;
+                (s.asked.is_none() && !kept).then_some(((rank, s.quiet), l))
             })
             .min_by_key(|(key, _)| *key);
         if let Some((_, live)) = quietest {
@@ -1174,6 +1196,7 @@ impl Streams {
                  open a new one",
             );
         }
+        quietest.is_some()
     }
 
     /// Asks streams that owe no status and hold dictionaries to end, those
@@ -1258,7 +1281,6 @@ impl Mark {
     fn new(live: Arc<Live>) -> Self {
         let mut s = live.seen();
         s.owed += 1;
-        s.read = true;
         drop(s);
         Mark {
             live,

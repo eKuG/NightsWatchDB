@@ -561,7 +561,7 @@ request the door cut itself is never run alone with the whole pool.
 | The sender half-closes; no message within `arrow_idle_timeout`; the stream is older than `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
 | Shutdown | the stream stops reading; a batch stops between two requests without a status; the statuses owed are sent as their batches become durable, then `grpc-status: 14` |
 | Asked to end, for another stream's place or dictionary room | the stream stops reading, sends the statuses owed as their batches become durable (a batch being stored is finished), then `grpc-status: 14`; the exporter opens a new stream |
-| `max_arrow_streams` streams open | the open stream that has owed no status for the longest is asked to end (a stream that owes none comes before every stream that owes one, and a stream that has not read a message yet comes last); the new stream waits for its place up to `budget_wait`, first come first served, else it is refused with `UNAVAILABLE` |
+| `max_arrow_streams` streams open | the open stream that has owed no status for the longest is asked to end (a stream that owes none comes before every stream that owes one, and a stream that has not read a whole message yet comes last, and is not asked at all for half of `budget_wait` after it got its place; while there is nobody to ask, the new stream looks again every 50 ms); the new stream waits for its place up to `budget_wait`, first come first served, else it is refused with `UNAVAILABLE` |
 
 A stream that ends before it has sent a status gets a trailers-only reply.
 Rows the OTLP decoder refuses (as `Export` would: a span with an id of the
