@@ -37,7 +37,7 @@
 + gen_ai.usage.completion_tokens gen_ai.usage.output_tokens # registry note: "Replaced by `gen_ai.usage.output_tokens`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.usage.prompt_tokens gen_ai.usage.input_tokens      # registry note: "Replaced by `gen_ai.usage.input_tokens`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.usage.cache_creation.input_tokens gen_ai.usage.cache_write.input_tokens  # semantic-conventions-genai v0.1.0 changelog: "Rename `gen_ai.usage.cache_creation.input_tokens` to `gen_ai.usage.cache_write.input_tokens`."
-= db.name db.namespace                                     # registry: db.name is renamed to db.namespace; both name the database for every database system
+= db.name db.namespace                                     # registry: db.name is renamed to db.namespace; the same thing is named for every database system (the text of the value can differ for some systems: registry note, the namespace components are concatenated with `|`)
 > db.cosmosdb.client_id azure.client.id                     # old name is specific to one database system (Cosmos DB); azure.client.id names any Azure client
 > faas.id cloud.resource_id                                 # old name is specific to functions as a service; cloud.resource_id names any cloud resource
 > gen_ai.openai.request.seed gen_ai.request.seed            # old name is specific to one provider (OpenAI); gen_ai.request.seed is generic
@@ -45,6 +45,8 @@
 > messaging.protocol net.app.protocol.name                  # the new name is generic to all application protocols, the old one named the protocol of a messaging system
 > messaging.protocol_version net.app.protocol.version       # the new name is generic to all application protocols, the old one named the protocol version of a messaging system
 > http.client_ip client.address                             # the old name is the address taken from HTTP forwarding headers; the new name is the client of any protocol
+> rpc.connect_rpc.error_code rpc.response.status_code        # one RPC system (Connect) to the generic RPC status code
+> telemetry.auto.version telemetry.distro.version          # the new brief is wider: "...of the auto instrumentation agent or distribution"
 > net.host.port server.port                                 # telemetry schema file at 1.21.0: "net.host.* attributes were only populated on server side"; server.port is also the remote port on client spans
 - http.request_content_length_uncompressed http.request.body.size    # registry brief of the old name says uncompressed; the brief of the new name: "For requests using transport encoding, this should be the compressed size."
 - http.response_content_length_uncompressed http.response.body.size  # registry brief of the old name says uncompressed; the brief of the new name: "For requests using transport encoding, this should be the compressed size."

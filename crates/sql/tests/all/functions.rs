@@ -356,7 +356,7 @@ async fn canonical_functions_give_the_current_name() {
     assert_eq!(canonical("canonical_metric", None).await, None);
 }
 
-// Two earlier names behind one-way renames have one current name, so grouping by it puts them together.
+// The names of one chain have one current name, so grouping by it puts them together.
 #[tokio::test]
 async fn canonical_metric_puts_earlier_names_of_one_name_together() {
     let a = canonical(

@@ -309,23 +309,79 @@ fn hand_added_provider_specific_name_is_one_way() {
 }
 
 // Metric renames: the cpu metrics that were renamed to system.cpu.* and back
-// follow the later rename and are two-way; two Kubernetes controller names
-// renamed to one new name are one-way and the new name lists both.
+// follow the later rename and are two-way. The two Kubernetes controller names
+// form a chain (replication_controller to replicationcontroller to the new
+// name; upstream also lists the oldest name straight to the newest, which adds
+// nothing), two-way all along, each name listing the others. No metric in the
+// table has two earlier names that are not a chain, so no metric rename is
+// one-way.
 #[test]
-fn metric_renames_follow_the_same_direction_rule() {
+fn metric_renames_are_chains_and_two_way() {
     assert_eq!(
         names(metric_names, "cpu.time"),
         ["cpu.time", "system.cpu.time"]
     );
     assert_eq!(current_metric("cpu.time"), "system.cpu.time");
     assert!(EXCLUDED_METRICS.contains(&("system.cpu.time", "cpu.time", "reused")));
-    let old = "k8s.replication_controller.available_pods";
-    let sibling = "k8s.replicationcontroller.available_pods";
+    let oldest = "k8s.replication_controller.available_pods";
+    let middle = "k8s.replicationcontroller.available_pods";
     let new = "k8s.replicationcontroller.pod.available";
-    assert_eq!(names(metric_names, old), [old]);
-    assert_eq!(names(metric_names, sibling), [sibling]);
-    assert_eq!(current_metric(old), new);
-    assert_eq!(names(metric_names, new), [new, old, sibling]);
+    assert_eq!(names(metric_names, oldest), [oldest, new, middle]);
+    assert_eq!(names(metric_names, middle), [middle, new, oldest]);
+    assert_eq!(names(metric_names, new), [new, middle, oldest]);
+    assert_eq!(current_metric(oldest), new);
+    // Every metric name lists every other name of its chain: the relation is
+    // symmetric for metrics.
+    for (name, _, list) in METRIC_TABLE {
+        for m in *list {
+            assert!(
+                metric_names(m).is_some_and(|l| l.contains(name)),
+                "{name} is in the list of {m} only one way"
+            );
+        }
+    }
+}
+
+// Upstream lists the oldest name of a chain again, straight to the newest.
+// The chain stays and nothing is one-way: messaging.kafka.message.offset,
+// messaging.kafka.offset and kafka.offset find each other, the newer earlier
+// name first; rpc.connect_rpc.error_code is one-way to the generic
+// rpc.response.status_code (a line of the overrides file).
+#[test]
+fn a_chain_listed_twice_upstream_is_one_chain() {
+    assert_eq!(
+        names(attr_names, "messaging.kafka.message.offset"),
+        [
+            "messaging.kafka.message.offset",
+            "kafka.offset",
+            "messaging.kafka.offset"
+        ]
+    );
+    assert_eq!(
+        names(attr_names, "kafka.offset"),
+        [
+            "kafka.offset",
+            "messaging.kafka.offset",
+            "messaging.kafka.message.offset"
+        ]
+    );
+    assert_eq!(
+        names(attr_names, "rpc.connect_rpc.error_code"),
+        ["rpc.connect_rpc.error_code"]
+    );
+    assert_eq!(
+        names(attr_names, "rpc.response.status_code"),
+        [
+            "rpc.response.status_code",
+            "rpc.status_code",
+            "rpc.connect_rpc.error_code"
+        ]
+    );
+    assert_eq!(
+        names(attr_names, "telemetry.auto.version"),
+        ["telemetry.auto.version"]
+    );
+    assert!(names(attr_names, "telemetry.distro.version").contains(&"telemetry.auto.version"));
 }
 
 // Renames that must not be read as plain renames stay out of the table, each

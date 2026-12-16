@@ -194,16 +194,65 @@ func decide(in input, ops []override) (outcome, error) {
 			drop(p, reasonReused)
 		}
 	}
-	// rule 4: only the newest schema version of an old name stays
+	// rule 4: only the newest schema version of an old name stays, unless the
+	// older target leads to the newer one through accepted pairs: then the
+	// older pair stays (a chain) and the newer pair says nothing new.
 	newest := map[string]string{}
 	for _, c := range live {
 		if c.schemaVer != "" && (newest[c.Old] == "" || versionLess(newest[c.Old], c.schemaVer)) {
 			newest[c.Old] = c.schemaVer
 		}
 	}
+	reaches := func(from, to string) bool { // is `to` reached from `from` by live pairs
+		seen := map[string]bool{from: true}
+		stack := []string{from}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			for p := range live {
+				if p.Old != cur || seen[p.New] {
+					continue
+				}
+				if p.New == to {
+					return true
+				}
+				seen[p.New] = true
+				stack = append(stack, p.New)
+			}
+		}
+		return false
+	}
+	var older []pair
 	for _, p := range sorted() {
 		if c := live[p]; c != nil && c.schemaVer != "" && versionLess(c.schemaVer, newest[p.Old]) {
+			older = append(older, p)
+		}
+	}
+	var newer []pair
+	for _, p := range sorted() {
+		if c := live[p]; c != nil && c.schemaVer != "" && c.schemaVer == newest[p.Old] {
+			newer = append(newer, p)
+		}
+	}
+	for _, p := range older {
+		chained := false
+		for _, q := range newer {
+			if q.Old == p.Old && reaches(p.New, q.New) {
+				chained = true
+			}
+		}
+		if !chained {
 			drop(p, reasonSuperseded)
+		}
+	}
+	var chainImplied []pair
+	for _, q := range newer {
+		for _, p := range older {
+			if p.Old == q.Old && live[p] != nil && live[q] != nil && reaches(p.New, q.New) {
+				out.implied = append(out.implied, q)
+				chainImplied = append(chainImplied, q)
+				delete(live, q)
+			}
 		}
 	}
 	// rule 5
@@ -340,6 +389,15 @@ func decide(in input, ops []override) (outcome, error) {
 		out.excluded = append(out.excluded, excl{p.Old, p.New, r})
 	}
 	sortExcl(out.excluded)
+	for _, q := range chainImplied {
+		found := false
+		for _, p := range out.accepted {
+			found = found || p.Old == q.Old
+		}
+		if !found {
+			return outcome{}, fmt.Errorf("%q -> %q was left out as implied by a chain, but the chain was dropped by a later rule", q.Old, q.New)
+		}
+	}
 	if err := checkForest(out.accepted); err != nil {
 		return outcome{}, err
 	}
@@ -356,10 +414,15 @@ func decide(in input, ops []override) (outcome, error) {
 			out.oneWay[p] = "rule"
 		}
 	}
+	directed := map[pair]bool{}
 	for _, o := range ops {
 		p := pair{o.Old, o.New}
 		switch o.Kind {
 		case '>', '=':
+			if directed[p] {
+				return outcome{}, fmt.Errorf("overrides line %d: %q -> %q already has a > or = line", o.Line, o.Old, o.New)
+			}
+			directed[p] = true
 			if !acceptedSet[p] {
 				return outcome{}, fmt.Errorf("overrides line %d: %q -> %q is not an accepted rename", o.Line, o.Old, o.New)
 			}

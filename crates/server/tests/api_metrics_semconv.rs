@@ -305,24 +305,27 @@ async fn a_rename_that_changed_the_unit_is_not_found() {
     server.shutdown().await.unwrap();
 }
 
-/// Two earlier names of one later name: neither finds the other, and the later
-/// name finds the one that is stored. The two renames are one-way, so the later
-/// name stored is not found by either earlier name.
+/// The three names of a chain (the oldest, the middle, the newest) find each
+/// other through its two-way renames, and a name that is stored is read
+/// exactly. The table holds no metric with two earlier names that are not a
+/// chain, so "two earlier names of one name do not find each other" cannot be
+/// shown on a metric today; it is checked on attribute keys in the SQL tests
+/// and in the semconv crate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_earlier_names_of_one_name_do_not_find_each_other() {
-    const PUBLISH: &str = "k8s.replication_controller.available_pods";
-    const RECEIVE: &str = "k8s.replicationcontroller.available_pods";
-    const NEW: &str = "k8s.replicationcontroller.pod.available";
+async fn the_names_of_a_chain_find_each_other_and_a_stored_name_is_read_exactly() {
+    const OLDEST: &str = "k8s.replication_controller.available_pods";
+    const MIDDLE: &str = "k8s.replicationcontroller.available_pods";
+    const NEWEST: &str = "k8s.replicationcontroller.pod.available";
     let t = t0();
     for (stored, asked, found) in [
-        (vec![PUBLISH], RECEIVE, None),
-        (vec![RECEIVE], PUBLISH, None),
-        (vec![PUBLISH], NEW, Some(PUBLISH)),
-        (vec![RECEIVE], NEW, Some(RECEIVE)),
-        (vec![NEW], PUBLISH, None),
-        (vec![NEW], RECEIVE, None),
-        (vec![PUBLISH, RECEIVE], PUBLISH, Some(PUBLISH)),
-        (vec![PUBLISH, RECEIVE], RECEIVE, Some(RECEIVE)),
+        (vec![OLDEST], MIDDLE, Some(OLDEST)),
+        (vec![MIDDLE], OLDEST, Some(MIDDLE)),
+        (vec![OLDEST], NEWEST, Some(OLDEST)),
+        (vec![MIDDLE], NEWEST, Some(MIDDLE)),
+        (vec![NEWEST], OLDEST, Some(NEWEST)),
+        (vec![NEWEST], MIDDLE, Some(NEWEST)),
+        (vec![OLDEST, MIDDLE], OLDEST, Some(OLDEST)),
+        (vec![OLDEST, MIDDLE], MIDDLE, Some(MIDDLE)),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path()).await;
@@ -361,40 +364,60 @@ async fn two_earlier_names_of_one_name_do_not_find_each_other() {
     }
 }
 
-/// An earlier name behind a one-way rename does not read the later name:
-/// only the later name is stored and the earlier is asked, a 404 on every
-/// route; the later name asked with only the earlier stored reads it and the
-/// reply names the stored one.
+/// An old key behind a one-way rename does not find the new key: a series
+/// with only `db.collection.name` is not matched by `attr.db.cassandra.table`,
+/// while the new key finds a series with only the old key. Two old keys of one
+/// new key do not find each other. (No metric name is one-way in the table
+/// today, so this is shown on attribute keys.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_earlier_name_behind_a_one_way_rename_does_not_find_the_later_name() {
-    const OLD: &str = "k8s.replication_controller.desired_pods";
-    const NEW: &str = "k8s.replicationcontroller.pod.desired";
+async fn an_old_key_behind_a_one_way_rename_does_not_find_the_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path()).await;
     let t = t0();
-    for (stored, asked, found) in [(NEW, OLD, false), (OLD, NEW, true)] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = server(dir.path()).await;
-        send(&server, "svc", vec![gauge_at(stored, "1", t, 1, vec![])]).await;
-        both_places(&server, || async {
-            for (i, target) in routes(asked, t, "").into_iter().enumerate() {
-                let r = get(&server, &target).await;
-                if found {
-                    assert_eq!(r.status, 200, "{target}");
-                    if i == 1 {
-                        assert_eq!(r.json()["name"], json!(stored));
-                        assert_eq!(r.json()["name_asked"], json!(asked));
-                    }
-                } else {
-                    assert_eq!(r.status, 404, "{target}");
-                    assert_eq!(
-                        r.error(),
-                        format!("no metric stream named `{asked}` in range")
-                    );
-                }
-            }
-        })
-        .await;
-        server.shutdown().await.unwrap();
-    }
+    export(
+        &server,
+        vec![
+            resource_of(
+                vec![kv("s", "A")],
+                vec![gauge_at(
+                    "g",
+                    "1",
+                    t,
+                    1,
+                    vec![kv("db.cassandra.table", "a")],
+                )],
+            ),
+            resource_of(
+                vec![kv("s", "B")],
+                vec![gauge_at(
+                    "g",
+                    "1",
+                    t,
+                    2,
+                    vec![kv("db.collection.name", "b")],
+                )],
+            ),
+        ],
+    )
+    .await;
+    both_places(&server, || async {
+        for (filter, n) in [
+            ("attr.db.collection.name=a", 1),
+            ("attr.db.collection.name=b", 1),
+            ("attr.db.cassandra.table=a", 1),
+            ("attr.db.cassandra.table=b", 0),
+            ("attr.db.mongodb.collection=a", 0),
+        ] {
+            let j = ok(
+                &server,
+                &format!("/api/v1/metrics/series?name=g&{}&{filter}", range(t)),
+            )
+            .await;
+            assert_eq!(j["series"].as_array().unwrap().len(), n, "{filter}");
+        }
+    })
+    .await;
+    server.shutdown().await.unwrap();
 }
 
 /// A bare attribute key such as `state` is not renamed: a host metric with
@@ -610,7 +633,7 @@ async fn several_other_names_stored_is_an_error_that_lists_them() {
                 "k8s.replicationcontroller.available_pods",
             ],
             "k8s.replicationcontroller.pod.available",
-            "`k8s.replication_controller.available_pods`, `k8s.replicationcontroller.available_pods`",
+            "`k8s.replicationcontroller.available_pods`, `k8s.replication_controller.available_pods`",
         ),
         // The middle name of a chain of three (publish.messages, then
         // published.messages, then sent.messages), with its later and its

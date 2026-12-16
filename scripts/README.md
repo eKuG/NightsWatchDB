@@ -182,8 +182,8 @@ group for metrics with two earlier names:
   `gen_ai.usage.prompt_tokens` / `completion_tokens`; `enduser.id` that must
   leave `user_id` NULL; `gen_ai.client.operation.time_to_first_chunk` read by
   its newer name, with `attr.gen_ai.provider.name`.
-- Two earlier names of one metric (`k8s.replication_controller.available_pods`
-  and `k8s.replicationcontroller.available_pods`) stored and the later name
+- Two earlier names of a chain (`k8s.replication_controller.available_pods`
+  and `k8s.replicationcontroller.available_pods`) stored and the newest name
   absent: asking the later name is a 400 that names both, and 404 with
   `semconv=off`.
 

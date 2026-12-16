@@ -408,11 +408,11 @@ check_genai() {
 
 check_k8s() {
   get "$(mq k8s.replicationcontroller.pod.available)"
-  check "two earlier names stored, the later absent: query is 400" "$CODE" 400
+  check "two earlier names of a chain stored, the newest absent: query is 400" "$CODE" 400
   check "  and the message names both" \
     "$(has "$BODY" 'k8s.replication_controller.available_pods')$(has "$BODY" 'k8s.replicationcontroller.available_pods')" yesyes
   get "$(ms k8s.replicationcontroller.pod.available)"
-  check "two earlier names stored, the later absent: series is 400" "$CODE" 400
+  check "two earlier names of a chain stored, the newest absent: series is 400" "$CODE" 400
   get "$(mq k8s.replicationcontroller.pod.available semconv=off)"
   check "the same with semconv=off is 404" "$CODE" 404
   get "$(ms k8s.replicationcontroller.pod.available semconv=off)"

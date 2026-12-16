@@ -62,10 +62,10 @@ name, reason), by the first rule that applies:
 | `conditional` | the rename holds only for named metrics (`apply_to_metrics`); so does every other rename, from either source, of the same old name (bare words such as `state`) |
 | `template` | the old or the new name is a `template[...]` attribute |
 | `reused` | the old name is live in the registry at the tag (this also removes the undone half of a rename that was later reverted) |
-| `superseded` | a newer schema version renames the same old name again; only the newest stays |
+| `superseded` | a newer schema version renames the same old name again; only the newest stays, unless the older target leads to the newer one through accepted pairs (upstream then lists the oldest name of a chain again, straight to the newest): the older pair stays and the newer one is implied by the chain, so it is listed as implied by the generator and not left out |
 | `unconfirmed` | the registry deprecates the old name for another reason than a rename (moved, folded, split, no replacement) |
 | `conflict` | the registry names a target that is not the schema's target nor a later name of it |
-| `type` | attributes: the registry gives a type for both names and they differ (an enum counts as the type of its values; a type missing for the old name does not block) |
+| `type` | attributes: the registry gives a type for both names and they differ (an enum counts as the type of its values; the check is skipped when the type of either name is missing) |
 | `unit` | metrics: the registry does not give a unit for both names, or the units differ |
 | `instrument` | metrics: the registry does not give an instrument for both names, or the instruments differ |
 | `override` | removed by a `-` line of `overrides.txt` |
@@ -95,7 +95,11 @@ and a value stored under the old key stays as it was sent: `db.system` to
 to `network.transport` (`ip_tcp` became `tcp`); `system.network.state` to
 `network.connection.state` (`close` became `closed`); `gen_ai.system` to
 `gen_ai.provider.name` (several values; the GenAI repository also renamed a
-provider value later); `rpc.connect_rpc.error_code` to `rpc.status_code`.
+provider value later); `rpc.connect_rpc.error_code` to `rpc.status_code`;
+`messaging.operation` to `messaging.operation.type` (the registry renames the
+value `publish` to `send` and `deliver` to `process`); `db.name` to
+`db.namespace` (the registry note says that for some systems the namespace
+components are concatenated with `|`, so the text of the value can differ).
 
 Also not in the table: folded and split attributes, renames that hold only for
 some metrics, template attributes and metric renames whose unit or instrument

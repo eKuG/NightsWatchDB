@@ -377,10 +377,11 @@ span or none, name, source) the newest, unless it is a delete.
   know it (NULL gives NULL): `WHERE canonical_metric(name) =
   'db.client.connection.count'` matches streams stored under either name. The
   current name is the end of the chain of renames, and several earlier names can
-  share one current name, so `GROUP BY canonical_metric(name)` puts them
-  together, also across a one-way rename, where `attr` would not find one by the
-  other (`k8s.replication_controller.available_pods` and
-  `k8s.replicationcontroller.available_pods` have the same current name).
+  share one current name, so `GROUP BY canonical_metric(name)` puts the names of
+  a chain together, and `GROUP BY canonical_attr(key)` puts keys together also
+  across a one-way rename, where `attr` would not find one by the other
+  (`db.cassandra.table` and `db.mongodb.collection` have the same current name,
+  `db.collection.name`).
 - **Text search.** `body LIKE '%error%'` scans every row and matches inside
   words (`terror`); the API's search uses the text index and matches whole
   words. A `LIKE` on a large table is slow where the API's search is not.

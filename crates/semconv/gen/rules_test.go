@@ -163,6 +163,38 @@ func TestNewestSchemaVersionSupersedesOlderOnes(t *testing.T) {
 	}
 }
 
+// When upstream lists the oldest name of a chain again straight to the newest
+// name (a -> b in one version, b -> c, then a -> c in a later one), the chain
+// stays and a -> c is implied by it; the three names are a chain, not two old
+// names of one new name, so no pair is one-way.
+func TestOldestNameListedAgainToTheNewestIsImpliedByTheChain(t *testing.T) {
+	o := decideOK(t, input{[]schemaPair{sp("a", "b", "1.0.0"), sp("b", "c", "2.0.0"), sp("a", "c", "3.0.0"), sp("b", "c", "3.0.0")}, map[string]*regDef{}, false})
+	if !reflect.DeepEqual(o.accepted, []pair{p("a", "b"), p("b", "c")}) || !reflect.DeepEqual(o.implied, []pair{p("a", "c")}) {
+		t.Fatalf("got %+v", o)
+	}
+	if len(o.oneWay) != 0 || len(o.excluded) != 0 {
+		t.Fatalf("one-way %v, excluded %v", o.oneWay, o.excluded)
+	}
+}
+
+// When the older target does not lead to the newer one, the older pair is
+// superseded and the newer pair stays.
+func TestOlderTargetThatDoesNotReachTheNewerOneIsSuperseded(t *testing.T) {
+	o := decideOK(t, input{[]schemaPair{sp("a", "b", "1.0.0"), sp("a", "c", "3.0.0"), sp("b", "d", "3.0.0")}, map[string]*regDef{}, false})
+	if !reflect.DeepEqual(o.accepted, []pair{p("a", "c"), p("b", "d")}) || reasons(o)[p("a", "b")] != "superseded" || len(o.implied) != 0 {
+		t.Fatalf("got %+v", o)
+	}
+}
+
+// A `>` and an `=` line for the same pair, or two `>` lines, are an error.
+func TestTwoDirectionLinesForOnePairAreAnError(t *testing.T) {
+	in := input{[]schemaPair{sp("a", "n", "1.0.0"), sp("b", "n", "1.0.0")}, map[string]*regDef{}, false}
+	_, err := decide(in, []override{{Kind: '=', Old: "a", New: "n", Line: 1}, {Kind: '>', Old: "a", New: "n", Line: 2}})
+	if err == nil || !strings.Contains(err.Error(), "line 2") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // An old name the registry deprecates for a reason other than renaming is
 // dropped as unconfirmed; a `+` override can add it back, and that line must
 // then not be a rename already.
