@@ -1551,6 +1551,41 @@ impl Snapshot {
         Ok(page)
     }
 
+    /// Whether the stream `stream` means has a point with a time in
+    /// `(from_ns, to_ns]`, in a part or in the buffer, whatever any filter
+    /// would leave. It stops at the first such point. A stream that does not
+    /// resolve (no stream of that name in range, or more than one) is the
+    /// error [`metric_series`](Self::metric_series) gives. A part lists the
+    /// series of a record that meets the range even when none of its points
+    /// is in it, so this reads the time of the points: for each series of the
+    /// stream, the times up to the first one in range, or up to `to_ns` when
+    /// there is none. Nothing but the time column is read.
+    pub fn metric_has_point(
+        &self,
+        stream: &StreamSel<'_>,
+        from_ns: i64,
+        to_ns: i64,
+    ) -> Result<bool> {
+        let buf = self.metric_buffer()?;
+        let r = self.resolve(stream, to_ns, &|_| from_ns, &buf, &mut Touched::default())?;
+        let mut keys = Vec::new();
+        buffered(&buf, &r.identity, from_ns, to_ns, &mut |k| keys.push(k));
+        keys.sort_unstable_by_key(|k| (k.series, k.time_ns, k.batch, k.row));
+        let mut merge = Merge::new(self.part_inputs(&r), &buf, &keys, Proj::Time);
+        while merge.next_series()?.is_some() {
+            let mut st = merge.walk_start(false)?;
+            loop {
+                match merge.walk_step(&mut st, from_ns, to_ns)? {
+                    Step::Point(..) => return Ok(true),
+                    Step::Skipped => {}
+                    Step::Done => break,
+                }
+            }
+            merge.skip();
+        }
+        Ok(false)
+    }
+
     /// The exemplars of the kept, unflagged points of a stream with a time in
     /// `(from, to]`, of the series that pass the filter, by series id, then
     /// point time, then stored order. Stops at `limit` exemplars or after the

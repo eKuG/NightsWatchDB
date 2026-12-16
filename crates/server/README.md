@@ -1183,7 +1183,7 @@ nanoseconds (i64); the examples below use seconds. Q(a, b, s) means `from` = a,
 | `to` | i64, Unix ns | now | | all four |
 | `limit` | integer | 100 | 1 to 1,000 | list (counts names), series, exemplars |
 | `after` | list: a metric name; series: 32 hex digits, either case | none | resumes strictly after it | list, series |
-| `name` | text | required | exact bytes; only when no stream of that name is in range and `semconv` is `on`, another name of the metric is read (see "Names that mean the same") | series, query, exemplars |
+| `name` | text | required | exact bytes; only when the name has no point in the range and `semconv` is `on`, another name of the metric that has one is read (see "Names that mean the same") | series, query, exemplars |
 | `kind` | `gauge`, `sum`, `histogram`, `exponential_histogram`, `summary` | any | | series, query, exemplars |
 | `unit` | text, may be empty | any | exact bytes | series, query, exemplars |
 | `temporality` | `delta`, `cumulative` | any | | series, query, exemplars |
@@ -1244,27 +1244,36 @@ find a name by its upstream renames, from the table of the `nwdb-semconv`
 crate, unless `semconv=off`. The rule has a direction. Asking for the new name
 may read an old one; asking for an old name reads the new one only when the
 rename is two-way. A rename is one-way when its new name has two or more old
-names (for example `k8s.replication_controller.available_pods` and
-`k8s.replicationcontroller.available_pods`, both renamed to
-`k8s.replicationcontroller.pod.available`) or when the table's overrides say
-so (an old name that was specific to one system and a new name that is
-generic, such as `net.host.name` and `server.address`): stored under the new
-name, such a stream is not found by the old name. Two old names with one new
+names (for example the attribute keys `db.cassandra.table` and
+`db.mongodb.collection`, both renamed to `db.collection.name`) or when the
+table's overrides say so (an old name that was specific to one system and a new
+name that is generic, such as `faas.id` and `cloud.resource_id`): stored under
+the new name, such a key is not found by the old name. No metric name is
+one-way today: the `k8s.replication_controller.available_pods`,
+`k8s.replicationcontroller.available_pods` and
+`k8s.replicationcontroller.pod.available` names are one chain and find each
+other. Two old names with one new
 name do not find each other.
 
-- `name=`: the stream of the name asked is looked for first, and the reply is
-  exactly the one without this rule. Only when no stream of that name is in
-  range, the other names of the metric are checked. "In range" for another name
-  means it has at least one series with a point in the range asked (a stream
-  that exists only in a window of the range without a point in it does not
-  count). If exactly one name has that, it is read, with the other parameters
-  applied. If more
-  than one has one (two earlier names of one name, or two links of a chain), the
-  answer is 400 "`a` is not stored in range, and more than one of its other names
-  is: `b`, `c`; ask for one of them", names in the table's order (the current
-  name first, then the earlier ones nearest first, ties in byte order), because an answer from one
-  would leave the others out. More than one stream of the name read is still
-  400. When no name has a stream, the 404 is the one for the name asked. When another name was read, the query reply
+- `name=`: a name counts when it has at least one point in the range asked,
+  whatever the `attr.` filters are, in a part or in the buffer alike (a stream
+  that exists in a window of the range but has no point in it does not count).
+  The name asked is looked for first. If its answer is not empty, or it is empty
+  but the name has points in the range that the filters removed, the reply is
+  exactly the one without this rule. Only when the name asked does not count (no
+  stream of that name in range, or a stream with no point in the range) are the
+  other names of the metric looked at. If exactly one counts, it is read, with
+  the other parameters applied. If none counts, the reply is what the name asked
+  gave: its own empty answer, or its 404. If more than one counts (two earlier
+  names of one name, or two links of a chain), the answer is 400 "`a` is not
+  stored in range, and more than one of its other names is: `b`, `c`; ask for
+  one of them", with the names in the order of the table's list for the name
+  asked after the name itself: its later names (the current name first, the
+  nearest last), then its earlier names, nearest first, ties in byte order (for
+  the oldest name of a chain these are its later names, the current name
+  first; for the current name, its earlier names, nearest first), because an
+  answer from one would leave the others out. More than one stream of the name
+  read is still 400. When another name was read, the query reply
   has `name_asked` after `name`, and the series and exemplars replies end with
   `name` (the name read) and `name_asked`; when the name read is the name asked
   the replies are unchanged. The whole request, the name asked, the checks of
@@ -1309,9 +1318,14 @@ The rule does not reach everywhere:
 - Nothing in the server keys on the name asked (there is no query cache); the
   engine's per-series group cache is keyed by series id, which is made from the
   stored names.
-- A fallback costs up to two more series reads (one per other name of the
-  metric, at most two in the table), and only when the name asked has no stream
-  in range.
+- A fallback costs, in the worst case (the name asked has an empty answer and
+  two other names), three reads that look for a first point in the range
+  (the name asked and each other name; at most two other names in the table),
+  each reading the time of the stream's points up to the first in range for
+  each series, then one more read of the answer. A non-empty answer from the
+  name asked, an exact hit, `semconv=off` and a name the table does not know
+  cost nothing extra. A name asked that is not found costs only the reads of
+  the other names.
 
 ### Errors
 
@@ -1323,7 +1337,7 @@ repeats the request's name or unit, so it is cut at 2048 bytes.
 | 400 | a missing, malformed or out-of-limit parameter, an unknown parameter, or a repeated `attr.<k>` | names the parameter, for example "`limit` must be 1 to 1000" |
 | 400 | `from` < 0 or `from` >= `to` | "`from` must be at least 0 and less than `to`" |
 | 400 | more than 2,000 buckets | "the query has more than 2000 buckets; use a larger step or a shorter range" |
-| 400 | the name asked has no stream in range and more than one of its other names has points in range | "`a` is not stored in range, and more than one of its other names is: `b`, `c`; ask for one of them" |
+| 400 | the name asked has no point in the range and more than one of its other names has points in it | "`a` is not stored in range, and more than one of its other names is: `b`, `c`; ask for one of them" |
 | 400 | more than one stream matches | lists up to 10 streams, each as the parameters that select it, then "and N more" |
 | 400 | `fn` not allowed for the stream | names the allowed functions; for a summary, "summary points cannot be queried yet" |
 | 400 | more than 100 listed groups | "more than 100 groups; add filters or group by fewer keys" |

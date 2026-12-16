@@ -1,7 +1,10 @@
 //! The four metric routes: the list of streams, the series of a stream, the
 //! query and the exemplars. Each reads its page or answer from one snapshot
 //! that the engine drops before the first byte is sent, then writes the reply
-//! straight to the socket.
+//! straight to the socket. The routes that take a stream selection read the
+//! name asked and, when that name has no point in the range and the table
+//! knows another name of the metric that has, that name, all on the one
+//! snapshot (see `by_names`).
 
 use super::{Api, ApiError, Params, Slot, json_str, short, stream};
 use axum::extract::{Extension, RawQuery, State};
@@ -142,69 +145,73 @@ fn no_stream(name: &str) -> String {
     format!("no metric stream named `{name}` in range")
 }
 
-/// Runs `call` with the name asked. Only when the engine says that no stream
-/// of that name is in range, and `semconv` is on, it asks which of the other
-/// names of the same metric have a series with a point in the range, with one
-/// series probe per name (the `attr.` filters are not applied). With exactly
-/// one such name it runs `call` once with it and returns the name read. With
-/// none, the error is the one of the name asked. With more than one it is an
-/// error that lists them, because an answer from one of them would leave the
-/// others out. Any other error, an ambiguous name among them, is returned as
-/// it is.
+/// Whether the stream of `name` has a point in the range asked, whatever the
+/// `attr.` filters are; a name with no stream in range has none.
+fn has_point(s: &Snapshot, sel: &Select, name: &str) -> Result<bool> {
+    match s.metric_has_point(&sel.stream_of(name), sel.from, sel.to) {
+        Err(Error::NotFound(m)) if m == no_stream(name) => Ok(false),
+        r => r,
+    }
+}
+
+/// Runs `call` with the name asked and decides which name the answer is read
+/// under. A name counts when it has at least one point in the range asked,
+/// whatever the `attr.` filters are. The name asked counts when its answer is
+/// not empty (`is_empty`), or when it is empty and the name has a point in the
+/// range (the filters removed it): then the answer is the name asked's own,
+/// as without `semconv`. When the name asked does not count (the engine has no
+/// stream of that name in range, or its stream has no point in the range),
+/// `semconv` is on and the table knows the name, the other names of the
+/// metric are looked at: with exactly one that counts, `call` runs once more
+/// with it and the name read is returned; with none, what the name asked gave
+/// is returned (its empty answer or its not-found); with more than one it is
+/// an error that lists them, because an answer from one would leave the others
+/// out. Any other error, an ambiguous name among them, is returned as it is.
 ///
-/// The first call, the probes and the last call all read `s`, one snapshot, so
-/// that one request sees one state of the database.
+/// Everything reads `s`, one snapshot, so that one request sees one state of
+/// the database.
 ///
-/// A probe is not cheap: it costs what the first page of a series listing
-/// costs (it scans the buffer and sorts the keys of the stream), except that
-/// it stops after one series. There are at most as many probes as the name has
-/// other names: two in the table today (the longest list has three names), and
-/// none when the name asked is stored or `semconv` is off.
+/// Cost: a non-empty answer, an exact hit, `semconv=off` and a name the table
+/// does not know cost nothing beyond `call`. Otherwise one `metric_has_point`
+/// for the name asked (only when its answer was empty, not when it was not
+/// found) and one for each other name, in the worst case two (the longest list
+/// of the table has three names), each reading the time column of the stream's
+/// points up to the first in range for each series (up to the end of the range
+/// for a series with none), then at most one more `call`.
 fn by_names<T>(
     s: &Snapshot,
     sel: &Select,
     mut call: impl FnMut(StreamSel<'_>) -> Result<T>,
+    is_empty: impl Fn(&T) -> bool,
 ) -> Result<(T, Option<&'static str>)> {
-    let miss = match call(sel.stream_of(&sel.name)) {
-        Ok(t) => return Ok((t, None)),
-        Err(e) => e,
-    };
-    let others = match (&miss, metric_names(&sel.name)) {
-        (Error::NotFound(m), Some(names)) if sel.semconv && *m == no_stream(&sel.name) => {
+    let first = call(sel.stream_of(&sel.name));
+    let others = match (&first, metric_names(&sel.name)) {
+        (_, None) => return first.map(|t| (t, None)),
+        _ if !sel.semconv => return first.map(|t| (t, None)),
+        (Ok(t), _) if !is_empty(t) => return first.map(|t| (t, None)),
+        (Err(Error::NotFound(m)), Some(names)) if *m == no_stream(&sel.name) => &names[1..],
+        (Err(_), _) => return first.map(|t| (t, None)),
+        (Ok(_), Some(names)) => {
+            if has_point(s, sel, &sel.name)? {
+                return first.map(|t| (t, None));
+            }
             &names[1..]
         }
-        _ => return Err(miss),
     };
-    let mut stored = Vec::new();
+    let mut counting = Vec::new();
     for &name in others {
-        // The engine resolves a stream per two-hour window, so an Ok page can
-        // be empty: only a series with a point in the range counts. The page
-        // budget cannot cut the first series, so `max_bytes: 1` still returns
-        // it when there is one.
-        let probe = s.metric_series(&SeriesQuery {
-            stream: sel.stream_of(name),
-            from_ns: sel.from,
-            to_ns: sel.to,
-            after: None,
-            limit: 1,
-            max_bytes: 1,
-            filter: &|_| true,
-        });
-        match probe {
-            Ok(page) if !page.series.is_empty() => stored.push(name),
-            Ok(_) => {}
-            Err(Error::NotFound(m)) if m == no_stream(name) => {}
-            Err(e) => return Err(e),
+        if has_point(s, sel, name)? {
+            counting.push(name);
         }
     }
-    match stored[..] {
-        [] => Err(miss),
+    match counting[..] {
+        [] => first.map(|t| (t, None)),
         [name] => call(sel.stream_of(name)).map(|t| (t, Some(name))),
         _ => Err(Error::invalid_argument(format!(
             "`{}` is not stored in range, and more than one of its other names is: {}; \
              ask for one of them",
             sel.name,
-            stored
+            counting
                 .iter()
                 .map(|n| format!("`{n}`"))
                 .collect::<Vec<_>>()
@@ -530,17 +537,22 @@ pub(super) async fn series(
         .run(slot.clone(), move |e| {
             let s = e.snapshot();
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(by_names(&s, &sel, |stream| {
-                s.metric_series(&SeriesQuery {
-                    stream,
-                    from_ns: sel.from,
-                    to_ns: sel.to,
-                    after,
-                    limit,
-                    max_bytes: PAGE_BYTES,
-                    filter: &filter,
-                })
-            }))
+            client_error(by_names(
+                &s,
+                &sel,
+                |stream| {
+                    s.metric_series(&SeriesQuery {
+                        stream,
+                        from_ns: sel.from,
+                        to_ns: sel.to,
+                        after,
+                        limit,
+                        max_bytes: PAGE_BYTES,
+                        filter: &filter,
+                    })
+                },
+                |page| page.series.is_empty(),
+            ))
         })
         .await??;
     Ok(stream(slot, move |out| {
@@ -692,7 +704,10 @@ pub(super) async fn query(
             let s = e.snapshot();
             let mut groups: HashMap<Vec<Option<String>>, u32> = HashMap::new();
             let mut bytes = 0usize;
-            let mut group_of = |v: &SeriesView<'_>| -> Result<Option<u32>> {
+            let group_of = |groups: &mut HashMap<Vec<Option<String>>, u32>,
+                            bytes: &mut usize,
+                            v: &SeriesView<'_>|
+             -> Result<Option<u32>> {
                 if !sel.passes(v) {
                     return Ok(None);
                 }
@@ -701,12 +716,12 @@ pub(super) async fn query(
                 if let Some(id) = groups.get(&key) {
                     return Ok(Some(*id));
                 }
-                bytes += 64
+                *bytes += 64
                     + key
                         .iter()
                         .map(|k| 24 + k.as_ref().map_or(0, String::len))
                         .sum::<usize>();
-                if bytes > STATE_BYTES {
+                if *bytes > STATE_BYTES {
                     return Err(Error::invalid_argument(
                         "the query needs more than 64 MiB of state; narrow the range, add \
                          filters or group by fewer keys",
@@ -716,18 +731,28 @@ pub(super) async fn query(
                 groups.insert(key, id);
                 Ok(Some(id))
             };
-            let answer = client_error(by_names(&s, &sel, |stream| {
-                s.metric_query(&mut MetricQuery {
-                    stream,
-                    from_ns: from,
-                    to_ns: to,
-                    step_ns: step,
-                    func,
-                    group_of: &mut group_of,
-                    max_groups: MAX_GROUPS,
-                    state_bytes: STATE_BYTES,
-                })
-            }))?;
+            let answer = client_error(by_names(
+                &s,
+                &sel,
+                |stream| {
+                    // Each call starts from no groups: a call that listed
+                    // none can still have numbered series.
+                    groups.clear();
+                    bytes = 0;
+                    let mut numbered = |v: &SeriesView<'_>| group_of(&mut groups, &mut bytes, v);
+                    s.metric_query(&mut MetricQuery {
+                        stream,
+                        from_ns: from,
+                        to_ns: to,
+                        step_ns: step,
+                        func,
+                        group_of: &mut numbered,
+                        max_groups: MAX_GROUPS,
+                        state_bytes: STATE_BYTES,
+                    })
+                },
+                |a| a.groups == 0,
+            ))?;
             Ok(answer.map(|(answer, _)| {
                 let mut by_id: HashMap<u32, Vec<Option<String>>> =
                     groups.into_iter().map(|(k, id)| (id, k)).collect();
@@ -857,16 +882,21 @@ pub(super) async fn exemplars(
         .run(slot.clone(), move |e| {
             let s = e.snapshot();
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(by_names(&s, &sel, |stream| {
-                s.metric_exemplars(&ExemplarQuery {
-                    stream,
-                    from_ns: sel.from,
-                    to_ns: sel.to,
-                    limit,
-                    max_bytes: PAGE_BYTES,
-                    filter: &filter,
-                })
-            }))
+            client_error(by_names(
+                &s,
+                &sel,
+                |stream| {
+                    s.metric_exemplars(&ExemplarQuery {
+                        stream,
+                        from_ns: sel.from,
+                        to_ns: sel.to,
+                        limit,
+                        max_bytes: PAGE_BYTES,
+                        filter: &filter,
+                    })
+                },
+                |page| page.exemplars.is_empty(),
+            ))
         })
         .await??;
     Ok(stream(slot, move |out| {
