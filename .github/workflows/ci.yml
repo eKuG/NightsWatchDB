@@ -69,3 +69,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/e2e.sh
+
+  # Builds the container image, sends hand-written telemetry and checks that
+  # renamed attribute keys and metric names find each other, and only where
+  # they should.
+  semconv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/semconv-check.sh

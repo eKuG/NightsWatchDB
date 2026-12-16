@@ -146,6 +146,58 @@ It prints `PASS` or `FAIL` and removes its containers, network and volume on
 exit; the two images (`nightswatchdb:e2e`, `nwdb-tracegen:e2e`) stay.
 `E2E_TRACES` sets the number of traces (default 3000).
 
+## semconv-check.sh
+
+Checks "names that mean the same" (attribute keys and metric names that
+OpenTelemetry renamed) end to end, against the server image. It builds the
+image `nightswatchdb:e2e` as `e2e.sh` does, starts the server (2 CPUs, 1 GB)
+and sends a small set of hand-written spans, logs and metrics, so that it
+controls every name.
+
+The server takes OTLP over gRPC only. The script therefore starts an
+OpenTelemetry Collector (`otel/opentelemetry-collector-contrib`, one container,
+no processors, no queue) that accepts OTLP JSON over HTTP from `curl` and
+forwards it unchanged to the server; it checks that every request was stored
+without a partial failure. Timestamps are fixed nanosecond values inside one
+two-hour window.
+
+Three groups of checks, each with positive and negative cases, plus one small
+group for metrics with two earlier names:
+
+- HTTP: `http.method` and `http.request.method` through `attr()` on span
+  attributes, a resource attribute pair and a log attribute pair, `canonical_attr`,
+  a `GROUP BY` over rows stored under both names, `attr_exact` (NULL on the
+  other name), a metric stored as `http.server.duration` that
+  `http.server.request.duration` must NOT find (404), and `semconv=bogus` (400).
+- Database: `db.statement` and `db.query.text`; the one-way rename
+  (`db.collection.name` finds `db.cassandra.table` and `db.mongodb.collection`,
+  never the reverse, and the two old names do not find each other);
+  `canonical_metric`; metrics asked by the new name and by the old name (reply
+  carries `name` and `name_asked`), `attr.db.system.name` and `by=` over series
+  stored with `db.system`, a series with `state=idle` that
+  `attr.db.client.connection.state` must not match, replies identical with
+  `semconv=off` when the name is stored as asked, and a counter sent under both
+  names that must not be added.
+- GenAI: the provider and token columns filled from `gen_ai.system` and
+  `gen_ai.usage.prompt_tokens` / `completion_tokens`; `enduser.id` that must
+  leave `user_id` NULL; `gen_ai.client.operation.time_to_first_chunk` read by
+  its newer name, with `attr.gen_ai.provider.name`.
+- Two earlier names of one metric (`k8s.replication_controller.available_pods`
+  and `k8s.replicationcontroller.available_pods`) stored and the later name
+  absent: asking the later name is a 400 that names both, and 404 with
+  `semconv=off`.
+
+Every check runs twice: first with the data in the memory buffer, then after
+the script has waited for the flush (until the stats show nothing buffered).
+The output has one line per check, `ok: [state] ...` or `FAIL: [state] ...`,
+a wrong answer does not stop the run, and the script exits non-zero if any
+check failed. It ends with `OK: N checks`. On exit it removes its containers,
+network and volume; the images stay.
+
+```sh
+scripts/semconv-check.sh
+```
+
 ## bench.sh
 
 Benchmarks the server image: one dataset on one resource profile.
