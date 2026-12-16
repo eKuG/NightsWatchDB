@@ -56,13 +56,17 @@ func run(src, version, overridesPath, out string) error {
 		return fmt.Errorf("metrics: %w", err)
 	}
 	fmt.Println()
+	if os.Getenv("SEMCONV_LIST") != "" {
+		listPairs(attrs)
+		listPairs(metrics)
+	}
 	report("attributes", attrs, ps.schemaAttrs, ps.regAttrs)
 	report("metrics", metrics, ps.schemaMetrics, ps.regMetrics)
 	return os.WriteFile(out, []byte(render(version, attrs, metrics)), 0o644)
 }
 
 func report(kind string, o outcome, schema []schemaPair, reg map[string]*regDef) {
-	fmt.Printf("%s: %d renames accepted, %d left out, %d names\n", kind, len(o.accepted), len(o.excluded), len(forest(o.accepted)))
+	fmt.Printf("%s: %d renames accepted, %d left out, %d names\n", kind, len(o.accepted), len(o.excluded), len(forest(o.accepted, o.oneWay)))
 	bySrc := map[string]int{}
 	for _, s := range o.source {
 		bySrc[s]++
@@ -92,6 +96,15 @@ func report(kind string, o outcome, schema []schemaPair, reg map[string]*regDef)
 				fmt.Printf("    %s -> %s%s\n", e.Old, e.New, note)
 			}
 		}
+	}
+	var one []pair
+	for p := range o.oneWay {
+		one = append(one, p)
+	}
+	sortPairs(one)
+	fmt.Printf("  one-way renames: %d of %d\n", len(one), len(o.accepted))
+	for _, p := range one {
+		fmt.Printf("    %s -> %s (%s)\n", p.Old, p.New, o.oneWay[p])
 	}
 	fmt.Printf("  added by overrides: %d\n", len(o.added))
 	for _, a := range o.added {
@@ -127,8 +140,8 @@ func render(version string, attrs, metrics outcome) string {
 	fmt.Fprintf(&b, "// Generated from open-telemetry/semantic-conventions, tag v%s. Do not edit.\n", version)
 	fmt.Fprintf(&b, "// Regenerate with scripts/gen-semconv.sh; it runs, in crates/semconv/gen:\n")
 	fmt.Fprintf(&b, "//   go run . -src <checkout at the tag> -version %s -overrides ../overrides.txt -out ../src/table.rs\n", version)
-	fmt.Fprintf(&b, "// Attributes: %d renames, %d names, %d renames left out.\n", len(attrs.accepted), len(forest(attrs.accepted)), len(attrs.excluded))
-	fmt.Fprintf(&b, "// Metrics: %d renames, %d names, %d renames left out.\n\n", len(metrics.accepted), len(forest(metrics.accepted)), len(metrics.excluded))
+	fmt.Fprintf(&b, "// Attributes: %d renames, %d names, %d renames left out.\n", len(attrs.accepted), len(forest(attrs.accepted, attrs.oneWay)), len(attrs.excluded))
+	fmt.Fprintf(&b, "// Metrics: %d renames, %d names, %d renames left out.\n\n", len(metrics.accepted), len(forest(metrics.accepted, metrics.oneWay)), len(metrics.excluded))
 	fmt.Fprintf(&b, "/// The upstream tag the tables were generated from.\npub const VERSION: &str = %q;\n\n", version)
 	renderTable(&b, "ATTR", "attribute keys", "EXCLUDED_ATTRS", attrs)
 	b.WriteString("\n")
@@ -138,10 +151,10 @@ func render(version string, attrs, metrics outcome) string {
 
 func renderTable(b *strings.Builder, prefix, what, excludedName string, o outcome) {
 	fmt.Fprintf(b, "/// The names of %s that are renames of each other, sorted by name: the name,\n", what)
-	b.WriteString("/// its current name, and the names that are the same as it (the name itself,\n")
-	b.WriteString("/// its later names with the current one first, then its earlier names ascending).\n")
+	b.WriteString("/// its current name, and the names a lookup of it matches: the name itself, its later\n")
+	b.WriteString("/// names reached through two-way renames (current-most first), then all its earlier names, nearest first, ties in byte order.\n")
 	fmt.Fprintf(b, "#[rustfmt::skip]\npub(crate) static %s_TABLE: &[(&str, &str, &[&str])] = &[\n", prefix)
-	for _, e := range forest(o.accepted) {
+	for _, e := range forest(o.accepted, o.oneWay) {
 		q := make([]string, len(e.Names))
 		for i, n := range e.Names {
 			q[i] = fmt.Sprintf("%q", n)
@@ -151,10 +164,17 @@ func renderTable(b *strings.Builder, prefix, what, excludedName string, o outcom
 	b.WriteString("];\n\n")
 	fmt.Fprintf(b, "/// Renames of %s that upstream made and the table leaves out: (old name, new name, reason).\n", what)
 	b.WriteString("/// The reason is one of `conditional`, `template`, `reused`, `superseded`, `unconfirmed`,\n")
-	b.WriteString("/// `conflict`, `unit` or `override`.\n")
+	b.WriteString("/// `conflict`, `type`, `unit`, `instrument` or `override`.\n")
 	fmt.Fprintf(b, "#[rustfmt::skip]\npub const %s: &[(&str, &str, &str)] = &[\n", excludedName)
 	for _, e := range o.excluded {
 		fmt.Fprintf(b, "    (%q, %q, %q),\n", e.Old, e.New, e.Reason)
 	}
 	b.WriteString("];\n")
+}
+
+// listPairs prints every accepted pair (used with -list).
+func listPairs(o outcome) {
+	for _, p := range o.accepted {
+		fmt.Printf("%s -> %s [%s] %s\n", p.Old, p.New, o.oneWay[p], o.source[p])
+	}
 }

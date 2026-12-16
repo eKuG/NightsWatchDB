@@ -243,9 +243,11 @@ async fn a_chain_of_three_names_finds_each_other() {
     }
 }
 
-// Two old names of one new name do not find each other; the new name finds either.
+// Two old names of one new name do not find each other, and neither finds the
+// new name (the renames are one-way); the new name finds either; the canonical
+// name of an old one is still the new name.
 #[tokio::test]
-async fn two_old_names_of_one_new_name_do_not_find_each_other() {
+async fn two_old_names_of_one_new_name_find_neither_each_other_nor_the_new_name() {
     let (a, b, new) = (
         "db.cassandra.table",
         "db.mongodb.collection",
@@ -261,9 +263,10 @@ async fn two_old_names_of_one_new_name_do_not_find_each_other() {
         attr(&format!(r#"{{"{b}":"v"}}"#), new).await.as_deref(),
         Some("v")
     );
+    assert_eq!(attr(&format!(r#"{{"{new}":"v"}}"#), a).await, None);
     assert_eq!(
-        attr(&format!(r#"{{"{new}":"v"}}"#), a).await.as_deref(),
-        Some("v")
+        canonical("canonical_attr", Some(a)).await.as_deref(),
+        Some(new)
     );
 }
 

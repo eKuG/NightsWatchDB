@@ -19,15 +19,18 @@ const (
 	reasonSuperseded  = "superseded"
 	reasonUnconfirmed = "unconfirmed"
 	reasonConflict    = "conflict"
+	reasonType        = "type"
 	reasonUnit        = "unit"
+	reasonInstrument  = "instrument"
 	reasonOverride    = "override"
 )
 
-var allReasons = []string{reasonConditional, reasonTemplate, reasonReused, reasonSuperseded, reasonUnconfirmed, reasonConflict, reasonUnit, reasonOverride}
+var allReasons = []string{reasonConditional, reasonTemplate, reasonReused, reasonSuperseded, reasonUnconfirmed, reasonConflict, reasonType, reasonUnit, reasonInstrument, reasonOverride}
 
-// override is one line of the overrides file.
+// override is one line of the overrides file. Kind is '+' (add a rename), '-'
+// (remove one), '>' (make a rename one-way) or '=' (make it two-way).
 type override struct {
-	Add      bool
+	Kind     byte
 	Old, New string
 	Reason   string
 	Line     int
@@ -47,6 +50,9 @@ type outcome struct {
 	excluded []excl
 	implied  []pair // registry pairs that a longer schema chain already covers
 	added    []override
+	// oneWay holds the accepted pairs that are one-way, with why: "rule" for
+	// a new name with two or more old names, "line" for a `>` line.
+	oneWay map[pair]string
 	// from where each accepted pair came: "schema", "registry", "both", "override"
 	source map[pair]string
 }
@@ -110,11 +116,17 @@ func sortPairs(p []pair) {
 //	             than a rename
 //	conflict     the registry names a target that is not the schema's target
 //	             and not a later name of it
+//	type         (attributes) the registry gives a type for both names and
+//	             the types differ
 //	unit         (metrics) the units of old and new are not both known and equal
+//	instrument   (metrics) the instruments are not both known and equal
 //	override     removed by a `-` line
 //
-// A `+` line adds a rename after the rules. At the end every old name must
-// have one target and there must be no cycle.
+// A `+` line adds a rename after the rules; its old name must be in the
+// registry. At the end every old name must have one target and there must be
+// no cycle. Then each accepted pair is made one-way or two-way: one-way when
+// its new name has two or more accepted old names, or when a `>` line says so;
+// an `=` line makes such a pair two-way.
 func decide(in input, ops []override) (outcome, error) {
 	cands := map[pair]*cand{}
 	get := func(p pair) *cand {
@@ -202,22 +214,21 @@ func decide(in input, ops []override) (outcome, error) {
 	}
 	// rule 6: the registry target must be the schema target or a later name of it
 	later := func(from, to string) bool { // is `to` reached from `from` by live pairs
-		seen := map[string]bool{}
-		for cur := from; !seen[cur]; {
-			seen[cur] = true
-			next := ""
+		seen := map[string]bool{from: true}
+		stack := []string{from}
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
 			for p := range live {
-				if p.Old == cur && p.New != cur {
-					if p.New == to {
-						return true
-					}
-					next = p.New
+				if p.Old != cur || seen[p.New] {
+					continue
 				}
+				if p.New == to {
+					return true
+				}
+				seen[p.New] = true
+				stack = append(stack, p.New)
 			}
-			if next == "" {
-				return false
-			}
-			cur = next
 		}
 		return false
 	}
@@ -261,22 +272,28 @@ func decide(in input, ops []override) (outcome, error) {
 			}
 		}
 	}
-	// rule 7
-	if in.metrics {
-		for _, p := range sorted() {
-			o, n := def(p.Old), def(p.New)
-			if o == nil || n == nil || !o.HasUnit || !n.HasUnit || o.Unit != n.Unit {
-				drop(p, reasonUnit)
-			}
+	// rules 7 to 9: attribute types, metric units and instruments
+	for _, p := range sorted() {
+		o, n := def(p.Old), def(p.New)
+		switch {
+		case !in.metrics && o != nil && n != nil && o.Type != "" && n.Type != "" && o.Type != n.Type:
+			drop(p, reasonType)
+		case in.metrics && (o == nil || n == nil || !o.HasUnit || !n.HasUnit || o.Unit != n.Unit):
+			drop(p, reasonUnit)
+		case in.metrics && (o.Instrument == "" || o.Instrument != n.Instrument):
+			drop(p, reasonInstrument)
 		}
 	}
 	// `+` lines
 	added := map[pair]bool{}
 	for _, o := range ops {
-		if !o.Add {
+		if o.Kind != '+' {
 			continue
 		}
 		p := pair{o.Old, o.New}
+		if def(o.Old) == nil {
+			return outcome{}, fmt.Errorf("overrides line %d: %q is not in the registry", o.Line, o.Old)
+		}
 		if live[p] != nil || added[p] {
 			return outcome{}, fmt.Errorf("overrides line %d: %q -> %q is already a rename", o.Line, o.Old, o.New)
 		}
@@ -292,7 +309,7 @@ func decide(in input, ops []override) (outcome, error) {
 	}
 	// rule 8
 	for _, o := range ops {
-		if o.Add {
+		if o.Kind != '-' {
 			continue
 		}
 		p := pair{o.Old, o.New}
@@ -325,6 +342,37 @@ func decide(in input, ops []override) (outcome, error) {
 	sortExcl(out.excluded)
 	if err := checkForest(out.accepted); err != nil {
 		return outcome{}, err
+	}
+	// direction
+	newCount := map[string]int{}
+	for _, p := range out.accepted {
+		newCount[p.New]++
+	}
+	out.oneWay = map[pair]string{}
+	acceptedSet := map[pair]bool{}
+	for _, p := range out.accepted {
+		acceptedSet[p] = true
+		if newCount[p.New] >= 2 {
+			out.oneWay[p] = "rule"
+		}
+	}
+	for _, o := range ops {
+		p := pair{o.Old, o.New}
+		switch o.Kind {
+		case '>', '=':
+			if !acceptedSet[p] {
+				return outcome{}, fmt.Errorf("overrides line %d: %q -> %q is not an accepted rename", o.Line, o.Old, o.New)
+			}
+			_, one := out.oneWay[p]
+			if (o.Kind == '>') == one {
+				return outcome{}, fmt.Errorf("overrides line %d: %q -> %q is already %s", o.Line, o.Old, o.New, map[bool]string{true: "one-way", false: "two-way"}[one])
+			}
+			if o.Kind == '>' {
+				out.oneWay[p] = "line"
+			} else {
+				delete(out.oneWay, p)
+			}
+		}
 	}
 	return out, nil
 }
@@ -364,11 +412,15 @@ func checkForest(pairs []pair) error {
 type entry struct {
 	Name    string
 	Current string
-	Names   []string // the name, its later names (current first), then its earlier names ascending
+	Names   []string // the name, its later names through two-way pairs (current-most first), then all its earlier names, nearest first
 }
 
-// forest turns accepted pairs into one entry per name, sorted by name.
-func forest(pairs []pair) []entry {
+// forest turns accepted pairs into one entry per name, sorted by name. A
+// name's later names are followed through two-way pairs only and stop at the
+// first one-way pair; its earlier names are all names that lead to it through
+// pairs of either kind. A name whose list is only itself and whose current
+// name is itself is left out.
+func forest(pairs []pair, oneWay map[pair]string) []entry {
 	parent := map[string]string{}
 	children := map[string][]string{}
 	names := map[string]bool{}
@@ -379,33 +431,46 @@ func forest(pairs []pair) []entry {
 	}
 	var out []entry
 	for n := range names {
-		var up []string // nearest first
+		current := n
+		for {
+			next, ok := parent[current]
+			if !ok {
+				break
+			}
+			current = next
+		}
+		var up []string // nearest first, through two-way pairs
 		for cur := n; ; {
 			next, ok := parent[cur]
 			if !ok {
 				break
 			}
+			if _, one := oneWay[pair{cur, next}]; one {
+				break
+			}
 			up = append(up, next)
 			cur = next
 		}
-		cur := n
-		if len(up) > 0 {
-			cur = up[len(up)-1]
-		}
+		// earlier names, nearest first (by the number of renames between), ties in byte order
 		var below []string
-		stack := append([]string(nil), children[n]...)
-		for len(stack) > 0 {
-			x := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			below = append(below, x)
-			stack = append(stack, children[x]...)
+		for level := children[n]; len(level) > 0; {
+			sort.Strings(level)
+			below = append(below, level...)
+			var next []string
+			for _, x := range level {
+				next = append(next, children[x]...)
+			}
+			level = next
 		}
-		sort.Strings(below)
 		list := []string{n}
 		for i := len(up) - 1; i >= 0; i-- {
 			list = append(list, up[i])
 		}
-		out = append(out, entry{n, cur, append(list, below...)})
+		list = append(list, below...)
+		if len(list) == 1 && current == n {
+			continue
+		}
+		out = append(out, entry{n, current, list})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

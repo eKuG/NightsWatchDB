@@ -1,23 +1,34 @@
 # Hand-written decisions on top of the upstream renames: one line per decision,
-# each with its reason after the #.
+# each with its reason after the #. Four kinds of line:
 #
-#   + old new   # reason   adds a rename (after all the generator's rules)
+#   + old new   # reason   adds a rename (after all the generator's rules); the
+#                          old name must be in the registry
 #   - old new   # reason   removes a rename the rules accepted
+#   > old new   # reason   makes an accepted rename one-way: a lookup of the old
+#                          name does not find the new name's other earlier names,
+#                          and a lookup of the new name still finds the old one,
+#                          not the other way round
+#   = old new   # reason   makes a rename two-way although its new name has two
+#                          or more old names (which would make it one-way)
+#
+# A rename is one-way by itself when its new name has two or more accepted old
+# names. The `>` lines add the cases where an old name is specific (one
+# database, one messaging system, one side of a connection) and the new name is
+# generic.
 #
 # The generator drops by default every rename whose old name the registry
-# deprecates for a reason other than "renamed" (reason "unconfirmed"). A line
+# deprecates for a reason other than "renamed" (reason "unconfirmed"). A `+` line
 # below adds one back only where the registry note names exactly the target of
-# the rename, and the note is quoted. A line that changes nothing is an error,
-# so this file cannot go stale.
+# the rename, and the note is quoted. A line that changes nothing, or names a
+# rename that is not accepted, is an error, so this file cannot go stale.
 #
 # The GenAI conventions moved to their own upstream repository at 1.46. It
 # publishes no machine-readable renames, so renames made there after 1.46 are
-# added here by hand, quoting its changelog. The generator's unit rule cannot
-# see that repository: for such metrics the units were compared by hand and are
-# written in the reason.
+# added here by hand, quoting its changelog. The generator's unit and instrument
+# rules cannot see that repository: for such metrics the units were compared by
+# hand and are written in the reason.
 
 [attributes]
-+ enduser.role user.roles                                   # registry note: "Use `user.roles` instead."
 + gen_ai.openai.request.seed gen_ai.request.seed           # registry note: "Replaced by `gen_ai.request.seed`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.openai.request.service_tier openai.request.service_tier    # registry note: "Replaced by `openai.request.service_tier`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.openai.response.service_tier openai.response.service_tier  # registry note: "Replaced by `openai.response.service_tier`, which has moved to the ... GenAI semantic conventions repository."
@@ -26,7 +37,28 @@
 + gen_ai.usage.completion_tokens gen_ai.usage.output_tokens # registry note: "Replaced by `gen_ai.usage.output_tokens`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.usage.prompt_tokens gen_ai.usage.input_tokens      # registry note: "Replaced by `gen_ai.usage.input_tokens`, which has moved to the ... GenAI semantic conventions repository."
 + gen_ai.usage.cache_creation.input_tokens gen_ai.usage.cache_write.input_tokens  # semantic-conventions-genai v0.1.0 changelog: "Rename `gen_ai.usage.cache_creation.input_tokens` to `gen_ai.usage.cache_write.input_tokens`."
+= db.name db.namespace                                     # registry: db.name is renamed to db.namespace; both name the database for every database system
+> db.cosmosdb.client_id azure.client.id                     # old name is specific to one database system (Cosmos DB); azure.client.id names any Azure client
+> faas.id cloud.resource_id                                 # old name is specific to functions as a service; cloud.resource_id names any cloud resource
+> gen_ai.openai.request.seed gen_ai.request.seed            # old name is specific to one provider (OpenAI); gen_ai.request.seed is generic
+> messaging.servicebus.destination.subscription_name messaging.destination.subscription.name  # old name is specific to one messaging system (Service Bus); the new name is generic
+> messaging.protocol net.app.protocol.name                  # the new name is generic to all application protocols, the old one named the protocol of a messaging system
+> messaging.protocol_version net.app.protocol.version       # the new name is generic to all application protocols, the old one named the protocol version of a messaging system
+> http.client_ip client.address                             # the old name is the address taken from HTTP forwarding headers; the new name is the client of any protocol
+> net.host.port server.port                                 # telemetry schema file at 1.21.0: "net.host.* attributes were only populated on server side"; server.port is also the remote port on client spans
+- http.request_content_length_uncompressed http.request.body.size    # registry brief of the old name says uncompressed; the brief of the new name: "For requests using transport encoding, this should be the compressed size."
+- http.response_content_length_uncompressed http.response.body.size  # registry brief of the old name says uncompressed; the brief of the new name: "For requests using transport encoding, this should be the compressed size."
+- io.state ios.app.state                                    # a typo in the telemetry schema file at 1.31.0 (the platform is iOS); corrected at 1.37.0 by `ios.state: ios.app.state`
 
 [metrics]
+- messaging.publish.duration messaging.client.operation.duration  # upstream changelog 1.28.0: "Unify `messaging.publish.duration` and `messaging.receive.duration` metrics into `messaging.client.operation.duration`" (a merge, not a rename)
+- messaging.receive.duration messaging.client.operation.duration  # same sentence
+- messaging.receive.messages messaging.client.consumed.messages   # upstream changelog 1.28.0: "Unify `messaging.receive.messages` and `messaging.process.messages` metrics into `messaging.client.consumed.messages`" (a merge, not a rename)
+- messaging.process.messages messaging.client.consumed.messages   # same sentence
+- v8js.memory.heap.limit v8js.memory.heap.space.size              # upstream changelog 1.42.0: "Rename `v8js.memory.heap.limit` to `v8js.memory.heap.space.size` ..., and add a new `v8js.memory.heap.limit` UpDownCounter representing the absolute heap size limit": the old name is live again with another meaning
+- k8s.container.cpu.limit k8s.container.cpu.limit.desired         # registry brief: "Deprecated, use `k8s.container.cpu.limit.desired` and `k8s.container.cpu.limit.current` instead." (a split)
+- k8s.container.cpu.request k8s.container.cpu.request.desired     # registry brief: "Deprecated, use `k8s.container.cpu.request.desired` and `k8s.container.cpu.request.current` instead." (a split)
+- k8s.container.memory.limit k8s.container.memory.limit.desired   # registry brief: "Deprecated, use `k8s.container.memory.limit.desired` and `k8s.container.memory.limit.current` instead." (a split)
+- k8s.container.memory.request k8s.container.memory.request.desired  # registry brief: "Deprecated, use `k8s.container.memory.request.desired` and `k8s.container.memory.request.current` instead." (a split)
 + gen_ai.client.operation.time_to_first_chunk gen_ai.client.inference.time_to_first_chunk  # semantic-conventions-genai v0.1.0 changelog: "Rename `gen_ai.client.operation.time_to_first_chunk` and `gen_ai.client.operation.time_per_output_chunk` to `gen_ai.client.inference.time_to_first_chunk` and `gen_ai.client.inference.time_per_output_chunk`." Units read: old "s", new "s".
 + gen_ai.client.operation.time_per_output_chunk gen_ai.client.inference.time_per_output_chunk  # semantic-conventions-genai v0.1.0 changelog, same sentence. Units read: old "s", new "s".

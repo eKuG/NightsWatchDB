@@ -362,8 +362,13 @@ span or none, name, source) the newest, unless it is a delete.
   Only when the object has no such key, the other names the OpenTelemetry
   semantic conventions give for it (generated table of the `nwdb-semconv`
   crate) are tried: `attr(attrs, 'http.request.method')` also finds
-  `http.method`, and the reverse. Names are the same only along a chain of
-  renames: two older names of one newer name do not find each other. Nothing
+  `http.method`, and the reverse. The rule has a direction: the new name finds
+  its old names, and an old name finds the new one when the rename is two-way.
+  A rename is one-way when its new name has two or more old names or the
+  table's overrides say so (a specific old name and a generic new one):
+  `attr(attrs, 'db.collection.name')` finds `db.cassandra.table`, but
+  `attr(attrs, 'db.cassandra.table')` does not find `db.collection.name`, and
+  two older names of one newer name do not find each other. Nothing
   stored is changed and values are never translated. The table is applied to
   any JSON object `attr` is given, including a log `body` that is a map.
   `attr_exact(json, key)` is the exact lookup alone.

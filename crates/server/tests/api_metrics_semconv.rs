@@ -306,18 +306,21 @@ async fn a_rename_that_changed_the_unit_is_not_found() {
 }
 
 /// Two earlier names of one later name: neither finds the other, and the later
-/// name finds the one that is stored.
+/// name finds the one that is stored. The two renames are one-way, so the later
+/// name stored is not found by either earlier name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_earlier_names_of_one_name_do_not_find_each_other() {
-    const PUBLISH: &str = "messaging.publish.duration";
-    const RECEIVE: &str = "messaging.receive.duration";
-    const NEW: &str = "messaging.client.operation.duration";
+    const PUBLISH: &str = "k8s.replication_controller.available_pods";
+    const RECEIVE: &str = "k8s.replicationcontroller.available_pods";
+    const NEW: &str = "k8s.replicationcontroller.pod.available";
     let t = t0();
     for (stored, asked, found) in [
         (vec![PUBLISH], RECEIVE, None),
         (vec![RECEIVE], PUBLISH, None),
         (vec![PUBLISH], NEW, Some(PUBLISH)),
         (vec![RECEIVE], NEW, Some(RECEIVE)),
+        (vec![NEW], PUBLISH, None),
+        (vec![NEW], RECEIVE, None),
         (vec![PUBLISH, RECEIVE], PUBLISH, Some(PUBLISH)),
         (vec![PUBLISH, RECEIVE], RECEIVE, Some(RECEIVE)),
     ] {
@@ -350,6 +353,42 @@ async fn two_earlier_names_of_one_name_do_not_find_each_other() {
                             assert_eq!(r.json()["name"], json!(n), "{stored:?} {asked}");
                         }
                     }
+                }
+            }
+        })
+        .await;
+        server.shutdown().await.unwrap();
+    }
+}
+
+/// An earlier name behind a one-way rename does not read the later name:
+/// only the later name is stored and the earlier is asked, a 404 on every
+/// route; the later name asked with only the earlier stored reads it and the
+/// reply names the stored one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_earlier_name_behind_a_one_way_rename_does_not_find_the_later_name() {
+    const OLD: &str = "k8s.replication_controller.desired_pods";
+    const NEW: &str = "k8s.replicationcontroller.pod.desired";
+    let t = t0();
+    for (stored, asked, found) in [(NEW, OLD, false), (OLD, NEW, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path()).await;
+        send(&server, "svc", vec![gauge_at(stored, "1", t, 1, vec![])]).await;
+        both_places(&server, || async {
+            for (i, target) in routes(asked, t, "").into_iter().enumerate() {
+                let r = get(&server, &target).await;
+                if found {
+                    assert_eq!(r.status, 200, "{target}");
+                    if i == 1 {
+                        assert_eq!(r.json()["name"], json!(stored));
+                        assert_eq!(r.json()["name_asked"], json!(asked));
+                    }
+                } else {
+                    assert_eq!(r.status, 404, "{target}");
+                    assert_eq!(
+                        r.error(),
+                        format!("no metric stream named `{asked}` in range")
+                    );
                 }
             }
         })
@@ -566,9 +605,12 @@ async fn several_other_names_stored_is_an_error_that_lists_them() {
     };
     for (stored, asked, listed) in [
         (
-            vec!["messaging.publish.duration", "messaging.receive.duration"],
-            "messaging.client.operation.duration",
-            "`messaging.publish.duration`, `messaging.receive.duration`",
+            vec![
+                "k8s.replication_controller.available_pods",
+                "k8s.replicationcontroller.available_pods",
+            ],
+            "k8s.replicationcontroller.pod.available",
+            "`k8s.replication_controller.available_pods`, `k8s.replicationcontroller.available_pods`",
         ),
         // The middle name of a chain of three (publish.messages, then
         // published.messages, then sent.messages), with its later and its

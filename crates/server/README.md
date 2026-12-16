@@ -1240,9 +1240,17 @@ the monotonic stream.
 OpenTelemetry renamed some metrics and attribute keys from one release to the
 next (`db.client.connections.usage` became `db.client.connection.count`,
 `db.system` became `db.system.name`). Data is stored as sent; the routes above
-treat a name and its upstream renames as the same name, from the table of the
-`nwdb-semconv` crate, unless `semconv=off`. Two old names with one new name are
-each the same as the new name, not as each other.
+find a name by its upstream renames, from the table of the `nwdb-semconv`
+crate, unless `semconv=off`. The rule has a direction. Asking for the new name
+may read an old one; asking for an old name reads the new one only when the
+rename is two-way. A rename is one-way when its new name has two or more old
+names (for example `k8s.replication_controller.available_pods` and
+`k8s.replicationcontroller.available_pods`, both renamed to
+`k8s.replicationcontroller.pod.available`) or when the table's overrides say
+so (an old name that was specific to one system and a new name that is
+generic, such as `net.host.name` and `server.address`): stored under the new
+name, such a stream is not found by the old name. Two old names with one new
+name do not find each other.
 
 - `name=`: the stream of the name asked is looked for first, and the reply is
   exactly the one without this rule. Only when no stream of that name is in
@@ -1251,7 +1259,7 @@ each the same as the new name, not as each other.
   than one has one (two earlier names of one name, or two links of a chain), the
   answer is 400 "`a` is not stored in range, and more than one of its other names
   is: `b`, `c`; ask for one of them", names in the table's order (the current
-  name first, then the earlier ones in byte order), because an answer from one
+  name first, then the earlier ones nearest first, ties in byte order), because an answer from one
   would leave the others out. More than one stream of the name read is still
   400. When no name has a stream, the 404 is the one for the name asked. When another name was read, the query reply
   has `name_asked` after `name`, and the series and exemplars replies end with
@@ -1274,7 +1282,7 @@ GET /api/v1/metrics/query?name=db.client.connection.count&fn=last&by=db.system.n
 Two limits. Streams stored under two names (a fleet half way through a rename)
 are not added together: a query reads one name at a time. A renamed metric whose
 unit changed (`http.server.duration` in ms, `http.server.request.duration` in s)
-is not in the table, so the two names stay different.
+is not in the table, so the two names stay different (the same holds for a changed instrument). A key renamed only for some metrics is not followed.
 
 ### Errors
 

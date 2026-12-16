@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -46,28 +47,75 @@ func TestPairInBothSourcesIsAcceptedOnce(t *testing.T) {
 	}
 }
 
-// A chain a -> b -> c gives each name its place: a has later names c then b,
-// c has earlier names a and b in byte order, and two old names with one new
-// name are not in each other's lists.
-func TestForestListsLaterNamesThenEarlierNames(t *testing.T) {
-	f := forest([]pair{p("a", "b"), p("b", "c"), p("x", "c"), p("y", "z")})
-	got := map[string][]string{}
-	for _, e := range f {
-		got[e.Name] = e.Names
+// A chain a -> b -> c with x -> c: c has two old names, so b -> c and x -> c
+// are one-way; a -> b stays two-way. The list of a runs up through two-way
+// pairs and stops at the one-way pair; the list of c holds all earlier names;
+// a name that only leads somewhere keeps an entry for its current name.
+func TestForestFollowsTwoWayPairsUpAndListsAllEarlierNames(t *testing.T) {
+	pairs := []pair{p("a", "b"), p("b", "c"), p("x", "c"), p("y", "z")}
+	one := map[pair]string{p("b", "c"): "rule", p("x", "c"): "rule"}
+	got := map[string]entry{}
+	for _, e := range forest(pairs, one) {
+		got[e.Name] = e
 	}
-	want := map[string][]string{
-		"a": {"a", "c", "b"},
-		"b": {"b", "c", "a"},
-		"c": {"c", "a", "b", "x"},
-		"x": {"x", "c"},
-		"y": {"y", "z"},
-		"z": {"z", "y"},
+	want := map[string]entry{
+		"a": {"a", "c", []string{"a", "b"}},
+		"b": {"b", "c", []string{"b", "a"}},
+		"c": {"c", "c", []string{"c", "b", "x", "a"}},
+		"x": {"x", "c", []string{"x"}},
+		"y": {"y", "z", []string{"y", "z"}},
+		"z": {"z", "z", []string{"z", "y"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v", got)
 	}
-	if f[0].Current != "c" || f[5].Current != "z" {
-		t.Fatalf("current names: %+v", f)
+}
+
+// The earlier names of a name come nearest first (by the number of renames
+// between), ties in byte order: here z -> y -> n, w -> n, a -> y.
+func TestEarlierNamesComeNearestFirstTiesInByteOrder(t *testing.T) {
+	pairs := []pair{p("z", "y"), p("y", "n"), p("w", "n"), p("a", "y"), p("zz", "z")}
+	for _, e := range forest(pairs, nil) {
+		if e.Name == "n" {
+			want := []string{"n", "w", "y", "a", "z", "zz"}
+			if !reflect.DeepEqual(e.Names, want) {
+				t.Fatalf("got %v", e.Names)
+			}
+			return
+		}
+	}
+	t.Fatal("no entry for n")
+}
+
+// A name in no pair has no entry.
+func TestNameInNoPairHasNoEntry(t *testing.T) {
+	if len(forest(nil, nil)) != 0 {
+		t.Fatal("entries for no pairs")
+	}
+}
+
+// A new name with two old names makes both pairs one-way; an `=` line makes one
+// of them two-way, a `>` line makes any other pair one-way, and a line that
+// changes nothing, or names a pair that is not accepted, is an error.
+func TestDirectionRuleAndLines(t *testing.T) {
+	in := input{[]schemaPair{sp("a", "n", "1.0.0"), sp("b", "n", "1.0.0"), sp("c", "d", "1.0.0")}, map[string]*regDef{}, false}
+	o := decideOK(t, in)
+	if !reflect.DeepEqual(o.oneWay, map[pair]string{p("a", "n"): "rule", p("b", "n"): "rule"}) {
+		t.Fatalf("got %v", o.oneWay)
+	}
+	o = decideOK(t, in, override{Kind: '=', Old: "a", New: "n", Line: 1}, override{Kind: '>', Old: "c", New: "d", Line: 2})
+	if !reflect.DeepEqual(o.oneWay, map[pair]string{p("b", "n"): "rule", p("c", "d"): "line"}) {
+		t.Fatalf("got %v", o.oneWay)
+	}
+	for _, bad := range []override{
+		{Kind: '>', Old: "a", New: "n", Line: 3}, // already one-way
+		{Kind: '=', Old: "c", New: "d", Line: 4}, // already two-way
+		{Kind: '>', Old: "x", New: "y", Line: 5}, // not accepted
+		{Kind: '=', Old: "x", New: "y", Line: 6},
+	} {
+		if _, err := decide(in, []override{bad}); err == nil {
+			t.Errorf("line %d: no error", bad.Line)
+		}
 	}
 }
 
@@ -124,11 +172,11 @@ func TestUnconfirmedIsDroppedAndAnOverrideAddsItBack(t *testing.T) {
 	if len(o.accepted) != 0 || reasons(o)[p("a", "b")] != "unconfirmed" {
 		t.Fatalf("got %+v", o)
 	}
-	o = decideOK(t, in, override{Add: true, Old: "a", New: "b", Line: 1})
+	o = decideOK(t, in, override{Kind: '+', Old: "a", New: "b", Line: 1})
 	if !reflect.DeepEqual(o.accepted, []pair{p("a", "b")}) || len(o.excluded) != 0 || o.source[p("a", "b")] != "override" {
 		t.Fatalf("got %+v", o)
 	}
-	if _, err := decide(in, []override{{Add: true, Old: "a", New: "b", Line: 1}, {Add: true, Old: "a", New: "b", Line: 2}}); err == nil {
+	if _, err := decide(in, []override{{Kind: '+', Old: "a", New: "b", Line: 1}, {Kind: '+', Old: "a", New: "b", Line: 2}}); err == nil {
 		t.Fatal("a second addition of the same pair did not fail")
 	}
 }
@@ -136,12 +184,12 @@ func TestUnconfirmedIsDroppedAndAnOverrideAddsItBack(t *testing.T) {
 // A `+` line can add a rename the sources do not have; one for a pair left out
 // for another reason than unconfirmed is an error.
 func TestOverrideAddsNewPairButNotOneLeftOutForAnotherReason(t *testing.T) {
-	o := decideOK(t, input{nil, map[string]*regDef{}, false}, override{Add: true, Old: "a", New: "b", Line: 1})
+	o := decideOK(t, input{nil, map[string]*regDef{"a": {Dep: &deprecation{Reason: "uncategorized"}}}, false}, override{Kind: '+', Old: "a", New: "b", Line: 1})
 	if !reflect.DeepEqual(o.accepted, []pair{p("a", "b")}) {
 		t.Fatalf("got %+v", o)
 	}
 	_, err := decide(input{[]schemaPair{sp("a", "b", "1.0.0")}, map[string]*regDef{"a": live()}, false},
-		[]override{{Add: true, Old: "a", New: "b", Line: 5}})
+		[]override{{Kind: '+', Old: "a", New: "b", Line: 5}})
 	if err == nil || !strings.Contains(err.Error(), "line 5") {
 		t.Fatalf("got %v", err)
 	}
@@ -167,7 +215,7 @@ func TestRegistryTargetMustAgreeWithTheSchema(t *testing.T) {
 
 // Metric renames need a unit for both names and the units must be equal.
 func TestMetricRenameNeedsEqualKnownUnits(t *testing.T) {
-	unit := func(u string) *regDef { return &regDef{Live: true, Unit: u, HasUnit: true} }
+	unit := func(u string) *regDef { return &regDef{Live: true, Unit: u, HasUnit: true, Instrument: "counter"} }
 	in := input{[]schemaPair{sp("a", "b", "1.0.0"), sp("c", "d", "1.0.0"), sp("e", "f", "1.0.0")},
 		map[string]*regDef{"a": unit("ms"), "b": unit("s"), "c": unit("s"), "d": unit("s"), "e": unit("s")}, true}
 	in.reg["a"].Live, in.reg["c"].Live, in.reg["e"].Live = false, false, false
@@ -185,11 +233,11 @@ func TestMetricRenameNeedsEqualKnownUnits(t *testing.T) {
 // matches no accepted pair is an error.
 func TestMinusOverrideRemovesAnAcceptedPairOrFails(t *testing.T) {
 	in := input{[]schemaPair{sp("a", "b", "1.0.0")}, map[string]*regDef{}, false}
-	o := decideOK(t, in, override{Old: "a", New: "b", Line: 1})
+	o := decideOK(t, in, override{Kind: '-', Old: "a", New: "b", Line: 1})
 	if len(o.accepted) != 0 || reasons(o)[p("a", "b")] != "override" {
 		t.Fatalf("got %+v", o)
 	}
-	if _, err := decide(in, []override{{Old: "x", New: "y", Line: 3}}); err == nil || !strings.Contains(err.Error(), "line 3") {
+	if _, err := decide(in, []override{{Kind: '-', Old: "x", New: "y", Line: 3}}); err == nil || !strings.Contains(err.Error(), "line 3") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -359,7 +407,7 @@ func TestOverridesFileParsing(t *testing.T) {
 		"badcolumns": "[attributes]\n- a # r\n",
 	})
 	a, m, err := readOverrides(filepath.Join(dir, "ok.txt"))
-	if err != nil || len(a) != 2 || len(m) != 1 || !a[1].Add || a[0].Line != 4 {
+	if err != nil || len(a) != 2 || len(m) != 1 || a[1].Kind != '+' || a[0].Line != 4 {
 		t.Fatalf("got %v %v %v", a, m, err)
 	}
 	for _, f := range []string{"noreason", "noheader", "badsign", "badcolumns", "missing"} {
@@ -379,5 +427,99 @@ func TestRenderIsDeterministicAndSorted(t *testing.T) {
 	}
 	if strings.Index(one, `("a.new"`) > strings.Index(one, `("b.old"`) || strings.Index(one, `("b.old"`) > strings.Index(one, `("z.old"`) {
 		t.Fatal("table is not sorted by name")
+	}
+}
+
+// The same input always gives the same outcome. Here b has two live renames
+// during the conflict rule (a registry one to d and a schema one to e, with
+// e -> g -> d); whether a -> b passes must not depend on map order.
+func TestOutcomeDoesNotDependOnMapOrderWhenANameHasTwoLiveRenames(t *testing.T) {
+	in := input{
+		[]schemaPair{sp("a", "b", "1.0.0"), sp("b", "e", "1.0.0"), sp("e", "g", "1.0.0"), sp("g", "d", "1.0.0")},
+		map[string]*regDef{"a": renamed("g"), "b": renamed("d"), "d": live()},
+		false,
+	}
+	seen := map[string]int{}
+	for i := 0; i < 300; i++ {
+		o, err := decide(in, nil)
+		key := ""
+		if err != nil {
+			key = "error: " + err.Error()
+		} else {
+			key = fmt.Sprintf("accepted %v excluded %v implied %v", o.accepted, o.excluded, o.implied)
+		}
+		seen[key]++
+	}
+	if len(seen) > 1 {
+		t.Fatalf("one input, %d different outcomes: %v", len(seen), seen)
+	}
+}
+
+// A misspelt key next to an attribute or a metric in the registry is an error,
+// so a deprecated name cannot be read as live because of a typo.
+func TestRegistryFailsOnAnUnknownKeyOfAnAttributeOrMetric(t *testing.T) {
+	for name, body := range map[string]string{
+		"attribute": "groups:\n  - id: g\n    type: attribute_group\n    attributes:\n      - id: x.old\n        type: string\n        deprecatd: {reason: renamed, renamed_to: x.new}\n",
+		"metric":    "groups:\n  - id: metric.m\n    type: metric\n    metric_name: m\n    unitt: s\n",
+	} {
+		dir := writeTree(t, map[string]string{"model/x/r.yaml": body})
+		if err := newSources().readRegistry(dir); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+}
+
+// A metric rename whose instrument changed (an up-down counter that became a
+// counter) is left out, as is one with an instrument that is not known.
+func TestMetricRenameNeedsTheSameKnownInstrument(t *testing.T) {
+	reg := func(old, new string) map[string]*regDef {
+		return map[string]*regDef{
+			"m.old": {Dep: &deprecation{Reason: "renamed", RenamedTo: "m.new"}, Unit: "1", HasUnit: true, Instrument: old},
+			"m.new": {Live: true, Unit: "1", HasUnit: true, Instrument: new},
+		}
+	}
+	in := func(r map[string]*regDef) input {
+		return input{[]schemaPair{{p("m.old", "m.new"), "1.0.0", "metrics", false}}, r, true}
+	}
+	if o := decideOK(t, in(reg("updowncounter", "counter"))); len(o.accepted) != 0 || reasons(o)[p("m.old", "m.new")] != "instrument" {
+		t.Fatalf("got %+v", o)
+	}
+	if o := decideOK(t, in(reg("", ""))); len(o.accepted) != 0 {
+		t.Fatalf("an unknown instrument was accepted: %+v", o)
+	}
+	if o := decideOK(t, in(reg("counter", "counter"))); len(o.accepted) != 1 {
+		t.Fatalf("got %+v", o)
+	}
+}
+
+// Attribute renames whose registry types differ are left out; a type missing
+// for the old name does not block; an enum is a type of its own.
+func TestAttributeRenameWithDifferentRegistryTypesIsLeftOut(t *testing.T) {
+	ren := func(typ string) *regDef {
+		return &regDef{Dep: &deprecation{Reason: "renamed", RenamedTo: "n"}, Type: typ}
+	}
+	run := func(old, new string) outcome {
+		return decideOK(t, input{[]schemaPair{sp("o", "n", "1.0.0")}, map[string]*regDef{"o": ren(old), "n": {Live: true, Type: new}}, false})
+	}
+	if o := run("string", "string[]"); len(o.accepted) != 0 || reasons(o)[p("o", "n")] != "type" {
+		t.Fatalf("got %+v", o)
+	}
+	if o := run("string", "string"); len(o.accepted) != 1 {
+		t.Fatalf("got %+v", o)
+	}
+	if o := run("", "int"); len(o.accepted) != 1 {
+		t.Fatalf("a missing type blocked: %+v", o)
+	}
+	if o := run("enum", "string"); len(o.accepted) != 0 {
+		t.Fatalf("got %+v", o)
+	}
+}
+
+// A `+` line whose old name is in no registry file is an error: a typo cannot
+// make a rename.
+func TestPlusOverrideForANameNotInTheRegistryIsAnError(t *testing.T) {
+	in := input{nil, map[string]*regDef{"a": {Dep: &deprecation{Reason: "uncategorized"}}}, false}
+	if _, err := decide(in, []override{{Kind: '+', Old: "x.old", New: "x.new", Line: 1}}); err == nil {
+		t.Fatal("no error")
 	}
 }

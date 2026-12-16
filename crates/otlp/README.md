@@ -47,7 +47,7 @@ Each promoted column names only its current attribute key in the code. The
 older names tried after it come from the rename table of the `nwdb-semconv`
 crate (`gen_ai.system` for `provider`, `gen_ai.usage.prompt_tokens` and
 `gen_ai.usage.completion_tokens` for the token columns), in the order the table
-gives. `enduser.id` is not a name of `user.id` and fills nothing. Parts already
+gives (the current key, then its earlier names nearest first). `enduser.id` is not a name of `user.id` and fills nothing. Parts already
 stored are not rewritten: a column promoted before a name was in the table stays
 as it was; the original attribute is always kept in `attrs`.
 
