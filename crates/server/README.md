@@ -1183,7 +1183,7 @@ nanoseconds (i64); the examples below use seconds. Q(a, b, s) means `from` = a,
 | `to` | i64, Unix ns | now | | all four |
 | `limit` | integer | 100 | 1 to 1,000 | list (counts names), series, exemplars |
 | `after` | list: a metric name; series: 32 hex digits, either case | none | resumes strictly after it | list, series |
-| `name` | text | required | exact bytes | series, query, exemplars |
+| `name` | text | required | exact bytes; only when no stream of that name is in range and `semconv` is `on`, another name of the metric is read (see "Names that mean the same") | series, query, exemplars |
 | `kind` | `gauge`, `sum`, `histogram`, `exponential_histogram`, `summary` | any | | series, query, exemplars |
 | `unit` | text, may be empty | any | exact bytes | series, query, exemplars |
 | `temporality` | `delta`, `cumulative` | any | | series, query, exemplars |
@@ -1254,8 +1254,11 @@ name do not find each other.
 
 - `name=`: the stream of the name asked is looked for first, and the reply is
   exactly the one without this rule. Only when no stream of that name is in
-  range, the other names of the metric are checked for a stream in range. If
-  exactly one has one, it is read, with the other parameters applied. If more
+  range, the other names of the metric are checked. "In range" for another name
+  means it has at least one series with a point in the range asked (a stream
+  that exists only in a window of the range without a point in it does not
+  count). If exactly one name has that, it is read, with the other parameters
+  applied. If more
   than one has one (two earlier names of one name, or two links of a chain), the
   answer is 400 "`a` is not stored in range, and more than one of its other names
   is: `b`, `c`; ask for one of them", names in the table's order (the current
@@ -1264,7 +1267,14 @@ name do not find each other.
   400. When no name has a stream, the 404 is the one for the name asked. When another name was read, the query reply
   has `name_asked` after `name`, and the series and exemplars replies end with
   `name` (the name read) and `name_asked`; when the name read is the name asked
-  the replies are unchanged.
+  the replies are unchanged. The whole request, the name asked, the checks of
+  the other names and the read, runs on one snapshot of the database. A name
+  that is read by a fallback is chosen per request: a client that pages a
+  series listing must ask for the following pages by the stored name that the
+  first reply carries as `name` (an exact hit never falls back). If it keeps
+  asking by the name asked, the name asked can have been stored in between, and
+  page two then reads that stream (its reply has no `name` member, which differs
+  from page one's).
 - `attr.<k>` and `by`: the key asked is looked for first, in the point
   attributes and then the resource attributes. Only when neither has it, the
   other names of the key are tried, each in the point attributes and then the
@@ -1279,10 +1289,29 @@ GET /api/v1/metrics/query?name=db.client.connection.count&fn=last&by=db.system.n
 200 {"name":"db.client.connections.usage","name_asked":"db.client.connection.count","kind":"sum",...}
 ```
 
-Two limits. Streams stored under two names (a fleet half way through a rename)
+A request whose name and keys are all stored as asked is answered exactly as
+before. A `by=` or `attr.` request over series that carry only another name of
+the key now puts those series where the key says; that is the feature. Series
+ids, the stored data and the values do not change.
+
+Limits. Streams stored under two names (a fleet half way through a rename)
 are not added together: a query reads one name at a time. A renamed metric whose
 unit changed (`http.server.duration` in ms, `http.server.request.duration` in s)
 is not in the table, so the two names stay different (the same holds for a changed instrument). A key renamed only for some metrics is not followed.
+
+The rule does not reach everywhere:
+
+- The list route (`GET /api/v1/metrics`) does not use the table: it lists every
+  name as stored, and it does not take `semconv` (it answers 400 "unknown
+  parameter `semconv`").
+- The span and log routes have no attribute filter over HTTP, so there the
+  table is reached through SQL (`attr`, `canonical_attr`).
+- Nothing in the server keys on the name asked (there is no query cache); the
+  engine's per-series group cache is keyed by series id, which is made from the
+  stored names.
+- A fallback costs up to two more series reads (one per other name of the
+  metric, at most two in the table), and only when the name asked has no stream
+  in range.
 
 ### Errors
 
@@ -1294,6 +1323,7 @@ repeats the request's name or unit, so it is cut at 2048 bytes.
 | 400 | a missing, malformed or out-of-limit parameter, an unknown parameter, or a repeated `attr.<k>` | names the parameter, for example "`limit` must be 1 to 1000" |
 | 400 | `from` < 0 or `from` >= `to` | "`from` must be at least 0 and less than `to`" |
 | 400 | more than 2,000 buckets | "the query has more than 2000 buckets; use a larger step or a shorter range" |
+| 400 | the name asked has no stream in range and more than one of its other names has points in range | "`a` is not stored in range, and more than one of its other names is: `b`, `c`; ask for one of them" |
 | 400 | more than one stream matches | lists up to 10 streams, each as the parameters that select it, then "and N more" |
 | 400 | `fn` not allowed for the stream | names the allowed functions; for a summary, "summary points cannot be queried yet" |
 | 400 | more than 100 listed groups | "more than 100 groups; add filters or group by fewer keys" |

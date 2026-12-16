@@ -438,7 +438,10 @@ fn attr_rows(a: &[ArrayRef], f: fn(&str, &str) -> Option<String>) -> Result<Arra
     )))
 }
 
-/// The current name of each text of a column, NULL for NULL.
+/// The current name of each text of a column, NULL for NULL. This is the end
+/// of the chain of renames, so several earlier names can share one current
+/// name, also across a one-way rename: grouping by it puts them together, where
+/// `attr` would not find one by the other.
 fn canonical_rows(a: &[ArrayRef], current: fn(&str) -> &str) -> Result<ArrayRef> {
     let text = strs(&a[0])?;
     Ok(Arc::new(StringArray::from_iter(

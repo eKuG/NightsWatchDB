@@ -10,8 +10,8 @@ use axum::response::Response;
 use nwdb_core::{Error, Result};
 use nwdb_engine::metric_math::default_step;
 use nwdb_engine::{
-    Engine, ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesPage,
-    SeriesQuery, SeriesView, StreamSel,
+    ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesPage, SeriesQuery,
+    SeriesView, Snapshot, StreamSel,
 };
 use nwdb_otlp::{
     write_any_value, write_attrs, write_exemplar_members, write_resource, write_scope_attrs,
@@ -144,15 +144,24 @@ fn no_stream(name: &str) -> String {
 
 /// Runs `call` with the name asked. Only when the engine says that no stream
 /// of that name is in range, and `semconv` is on, it asks which of the other
-/// names of the same metric have a stream in range, with one cheap series
-/// probe per name (the filters are not applied: the probe asks only whether
-/// the stream is there). With exactly one such name it runs `call` once with
-/// it and returns the name read. With none, the error is the one of the name
-/// asked. With more than one it is an error that lists them, because an
-/// answer from one of them would leave the others out. Any other error, an
-/// ambiguous name among them, is returned as it is.
+/// names of the same metric have a series with a point in the range, with one
+/// series probe per name (the `attr.` filters are not applied). With exactly
+/// one such name it runs `call` once with it and returns the name read. With
+/// none, the error is the one of the name asked. With more than one it is an
+/// error that lists them, because an answer from one of them would leave the
+/// others out. Any other error, an ambiguous name among them, is returned as
+/// it is.
+///
+/// The first call, the probes and the last call all read `s`, one snapshot, so
+/// that one request sees one state of the database.
+///
+/// A probe is not cheap: it costs what the first page of a series listing
+/// costs (it scans the buffer and sorts the keys of the stream), except that
+/// it stops after one series. There are at most as many probes as the name has
+/// other names: two in the table today (the longest list has three names), and
+/// none when the name asked is stored or `semconv` is off.
 fn by_names<T>(
-    e: &Engine,
+    s: &Snapshot,
     sel: &Select,
     mut call: impl FnMut(StreamSel<'_>) -> Result<T>,
 ) -> Result<(T, Option<&'static str>)> {
@@ -168,7 +177,11 @@ fn by_names<T>(
     };
     let mut stored = Vec::new();
     for &name in others {
-        let probe = e.metric_series(&SeriesQuery {
+        // The engine resolves a stream per two-hour window, so an Ok page can
+        // be empty: only a series with a point in the range counts. The page
+        // budget cannot cut the first series, so `max_bytes: 1` still returns
+        // it when there is one.
+        let probe = s.metric_series(&SeriesQuery {
             stream: sel.stream_of(name),
             from_ns: sel.from,
             to_ns: sel.to,
@@ -178,7 +191,8 @@ fn by_names<T>(
             filter: &|_| true,
         });
         match probe {
-            Ok(_) => stored.push(name),
+            Ok(page) if !page.series.is_empty() => stored.push(name),
+            Ok(_) => {}
             Err(Error::NotFound(m)) if m == no_stream(name) => {}
             Err(e) => return Err(e),
         }
@@ -514,9 +528,10 @@ pub(super) async fn series(
     let asked = sel.name.clone();
     let (page, read) = api
         .run(slot.clone(), move |e| {
+            let s = e.snapshot();
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(by_names(&e, &sel, |stream| {
-                e.metric_series(&SeriesQuery {
+            client_error(by_names(&s, &sel, |stream| {
+                s.metric_series(&SeriesQuery {
                     stream,
                     from_ns: sel.from,
                     to_ns: sel.to,
@@ -674,6 +689,7 @@ pub(super) async fn query(
     let asked = sel.name.clone();
     let got = api
         .run(slot.clone(), move |e| {
+            let s = e.snapshot();
             let mut groups: HashMap<Vec<Option<String>>, u32> = HashMap::new();
             let mut bytes = 0usize;
             let mut group_of = |v: &SeriesView<'_>| -> Result<Option<u32>> {
@@ -700,8 +716,8 @@ pub(super) async fn query(
                 groups.insert(key, id);
                 Ok(Some(id))
             };
-            let answer = client_error(by_names(&e, &sel, |stream| {
-                e.metric_query(&mut MetricQuery {
+            let answer = client_error(by_names(&s, &sel, |stream| {
+                s.metric_query(&mut MetricQuery {
                     stream,
                     from_ns: from,
                     to_ns: to,
@@ -839,9 +855,10 @@ pub(super) async fn exemplars(
     let asked = sel.name.clone();
     let (page, read) = api
         .run(slot.clone(), move |e| {
+            let s = e.snapshot();
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(by_names(&e, &sel, |stream| {
-                e.metric_exemplars(&ExemplarQuery {
+            client_error(by_names(&s, &sel, |stream| {
+                s.metric_exemplars(&ExemplarQuery {
                     stream,
                     from_ns: sel.from,
                     to_ns: sel.to,

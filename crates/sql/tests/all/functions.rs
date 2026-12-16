@@ -355,3 +355,23 @@ async fn canonical_functions_give_the_current_name() {
     );
     assert_eq!(canonical("canonical_metric", None).await, None);
 }
+
+// Two earlier names behind one-way renames have one current name, so grouping by it puts them together.
+#[tokio::test]
+async fn canonical_metric_puts_earlier_names_of_one_name_together() {
+    let a = canonical(
+        "canonical_metric",
+        Some("k8s.replication_controller.available_pods"),
+    )
+    .await;
+    let b = canonical(
+        "canonical_metric",
+        Some("k8s.replicationcontroller.available_pods"),
+    )
+    .await;
+    assert_eq!(a, b);
+    assert_eq!(
+        a.as_deref(),
+        Some("k8s.replicationcontroller.pod.available")
+    );
+}

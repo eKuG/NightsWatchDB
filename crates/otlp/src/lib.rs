@@ -41,9 +41,10 @@
 //!
 //! Promoted columns are copies; `attrs` keeps the originals. A text column
 //! takes a string value. A token column takes an int value or a string that
-//! parses as a base-10 `i64`. Any other value type is unusable. The first name
-//! in the row whose value is usable is the one used, so the newer name wins
-//! over the older one whatever their order, and a newer name with an unusable
+//! parses as a base-10 `i64`. Any other value type is unusable. The names of a
+//! row are the key itself, then its earlier names nearest first, and the first
+//! one whose value is usable is the one used, so the newest name with a usable
+//! value wins whatever their order in the span, and a newer name with an unusable
 //! value does not hide a usable older one. When a key occurs more than once
 //! the last occurrence is its value. The table lives in the source as
 //! `PROMOTED`.

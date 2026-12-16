@@ -47,7 +47,10 @@ Each promoted column names only its current attribute key in the code. The
 older names tried after it come from the rename table of the `nwdb-semconv`
 crate (`gen_ai.system` for `provider`, `gen_ai.usage.prompt_tokens` and
 `gen_ai.usage.completion_tokens` for the token columns), in the order the table
-gives (the current key, then its earlier names nearest first). `enduser.id` is not a name of `user.id` and fills nothing. Parts already
+gives (the current key, then its earlier names nearest first). The names are
+read from the table, and checked (each list starts with its key and fits the
+per-column state), the first time a span is decoded, not at start-up: a table
+that fails the check panics then. `enduser.id` is not a name of `user.id` and fills nothing. Parts already
 stored are not rewritten: a column promoted before a name was in the table stays
 as it was; the original attribute is always kept in `attrs`.
 
@@ -64,7 +67,9 @@ originals. A text column takes a string value. A token column takes an int
 value, or a string that parses as a base-10 `i64`, that is not negative. A
 negative number, or any other value type, is unusable (the attribute itself
 stays in `attrs`). The first name, newest first, whose value is usable selects the
-value, so a newer name beats an older one whatever their order, and a newer
+value, where the names are the current key and then its earlier names nearest
+first (the table's order), so the newest name with a usable value beats an
+older one whatever their order in the span, and a newer
 name with an unusable value does not hide a usable older one. If no name has a
 usable value the column is null. A key that occurs twice takes its last
 occurrence.

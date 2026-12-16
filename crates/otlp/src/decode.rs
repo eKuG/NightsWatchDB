@@ -219,10 +219,12 @@ impl RecordDecoder for MetricDecoder {
 }
 
 // The promoted attributes. Each row names a column and the attribute keys it
-// is copied from, the current semantic-convention name first and older names
-// after it. The first name whose value has a type the column can use wins, so
-// a newer name with an unusable value does not hide a usable older one. To
-// promote another attribute, add a variant and a row.
+// is copied from: the current semantic-convention name first, then its earlier
+// names, nearest first, as the table of the semconv crate gives them. The first
+// name whose value has a type the column can use wins, so the newest name with
+// a usable value is the one used, and a newer name with an unusable value does
+// not hide a usable older one. To promote another attribute, add a variant and
+// a row.
 #[derive(Clone, Copy)]
 enum Col {
     Operation,
@@ -261,7 +263,9 @@ const MAX_NAMES: usize = 3;
 
 /// The names tried for each promoted column, the current key first: the names
 /// the semantic-convention table gives for the key, or the key alone when the
-/// table does not know it. Built once.
+/// table does not know it. Built, and checked by `check_names`, the first time
+/// a span is decoded, not at start-up: a table that fails the check panics
+/// then.
 static PROMOTED: LazyLock<[(Col, &'static [&'static str]); 12]> = LazyLock::new(|| {
     PROMOTED_KEYS.map(|(col, key)| {
         let names: &'static [&'static str] = match nwdb_semconv::attr_names(key) {
