@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [███████████░░░░░]  11 of 16 checkpoints
+Progress  [████████████░░░░]  12 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -22,7 +22,7 @@ Progress  [███████████░░░░░]  11 of 16 checkpoin
 | 9 | Metrics | done |
 | 10 | SQL and a Postgres-compatible endpoint | done |
 | 11 | OTel-Arrow door | done |
-| 12 | Semantic-convention mapping | |
+| 12 | Semantic-convention mapping | done |
 | 13 | Object-store backend | |
 | 14 | Entity graph | |
 | 15 | Profiles | |
@@ -2125,3 +2125,438 @@ itself fails on them. The tests of the stage are the decoder's unit tests, `fixt
 
 1,936 tests passed and none failed, with 12 ignored, in 239 test binaries;
 the format and lint checks were clean.
+
+## Checkpoint 12: semantic-convention mapping
+
+OpenTelemetry renames attribute keys and metric names from one release of its
+semantic conventions to the next (`http.method` became `http.request.method`,
+`db.client.connections.usage` became `db.client.connection.count`). Data is
+stored as sent, so a store that holds both names answers a question about one
+of them with half of the data. This checkpoint adds a table of the renames, in
+a new crate `nwdb-semconv` with no dependencies, and uses it at read time: SQL
+`attr()` and the metric routes find a name by the other names it has had. The
+one place where the table changes what is written is the promotion of twelve
+span columns at ingest. Nothing stored is rewritten, and values are never
+translated.
+
+The pass mark, as set before the work: old names are found by new ones and the
+reverse, checked by a script against a running server image, in three groups
+(HTTP, database, GenAI), with negative checks counted as much as positive ones:
+
+- a request for a name that is stored as asked is answered byte for byte as
+  with the table off;
+- a metric sent under both names is not doubled;
+- a bare `state` key is not matched by `db.client.connection.state`;
+- `enduser.id` does not fill the user id;
+- `http.server.duration` (milliseconds) is not found by
+  `http.server.request.duration` (seconds);
+- two earlier names of one name do not find each other.
+
+Result: met. `scripts/semconv-check.sh` on the final tree ran 71 checks, each
+once with the data in the memory buffer and once after the flush, 142 in all,
+and all passed. The script sends hand-written OTLP JSON through a Collector
+0.166.0 (the server takes OTLP over gRPC only) and reads the data back over
+the HTTP API and with a real `psql`. Nine of its checks were shown able to
+fail by breaking the expectation on purpose: six negative and three positive.
+
+What was built:
+
+- **The table** (`nwdb-semconv`, layer 0, `crates/semconv`). Two sorted static
+  tables, one of attribute keys and one of metric names, generated from the
+  semantic conventions at tag v1.46.0 and checked in. Functions give the names
+  a name matches (`attr_names`, `metric_names`) and its current name
+  (`current_attr`, `current_metric`).
+- **The generator** (`crates/semconv/gen`, a small Go program with one
+  dependency, a YAML parser), run by `scripts/gen-semconv.sh`.
+- **Ingest.** The promoted span columns take their older names from the table.
+- **SQL.** `attr()` knows the other names of a key. `attr_exact()`,
+  `canonical_attr()` and `canonical_metric()` are new.
+- **The metric routes** (series, query, exemplars) find a metric by another
+  name when the name asked has no point in the range, take the other names of
+  an `attr.` filter and of a `by` key, and take a `semconv` parameter.
+- **One engine read**, `metric_has_point`, which answers "has a point in the
+  range" for a stream from the buffer and from parts alike, reading only times
+  and stopping at the first point in range.
+
+### What "the same name" means
+
+A rename is a directed pair, an old name and a new name. Each old name has one
+new name and there is no cycle, so the pairs form a forest. The current name of
+a name is the end of its chain. Names are not equal in the table: a name has a
+list of names that a lookup of it matches, in an order, and the order matters
+because a reader that takes the first name with a value takes the newest.
+
+A rename is two-way or one-way.
+
+- Two-way: a lookup of the old name matches the new name, and a lookup of the
+  new name matches the old name.
+- One-way: a lookup of the new name matches the old name, and a lookup of the
+  old name does not match the new name.
+
+Many renames go from a name that was specific (one database, one messaging
+system, one side of a connection) to a generic name. Asking for the generic
+name may read the old specific one. The reverse is wrong. So a rename is
+one-way when its new name has two or more accepted old names, or when a line of
+the overrides file says so. A line may also make such a rename two-way
+(`db.name` to `db.namespace` holds for every database system).
+
+The list of a name, as `attr_names` and `metric_names` return it, is: the name
+itself; then its later names, reached through two-way renames only and stopping
+at the first one-way rename, the current-most first; then all its earlier
+names, through renames of either kind, nearest first, ties in byte order.
+"Current" is the end of the chain through renames of either kind. Two old
+names of one new name never list each other.
+
+Examples from the table at v1.46.0:
+
+- `http.method` and `http.request.method` find each other: a span that carries
+  `http.method` is found by `attr(attrs, 'http.request.method')` and the
+  reverse.
+- `db.collection.name` reads `db.cassandra.table` and `db.mongodb.collection`
+  (and `db.cosmosdb.container`), but `db.cassandra.table` does not read
+  `db.collection.name`, and `db.cassandra.table` and `db.mongodb.collection` do
+  not find each other. Likewise `db.cassandra.keyspace` does not read
+  `db.namespace`, which would be the `db.namespace` of every database.
+- `server.address` reads `net.host.name`, but `net.host.name` does not read
+  `server.address`: on a client span `server.address` is the remote host.
+- A chain: `faas.execution` was renamed `faas.invocation_id`, which was
+  renamed `faas.invocation.id`. The list of `faas.invocation.id` is itself,
+  `faas.invocation_id`, `faas.execution`; the list of `faas.execution` is
+  itself, `faas.invocation.id`, `faas.invocation_id`.
+- A metric: `db.client.connection.count` reads a stream stored as
+  `db.client.connections.usage`, and the reverse.
+
+### Where the table comes from
+
+Two upstream sources, both at the tag the generated table names (`VERSION`,
+v1.46.0 here):
+
+- the telemetry schema file `schemas/<version>`: `rename_attributes` in the
+  sections `all`, `spans`, `resources` and `metrics`, and `rename_metrics`,
+  each with the version it is listed under;
+- the registry under `model/`: whether a name is live or deprecated, its
+  `renamed_to` and `note`, the type of an attribute, and the unit and
+  instrument of a metric. The registry has two file formats (`groups` files
+  and `definition/2` files); both are read.
+
+Only what upstream marks as a plain rename can be in. Every other pair is left
+out and listed in the generated file with its reason. At v1.46.0 the table has
+157 attribute renames, of which 27 are one-way, and 60 metric renames, none of
+them one-way: 285 attribute names and 116 metric names. Left out:
+
+| Kind | Reason | Count | Meaning |
+|---|---|---|---|
+| attribute | `conditional` | 41 | the rename holds only for named metrics; so does every other rename of the same old name (bare words such as `state`) |
+| attribute | `unconfirmed` | 14 | the registry deprecates the old name for another reason than a rename (moved, folded, split, no replacement) |
+| attribute | `template` | 10 | the old or the new name is a `template[...]` attribute |
+| attribute | `conflict` | 6 | the registry names a target that is not the schema's target nor a later name of it |
+| attribute | `override` | 3 | removed by a line of the overrides file |
+| attribute | `superseded` | 1 | a newer schema version renames the same old name again |
+| | | 75 | |
+| metric | `unit` | 31 | the registry does not give a unit for both names, or the units differ |
+| metric | `override` | 9 | removed by a line of the overrides file |
+| metric | `reused` | 3 | the old name is live in the registry at the tag |
+| metric | `instrument` | 2 | the instruments differ or are not both given |
+| metric | `unconfirmed` | 1 | as for attributes |
+| | | 46 | |
+
+The rules are applied in a fixed order and the first that applies names the
+reason; the full wording of each is in the crate README. An attribute rename
+whose registry types differ would be left out as `type`; none is at this tag.
+After the rules every old name must have one target and there must be no
+cycle, or the generator fails. It also fails on input it does not know: an
+unknown kind of change, section or key in the schema file, a key it does not
+know on an attribute or a metric in the registry, an unknown `file_format`, an
+unknown shape of `deprecated`. The same tag and overrides give the same bytes.
+
+`crates/semconv/overrides.txt` is hand-written, one decision with its reason
+on each line. It has four kinds of line:
+
+| Line | Meaning |
+|---|---|
+| `+ old new` | adds a rename after the rules (the old name must be in the registry); used where the registry note names exactly the target, and for the GenAI renames below |
+| `- old new` | removes a rename the rules accepted |
+| `> old new` | makes an accepted rename one-way |
+| `= old new` | makes a rename two-way although its new name has two or more old names |
+
+A line that changes nothing, or that names a rename that is not accepted, is
+an error, so the file cannot go stale. An added line whose old name the
+registry does not have is an error too: a mistyped name once created a rename
+silently (finding 8 below).
+
+**The GenAI repository.** At 1.46 the GenAI conventions moved to a repository
+of their own. It publishes no machine-readable renames, so it is not an input
+of the generator. Three renames made there are added by hand in the overrides
+file, each quoting its changelog: one attribute
+(`gen_ai.usage.cache_creation.input_tokens` to
+`gen_ai.usage.cache_write.input_tokens`) and two metrics
+(`gen_ai.client.operation.time_to_first_chunk` and
+`gen_ai.client.operation.time_per_output_chunk`, to the same names with
+`inference` for `operation`), whose units were compared by hand and are
+written in the reason. The renames of `gen_ai.system`, `gen_ai.usage.prompt_tokens`
+and `gen_ai.usage.completion_tokens` are `+` lines too, with the registry note
+quoted, because the registry marks them as moved and not renamed.
+
+### Where it is used
+
+**Ingest.** Twelve span columns are promoted from attributes. Each names only
+its current key in the code; its older names come from the table, in the
+table's order. At this tag the lists are exactly the ones the decoder had by
+hand before: the provider from `gen_ai.system`, and the input and output token
+counts from `gen_ai.usage.prompt_tokens` and `gen_ai.usage.completion_tokens`.
+A test pins every list by hand, so that a regenerated table that would change
+what is written fails that test first. This is the only place where the table
+affects what is stored. Stored parts are not rewritten, and a promoted column
+is not filled afterwards for rows written before a name was in the list.
+`enduser.id` is not a name of `user.id` and fills nothing.
+
+**SQL.** `attr(json, key)` looks for the key asked first and exactly; only when
+the object has no such key does it try the other names of the key from the
+table. It applies to any JSON object it is given, including a log body that is
+a map. `attr_exact(json, key)` is the exact lookup alone. `canonical_attr(text)`
+and `canonical_metric(text)` give the current name of a key or a metric, or the
+text itself when the table does not know it. Because several earlier names can
+share one current name, `GROUP BY canonical_attr(key)` puts keys together
+across a one-way rename, where `attr` would not find one by the other.
+
+```sql
+select attr(attrs, 'http.request.method') as method, count(*)
+from spans group by 1;
+
+select canonical_metric(name) as metric, count(*)
+from metric_series group by 1;
+```
+
+**The metric routes** (`/api/v1/metrics/series`, `/query` and `/exemplars`).
+The rule for which name is read:
+
+- A name counts when it has at least one point in the range asked, whatever the
+  `attr.` filters are, in a part or in the buffer alike. A stream that exists
+  in a two-hour window of the range but has no point in the range does not
+  count.
+- The name asked is looked at first. If it counts, the reply is exactly the one
+  without this rule, whatever it holds.
+- If it does not count, its other names are looked at, in the order of its list.
+  There are three outcomes. Exactly one counts: that name is read, with the
+  other parameters applied. None counts: the reply is the answer of the name
+  asked, its own empty answer or its 404. More than one counts: a 400 that
+  names them, because an answer from one would leave the others out.
+- A reply that came from another name says so. The query reply has `name` (the
+  stored name that was read) and then `name_asked`; the series and exemplars
+  replies end with `name` and `name_asked`. When the name read is the name
+  asked, the reply is unchanged.
+- `attr.<k>` and `by`: the key asked is looked for first, in the point
+  attributes and then the resource attributes. Only when neither has it are
+  its other names tried, each in the same order.
+- Every read of one request is on one snapshot.
+- `semconv=off` compares every name and key exactly. `semconv=bogus` is a 400.
+
+```
+GET /api/v1/metrics/query?name=db.client.connection.count&fn=last&by=db.system.name
+200 {"name":"db.client.connections.usage","name_asked":"db.client.connection.count","kind":"sum",...}
+```
+
+### The independent examinations
+
+Before any query code was written, an examination of the design found that it
+would have given wrong answers: `enduser.id` equated with `user.id` and, at
+ingest, written into the user id column for good; renames that hold only for
+some metrics (`state`, `pool.name`) taken as general; names of one class all
+made equal to each other; a renamed metric whose unit changed read as the same;
+a metric sent under both names counted twice; a rename cycle upstream
+(`system.cpu.time` to `cpu.time` at 1.31 and back at 1.34); and a pass mark
+with no negative checks. The design was rewritten before the build.
+
+Then three examinations were made on the built code: one of the table against
+the upstream sources (every accepted rename, one by one), one of the code that
+uses the table, and a second one of both after the fixes. In all, 18 findings
+were fixed after the build (10 in the table and generator, 5 in the code that
+uses it, 3 in the second examination), besides the design faults found before
+it. Each finding in code has a test that failed before the fix.
+
+**The table and the generator** (10 findings):
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| A rename from a specific name to a generic one was followed in both directions | Asking `db.cassandra.keyspace` returned every database's `db.namespace`; asking `net.host.name` returned the remote host of client spans | Renames made one-way by rule (a new name with two or more old names) and by hand-written `>` lines |
+| `v8js.memory.heap.limit`: upstream renamed it and reused the old name for another quantity | The old name was read as the same thing as the new one | Removed |
+| Four messaging metrics that upstream unified two into one (`messaging.publish.duration` and `messaging.receive.duration`; `messaging.receive.messages` and `messaging.process.messages`) | Two different metrics read as one | Removed |
+| `io.state`: a typo in the schema file at 1.31.0, corrected at 1.37.0 | A rename to a name for another platform | Removed |
+| A hand-added rename whose value changed from text to a list (`enduser.role`) | Values of two types read as the same | Removed |
+| The rule for conflicting sources depended on the order of the input where a name has two renames | Three different outcomes in 300 runs on such an input (not reachable at this tag) | Made deterministic |
+| A metric's instrument was not compared | Two SDK metrics that went from an up-down counter to a counter were read as the same | Rule added (`instrument`) |
+| A hand-added line with a mistyped name | It created a rename silently | Now an error |
+| The page said the registry was read strictly | It was not | The generator and the page both made true |
+| The page named one key whose values changed with the rename | There are several | All listed (see "What was cut") |
+
+While these were fixed the generator was found to read only one of the
+registry's two file formats: 71 of 266 files were not read. It reads both now,
+and the accepted renames did not change by it. Also removed as doubtful: two
+HTTP body sizes (from uncompressed to compressed) and four container limit and
+request metrics (a split into a desired and a current value).
+
+**The code that uses the table** (5 findings):
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| One request read several states of the database | Under concurrent writes, 32 of 60 replies answered from one of two names that were stored together | One snapshot per request |
+| A name with a stream in the two-hour window but no data in the range counted as stored | Requests that had a single answer were refused | A name counts only with a point in the range (see finding 1 of the second examination) |
+| Pages of a listing read under another name could go on with another stream | A client that paged by the name asked could change stream between pages | The reply's stored name is what the client asks the next page by; documented and tested |
+| The earlier names of a name were listed in byte order | The oldest of two earlier names won over the newer one | Listed nearest first |
+| The current-name functions of SQL put several earlier names under one name | None: this is what a current name is | Kept; documented and pinned by a test |
+
+**The second examination, after the fixes** (3 findings). It found no wrong
+match. Its own program rebuilt every one of the 401 name lists from the
+accepted renames and got the table. Its findings:
+
+| Finding | Measured effect | What was done |
+|---|---|---|
+| A name asked that had a stream in the window but no point in the range gave an empty answer while the other name held the data of that range | The hours around a fleet's move to the new name gave an empty answer | The rule by points in range |
+| The same request was answered while the data was in memory and refused after the flush | A part lists a series that has no point in the range, a buffer does not | The same rule, read by `metric_has_point` from buffer and parts alike |
+| A chain that upstream lists twice (the oldest name to the middle one at an early version; later the oldest and the middle one both to the newest) was taken as two old names of one name | Both renames to the newest name were made one-way, so the middle name did not find the newest one, and the newest name listed the oldest name before the middle one. Four families: `kafka.offset`, `rpc.status_code`, `db.client.connection.limit`, the replication controller pod metrics | Kept as a chain: the direct rename of the oldest name to the newest says nothing new when the middle name reaches the newest, and is counted as implied. The newest name lists the middle name first |
+
+### Measurements
+
+The question was whether the table costs anything where it is not needed: at
+ingest, and on reads that ask for a name as it is stored. The code of
+checkpoint 11 and the code of this checkpoint (the commit before the last two
+fixes, which change only the path taken when the name asked has no point in
+range) were run on the same day, in turn, with `scripts/bench.sh --profile
+small` (the server limited to 2 CPUs and 4 GB, on a laptop in Docker). Another
+container was running on the machine during some of the runs; the pairs that
+differed were run again. Three runs of each for spans, two for metrics.
+
+| 10 million spans without text (`d2`) | Checkpoint 11 | Checkpoint 12 |
+|---|---|---|
+| Spans a second | 39,737 / 42,618 / 41,192 | 41,164 / 41,750 / 42,186 |
+| Server CPU seconds per million spans | 5.00 / 4.53 / 4.84 | 4.36 / 5.16 / 4.81 |
+| Server peak memory during the load, MiB | 1,022.8 / 1,126.2 / 1,136.3 | 1,196.9 / 1,196.2 / 1,150.8 |
+| Bytes per span on disk | 43.1 | 43.1 |
+
+| 14.4 million metric points (`m1`) | Checkpoint 11 | Checkpoint 12 |
+|---|---|---|
+| Server CPU seconds per million points | 1.56 / 1.70 | 1.66 / 1.69 |
+| Server peak memory during the load, MiB | 630.1 / 628.3 | 633.5 / 622.3 |
+| Stored bytes per point | 2.86 | 2.86 |
+| Series page, median ms | 2.75 / 2.39 | 2.72 / 2.36 |
+| `last`, median ms | 6.92 / 6.33 | 7.32 / 6.30 |
+| `rate`, median ms | 7.61 / 6.81 | 8.10 / 6.69 |
+| `quantile`, median ms | 1.50 / 1.33 | 1.57 / 1.31 |
+
+Ingest CPU and throughput, bytes on disk and the medians of every query kind
+of the query tool are inside the spread between runs of the same code. The
+query tool asks only for names as they are stored, so these are the reads that
+must not have changed.
+
+One figure is not settled: the peak memory of the server during the load of
+spans. Every run of this checkpoint is at or above the highest run of
+checkpoint 11 (1,150.8 against 1,136.3 MiB at the closest, 8% apart on the
+means). Nothing in the change holds memory at ingest (the table is static and
+the promoted names are twelve short lists), the same load recorded 1,129.5 MiB
+in a run of an earlier checkpoint, and the peak depends on when a flush meets a merge; but three
+runs a side do not show that it is noise.
+
+SQL `attr()`, on 500,006 spans in parts, timed by `psql` at the server, the
+median of seven runs with the lowest and highest:
+
+| Statement: `select count(*) from spans where attr(attrs, K) is not null` | Checkpoint 11, ms | Checkpoint 12, ms |
+|---|---|---|
+| `K` is a key every span has (`gen_ai.operation.name`) | 269.2 (255.8 to 278.5) | 256.3 (253.6 to 258.1) |
+| `K` is a key no span has and the table knows (`http.request.method`) | 259.4 (255.6 to 262.1) | 257.7 (255.2 to 260.9) |
+| `K` is a key no span has and the table does not know | 266.3 (259.2 to 271.0) | 254.6 (252.3 to 257.3) |
+
+A miss on a key the table knows is the case that does more work now (a search
+of the table and one more lookup in the parsed object for each other name). At
+this size it does not show: the time is the scan and the parsing of the JSON.
+
+Not measured: the metric routes when a filter or a group key is missing on a
+series, or when the name asked has no point in range (up to three reads of
+times and one more read of the answer). The query tool has no such requests.
+
+### What was cut, and why
+
+- Translation of values. A value stored under an old key stays as it was sent.
+  These keys had their values changed by the rename: `db.system` to
+  `db.system.name`; `messaging.system` to `messaging.system.name` (`aws_sqs`
+  became `aws.sqs`, among others); `rpc.system` to `rpc.system.name`;
+  `net.transport` to `network.transport` (`ip_tcp` became `tcp`);
+  `system.network.state` to `network.connection.state` (`close` became
+  `closed`); `gen_ai.system` to `gen_ai.provider.name` (several values; the
+  GenAI repository also renamed a provider value later);
+  `rpc.connect_rpc.error_code` to `rpc.status_code`; `messaging.operation` to
+  `messaging.operation.type` (`publish` became `send`, `deliver` became
+  `process`); `db.name` to `db.namespace` (for some systems the namespace
+  components are joined with `|`). The names match; the values do not.
+- Renames that are folds or splits.
+- Renames that hold only for some metrics. So a `by=` on the new key does not
+  group the old streams of, for example, `db.client.connections.usage` by
+  state.
+- Template attributes.
+- Metric renames whose unit or instrument changed, or is not known upstream
+  (31 and 2; the HTTP duration metrics and the JVM renames among them). Each
+  can be added by hand with one `+` line once its meaning is checked.
+- Adding together streams stored under two names. A fleet half way through a
+  rename is read under one name at a time.
+- A backfill of promoted columns in stored parts.
+- Attribute filters for spans and logs over HTTP. There is none, so the table
+  is reached through SQL there.
+- A table for the metric list route. It lists names as stored and does not
+  take `semconv` (it answers 400 "unknown parameter").
+- Upstream's schema tooling. The rules it would apply are the ones read here
+  from the same files.
+- Following the GenAI repository automatically.
+
+### Known limits at this checkpoint
+
+- Around a rename, a range that holds points under both names is answered from
+  the name asked only, never from both. A request whose name asked has no
+  point in the range pays up to three small extra reads (the name asked and
+  each of at most two other names, each reading times up to the first point
+  in range), then one read of the answer. A name that is stored, `semconv=off`
+  and a name the table does not know cost nothing extra.
+- One-way pairs were decided by a rule (a new name with two or more old names)
+  plus hand-written lines. A rename to a wider name that has a single earlier
+  name and no line is followed both ways. The candidates that were looked at
+  and left two-way: `http.url` to `url.full`, `http.scheme` to `url.scheme`,
+  and the `net.*` to `network.*` moves.
+- Old client instrumentation that set `net.host.name` to the local host would
+  be read by `server.address`. None was found upstream.
+- The table is fixed at one upstream tag. A newer tag needs a regeneration, the
+  `VERSION` check in `crates/semconv/src/tests.rs` changed, and a look at what
+  changed in the promoted names.
+- Values are not translated (see above), so a filter on a value finds only the
+  spelling that was stored.
+- Stored parts and promoted columns are as they were written.
+- A client that pages a series listing must ask for the next pages by the
+  stored name that the first reply carries as `name`. If it keeps asking by the
+  name asked, and that name was stored in between, page two reads that stream.
+- The fixes of the second examination have not had a further independent
+  examination.
+
+### How to run it
+
+```sh
+scripts/gen-semconv.sh                       # regenerate crates/semconv/src/table.rs from the pinned tag
+SEMCONV_VERSION=1.47.0 scripts/gen-semconv.sh   # a newer tag (see the limits above)
+cd crates/semconv/gen && go test ./...       # the generator's own tests (Go)
+scripts/semconv-check.sh                     # the end-to-end check against the server image
+scripts/test.sh                              # format, lints and every test, in a Linux container
+```
+
+`scripts/gen-semconv.sh` makes a shallow clone of the public tag in a temporary
+directory, runs the generator with `crates/semconv/overrides.txt`, and prints
+how many pairs it read from each source and every rename it left out with its
+reason. It needs `git` and `go`. `scripts/semconv-check.sh` builds the image,
+starts the server and a Collector, sends the hand-written set, and prints one
+line for each check, `ok: [state] ...` or `FAIL: [state] ...`; a wrong answer
+does not stop the run, the exit status is non-zero if any check failed, and the
+last line is `OK: N checks`. It removes its containers, network and volume on
+exit.
+
+By hand, with a server that holds a span stored with `http.method`:
+
+```sh
+psql -h 127.0.0.1 -p 4322 -U any -d nwdb \
+  -c "select count(*) from spans where attr(attrs, 'http.request.method') = 'GET'"
+curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last&semconv=off'
+```

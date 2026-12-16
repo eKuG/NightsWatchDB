@@ -15,7 +15,9 @@ store.
 > attributes) with their exemplars. Repeated text is stored once, parts are
 > merged in the background and retention removes old data. A second listener
 > speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and Grafana
-> can run SQL over all of it. It is not ready for production: there is no
+> can run SQL over all of it. Names that OpenTelemetry renamed find each other at
+> query time (SQL `attr()` and the metric routes), one way where the new name is
+> wider; stored data and values are not changed (see checkpoint 12). It is not ready for production: there is no
 > authentication or TLS on any listener, and no PromQL (metrics are queried
 > through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
@@ -38,6 +40,7 @@ NightsWatchDB is built around that shape:
 - **Its own text index, over distinct messages** instead of over spans, so the
   index is small and a phrase is checked once however many spans repeat it.
 - **OTLP and OTel-Arrow at the door**, with its own receivers, on one gRPC port. An OTel-Arrow batch is translated at the door into ordinary OTLP requests, so both protocols take the same path to the log.
+- **Renamed names found by each other.** A table of the semantic-convention renames is read at query time, so `http.method` and `http.request.method`, or a metric stored under its old name, answer a request that uses the other. Stored data is not rewritten. Details and limits: [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 12.
 - **SQL from any PostgreSQL client.** A read-only endpoint over the wire
   protocol, with the stored data as six tables.
 - **One process and nothing beside it.** No coordinator, queue or second
