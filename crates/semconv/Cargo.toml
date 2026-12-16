@@ -1,0 +1,12 @@
+[package]
+name = "nwdb-semconv"
+description = "Names that mean the same thing in the OpenTelemetry semantic conventions: renamed attribute keys and metric names, as sorted static tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

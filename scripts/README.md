@@ -24,6 +24,27 @@ to names of their own.
 The image has no rustfmt or clippy, so the script installs them at the start
 of each run (a few seconds).
 
+## gen-semconv.sh
+
+Regenerates `crates/semconv/src/table.rs`, the renames of the OpenTelemetry
+semantic conventions, from the tag in `SEMCONV_VERSION` (default `1.46.0`).
+
+```sh
+scripts/gen-semconv.sh
+SEMCONV_VERSION=1.47.0 scripts/gen-semconv.sh   # a newer tag
+```
+
+It makes a shallow clone of the public tag into a temporary directory (removed
+on exit) and runs the generator in `crates/semconv/gen` (Go, one dependency: a
+YAML parser) with `crates/semconv/overrides.txt`. It prints how many pairs it
+read from each source, the classes and names written, and every rename it left
+out with its reason (the rules are in `crates/semconv/README.md`). The same tag and overrides always give the same bytes. It
+fails on any input it does not know (a new kind of change in the schema file, a
+new shape of `deprecated`) and on an override line that matches nothing. A
+different tag also needs the `VERSION` check in `crates/semconv/src/tests.rs`
+changed. Needs `git` and `go`; the Rust checks of the generated file run in
+`test.sh`. The generator's own tests: `cd crates/semconv/gen && go test ./...`.
+
 ## e2e.sh
 
 Builds the server image (`Dockerfile`) and the load generator image

@@ -1,0 +1,32 @@
+# Hand-written decisions on top of the upstream renames: one line per decision,
+# each with its reason after the #.
+#
+#   + old new   # reason   adds a rename (after all the generator's rules)
+#   - old new   # reason   removes a rename the rules accepted
+#
+# The generator drops by default every rename whose old name the registry
+# deprecates for a reason other than "renamed" (reason "unconfirmed"). A line
+# below adds one back only where the registry note names exactly the target of
+# the rename, and the note is quoted. A line that changes nothing is an error,
+# so this file cannot go stale.
+#
+# The GenAI conventions moved to their own upstream repository at 1.46. It
+# publishes no machine-readable renames, so renames made there after 1.46 are
+# added here by hand, quoting its changelog. The generator's unit rule cannot
+# see that repository: for such metrics the units were compared by hand and are
+# written in the reason.
+
+[attributes]
++ enduser.role user.roles                                   # registry note: "Use `user.roles` instead."
++ gen_ai.openai.request.seed gen_ai.request.seed           # registry note: "Replaced by `gen_ai.request.seed`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.openai.request.service_tier openai.request.service_tier    # registry note: "Replaced by `openai.request.service_tier`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.openai.response.service_tier openai.response.service_tier  # registry note: "Replaced by `openai.response.service_tier`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.openai.response.system_fingerprint openai.response.system_fingerprint  # registry note: "Replaced by `openai.response.system_fingerprint`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.system gen_ai.provider.name                        # registry note: "Replaced by `gen_ai.provider.name`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.usage.completion_tokens gen_ai.usage.output_tokens # registry note: "Replaced by `gen_ai.usage.output_tokens`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.usage.prompt_tokens gen_ai.usage.input_tokens      # registry note: "Replaced by `gen_ai.usage.input_tokens`, which has moved to the ... GenAI semantic conventions repository."
++ gen_ai.usage.cache_creation.input_tokens gen_ai.usage.cache_write.input_tokens  # semantic-conventions-genai v0.1.0 changelog: "Rename `gen_ai.usage.cache_creation.input_tokens` to `gen_ai.usage.cache_write.input_tokens`."
+
+[metrics]
++ gen_ai.client.operation.time_to_first_chunk gen_ai.client.inference.time_to_first_chunk  # semantic-conventions-genai v0.1.0 changelog: "Rename `gen_ai.client.operation.time_to_first_chunk` and `gen_ai.client.operation.time_per_output_chunk` to `gen_ai.client.inference.time_to_first_chunk` and `gen_ai.client.inference.time_per_output_chunk`." Units read: old "s", new "s".
++ gen_ai.client.operation.time_per_output_chunk gen_ai.client.inference.time_per_output_chunk  # semantic-conventions-genai v0.1.0 changelog, same sentence. Units read: old "s", new "s".
