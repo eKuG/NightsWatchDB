@@ -252,6 +252,7 @@ curl 'http://127.0.0.1:4320/api/v1/metrics/series?name=system.cpu.time'
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=system.cpu.time&fn=rate&by=state'
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=gen_ai.client.operation.duration&fn=quantile&q=0.99'
 curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operation.duration'
+curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last'
 ```
 
 ### Sending with OpenTelemetry Arrow

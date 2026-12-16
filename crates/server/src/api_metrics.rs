@@ -10,12 +10,13 @@ use axum::response::Response;
 use nwdb_core::{Error, Result};
 use nwdb_engine::metric_math::default_step;
 use nwdb_engine::{
-    ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesPage, SeriesQuery,
-    SeriesView, StreamSel,
+    Engine, ExemplarPage, ExemplarQuery, MetricAnswer, MetricFn, MetricQuery, SeriesPage,
+    SeriesQuery, SeriesView, StreamSel,
 };
 use nwdb_otlp::{
     write_any_value, write_attrs, write_exemplar_members, write_resource, write_scope_attrs,
 };
+use nwdb_semconv::{attr_names, metric_names};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Write};
 
@@ -59,6 +60,9 @@ struct Select {
     temporality: Option<u8>,
     monotonic: Option<bool>,
     attrs: Vec<(String, String)>,
+    /// Whether another name of a metric or an attribute key counts (the
+    /// default); with `semconv=off` every name is compared exactly.
+    semconv: bool,
     from: i64,
     to: i64,
 }
@@ -96,6 +100,11 @@ impl Select {
                 _ => Err(ApiError::bad("`monotonic` must be true or false")),
             })
             .transpose()?;
+        let semconv = match p.take("semconv").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err(ApiError::bad("`semconv` must be on or off")),
+        };
         Ok(Self {
             name,
             kind,
@@ -103,14 +112,16 @@ impl Select {
             temporality,
             monotonic,
             attrs: p.take_prefixed("attr.")?,
+            semconv,
             from,
             to,
         })
     }
 
-    fn stream(&self) -> StreamSel<'_> {
+    /// The selection with `name` in place of the name asked.
+    fn stream_of<'a>(&'a self, name: &'a str) -> StreamSel<'a> {
         StreamSel {
-            name: &self.name,
+            name,
             kind: self.kind,
             unit: self.unit.as_deref(),
             temporality: self.temporality,
@@ -122,8 +133,81 @@ impl Select {
     fn passes(&self, v: &SeriesView<'_>) -> bool {
         self.attrs
             .iter()
-            .all(|(k, want)| lookup_text(v, k).is_some_and(|t| t == *want))
+            .all(|(k, want)| lookup_text(v, k, self.semconv).is_some_and(|t| t == *want))
     }
+}
+
+/// The text the engine's not-found error has for a name.
+fn no_stream(name: &str) -> String {
+    format!("no metric stream named `{name}` in range")
+}
+
+/// Runs `call` with the name asked. Only when the engine says that no stream
+/// of that name is in range, and `semconv` is on, it asks which of the other
+/// names of the same metric have a stream in range, with one cheap series
+/// probe per name (the filters are not applied: the probe asks only whether
+/// the stream is there). With exactly one such name it runs `call` once with
+/// it and returns the name read. With none, the error is the one of the name
+/// asked. With more than one it is an error that lists them, because an
+/// answer from one of them would leave the others out. Any other error, an
+/// ambiguous name among them, is returned as it is.
+fn by_names<T>(
+    e: &Engine,
+    sel: &Select,
+    mut call: impl FnMut(StreamSel<'_>) -> Result<T>,
+) -> Result<(T, Option<&'static str>)> {
+    let miss = match call(sel.stream_of(&sel.name)) {
+        Ok(t) => return Ok((t, None)),
+        Err(e) => e,
+    };
+    let others = match (&miss, metric_names(&sel.name)) {
+        (Error::NotFound(m), Some(names)) if sel.semconv && *m == no_stream(&sel.name) => {
+            &names[1..]
+        }
+        _ => return Err(miss),
+    };
+    let mut stored = Vec::new();
+    for &name in others {
+        let probe = e.metric_series(&SeriesQuery {
+            stream: sel.stream_of(name),
+            from_ns: sel.from,
+            to_ns: sel.to,
+            after: None,
+            limit: 1,
+            max_bytes: 1,
+            filter: &|_| true,
+        });
+        match probe {
+            Ok(_) => stored.push(name),
+            Err(Error::NotFound(m)) if m == no_stream(name) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match stored[..] {
+        [] => Err(miss),
+        [name] => call(sel.stream_of(name)).map(|t| (t, Some(name))),
+        _ => Err(Error::invalid_argument(format!(
+            "`{}` is not stored in range, and more than one of its other names is: {}; \
+             ask for one of them",
+            sel.name,
+            stored
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// What a reply says when another name than the one asked was read.
+fn write_name_read(out: &mut dyn Write, read: Option<&str>, asked: &str) -> io::Result<()> {
+    if let Some(read) = read {
+        out.write_all(b",\"name\":")?;
+        json_str(out, read)?;
+        out.write_all(b",\"name_asked\":")?;
+        json_str(out, asked)?;
+    }
+    Ok(())
 }
 
 /// `from` and `to`, with 0 <= `from` < `to`.
@@ -253,8 +337,25 @@ fn prefixed(column: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The text of the value of `key` in the point attributes, else in the
-/// resource attributes; `None` when neither has it.
-fn lookup_text(v: &SeriesView<'_>, key: &str) -> Option<String> {
+/// resource attributes. Only when neither has the key and `semconv` is on,
+/// the other names of the key are tried in table order, each at the point
+/// level and then the resource level. `None` when none has it.
+fn lookup_text(v: &SeriesView<'_>, key: &str, semconv: bool) -> Option<String> {
+    if let Some(t) = lookup_exact(v, key) {
+        return Some(t);
+    }
+    if !semconv {
+        return None;
+    }
+    // The first name of the table is the key itself.
+    attr_names(key)?[1..]
+        .iter()
+        .find_map(|k| lookup_exact(v, k))
+}
+
+/// The text of the value of exactly `key` in the point attributes, else in
+/// the resource attributes; `None` when neither has it.
+fn lookup_exact(v: &SeriesView<'_>, key: &str) -> Option<String> {
     if let Some(found) = last_value(prefixed(v.attrs), key) {
         return Some(value_text(found));
     }
@@ -410,21 +511,26 @@ pub(super) async fn series(
         .map(|v| series_id(&v).ok_or_else(|| ApiError::bad("`after` must be 32 hex digits")))
         .transpose()?;
     p.finish()?;
-    let page = api
+    let asked = sel.name.clone();
+    let (page, read) = api
         .run(slot.clone(), move |e| {
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(e.metric_series(&SeriesQuery {
-                stream: sel.stream(),
-                from_ns: sel.from,
-                to_ns: sel.to,
-                after,
-                limit,
-                max_bytes: PAGE_BYTES,
-                filter: &filter,
+            client_error(by_names(&e, &sel, |stream| {
+                e.metric_series(&SeriesQuery {
+                    stream,
+                    from_ns: sel.from,
+                    to_ns: sel.to,
+                    after,
+                    limit,
+                    max_bytes: PAGE_BYTES,
+                    filter: &filter,
+                })
             }))
         })
         .await??;
-    Ok(stream(slot, move |out| render_series(out, &page)))
+    Ok(stream(slot, move |out| {
+        render_series(out, &page, read, &asked)
+    }))
 }
 
 /// Counts what is written through it.
@@ -445,7 +551,12 @@ impl Write for Counted<'_> {
     }
 }
 
-fn render_series(out: &mut dyn Write, page: &SeriesPage) -> io::Result<()> {
+fn render_series(
+    out: &mut dyn Write,
+    page: &SeriesPage,
+    read: Option<&str>,
+    asked: &str,
+) -> io::Result<()> {
     out.write_all(b"{\"series\":[")?;
     let mut out = Counted { out, n: 0 };
     let mut next = page.next;
@@ -490,6 +601,7 @@ fn render_series(out: &mut dyn Write, page: &SeriesPage) -> io::Result<()> {
     if let Some(id) = next {
         write!(out.out, ",\"next\":\"{}\"", hex(&id))?;
     }
+    write_name_read(out.out, read, asked)?;
     out.out.write_all(b"}")
 }
 
@@ -559,6 +671,7 @@ pub(super) async fn query(
     p.finish()?;
     let (from, to) = (sel.from, sel.to);
     let by_keys = by.clone();
+    let asked = sel.name.clone();
     let got = api
         .run(slot.clone(), move |e| {
             let mut groups: HashMap<Vec<Option<String>>, u32> = HashMap::new();
@@ -567,7 +680,8 @@ pub(super) async fn query(
                 if !sel.passes(v) {
                     return Ok(None);
                 }
-                let key: Vec<Option<String>> = by.iter().map(|k| lookup_text(v, k)).collect();
+                let key: Vec<Option<String>> =
+                    by.iter().map(|k| lookup_text(v, k, sel.semconv)).collect();
                 if let Some(id) = groups.get(&key) {
                     return Ok(Some(*id));
                 }
@@ -586,17 +700,19 @@ pub(super) async fn query(
                 groups.insert(key, id);
                 Ok(Some(id))
             };
-            let answer = client_error(e.metric_query(&mut MetricQuery {
-                stream: sel.stream(),
-                from_ns: from,
-                to_ns: to,
-                step_ns: step,
-                func,
-                group_of: &mut group_of,
-                max_groups: MAX_GROUPS,
-                state_bytes: STATE_BYTES,
+            let answer = client_error(by_names(&e, &sel, |stream| {
+                e.metric_query(&mut MetricQuery {
+                    stream,
+                    from_ns: from,
+                    to_ns: to,
+                    step_ns: step,
+                    func,
+                    group_of: &mut group_of,
+                    max_groups: MAX_GROUPS,
+                    state_bytes: STATE_BYTES,
+                })
             }))?;
-            Ok(answer.map(|answer| {
+            Ok(answer.map(|(answer, _)| {
                 let mut by_id: HashMap<u32, Vec<Option<String>>> =
                     groups.into_iter().map(|(k, id)| (id, k)).collect();
                 let keys: Vec<_> = answer
@@ -616,7 +732,7 @@ pub(super) async fn query(
         })
         .await??;
     Ok(stream(slot, move |out| {
-        render_query(out, &got, &by_keys, step, from, to, &name)
+        render_query(out, &got, &by_keys, step, from, to, (&name, &asked))
     }))
 }
 
@@ -627,12 +743,16 @@ fn render_query(
     step: i64,
     from: i64,
     to: i64,
-    func: &str,
+    (func, asked): (&str, &str),
 ) -> io::Result<()> {
     let a = &got.answer;
     let s = &a.stream;
     out.write_all(b"{\"name\":")?;
     json_str(out, &s.name)?;
+    if s.name != asked {
+        out.write_all(b",\"name_asked\":")?;
+        json_str(out, asked)?;
+    }
     write!(out, ",\"kind\":\"{}\",\"unit\":", kind_name(s.kind))?;
     json_str(out, &s.unit)?;
     if s.temporality != 0 {
@@ -716,20 +836,25 @@ pub(super) async fn exemplars(
     let sel = Select::parse(&mut p)?;
     let limit = p.limit(DEFAULT_LIMIT, MAX_LIMIT)?;
     p.finish()?;
-    let page = api
+    let asked = sel.name.clone();
+    let (page, read) = api
         .run(slot.clone(), move |e| {
             let filter = |v: &SeriesView<'_>| sel.passes(v);
-            client_error(e.metric_exemplars(&ExemplarQuery {
-                stream: sel.stream(),
-                from_ns: sel.from,
-                to_ns: sel.to,
-                limit,
-                max_bytes: PAGE_BYTES,
-                filter: &filter,
+            client_error(by_names(&e, &sel, |stream| {
+                e.metric_exemplars(&ExemplarQuery {
+                    stream,
+                    from_ns: sel.from,
+                    to_ns: sel.to,
+                    limit,
+                    max_bytes: PAGE_BYTES,
+                    filter: &filter,
+                })
             }))
         })
         .await??;
-    Ok(stream(slot, move |out| render_exemplars(out, &page)))
+    Ok(stream(slot, move |out| {
+        render_exemplars(out, &page, read, &asked)
+    }))
 }
 
 /// One item of the reply: the series and the point time, then the members of
@@ -746,7 +871,12 @@ fn exemplar_item(series: &[u8; 16], point_time: i64, message: &[u8]) -> Vec<u8> 
     out
 }
 
-fn render_exemplars(out: &mut dyn Write, page: &ExemplarPage) -> io::Result<()> {
+fn render_exemplars(
+    out: &mut dyn Write,
+    page: &ExemplarPage,
+    read: Option<&str>,
+    asked: &str,
+) -> io::Result<()> {
     out.write_all(b"{\"exemplars\":[")?;
     let (mut written, mut truncated) = (0usize, page.truncated);
     for (i, e) in page.exemplars.iter().enumerate() {
@@ -762,5 +892,7 @@ fn render_exemplars(out: &mut dyn Write, page: &ExemplarPage) -> io::Result<()> 
             break;
         }
     }
-    write!(out, "],\"truncated\":{truncated}}}")
+    write!(out, "],\"truncated\":{truncated}")?;
+    write_name_read(out, read, asked)?;
+    out.write_all(b"}")
 }

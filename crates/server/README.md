@@ -1189,6 +1189,7 @@ nanoseconds (i64); the examples below use seconds. Q(a, b, s) means `from` = a,
 | `temporality` | `delta`, `cumulative` | any | | series, query, exemplars |
 | `monotonic` | `true`, `false` | any | | series, query, exemplars |
 | `attr.<k>` | text | none | each key at most once; every one must match | series, query, exemplars |
+| `semconv` | `on`, `off` | `on` | `off` compares every name and key exactly; see "Names that mean the same" | series, query, exemplars |
 | `step` | integer, ns | max(ceil((`to` - `from`) / 100), 60 s) | >= 1; at most 2,000 buckets | query |
 | `fn` | `last`, `min`, `max`, `avg`, `sum`, `count`, `increase`, `rate`, `quantile` | required | must be allowed for the stream | query |
 | `q` | finite number | required with `quantile` | 0 <= q <= 1; 400 with any other `fn` | query |
@@ -1233,6 +1234,47 @@ GET /api/v1/metrics/query?name=x&fn=count
 Each stream in that message shows `kind` and `unit`. It adds `temporality` when
 the stream has one, and `monotonic` for a sum. `name=x&monotonic=true` selects
 the monotonic stream.
+
+### Names that mean the same
+
+OpenTelemetry renamed some metrics and attribute keys from one release to the
+next (`db.client.connections.usage` became `db.client.connection.count`,
+`db.system` became `db.system.name`). Data is stored as sent; the routes above
+treat a name and its upstream renames as the same name, from the table of the
+`nwdb-semconv` crate, unless `semconv=off`. Two old names with one new name are
+each the same as the new name, not as each other.
+
+- `name=`: the stream of the name asked is looked for first, and the reply is
+  exactly the one without this rule. Only when no stream of that name is in
+  range, the other names of the metric are checked for a stream in range. If
+  exactly one has one, it is read, with the other parameters applied. If more
+  than one has one (two earlier names of one name, or two links of a chain), the
+  answer is 400 "`a` is not stored in range, and more than one of its other names
+  is: `b`, `c`; ask for one of them", names in the table's order (the current
+  name first, then the earlier ones in byte order), because an answer from one
+  would leave the others out. More than one stream of the name read is still
+  400. When no name has a stream, the 404 is the one for the name asked. When another name was read, the query reply
+  has `name_asked` after `name`, and the series and exemplars replies end with
+  `name` (the name read) and `name_asked`; when the name read is the name asked
+  the replies are unchanged.
+- `attr.<k>` and `by`: the key asked is looked for first, in the point
+  attributes and then the resource attributes. Only when neither has it, the
+  other names of the key are tried, each in the point attributes and then the
+  resource attributes. Keys are shown as typed; values are compared as sent
+  (they are not translated).
+
+Example: a stream stored as `db.client.connections.usage` is read by the current
+name, and the reply says what was read.
+
+```
+GET /api/v1/metrics/query?name=db.client.connection.count&fn=last&by=db.system.name
+200 {"name":"db.client.connections.usage","name_asked":"db.client.connection.count","kind":"sum",...}
+```
+
+Two limits. Streams stored under two names (a fleet half way through a rename)
+are not added together: a query reads one name at a time. A renamed metric whose
+unit changed (`http.server.duration` in ms, `http.server.request.duration` in s)
+is not in the table, so the two names stay different.
 
 ### Errors
 

@@ -2100,6 +2100,7 @@ dependencies = [
  "nwdb-engine",
  "nwdb-otap",
  "nwdb-otlp",
+ "nwdb-semconv",
  "nwdb-sql",
  "nwdb-testkit",
  "nwdb-wal",

@@ -28,6 +28,7 @@ nwdb-engine = { path = "../engine" }
 nwdb-otlp = { path = "../otlp" }
 nwdb-otap = { path = "../otap" }
 nwdb-wal = { path = "../wal" }
+nwdb-semconv = { path = "../semconv" }
 arrow-array.workspace = true
 serde.workspace = true
 serde_json.workspace = true
