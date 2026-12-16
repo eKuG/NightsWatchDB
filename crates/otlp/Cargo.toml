@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 nwdb-core = { path = "../core" }
 nwdb-payload = { path = "../payload" }
+nwdb-semconv = { path = "../semconv" }
 arrow-array.workspace = true
 serde_json.workspace = true
 twox-hash = { workspace = true, features = ["xxhash3_64"] }

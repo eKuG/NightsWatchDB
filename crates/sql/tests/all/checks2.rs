@@ -984,6 +984,10 @@ async fn catalog_functions_take_odd_arguments_without_an_internal_error() {
             "attr('{', 'a')",
             "attr('[1]', 'a')",
             "attr('{\"a\":1}', NULL)",
+            "attr_exact(NULL, NULL)",
+            "attr_exact('{', 'a')",
+            "canonical_attr(NULL)",
+            "canonical_metric(NULL)",
             "attr(repeat('[', 100000), 'a')",
         ];
         let mut bad = vec![];

@@ -294,6 +294,13 @@ fn a_duplicated_key_takes_its_last_value() {
     assert_eq!(got[1].as_deref(), Some("new"));
 }
 
+/// `enduser.id` is not an older name of `user.id`: it fills no column.
+#[test]
+fn enduser_id_does_not_fill_user_id() {
+    let got = promoted(vec![kv("enduser.id", str_val("u1"))]);
+    assert_eq!(got, vec![None; 12]);
+}
+
 /// A newer name whose value cannot be used does not hide an older name.
 #[test]
 fn the_first_name_with_a_usable_value_wins() {

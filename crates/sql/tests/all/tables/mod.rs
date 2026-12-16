@@ -20,6 +20,7 @@ mod projection;
 mod reference;
 mod rows;
 mod schema;
+mod semconv;
 mod snapshot;
 mod time;
 mod values;

@@ -5,6 +5,7 @@ use nwdb_core::{
     BatchLimits, LogBatchBuilder, LogRecord, Origin, OriginKeys, RecordDecoder, Result,
     SpanBatchBuilder, SpanId, SpanRecord, TraceId,
 };
+use std::sync::LazyLock;
 
 /// The tag byte stored in front of an OTLP trace request in the write-ahead
 /// log. The engine uses it to pick [`TraceDecoder`] on replay.
@@ -238,32 +239,55 @@ enum Col {
     ErrorType,
 }
 
-const PROMOTED: [(Col, &[&str]); 12] = [
-    (Col::Operation, &["gen_ai.operation.name"]),
-    (Col::Provider, &["gen_ai.provider.name", "gen_ai.system"]),
-    (Col::RequestModel, &["gen_ai.request.model"]),
-    (Col::ResponseModel, &["gen_ai.response.model"]),
-    (
-        Col::InputTokens,
-        &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"],
-    ),
-    (
-        Col::OutputTokens,
-        &[
-            "gen_ai.usage.output_tokens",
-            "gen_ai.usage.completion_tokens",
-        ],
-    ),
-    (Col::ConversationId, &["gen_ai.conversation.id"]),
-    (Col::SessionId, &["session.id"]),
-    (Col::UserId, &["user.id"]),
-    (Col::AgentName, &["gen_ai.agent.name"]),
-    (Col::ToolName, &["gen_ai.tool.name"]),
-    (Col::ErrorType, &["error.type"]),
+/// Each promoted column and its current attribute key. The older names of a
+/// key come from the semantic-convention table, see [`PROMOTED`].
+const PROMOTED_KEYS: [(Col, &str); 12] = [
+    (Col::Operation, "gen_ai.operation.name"),
+    (Col::Provider, "gen_ai.provider.name"),
+    (Col::RequestModel, "gen_ai.request.model"),
+    (Col::ResponseModel, "gen_ai.response.model"),
+    (Col::InputTokens, "gen_ai.usage.input_tokens"),
+    (Col::OutputTokens, "gen_ai.usage.output_tokens"),
+    (Col::ConversationId, "gen_ai.conversation.id"),
+    (Col::SessionId, "session.id"),
+    (Col::UserId, "user.id"),
+    (Col::AgentName, "gen_ai.agent.name"),
+    (Col::ToolName, "gen_ai.tool.name"),
+    (Col::ErrorType, "error.type"),
 ];
 
 /// Most names any one column may have in [`PROMOTED`].
 const MAX_NAMES: usize = 3;
+
+/// The names tried for each promoted column, the current key first: the names
+/// the semantic-convention table gives for the key, or the key alone when the
+/// table does not know it. Built once.
+static PROMOTED: LazyLock<[(Col, &'static [&'static str]); 12]> = LazyLock::new(|| {
+    PROMOTED_KEYS.map(|(col, key)| {
+        let names: &'static [&'static str] = match nwdb_semconv::attr_names(key) {
+            Some(names) => names,
+            None => Box::leak(Box::new([key])),
+        };
+        check_names(key, names);
+        (col, names)
+    })
+});
+
+/// Panics when the names of a column do not fit what the decoder keeps per
+/// column, or do not start with the current key.
+fn check_names(key: &str, names: &[&str]) {
+    assert!(
+        names.first() == Some(&key),
+        "the names of promoted column {key} must start with the key itself; \
+         fix PROMOTED_KEYS so that it holds the current key"
+    );
+    assert!(
+        names.len() <= MAX_NAMES,
+        "promoted column {key} has {} names, more than MAX_NAMES ({MAX_NAMES}); \
+         raise MAX_NAMES in decode.rs or leave the column out of PROMOTED_KEYS",
+        names.len()
+    );
+}
 
 /// An attribute value, reduced to what promotion needs.
 #[derive(Clone, Copy)]
@@ -276,11 +300,11 @@ enum Val<'a> {
 /// The value seen for each promoted name on the current span, indexed by
 /// column then by position in its name list. A later occurrence of the same
 /// key replaces an earlier one.
-struct Seen<'a>([[Option<Val<'a>>; MAX_NAMES]; PROMOTED.len()]);
+struct Seen<'a>([[Option<Val<'a>>; MAX_NAMES]; PROMOTED_KEYS.len()]);
 
 impl<'a> Seen<'a> {
     fn new() -> Self {
-        Seen([[None; MAX_NAMES]; PROMOTED.len()])
+        Seen([[None; MAX_NAMES]; PROMOTED_KEYS.len()])
     }
 
     fn record(&mut self, key: &str, val: Val<'a>) {
@@ -1032,6 +1056,46 @@ mod tests {
         for (i, (col, names)) in PROMOTED.iter().enumerate() {
             assert_eq!(*col as usize, i);
             assert!(!names.is_empty() && names.len() <= MAX_NAMES);
+            assert_eq!(names[0], PROMOTED_KEYS[i].1);
         }
+    }
+
+    /// The names tried for each column are exactly these, current key first.
+    #[test]
+    fn promoted_names_are_exactly_the_expected_lists() {
+        let want: [&[&str]; 12] = [
+            &["gen_ai.operation.name"],
+            &["gen_ai.provider.name", "gen_ai.system"],
+            &["gen_ai.request.model"],
+            &["gen_ai.response.model"],
+            &["gen_ai.usage.input_tokens", "gen_ai.usage.prompt_tokens"],
+            &[
+                "gen_ai.usage.output_tokens",
+                "gen_ai.usage.completion_tokens",
+            ],
+            &["gen_ai.conversation.id"],
+            &["session.id"],
+            &["user.id"],
+            &["gen_ai.agent.name"],
+            &["gen_ai.tool.name"],
+            &["error.type"],
+        ];
+        for (i, (_, names)) in PROMOTED.iter().enumerate() {
+            assert_eq!(*names, want[i]);
+        }
+    }
+
+    /// A list of names that is too long, or that does not start with the key,
+    /// stops the table from being built.
+    #[test]
+    #[should_panic(expected = "MAX_NAMES")]
+    fn too_many_names_for_a_column_panic() {
+        check_names("a", &["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "start with the key")]
+    fn names_not_starting_with_the_key_panic() {
+        check_names("a", &["b", "a"]);
     }
 }

@@ -358,6 +358,19 @@ span or none, name, source) the newest, unless it is a delete.
   the point attributes and then in the resource attributes. `attr(attrs,
   'host')` on a series is NULL when only the resource has `host`; write
   `coalesce(attr(attrs, 'host'), attr(resource, 'host'))`.
+- **`attr()` knows renamed names.** The key asked is looked up first, exactly.
+  Only when the object has no such key, the other names the OpenTelemetry
+  semantic conventions give for it (generated table of the `nwdb-semconv`
+  crate) are tried: `attr(attrs, 'http.request.method')` also finds
+  `http.method`, and the reverse. Names are the same only along a chain of
+  renames: two older names of one newer name do not find each other. Nothing
+  stored is changed and values are never translated. The table is applied to
+  any JSON object `attr` is given, including a log `body` that is a map.
+  `attr_exact(json, key)` is the exact lookup alone.
+  `canonical_attr(text)` and `canonical_metric(text)` give the current name of
+  an attribute key or a metric name, or the text itself when the table does not
+  know it (NULL gives NULL): `WHERE canonical_metric(name) =
+  'db.client.connection.count'` matches streams stored under either name.
 - **Text search.** `body LIKE '%error%'` scans every row and matches inside
   words (`terror`); the API's search uses the text index and matches whole
   words. A `LIKE` on a large table is slow where the API's search is not.

@@ -177,3 +177,178 @@ async fn over_a_column() {
         vec!["3"]
     );
 }
+
+// ---- names that mean the same thing (semantic-convention renames) ----
+
+/// A function of two text arguments given as SQL literals.
+async fn call2(f: &str, json: &str, key: &str) -> Option<String> {
+    let (sql, _) = product_engine();
+    let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    scalar(&sql, &format!("SELECT {f}({}, {})", lit(json), lit(key))).await
+}
+
+/// `canonical_attr` or `canonical_metric` of a text, or of NULL.
+async fn canonical(f: &str, text: Option<&str>) -> Option<String> {
+    let (sql, _) = product_engine();
+    let arg = text.map_or("NULL".to_string(), |t| format!("'{t}'"));
+    scalar(&sql, &format!("SELECT {f}({arg})")).await
+}
+
+// An older name stored and the newer asked, and the reverse, for renames of three groups.
+#[tokio::test]
+async fn attr_finds_a_renamed_key_in_both_directions() {
+    for (old, new) in [
+        ("http.method", "http.request.method"),
+        ("db.statement", "db.query.text"),
+        ("gen_ai.system", "gen_ai.provider.name"),
+    ] {
+        assert_eq!(
+            attr(&format!(r#"{{"{old}":"v"}}"#), new).await.as_deref(),
+            Some("v"),
+            "{old} stored, {new} asked"
+        );
+        assert_eq!(
+            attr(&format!(r#"{{"{new}":"v"}}"#), old).await.as_deref(),
+            Some("v"),
+            "{new} stored, {old} asked"
+        );
+    }
+}
+
+// With both names on one row the key asked wins, whichever it is.
+#[tokio::test]
+async fn the_key_asked_wins_when_both_names_are_present() {
+    let j = r#"{"http.method":"old","http.request.method":"new"}"#;
+    assert_eq!(attr(j, "http.method").await.as_deref(), Some("old"));
+    assert_eq!(attr(j, "http.request.method").await.as_deref(), Some("new"));
+    // A key present with a JSON null is present: it is not skipped.
+    let j = r#"{"http.method":null,"http.request.method":"new"}"#;
+    assert_eq!(attr(j, "http.method").await.as_deref(), Some("null"));
+}
+
+// A chain of three names: each finds the other two.
+#[tokio::test]
+async fn a_chain_of_three_names_finds_each_other() {
+    let names = ["faas.execution", "faas.invocation_id", "faas.invocation.id"];
+    for stored in names {
+        for asked in names {
+            assert_eq!(
+                attr(&format!(r#"{{"{stored}":"v"}}"#), asked)
+                    .await
+                    .as_deref(),
+                Some("v"),
+                "{stored} stored, {asked} asked"
+            );
+        }
+    }
+}
+
+// Two old names of one new name do not find each other; the new name finds either.
+#[tokio::test]
+async fn two_old_names_of_one_new_name_do_not_find_each_other() {
+    let (a, b, new) = (
+        "db.cassandra.table",
+        "db.mongodb.collection",
+        "db.collection.name",
+    );
+    assert_eq!(attr(&format!(r#"{{"{a}":"v"}}"#), b).await, None);
+    assert_eq!(attr(&format!(r#"{{"{b}":"v"}}"#), a).await, None);
+    assert_eq!(
+        attr(&format!(r#"{{"{a}":"v"}}"#), new).await.as_deref(),
+        Some("v")
+    );
+    assert_eq!(
+        attr(&format!(r#"{{"{b}":"v"}}"#), new).await.as_deref(),
+        Some("v")
+    );
+    assert_eq!(
+        attr(&format!(r#"{{"{new}":"v"}}"#), a).await.as_deref(),
+        Some("v")
+    );
+}
+
+// Names that look alike but are not renames of each other stay unequal.
+#[tokio::test]
+async fn names_that_are_not_renames_stay_unequal() {
+    for (x, y) in [
+        ("enduser.id", "user.id"),
+        ("state", "db.client.connection.state"),
+        ("code.function", "code.function.name"),
+    ] {
+        assert_eq!(
+            attr(&format!(r#"{{"{x}":"v"}}"#), y).await,
+            None,
+            "{x} stored, {y} asked"
+        );
+        assert_eq!(
+            attr(&format!(r#"{{"{y}":"v"}}"#), x).await,
+            None,
+            "{y} stored, {x} asked"
+        );
+    }
+}
+
+// `attr_exact` finds only the key it is given; NULL and non-objects behave as in `attr`.
+#[tokio::test]
+async fn attr_exact_finds_only_the_exact_key() {
+    let j = r#"{"http.method":"v"}"#;
+    assert_eq!(
+        call2("attr_exact", j, "http.method").await.as_deref(),
+        Some("v")
+    );
+    assert_eq!(call2("attr_exact", j, "http.request.method").await, None);
+    assert_eq!(call2("attr_exact", "[1]", "a").await, None);
+    assert_eq!(call2("attr_exact", "{", "a").await, None);
+    assert_eq!(
+        call2("attr_exact", r#"{"k":"first","k":"last"}"#, "k")
+            .await
+            .as_deref(),
+        Some("last")
+    );
+    let (sql, _) = product_engine();
+    assert_eq!(scalar(&sql, "SELECT attr_exact(NULL, 'a')").await, None);
+    assert_eq!(scalar(&sql, "SELECT attr_exact('{}', NULL)").await, None);
+}
+
+// The canonical functions give the current name, the text itself for an unknown name, NULL for NULL.
+#[tokio::test]
+async fn canonical_functions_give_the_current_name() {
+    assert_eq!(
+        canonical("canonical_attr", Some("http.method"))
+            .await
+            .as_deref(),
+        Some("http.request.method")
+    );
+    assert_eq!(
+        canonical("canonical_attr", Some("http.request.method"))
+            .await
+            .as_deref(),
+        Some("http.request.method")
+    );
+    assert_eq!(
+        canonical("canonical_attr", Some("my.own.key"))
+            .await
+            .as_deref(),
+        Some("my.own.key")
+    );
+    assert_eq!(canonical("canonical_attr", None).await, None);
+    assert_eq!(
+        canonical("canonical_metric", Some("db.client.connections.usage"))
+            .await
+            .as_deref(),
+        Some("db.client.connection.count")
+    );
+    assert_eq!(
+        canonical("canonical_metric", Some("db.client.connection.count"))
+            .await
+            .as_deref(),
+        Some("db.client.connection.count")
+    );
+    assert_eq!(
+        canonical("canonical_metric", Some("my.metric"))
+            .await
+            .as_deref(),
+        Some("my.metric")
+    );
+    assert_eq!(canonical("canonical_metric", None).await, None);
+}

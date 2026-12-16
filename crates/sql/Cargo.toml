@@ -28,6 +28,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 nwdb-core = { path = "../core" }
 nwdb-engine = { path = "../engine" }
 nwdb-otlp = { path = "../otlp" }
+nwdb-semconv = { path = "../semconv" }
 
 [dev-dependencies]
 serde = { workspace = true }

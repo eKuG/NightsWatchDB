@@ -397,16 +397,53 @@ pub(crate) fn pg_type_oid(dt: &DataType) -> i64 {
 
 /// The value of top-level `key` in a JSON object given as text, as text: a string without its quotes,
 /// anything else as the JSON text it has. `None` when the text is not a JSON object or has no such key;
-/// of a key that occurs more than once the last occurrence wins.
+/// of a key that occurs more than once the last occurrence wins. Only the key asked is looked up.
+pub(crate) fn attr_exact(json: &str, key: &str) -> Option<String> {
+    lookup(json, key, false)
+}
+
+/// Like [`attr_exact`], but when the object has no top-level `key`, the other names the semantic-convention
+/// table gives for it are tried in table order (the object is parsed once). It applies the table to any JSON
+/// object it is given, whatever column it came from. A key the table does not know behaves as in `attr_exact`.
 pub(crate) fn attr(json: &str, key: &str) -> Option<String> {
+    lookup(json, key, true)
+}
+
+fn lookup(json: &str, key: &str, names: bool) -> Option<String> {
     // Collecting into a map keeps the last of equal keys.
     let map: HashMap<String, &RawValue> = serde_json::from_str(json).ok()?;
-    let raw = map.get(key)?.get();
+    let found = map.get(key).or_else(|| {
+        if !names {
+            return None;
+        }
+        nwdb_semconv::attr_names(key)?
+            .iter()
+            .find_map(|n| map.get(*n))
+    });
+    let raw = found?.get();
     if raw.starts_with('"') {
         serde_json::from_str::<String>(raw).ok()
     } else {
         Some(raw.to_string())
     }
+}
+
+/// `f` over the rows of a JSON-text column and a key column, NULL when either is NULL.
+fn attr_rows(a: &[ArrayRef], f: fn(&str, &str) -> Option<String>) -> Result<ArrayRef> {
+    let (json, key) = (strs(&a[0])?, strs(&a[1])?);
+    Ok(Arc::new(StringArray::from_iter(
+        json.iter()
+            .zip(key.iter())
+            .map(|(j, k)| j.zip(k).and_then(|(j, k)| f(j, k))),
+    )))
+}
+
+/// The current name of each text of a column, NULL for NULL.
+fn canonical_rows(a: &[ArrayRef], current: fn(&str) -> &str) -> Result<ArrayRef> {
+    let text = strs(&a[0])?;
+    Ok(Arc::new(StringArray::from_iter(
+        text.iter().map(|x| x.map(current)),
+    )))
 }
 
 // ---- scalar function stubs ----
@@ -598,14 +635,25 @@ pub(crate) fn udfs() -> Vec<ScalarUDF> {
             "attr",
             t.clone(),
             Signature::exact(vec![t.clone(), t.clone()], Volatility::Immutable),
-            |a, _| {
-                let (json, key) = (strs(&a[0])?, strs(&a[1])?);
-                Ok(Arc::new(StringArray::from_iter(
-                    json.iter()
-                        .zip(key.iter())
-                        .map(|(j, k)| j.zip(k).and_then(|(j, k)| attr(j, k))),
-                )))
-            },
+            |a, _| attr_rows(a, attr),
+        ),
+        udf(
+            "attr_exact",
+            t.clone(),
+            Signature::exact(vec![t.clone(), t.clone()], Volatility::Immutable),
+            |a, _| attr_rows(a, attr_exact),
+        ),
+        udf(
+            "canonical_attr",
+            t.clone(),
+            Signature::exact(vec![t.clone()], Volatility::Immutable),
+            |a, _| canonical_rows(a, nwdb_semconv::current_attr),
+        ),
+        udf(
+            "canonical_metric",
+            t.clone(),
+            Signature::exact(vec![t.clone()], Volatility::Immutable),
+            |a, _| canonical_rows(a, nwdb_semconv::current_metric),
         ),
         stub("pg_get_userbyid", t.clone(), &[1], |_, n| {
             const_str(n, "nwdb")

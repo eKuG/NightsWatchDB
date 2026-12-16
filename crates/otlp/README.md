@@ -43,6 +43,14 @@ let otlp_bytes = nwdb_otlp::encode_spans(&batches)?;
 | `error_type` | `error.type` |
 | `resource`, `scope` | the `Resource` and `InstrumentationScope` messages exactly as received (so scope attributes and dropped-attributes count are kept); null when absent |
 
+Each promoted column names only its current attribute key in the code. The
+older names tried after it come from the rename table of the `nwdb-semconv`
+crate (`gen_ai.system` for `provider`, `gen_ai.usage.prompt_tokens` and
+`gen_ai.usage.completion_tokens` for the token columns), in the order the table
+gives. `enduser.id` is not a name of `user.id` and fills nothing. Parts already
+stored are not rewritten: a column promoted before a name was in the table stays
+as it was; the original attribute is always kept in `attrs`.
+
 `service_name`, `scope_name`, `scope_version`, `resource_schema_url`,
 `scope_schema_url`, `resource` and `scope` are the origin columns. They are
 dictionary columns of the span table: a value that many spans share is stored
