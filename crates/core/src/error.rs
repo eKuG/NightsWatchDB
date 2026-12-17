@@ -59,6 +59,19 @@ impl Error {
         }
     }
 
+    /// Maps a failed read of bytes from the file `name` of a part. A failure
+    /// that carries [`crate::Unavailable`] is [`Error::Io`]: the bytes could
+    /// not be fetched, which says nothing about them. `UnexpectedEof` is
+    /// [`Error::Corrupt`] naming the file: the file or object is shorter than
+    /// the part says, or gone. Anything else is [`Error::Io`].
+    pub fn read_failed(name: impl Display, e: std::io::Error) -> Self {
+        if crate::source::is_unavailable(&e) || e.kind() != std::io::ErrorKind::UnexpectedEof {
+            Self::Io(e)
+        } else {
+            Self::corrupt_in(name, "file ended before its length")
+        }
+    }
+
     /// Builds [`Error::InvalidArgument`].
     pub fn invalid_argument(msg: impl Display) -> Self {
         Self::InvalidArgument(msg.to_string())

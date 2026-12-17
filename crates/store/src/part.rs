@@ -232,6 +232,10 @@ impl ReadAt for Tiered {
         Ok(())
     }
 
+    fn is_remote(&self) -> bool {
+        !self.has_local()
+    }
+
     fn prefetch(&self, ranges: &[Range<u64>]) -> io::Result<()> {
         if self.has_local() {
             return Ok(());

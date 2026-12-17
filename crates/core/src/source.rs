@@ -33,6 +33,15 @@ pub trait ReadAt: Send + Sync {
     fn prefetch(&self, _ranges: &[Range<u64>]) -> io::Result<()> {
         Ok(())
     }
+
+    /// Whether a read from this source is a request to a remote store right
+    /// now. Readers announce ranges with [`ReadAt::prefetch`] and pick
+    /// request-friendly read plans only when this is true, so a local read
+    /// pays for none of it. A source can change its answer over time. The
+    /// default is `false`.
+    fn is_remote(&self) -> bool {
+        false
+    }
 }
 
 /// The files of one part, by name.
@@ -182,6 +191,10 @@ impl<T: ReadAt + ?Sized> ReadAt for &T {
     fn prefetch(&self, ranges: &[Range<u64>]) -> io::Result<()> {
         (**self).prefetch(ranges)
     }
+
+    fn is_remote(&self) -> bool {
+        (**self).is_remote()
+    }
 }
 
 impl<T: ReadAt + ?Sized> ReadAt for Arc<T> {
@@ -199,6 +212,10 @@ impl<T: ReadAt + ?Sized> ReadAt for Arc<T> {
 
     fn prefetch(&self, ranges: &[Range<u64>]) -> io::Result<()> {
         (**self).prefetch(ranges)
+    }
+
+    fn is_remote(&self) -> bool {
+        (**self).is_remote()
     }
 }
 

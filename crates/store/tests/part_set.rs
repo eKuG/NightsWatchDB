@@ -842,23 +842,39 @@ fn a_part_with_one_object_gone_reads_as_damaged_through_the_readers() {
                     (e, true)
                 }
             };
-            // Some reads of a small file (an index, a footer, a batch of
-            // blocks) pass a short answer on as an I/O error of the kind
-            // `UnexpectedEof`; the Parquet reads report damage. Neither is
-            // ever "try again".
-            let ok = match &e {
-                Error::Corrupt(_) => {
-                    corrupt += 1;
-                    true
-                }
-                Error::Io(io) => {
-                    !is_unavailable(io) && io.kind() == std::io::ErrorKind::UnexpectedEof
-                }
-                _ => false,
-            };
-            assert!(ok, "{name}/{file} (open succeeded: {opened}): {e:?}");
+            assert!(
+                matches!(e, Error::Corrupt(_)),
+                "{name}/{file} (open succeeded: {opened}): {e:?}"
+            );
+            corrupt += 1;
         }
     }
     assert!(at_open > 0 && at_read > 0, "{at_open} {at_read}");
     assert!(corrupt > 0, "no reader reported damage");
+}
+
+#[test]
+fn a_source_is_remote_only_while_it_has_no_local_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let part = write_spans(tmp.path(), 1, 100, 20, 8_000);
+    let fx = Fixture::new(256 << 20);
+    part.upload(&*fx.remote);
+    let set = part.set(&fx, true);
+    let file = set.open("spans.parquet").unwrap();
+    assert!(!file.is_remote());
+
+    // A reader opened while the part is local announces its reads once the
+    // part has gone: one batch, no single ranged request.
+    let Opened::Spans(r) = part.open_from(&set).unwrap() else {
+        unreachable!()
+    };
+    let wanted = r.trace_entries()[57].trace_id;
+    set.evict_local().unwrap();
+    assert!(file.is_remote());
+    let before = fx.remote.snapshot();
+    let got = r.read_trace(wanted, None).unwrap().unwrap();
+    let cost = fx.remote.snapshot() - before;
+    assert_eq!(got.iter().map(|b| b.num_rows()).sum::<usize>(), 20);
+    assert_eq!(cost.multi_gets, 1, "{cost}");
+    assert_eq!(cost.range_gets + cost.gets + cost.lists, 0, "{cost}");
 }

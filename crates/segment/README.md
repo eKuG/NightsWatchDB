@@ -16,7 +16,9 @@ contiguous read.
   (footers, page indexes, `traces.idx`, block tables, the text index directory,
   whole-file checksum passes) is read with `read_once`, and before a Parquet row
   group is read the byte ranges of the pages its row selection needs are passed
-  to `prefetch`; for a local file both are plain reads and a no-op. A source
+  to `prefetch`, and a selection is read with selectors; both only while the
+  source `is_remote` at the time of the read, so a local file keeps the plain
+  reads and the library's default selection policy. A source
   that could not fetch bytes puts `nwdb_core::Unavailable` in its `io::Error`,
   and a reader reports that as `Error::Io`, never as `Error::Corrupt`; short or
   wrong bytes are still damage.

@@ -245,7 +245,8 @@ impl AnnotationReader {
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)
+            .map_err(|e| Error::read_failed(ANNOTATION_FILE, e))?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not an annotation part"));
         }

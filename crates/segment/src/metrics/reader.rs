@@ -5,6 +5,7 @@ use super::{
     POINTS_FILE, SERIES_FILE, StreamEntry, check_metric_format_version, name_key,
 };
 use crate::blocks::{Blocks, ENTRY_BYTES, u32_at};
+use crate::held::Held;
 use crate::reader::Table;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
@@ -302,7 +303,8 @@ impl MetricPartReader {
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)
+            .map_err(|e| Error::read_failed(METRIC_INDEX_FILE, e))?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not a metric part"));
         }
@@ -391,14 +393,12 @@ impl MetricPartReader {
                 footer.streams
             )));
         }
+        let held = Held::new(files);
         for (name, recorded) in [
             (SERIES_FILE, footer.series_file.len),
             (POINTS_FILE, footer.points_file.len),
         ] {
-            let on_disk = files
-                .open(name)
-                .map_err(|e| Error::part_file_open(name, e))?
-                .size()?;
+            let on_disk = held.open_and_size(name)?;
             if on_disk != recorded {
                 return Err(Error::corrupt_in(
                     name,
@@ -415,6 +415,7 @@ impl MetricPartReader {
                 ));
             }
         }
+        let files: &dyn PartFiles = &held;
         let series = Table::open(
             files,
             SERIES_FILE,

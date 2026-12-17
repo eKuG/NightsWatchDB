@@ -37,7 +37,9 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   every part reader reads through, with `DirFiles` for a local directory and
   an impl for `std::fs::File`. `read_once` is for bytes the caller keeps (a
   footer, a whole index, a checksum pass), `prefetch` announces ranges about
-  to be read; both are no-ops for a local file. A source that could not fetch
+  to be read, and `is_remote` says whether a read is a request to a remote
+  store right now (false by default): readers announce ranges only then, so
+  a local read pays for none of it. A source that could not fetch
   bytes puts `Unavailable` in its `io::Error` (`is_unavailable` tests for it),
   so readers report an I/O failure and not damage (`unavailable_in` finds it in
   the chain of sources of a library error).

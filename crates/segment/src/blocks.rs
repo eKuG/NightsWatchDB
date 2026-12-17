@@ -160,7 +160,8 @@ impl Blocks {
             .filter(|t| t.saturating_add(footer_bytes as u64) <= len)
             .ok_or_else(|| bad(format!("{blocks} blocks do not fit in {len} bytes")))?;
         let mut table = vec![0u8; table_bytes as usize];
-        file.read_once(&mut table, len - footer_bytes as u64 - table_bytes)?;
+        file.read_once(&mut table, len - footer_bytes as u64 - table_bytes)
+            .map_err(|e| Error::read_failed(name, e))?;
         let r = Self {
             file: Arc::new(file),
             name,

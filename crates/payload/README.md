@@ -159,8 +159,10 @@ without a record to compare with. Both wrap a local directory;
 `nwdb_core::PartFiles`, and the reader holds its two files as
 `Arc<dyn ReadAt>`. `pieces.idx` and the checksum passes are read with
 `read_once`, and `read_sorted` passes the ranges of the blocks it is about to
-read to `prefetch` first (a no-op for a local file). A read that fails with
-`Unavailable` is `Error::Io`. Either way `pieces.idx` is checked completely
+read to `prefetch` first, only when the source `is_remote` at that moment; a
+local read looks each id up once and announces nothing. A read that fails with
+`Unavailable` is `Error::Io`; one that ends short (`UnexpectedEof`, as a lost
+or short object does) is `Error::Corrupt` naming the file. Either way `pieces.idx` is checked completely
 and the length of `pieces.blk` is compared with what the table says. A block is
 read with a positioned read, its CRC-32C is checked every time it is
 decompressed, and the decompressed length must equal the recorded one: any

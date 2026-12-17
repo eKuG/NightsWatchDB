@@ -100,7 +100,8 @@ fn parquet_error(file: &str, e: ParquetError) -> Error {
 /// fetch.
 struct GroupReader {
     reader: ParquetRecordBatchReader,
-    lost: Lost,
+    /// Only a remote source reports a failed fetch; a local read has none.
+    lost: Option<Lost>,
 }
 
 /// A file read with positioned reads only. Clones share the file but no
@@ -582,7 +583,9 @@ impl Table {
                 ));
             }
             let mut bytes = allocate(name, len - offset)?;
-            file.file.read_once(&mut bytes, offset)?;
+            file.file
+                .read_once(&mut bytes, offset)
+                .map_err(|e| Error::read_failed(name, e))?;
             if crc32c::crc32c(&bytes) != crc {
                 return Err(Error::corrupt_in(
                     name,
@@ -930,27 +933,34 @@ impl Table {
             let group_rows = self.group_rows(group);
             let selection = (!matches!(rows, [r] if *r == (0..group_rows)))
                 .then(|| RowSelection::from_consecutive_ranges(rows.iter().cloned(), group_rows));
-            self.file
-                .file
-                .prefetch(&self.group_ranges(group, selection.as_ref(), projection))?;
-            let lost = Lost::default();
-            let file = PosFile {
-                lost: Some(lost.clone()),
-                ..self.file.clone()
-            };
+            // Asked now, not when the part was opened: a part can leave the
+            // local disk while a reader is alive. A local read announces
+            // nothing and keeps the library's default selection policy.
+            let remote = self.file.file.is_remote();
+            let mut lost = None;
+            let mut file = self.file.clone();
+            if remote {
+                self.file
+                    .file
+                    .prefetch(&self.group_ranges(group, selection.as_ref(), projection))
+                    .map_err(|e| Error::read_failed(self.name, e))?;
+                let l = Lost::default();
+                file.lost = Some(l.clone());
+                lost = Some(l);
+            }
             let mut builder =
                 ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.meta.clone())
                     .with_batch_size(self.batch_rows[group])
                     .with_row_groups(vec![group]);
             if let Some(selection) = selection {
-                // Selectors skip the pages that hold no selected row. The
-                // default policy turns a scattered selection into a mask,
-                // which reads every page of the column, and the pages outside
-                // the announced ranges would each be a request on a remote
-                // source.
-                builder = builder
-                    .with_row_selection(selection)
-                    .with_row_selection_policy(RowSelectionPolicy::Selectors);
+                builder = builder.with_row_selection(selection);
+                if remote {
+                    // Selectors skip the pages that hold no selected row. The
+                    // default policy turns a scattered selection into a mask,
+                    // which reads every page of the column, and the pages
+                    // outside the announced ranges would each be a request.
+                    builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
+                }
             }
             if let Some(p) = projection {
                 builder = builder.with_projection(p.mask.clone());
@@ -968,9 +978,11 @@ impl Table {
     ) -> Option<Result<RecordBatch>> {
         let batch = match catch_unwind(AssertUnwindSafe(|| reader.reader.next())) {
             Ok(None) => return None,
-            Ok(Some(batch)) => batch.map_err(|e| match nwdb_core::lock(&reader.lost).take() {
-                Some(io) => Error::Io(io),
-                None => Error::corrupt_in(self.name, e),
+            Ok(Some(batch)) => batch.map_err(|e| {
+                match reader.lost.as_ref().and_then(|l| nwdb_core::lock(l).take()) {
+                    Some(io) => Error::Io(io),
+                    None => Error::corrupt_in(self.name, e),
+                }
             }),
             Err(payload) => Err(panicked(self.name, payload)),
         };
@@ -1357,7 +1369,9 @@ impl PartReader {
             .map_err(|e| Error::part_file_open(INDEX_FILE, e))?;
         let index_len = index_file.size()?;
         let mut index_bytes = allocate(INDEX_FILE, index_len)?;
-        index_file.read_once(&mut index_bytes, 0)?;
+        index_file
+            .read_once(&mut index_bytes, 0)
+            .map_err(|e| Error::read_failed(INDEX_FILE, e))?;
         let decoded = index::decode(&index_bytes)?;
         let (entries, checksums) = (decoded.entries, decoded.checksums);
         let mut spans = Table::open(
@@ -1506,7 +1520,9 @@ impl PartReader {
             ));
         }
         let mut bytes = vec![0u8; now as usize];
-        self.index_file.read_once(&mut bytes, 0)?;
+        self.index_file
+            .read_once(&mut bytes, 0)
+            .map_err(|e| Error::read_failed(INDEX_FILE, e))?;
         let now = index::decode(&bytes)?;
         if now.entries != self.entries || now.checksums != self.checksums {
             return Err(Error::corrupt_in(

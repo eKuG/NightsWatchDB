@@ -260,6 +260,7 @@ fn a_row_group_read_stays_inside_what_was_announced() {
     // Several pages per column chunk, so that a selection skips some.
     let dir = write_spans(tmp.path(), 1, 100, 20, 8_000);
     let mem = MemParts::from_dir(&dir);
+    mem.set_remote(true);
     let r = PartReader::open_from(&mem).unwrap();
     let wanted = r.trace_entries()[57].trace_id;
     mem.clear();
@@ -301,6 +302,7 @@ fn a_source_that_cannot_fetch_is_an_io_failure_not_damage() {
     for part in all_parts(tmp.path()) {
         let name = part.name();
         let mem = MemParts::from_dir(part.dir());
+        mem.set_remote(true);
         mem.fail(Fail::Everything);
         let e = err_of(part.open_from(&mem));
         assert!(is_unavailable_io(&e), "{name} at open: {e:?}");
@@ -317,6 +319,7 @@ fn a_source_that_cannot_fetch_is_an_io_failure_not_damage() {
     // Announcing the ranges can fail too.
     let dir = write_spans(tmp.path(), 9, 4, 10, 100);
     let mem = MemParts::from_dir(&dir);
+    mem.set_remote(true);
     let r = PartReader::open_from(&mem).unwrap();
     mem.fail(Fail::Prefetch);
     let e = err_of(r.read_trace(r.trace_entries()[0].trace_id, None));
@@ -404,6 +407,7 @@ fn a_scattered_selection_stays_inside_what_was_announced() {
     let (meta, _) = log_support::write_part(tmp.path(), 5, &rows, 100, options);
     let dir = log_support::part_dir(tmp.path(), 5);
     let mem = MemParts::from_dir(&dir);
+    mem.set_remote(true);
     let r = LogPartReader::open_from(&mem, &meta).unwrap();
 
     let wanted: Vec<u32> = (0..3_200).step_by(40).collect();
@@ -443,4 +447,83 @@ fn a_scattered_selection_stays_inside_what_was_announced() {
     let announced: u64 = prefetched.iter().map(|r| r.end - r.start).sum();
     let size = mem.bytes(&file).len() as u64;
     assert!(announced < size, "{announced} of {size} bytes");
+}
+
+/// A log part whose column chunks have many pages, and every 40th row of it.
+fn scattered_log(parts: &Path) -> (PathBuf, PartMeta, Vec<u32>) {
+    let mut rng = StdRng::seed_from_u64(11);
+    let w = log_support::world(&mut rng);
+    let mut rows = log_support::rows(&mut rng, &w, 3_200, 30);
+    for (i, r) in rows.iter_mut().enumerate() {
+        let text = format!("row {i} ").repeat(6_000);
+        let mut body = vec![0x0a];
+        log_support::varint(&mut body, text.len());
+        body.extend_from_slice(text.as_bytes());
+        r.body = Some(body);
+    }
+    let options = WriterOptions {
+        row_group_rows: 1_600,
+        ..WriterOptions::default()
+    };
+    let (meta, _) = log_support::write_part(parts, 5, &rows, 100, options);
+    (
+        log_support::part_dir(parts, 5),
+        meta,
+        (0..3_200).step_by(40).collect(),
+    )
+}
+
+#[test]
+fn a_local_read_announces_nothing_and_reads_the_same_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = write_spans(tmp.path(), 1, 100, 20, 8_000);
+    let (log_dir, meta, wanted) = scattered_log(tmp.path());
+
+    let mut answers = Vec::new();
+    for remote in [false, true] {
+        let mem = MemParts::from_dir(&dir);
+        mem.set_remote(remote);
+        let r = PartReader::open_from(&mem).unwrap();
+        let id = r.trace_entries()[57].trace_id;
+        mem.clear();
+        let spans = r.read_trace(id, None).unwrap().unwrap();
+
+        let log_mem = MemParts::from_dir(&log_dir);
+        log_mem.set_remote(remote);
+        let logs = LogPartReader::open_from(&log_mem, &meta).unwrap();
+        log_mem.clear();
+        let rows = logs.read_selected(&wanted, Some(&["seq", "body"])).unwrap();
+
+        for m in [&mem, &log_mem] {
+            let calls = m.calls();
+            assert!(calls.iter().any(|c| c.kind == Kind::Exact), "no read");
+            let announced = calls.iter().any(|c| c.kind == Kind::Prefetch);
+            assert_eq!(announced, remote, "remote {remote}: {calls:?}");
+        }
+        let mut h = DefaultHasher::new();
+        hash_batches(&mut h, &spans);
+        hash_batches(&mut h, &rows);
+        answers.push(h.finish());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+fn opening_a_log_part_and_a_metric_part_opens_each_file_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    for part in all_parts(tmp.path()) {
+        if !matches!(part.name(), "logs" | "metrics") {
+            continue;
+        }
+        let mem = MemParts::from_dir(part.dir());
+        let _open = part.open_from(&mem).unwrap();
+        let mut opens: std::collections::BTreeMap<String, usize> = Default::default();
+        for c in mem.calls().iter().filter(|c| c.kind == Kind::Open) {
+            *opens.entry(c.file.clone()).or_default() += 1;
+        }
+        assert!(opens.len() >= 3, "{opens:?}");
+        for (file, n) in opens {
+            assert_eq!(n, 1, "{}: {file} was opened {n} times", part.name());
+        }
+    }
 }

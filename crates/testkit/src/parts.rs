@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What was asked of a file.
@@ -53,6 +54,7 @@ pub enum Fail {
 struct Shared {
     calls: Mutex<Vec<Call>>,
     fail: Mutex<Fail>,
+    remote: AtomicBool,
 }
 
 /// The files of a part, in memory.
@@ -79,6 +81,7 @@ impl MemParts {
             shared: Arc::new(Shared {
                 calls: Mutex::default(),
                 fail: Mutex::new(Fail::Nothing),
+                remote: AtomicBool::new(false),
             }),
         }
     }
@@ -99,6 +102,12 @@ impl MemParts {
     /// Chooses which calls fail, for the files already opened too.
     pub fn fail(&self, fail: Fail) {
         *self.shared.fail.lock().unwrap() = fail;
+    }
+
+    /// Makes the files answer [`ReadAt::is_remote`] with `remote`, for the
+    /// files already opened too. Off by default, as for a local file.
+    pub fn set_remote(&self, remote: bool) {
+        self.shared.remote.store(remote, Ordering::Relaxed);
     }
 
     /// Every call so far, in order.
@@ -165,6 +174,10 @@ impl ReadAt for MemFile {
             self.note(Kind::Prefetch, r.start, r.end - r.start);
         }
         self.failing(&[Fail::Everything, Fail::Prefetch])
+    }
+
+    fn is_remote(&self) -> bool {
+        self.shared.remote.load(Ordering::Relaxed)
     }
 }
 

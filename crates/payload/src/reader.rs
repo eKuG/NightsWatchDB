@@ -117,7 +117,8 @@ impl PieceReader {
             .try_reserve_exact(usize::try_from(idx_len).map_err(Error::other)?)
             .map_err(|_| format::corrupt(format!("{idx_len} bytes is too long")))?;
         idx_bytes.resize(idx_len as usize, 0);
-        idx.read_once(&mut idx_bytes, 0)?;
+        idx.read_once(&mut idx_bytes, 0)
+            .map_err(|e| Error::read_failed(INDEX_FILE, e))?;
         if let Some((_, index)) = recorded {
             let crc = crc32c::crc32c(&idx_bytes[..idx_bytes.len().saturating_sub(4)]);
             if crc != index.crc32c {
@@ -271,13 +272,27 @@ impl PieceReader {
     pub fn read_sorted(
         &self,
         ids: impl IntoIterator<Item = u32>,
+        f: impl FnMut(usize, &[u8]),
+    ) -> Result<()> {
+        // Only a source that is a remote store gets the blocks announced; a
+        // local read keeps the ids as an iterator and looks each up once.
+        if self.blk.is_remote() {
+            let ids: Vec<u32> = ids.into_iter().collect();
+            self.prefetch_blocks(&ids)?;
+            self.read_sorted_each(ids, f)
+        } else {
+            self.read_sorted_each(ids, f)
+        }
+    }
+
+    fn read_sorted_each(
+        &self,
+        ids: impl IntoIterator<Item = u32>,
         mut f: impl FnMut(usize, &[u8]),
     ) -> Result<()> {
         // One zstd context and one pair of buffers serve every block of the
         // call: with a new context and buffers per block the decompression
         // itself ran measurably slower, not only the allocations.
-        let ids: Vec<u32> = ids.into_iter().collect();
-        self.prefetch_blocks(&ids)?;
         let mut bufs: Option<Buffers> = None;
         let mut data = Vec::new();
         let mut current: Option<u32> = None;
@@ -330,8 +345,9 @@ impl PieceReader {
         }
         let mut ranges = Vec::with_capacity(count);
         blocks(&mut |b| ranges.push(b.offset..b.offset + u64::from(b.clen)));
-        self.blk.prefetch(&ranges)?;
-        Ok(())
+        self.blk
+            .prefetch(&ranges)
+            .map_err(|e| Error::read_failed(BLOCKS_FILE, e))
     }
 
     /// Length and CRC-32C of `pieces.blk` and of `pieces.idx` as they are on

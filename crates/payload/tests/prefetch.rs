@@ -39,6 +39,7 @@ fn opening_reads_no_range_it_does_not_keep() {
 fn a_read_of_several_blocks_announces_them_first() {
     let (dir, ids, pieces) = store();
     let mem = MemParts::from_dir(dir.path());
+    mem.set_remote(true);
     let r = PieceReader::open_from(&mem).unwrap();
     assert!(r.block_count() >= 30, "{} blocks", r.block_count());
     mem.clear();
@@ -75,6 +76,7 @@ fn a_read_of_several_blocks_announces_them_first() {
 fn a_source_that_cannot_fetch_is_an_io_failure() {
     let (dir, ids, _) = store();
     let mem = MemParts::from_dir(dir.path());
+    mem.set_remote(true);
     mem.fail(Fail::Everything);
     let e = PieceReader::open_from(&mem).err().unwrap();
     assert!(matches!(&e, Error::Io(io) if is_unavailable(io)), "{e:?}");
@@ -99,4 +101,19 @@ fn a_short_block_file_is_damage() {
     mem.replace("pieces.blk", blk[..blk.len() - 1].to_vec());
     let e = PieceReader::open_from(&mem).err().unwrap();
     assert!(matches!(e, Error::Corrupt(_)), "{e:?}");
+}
+
+#[test]
+fn a_local_read_announces_nothing() {
+    let (dir, ids, pieces) = store();
+    let mem = MemParts::from_dir(dir.path());
+    let r = PieceReader::open_from(&mem).unwrap();
+    mem.clear();
+    let mut got = Vec::new();
+    r.read_sorted(ids.iter().copied(), |_, b| got.push(b.to_vec()))
+        .unwrap();
+    assert_eq!(got, pieces);
+    let calls = mem.calls();
+    assert!(calls.iter().all(|c| c.kind != Kind::Prefetch), "{calls:?}");
+    assert!(calls.iter().filter(|c| c.kind == Kind::Exact).count() > 10);
 }

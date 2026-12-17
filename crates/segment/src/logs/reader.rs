@@ -4,6 +4,7 @@ use super::{
     FOOTER_BYTES, Footer, LOG_INDEX_FILE, LOGS_FILE, MAGIC, RECORD_BYTES, check_log_format_version,
 };
 use crate::blocks::{Blocks, ENTRY_BYTES, u32_at};
+use crate::held::Held;
 use crate::reader::{Table, check_sum};
 use crate::search::{TextFiles, TextRecord};
 use crate::{PIECES_BLK, PIECES_IDX, SearchLimits, TEXT_INDEX_FILE, TEXT_ROWS_FILE, TextStats};
@@ -136,7 +137,8 @@ impl LogPartReader {
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)
+            .map_err(|e| Error::read_failed(LOG_INDEX_FILE, e))?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not a log part"));
         }
@@ -208,6 +210,7 @@ impl LogPartReader {
             )));
         }
 
+        let held = Held::new(files);
         for (name, recorded) in [
             (LOGS_FILE, footer.logs.len),
             (PIECES_BLK, footer.pieces_blk.len),
@@ -215,10 +218,7 @@ impl LogPartReader {
             (TEXT_INDEX_FILE, footer.text_index.len),
             (TEXT_ROWS_FILE, footer.text_rows.len),
         ] {
-            let on_disk = files
-                .open(name)
-                .map_err(|e| Error::part_file_open(name, e))?
-                .size()?;
+            let on_disk = held.open_and_size(name)?;
             if on_disk != recorded {
                 return Err(Error::corrupt_in(
                     name,
@@ -235,6 +235,7 @@ impl LogPartReader {
                 ));
             }
         }
+        let files: &dyn PartFiles = &held;
         let store = Arc::new(PieceReader::open_recorded_from(
             files,
             footer.pieces_blk,
