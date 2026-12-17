@@ -1,91 +1,8 @@
 //! Positioned reads, and the buffered counting writer used by the writers.
 
 use std::io::{self, Write};
-use std::sync::Arc;
 
-/// Something that can be read at any position and knows its length.
-///
-/// Reads take `&self` and carry their own offset, so one value serves many
-/// threads at once with no shared cursor.
-pub trait ReadAt: Send + Sync {
-    /// Total length in bytes.
-    fn size(&self) -> io::Result<u64>;
-
-    /// Fills `buf` from `offset`; a read that would pass the end is
-    /// `UnexpectedEof`.
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
-}
-
-fn eof() -> io::Error {
-    io::Error::from(io::ErrorKind::UnexpectedEof)
-}
-
-impl ReadAt for [u8] {
-    fn size(&self) -> io::Result<u64> {
-        Ok(<[u8]>::len(self) as u64)
-    }
-
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        let start = usize::try_from(offset).map_err(|_| eof())?;
-        let end = start.checked_add(buf.len()).ok_or_else(eof)?;
-        buf.copy_from_slice(self.get(start..end).ok_or_else(eof)?);
-        Ok(())
-    }
-}
-
-impl ReadAt for Vec<u8> {
-    fn size(&self) -> io::Result<u64> {
-        Ok(self.as_slice().len() as u64)
-    }
-
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        self.as_slice().read_exact_at(buf, offset)
-    }
-}
-
-impl ReadAt for std::fs::File {
-    fn size(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
-    }
-
-    #[cfg(unix)]
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
-    }
-
-    #[cfg(windows)]
-    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-        while !buf.is_empty() {
-            let n = std::os::windows::fs::FileExt::seek_read(self, buf, offset)?;
-            if n == 0 {
-                return Err(eof());
-            }
-            buf = &mut buf[n..];
-            offset += n as u64;
-        }
-        Ok(())
-    }
-}
-
-impl<T: ReadAt + ?Sized> ReadAt for &T {
-    fn size(&self) -> io::Result<u64> {
-        (**self).size()
-    }
-
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        (**self).read_exact_at(buf, offset)
-    }
-}
-
-impl<T: ReadAt + ?Sized> ReadAt for Arc<T> {
-    fn size(&self) -> io::Result<u64> {
-        (**self).size()
-    }
-
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        (**self).read_exact_at(buf, offset)
-    }
-}
+pub use nwdb_core::ReadAt;
 
 /// Reads `len` bytes at `offset` after checking that they lie inside a source
 /// of `total` bytes. The check comes before the allocation, so a length taken
@@ -97,6 +14,29 @@ pub(crate) fn read_checked<S: ReadAt + ?Sized>(
     len: u64,
     what: &str,
 ) -> nwdb_core::Result<Vec<u8>> {
+    read_checked_with(src, total, offset, len, what, false)
+}
+
+/// [`read_checked`] for bytes the reader keeps (a directory, an index read at
+/// open): the source is asked for them with [`ReadAt::read_once`].
+pub(crate) fn read_checked_once<S: ReadAt + ?Sized>(
+    src: &S,
+    total: u64,
+    offset: u64,
+    len: u64,
+    what: &str,
+) -> nwdb_core::Result<Vec<u8>> {
+    read_checked_with(src, total, offset, len, what, true)
+}
+
+fn read_checked_with<S: ReadAt + ?Sized>(
+    src: &S,
+    total: u64,
+    offset: u64,
+    len: u64,
+    what: &str,
+    once: bool,
+) -> nwdb_core::Result<Vec<u8>> {
     let end = offset.checked_add(len);
     if end.is_none_or(|e| e > total) {
         return Err(nwdb_core::Error::corrupt(format!(
@@ -106,7 +46,11 @@ pub(crate) fn read_checked<S: ReadAt + ?Sized>(
     let len = usize::try_from(len)
         .map_err(|_| nwdb_core::Error::corrupt(format!("{what} is too large")))?;
     let mut buf = vec![0u8; len];
-    src.read_exact_at(&mut buf, offset)?;
+    if once {
+        src.read_once(&mut buf, offset)?;
+    } else {
+        src.read_exact_at(&mut buf, offset)?;
+    }
     Ok(buf)
 }
 

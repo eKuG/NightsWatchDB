@@ -2,10 +2,9 @@
 
 use crate::format::{self, BLOCKS_FILE, INDEX_FILE, Index, PieceLoc};
 use crate::writer::FileSum;
-use nwdb_core::{Error, PayloadTotals, Result};
-use std::fs::File;
-use std::os::unix::fs::FileExt;
+use nwdb_core::{DirFiles, Error, PartFiles, PayloadTotals, ReadAt, Result};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn blk_corrupt(msg: impl std::fmt::Display) -> Error {
@@ -48,8 +47,8 @@ impl Buffers {
 /// Read access to a piece store. Holds both files open and the tables in
 /// memory; reads are positioned, so one reader serves many threads at once.
 pub struct PieceReader {
-    blk: File,
-    idx: File,
+    blk: Arc<dyn ReadAt>,
+    idx: Arc<dyn ReadAt>,
     idx_len: u64,
     index: Index,
     totals: PayloadTotals,
@@ -62,7 +61,13 @@ impl PieceReader {
     ///
     /// Any damage is [`Error::Corrupt`] naming the file.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(dir.as_ref(), None)
+        Self::open_from(&DirFiles::new(dir.as_ref()))
+    }
+
+    /// Like [`open`](Self::open), over the files of the store as `files`
+    /// gives them.
+    pub fn open_from(files: &dyn PartFiles) -> Result<Self> {
+        Self::open_with(files, None)
     }
 
     /// Like [`open`](Self::open), for a store whose two files were recorded
@@ -73,16 +78,28 @@ impl PieceReader {
     /// since `pieces.idx` holds the checksum of every block; a store taken from
     /// another part is refused here even when its files have the same lengths.
     pub fn open_recorded(dir: impl AsRef<Path>, blocks: FileSum, index: FileSum) -> Result<Self> {
-        Self::open_with(dir.as_ref(), Some((blocks, index)))
+        Self::open_recorded_from(&DirFiles::new(dir.as_ref()), blocks, index)
     }
 
-    fn open_with(dir: &Path, recorded: Option<(FileSum, FileSum)>) -> Result<Self> {
-        let idx =
-            File::open(dir.join(INDEX_FILE)).map_err(|e| Error::part_file_open(INDEX_FILE, e))?;
-        let blk =
-            File::open(dir.join(BLOCKS_FILE)).map_err(|e| Error::part_file_open(BLOCKS_FILE, e))?;
-        let idx_len = idx.metadata()?.len();
-        let blk_len = blk.metadata()?.len();
+    /// Like [`open_recorded`](Self::open_recorded), over the files of the
+    /// store as `files` gives them.
+    pub fn open_recorded_from(
+        files: &dyn PartFiles,
+        blocks: FileSum,
+        index: FileSum,
+    ) -> Result<Self> {
+        Self::open_with(files, Some((blocks, index)))
+    }
+
+    fn open_with(files: &dyn PartFiles, recorded: Option<(FileSum, FileSum)>) -> Result<Self> {
+        let idx = files
+            .open(INDEX_FILE)
+            .map_err(|e| Error::part_file_open(INDEX_FILE, e))?;
+        let blk = files
+            .open(BLOCKS_FILE)
+            .map_err(|e| Error::part_file_open(BLOCKS_FILE, e))?;
+        let idx_len = idx.size()?;
+        let blk_len = blk.size()?;
         if let Some((blocks, index)) = recorded {
             for (name, found, want) in [
                 (INDEX_FILE, idx_len, index.len),
@@ -100,7 +117,7 @@ impl PieceReader {
             .try_reserve_exact(usize::try_from(idx_len).map_err(Error::other)?)
             .map_err(|_| format::corrupt(format!("{idx_len} bytes is too long")))?;
         idx_bytes.resize(idx_len as usize, 0);
-        idx.read_exact_at(&mut idx_bytes, 0)?;
+        idx.read_once(&mut idx_bytes, 0)?;
         if let Some((_, index)) = recorded {
             let crc = crc32c::crc32c(&idx_bytes[..idx_bytes.len().saturating_sub(4)]);
             if crc != index.crc32c {
@@ -259,6 +276,8 @@ impl PieceReader {
         // One zstd context and one pair of buffers serve every block of the
         // call: with a new context and buffers per block the decompression
         // itself ran measurably slower, not only the allocations.
+        let ids: Vec<u32> = ids.into_iter().collect();
+        self.prefetch_blocks(&ids)?;
         let mut bufs: Option<Buffers> = None;
         let mut data = Vec::new();
         let mut current: Option<u32> = None;
@@ -281,6 +300,37 @@ impl PieceReader {
             }
             f(n, &data[p.offset as usize..(p.offset + p.len) as usize]);
         }
+        Ok(())
+    }
+
+    /// Tells the source of `pieces.blk` which blocks the pieces `ids` lie in,
+    /// so that a source reached over a network fetches them together. Ids
+    /// that name no piece are left out; the read that follows reports them.
+    fn prefetch_blocks(&self, ids: &[u32]) -> Result<()> {
+        // The blocks of the named pieces, in order and once each. Counted
+        // first so that the list is one allocation, however many blocks.
+        let blocks = |f: &mut dyn FnMut(&crate::format::BlockLoc)| {
+            let mut last = None;
+            for &id in ids {
+                let Some(p) = self.index.locate(id) else {
+                    continue;
+                };
+                if last != Some(p.block) {
+                    last = Some(p.block);
+                    if let Some(b) = self.index.blocks.get(p.block as usize) {
+                        f(b);
+                    }
+                }
+            }
+        };
+        let mut count = 0;
+        blocks(&mut |_| count += 1);
+        if count == 0 {
+            return Ok(());
+        }
+        let mut ranges = Vec::with_capacity(count);
+        blocks(&mut |b| ranges.push(b.offset..b.offset + u64::from(b.clen)));
+        self.blk.prefetch(&ranges)?;
         Ok(())
     }
 
@@ -314,8 +364,8 @@ const IDX_TRAILER: u64 = 4;
 
 /// Length and CRC-32C of a file, which must still be `opened_len` bytes, of
 /// every byte but the last `tail`.
-fn sum_of(file: &File, name: &str, opened_len: u64, tail: u64) -> Result<FileSum> {
-    let now = file.metadata()?.len();
+fn sum_of(file: &dyn ReadAt, name: &str, opened_len: u64, tail: u64) -> Result<FileSum> {
+    let now = file.size()?;
     if now != opened_len {
         return Err(Error::corrupt(format!(
             "{name}: file has {now} bytes but had {opened_len} when it was opened"
@@ -327,7 +377,7 @@ fn sum_of(file: &File, name: &str, opened_len: u64, tail: u64) -> Result<FileSum
     let end = opened_len.saturating_sub(tail);
     while at < end {
         let n = (end - at).min(buf.len() as u64) as usize;
-        file.read_exact_at(&mut buf[..n], at).map_err(|e| {
+        file.read_once(&mut buf[..n], at).map_err(|e| {
             eof_or_io(e, || {
                 Error::corrupt(format!("{name}: file ended before its length"))
             })
@@ -339,7 +389,7 @@ fn sum_of(file: &File, name: &str, opened_len: u64, tail: u64) -> Result<FileSum
     // before them: read them again, as `open` would.
     if tail > 0 {
         let mut trailer = [0u8; IDX_TRAILER as usize];
-        file.read_exact_at(&mut trailer, end).map_err(|e| {
+        file.read_once(&mut trailer, end).map_err(|e| {
             eof_or_io(e, || {
                 Error::corrupt(format!("{name}: file ended before its length"))
             })

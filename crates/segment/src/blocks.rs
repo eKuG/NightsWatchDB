@@ -10,10 +10,10 @@
 //! table, then the footer. A key is 16 bytes compared as bytes: a trace id, or
 //! whatever else the file's records are ordered by.
 
-use nwdb_core::{Error, Result};
+use nwdb_core::{Error, ReadAt, Result};
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The key records are ordered by: 16 bytes, compared as bytes.
@@ -129,7 +129,7 @@ struct Entry {
 /// The open blocks of a file: the table, held in memory, and the file.
 /// Nothing is held per record.
 pub(crate) struct Blocks {
-    file: File,
+    file: Arc<dyn ReadAt>,
     name: &'static str,
     /// [`ENTRY_BYTES`] for each block.
     pub(crate) table: Vec<u8>,
@@ -147,7 +147,7 @@ impl Blocks {
     /// passes; whether it may have none is for the caller. Errors are
     /// [`Error::Corrupt`] naming `name`.
     pub(crate) fn open(
-        file: File,
+        file: impl ReadAt + 'static,
         name: &'static str,
         len: u64,
         footer_bytes: usize,
@@ -160,9 +160,9 @@ impl Blocks {
             .filter(|t| t.saturating_add(footer_bytes as u64) <= len)
             .ok_or_else(|| bad(format!("{blocks} blocks do not fit in {len} bytes")))?;
         let mut table = vec![0u8; table_bytes as usize];
-        file.read_exact_at(&mut table, len - footer_bytes as u64 - table_bytes)?;
+        file.read_once(&mut table, len - footer_bytes as u64 - table_bytes)?;
         let r = Self {
-            file,
+            file: Arc::new(file),
             name,
             table,
             read: AtomicU64::new(0),

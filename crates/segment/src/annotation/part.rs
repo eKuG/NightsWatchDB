@@ -8,12 +8,11 @@ use super::{
 };
 use crate::blocks::{BlockWriter, Blocks, i64_at, u32_at, u64_at};
 use crate::writer::{create_dir_all_synced, parent_of, sync_after_rename, sync_dir};
-use nwdb_core::{Error, PartKind, PartMeta, Result, TraceId, part_dir_name};
+use nwdb_core::{DirFiles, Error, PartFiles, PartKind, PartMeta, Result, TraceId, part_dir_name};
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -230,16 +229,23 @@ impl AnnotationReader {
     /// is at least one block, and that the footer's counts and time range
     /// are those of `meta`. A missing file is [`Error::Corrupt`].
     pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self> {
-        let file = File::open(part_dir.as_ref().join(ANNOTATION_FILE))
+        Self::open_from(&DirFiles::new(part_dir.as_ref()), meta)
+    }
+
+    /// Like [`open`](Self::open), over the file of the part as `files` gives
+    /// it.
+    pub fn open_from(files: &dyn PartFiles, meta: &PartMeta) -> Result<Self> {
+        let file = files
+            .open(ANNOTATION_FILE)
             .map_err(|e| Error::part_file_open(ANNOTATION_FILE, e))?;
-        let len = file.metadata()?.len();
+        let len = file.size()?;
         if len < FOOTER_BYTES as u64 {
             return Err(bad(format!(
                 "file has {len} bytes, fewer than the {FOOTER_BYTES} of the footer"
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_exact_at(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not an annotation part"));
         }

@@ -4,6 +4,7 @@
 pub mod alloc;
 pub mod fs;
 pub mod mem;
+pub mod parts;
 pub mod proto;
 mod wait;
 

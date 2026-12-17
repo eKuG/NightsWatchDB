@@ -5,7 +5,7 @@
 //! piece stores, the output's way of taking a piece and of counting
 //! references, and the name of the main table for messages.
 
-use nwdb_core::{Error, Result};
+use nwdb_core::{Error, Result, unavailable_in};
 use nwdb_payload::PieceReader;
 use nwdb_payload::rope::{self, Mapped, RopeError};
 use std::path::Path;
@@ -15,12 +15,16 @@ const UNSET: u32 = u32::MAX;
 
 /// An error from reading input `i`, which lives in `dir`, with the input
 /// named. A library error that is neither an I/O failure nor a misuse of the
-/// reader comes from a file that does not decode, so it is damage too.
+/// reader comes from a file that does not decode, so it is damage too, unless
+/// it carries a source's failure to fetch the bytes: that stays an I/O error.
 pub(crate) fn named(dir: &Path, i: usize, e: Error) -> Error {
     let name = |m: String| Error::corrupt(format!("merge input {i} ({}): {m}", dir.display()));
     match e {
         Error::Corrupt(m) => name(m),
-        Error::Other(e) => name(e.to_string()),
+        Error::Other(e) => match unavailable_in(&*e) {
+            Some(io) => Error::Io(io),
+            None => name(e.to_string()),
+        },
         other => other,
     }
 }

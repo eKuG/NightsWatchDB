@@ -9,9 +9,9 @@ use crate::reader::Table;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use nwdb_core::{Error, PartKind, PartMeta, Result, col, points_schema, series_schema};
-use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
+use nwdb_core::{
+    DirFiles, Error, PartFiles, PartKind, PartMeta, Result, col, points_schema, series_schema,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -279,7 +279,12 @@ impl MetricPartReader {
     /// No block of `metrics.idx` and no data page is read. See
     /// [`verify`](Self::verify) for the rest.
     pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self> {
-        let dir = part_dir.as_ref();
+        Self::open_from(&DirFiles::new(part_dir.as_ref()), meta)
+    }
+
+    /// Like [`open`](Self::open), over the files of the part as `files` gives
+    /// them.
+    pub fn open_from(files: &dyn PartFiles, meta: &PartMeta) -> Result<Self> {
         if meta.kind != PartKind::Metrics {
             return Err(Error::corrupt(format!(
                 "the part's metadata is of a {:?} part, not a metric part",
@@ -287,16 +292,17 @@ impl MetricPartReader {
             )));
         }
         check_metric_format_version(meta.format_version)?;
-        let file = File::open(dir.join(METRIC_INDEX_FILE))
+        let file = files
+            .open(METRIC_INDEX_FILE)
             .map_err(|e| Error::part_file_open(METRIC_INDEX_FILE, e))?;
-        let len = file.metadata()?.len();
+        let len = file.size()?;
         if len < FOOTER_BYTES as u64 {
             return Err(bad(format!(
                 "file has {len} bytes, fewer than the {FOOTER_BYTES} of the footer"
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_exact_at(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not a metric part"));
         }
@@ -389,9 +395,10 @@ impl MetricPartReader {
             (SERIES_FILE, footer.series_file.len),
             (POINTS_FILE, footer.points_file.len),
         ] {
-            let on_disk = fs::metadata(dir.join(name))
+            let on_disk = files
+                .open(name)
                 .map_err(|e| Error::part_file_open(name, e))?
-                .len();
+                .size()?;
             if on_disk != recorded {
                 return Err(Error::corrupt_in(
                     name,
@@ -409,7 +416,7 @@ impl MetricPartReader {
             }
         }
         let series = Table::open(
-            dir,
+            files,
             SERIES_FILE,
             METRIC_INDEX_FILE,
             &series_schema(),
@@ -417,7 +424,7 @@ impl MetricPartReader {
             Some(footer.series_tail),
         )?;
         let points = Table::open(
-            dir,
+            files,
             POINTS_FILE,
             METRIC_INDEX_FILE,
             &points_schema(),
@@ -436,7 +443,7 @@ impl MetricPartReader {
             }
         }
         Ok(Self {
-            dir: dir.to_path_buf(),
+            dir: files.location(),
             meta: meta.clone(),
             footer,
             blocks,

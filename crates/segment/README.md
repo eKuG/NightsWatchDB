@@ -6,10 +6,20 @@ contiguous read.
 
 - `PartWriter` builds a part in `<parts dir>/<id>.tmp` and renames it to
   `<parts dir>/<id>` once every file is synced.
-- `PartReader` opens a finished part and keeps its files open. Reads are
-  positioned reads (`read_at`) that never use a shared file offset, so one
-  reader can be shared by many threads, and on Unix it keeps reading after the
-  part directory has been deleted (by compaction or retention).
+- `PartReader` opens a finished part and keeps its files open. Every reader
+  (the span, log, metric and annotation parts) reads through `nwdb_core::ReadAt`
+  and opens its files through `nwdb_core::PartFiles`: `open(dir)` wraps a local
+  directory and `open_from(files)` takes any other source. Reads are positioned
+  reads that never use a shared file offset, so one reader can be shared by many
+  threads, and on Unix it keeps reading after the part directory has been
+  deleted (by compaction or retention). Whatever is kept in memory after open
+  (footers, page indexes, `traces.idx`, block tables, the text index directory,
+  whole-file checksum passes) is read with `read_once`, and before a Parquet row
+  group is read the byte ranges of the pages its row selection needs are passed
+  to `prefetch`; for a local file both are plain reads and a no-op. A source
+  that could not fetch bytes puts `nwdb_core::Unavailable` in its `io::Error`,
+  and a reader reports that as `Error::Io`, never as `Error::Corrupt`; short or
+  wrong bytes are still damage.
 - Large text is not stored in the span rows. The raw columns `attrs`, `events`
   and `links` hold *ropes* that refer to a piece store (`pieces.blk`,
   `pieces.idx`, see `nwdb-payload`) in which each distinct piece of text is

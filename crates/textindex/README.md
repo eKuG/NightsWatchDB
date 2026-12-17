@@ -20,7 +20,7 @@ bit-packing crates.
 |---|---|
 | `tokens(&[u8])` | The tokeniser, an iterator over the bytes of a text. Allocates nothing. |
 | `IndexBuilder`, `IndexOptions`, `MIN_SEGMENT_BUDGET` | Builds one index file from documents added in ascending id order, in memory bounded by a byte budget (at least 1 MiB). |
-| `IndexReader`, `ReadAt`, `Matches` | Opens an index through positioned reads (`File`, `&[u8]`, `Vec<u8>`, or any `ReadAt`). `term` and `intersect` return `Matches { ids, exact }`; `prefix`, `verify`, `doc_count`, `meta`. `Send + Sync`. |
+| `IndexReader`, `ReadAt`, `Matches` | Opens an index through positioned reads (`File`, `&[u8]`, `Vec<u8>`, or any `ReadAt`; the trait lives in `nwdb-core` and is re-exported here). What the reader keeps (footer, directory, sparse index, group index) and the checksum pass are read with `read_once`. `term` and `intersect` return `Matches { ids, exact }`; `prefix`, `verify`, `doc_count`, `meta`. `Send + Sync`. |
 | `DocIds`, `ids::{intersect, union, difference}` | Ascending id lists and the set operations on them. |
 | `Query`, `parse`, `leaves`, `Leaf` | The query model and its parser. `Leaf::needs_confirmation` says which leaves need the text. |
 | `evaluate`, `phrase_candidates`, `phrase_matches`, `contains_token` | What the caller needs to run a query over its own notion of "document" (see below). |

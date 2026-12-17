@@ -40,7 +40,8 @@ use arrow_schema::SchemaRef;
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use bytes::Bytes;
 use nwdb_core::{
-    BatchLimits, Error, PayloadTotals, Result, TraceId, col, span_schema, summary_schema,
+    BatchLimits, DirFiles, Error, PartFiles, PayloadTotals, ReadAt, Result, TraceId, col,
+    span_schema, summary_schema, unavailable_in,
 };
 use nwdb_payload::PieceReader;
 use nwdb_payload::rope::{self, RopeError, Segment};
@@ -54,13 +55,13 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Upper bound on rows per batch returned by the Parquet reader. The batch
 /// size of a row group is lowered further so a batch stays near
@@ -86,34 +87,80 @@ fn panicked(file: &str, payload: Box<dyn std::any::Any + Send>) -> Error {
     )
 }
 
+/// A Parquet library error as ours: damage, unless it was the source failing
+/// to fetch.
+fn parquet_error(file: &str, e: ParquetError) -> Error {
+    match unavailable_in(&e) {
+        Some(io) => Error::Io(io),
+        None => Error::corrupt_in(file, e),
+    }
+}
+
+/// A Parquet reader of one row group, and where its source reports a failed
+/// fetch.
+struct GroupReader {
+    reader: ParquetRecordBatchReader,
+    lost: Lost,
+}
+
 /// A file read with positioned reads only. Clones share the file but no
 /// offset, so concurrent readers cannot disturb each other.
 #[derive(Clone)]
 struct PosFile {
-    file: Arc<File>,
+    file: Arc<dyn ReadAt>,
     len: u64,
     /// The bytes from this offset to the end of the file, when they have been
     /// read already (and checked): reads inside them are served from memory.
     tail: Option<(u64, Bytes)>,
+    /// Reads are of bytes the caller keeps (the footer and page index at
+    /// open), so the source need not cache them.
+    once: bool,
+    /// Where a read that failed because the source could not fetch is kept:
+    /// the Parquet reader turns every error into text, and the marker would
+    /// be lost with it.
+    lost: Option<Lost>,
+}
+
+/// The fetch failure of one read of a row group, if there was one.
+type Lost = Arc<Mutex<Option<std::io::Error>>>;
+
+/// Keeps a copy of `e` in `lost` if the source could not fetch the bytes.
+fn note_lost(lost: &Option<Lost>, e: &std::io::Error) {
+    if let (Some(lost), Some(copy)) = (lost, unavailable_in(e)) {
+        *nwdb_core::lock(lost) = Some(copy);
+    }
 }
 
 struct PosReader {
-    file: Arc<File>,
+    file: Arc<dyn ReadAt>,
+    len: u64,
     pos: u64,
+    once: bool,
+    lost: Option<Lost>,
 }
 
 impl Read for PosReader {
+    /// Reads what is left of the file up to `buf.len()`, as a partial read of
+    /// an open file would: the footer is loaded through a buffer that asks
+    /// for more than the file has left.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match self.file.read_at(buf, self.pos) {
-                Ok(n) => {
-                    self.pos += n as u64;
-                    return Ok(n);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+        let left = self.len.saturating_sub(self.pos);
+        let n = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        if n == 0 {
+            return Ok(0);
         }
+        let buf = &mut buf[..n];
+        let read = if self.once {
+            self.file.read_once(buf, self.pos)
+        } else {
+            self.file.read_exact_at(buf, self.pos)
+        };
+        if let Err(e) = read {
+            note_lost(&self.lost, &e);
+            return Err(e);
+        }
+        self.pos += n as u64;
+        Ok(n)
     }
 }
 
@@ -131,7 +178,10 @@ impl ChunkReader for PosFile {
             READ_BUFFER,
             PosReader {
                 file: self.file.clone(),
+                len: self.len,
                 pos: start,
+                once: self.once,
+                lost: self.lost.clone(),
             },
         ))
     }
@@ -156,7 +206,15 @@ impl ChunkReader for PosFile {
             )));
         }
         let mut buf = vec![0u8; length];
-        self.file.read_exact_at(&mut buf, start)?;
+        let read = if self.once {
+            self.file.read_once(&mut buf, start)
+        } else {
+            self.file.read_exact_at(&mut buf, start)
+        };
+        if let Err(e) = read {
+            note_lost(&self.lost, &e);
+            return Err(e.into());
+        }
         Ok(buf.into())
     }
 }
@@ -485,15 +543,17 @@ impl Pending {
 
 impl Table {
     pub(crate) fn open(
-        dir: &Path,
+        files: &dyn PartFiles,
         name: &'static str,
         recorded_by: &'static str,
         expected: &SchemaRef,
         recorded_len: u64,
         tail: Option<(u64, u32)>,
     ) -> Result<Self> {
-        let file = File::open(dir.join(name)).map_err(|e| Error::part_file_open(name, e))?;
-        let len = file.metadata()?.len();
+        let file = files
+            .open(name)
+            .map_err(|e| Error::part_file_open(name, e))?;
+        let len = file.size()?;
         if recorded_len != len {
             return Err(Error::corrupt_in(
                 name,
@@ -501,14 +561,19 @@ impl Table {
             ));
         }
         let file = PosFile {
-            file: Arc::new(file),
+            file,
             len,
             tail: None,
+            once: false,
+            lost: None,
         };
         // The Parquet metadata decides which row groups are read and skipped,
         // so the bytes it is read from are checked before it is trusted. They
         // are read once, here, and the library is served from them.
-        let mut loading = file.clone();
+        let mut loading = PosFile {
+            once: true,
+            ..file.clone()
+        };
         if let Some((offset, crc)) = tail {
             if offset > len {
                 return Err(Error::corrupt_in(
@@ -517,7 +582,7 @@ impl Table {
                 ));
             }
             let mut bytes = allocate(name, len - offset)?;
-            file.file.read_exact_at(&mut bytes, offset)?;
+            file.file.read_once(&mut bytes, offset)?;
             if crc32c::crc32c(&bytes) != crc {
                 return Err(Error::corrupt_in(
                     name,
@@ -535,7 +600,7 @@ impl Table {
             .with_offset_index_policy(PageIndexPolicy::Required)
             .with_column_index_policy(PageIndexPolicy::Optional);
         let meta = guard(name, || {
-            ArrowReaderMetadata::load(&loading, options).map_err(|e| Error::corrupt_in(name, e))
+            ArrowReaderMetadata::load(&loading, options).map_err(|e| parquet_error(name, e))
         })?;
 
         // The version was checked from the index before this, so a schema
@@ -818,6 +883,40 @@ impl Table {
         }))
     }
 
+    /// The byte ranges the reader of row group `group` can read for the
+    /// projected columns: the dictionary page and the data pages that hold a
+    /// selected row, or the whole column chunk without a selection. The
+    /// offset index is already in memory, so no byte is read to say it.
+    fn group_ranges(
+        &self,
+        group: usize,
+        selection: Option<&RowSelection>,
+        projection: Option<&Projection>,
+    ) -> Vec<Range<u64>> {
+        let meta = self.meta.metadata();
+        let row_group = meta.row_group(group);
+        let index = meta.page_index_for_row_group(group);
+        let mut ranges = Vec::new();
+        for c in 0..row_group.num_columns() {
+            if projection.is_some_and(|p| !p.mask.leaf_included(c)) {
+                continue;
+            }
+            let (start, len) = row_group.column(c).byte_range();
+            match (selection, index.page_locations(c)) {
+                (Some(selection), Some(pages)) => {
+                    if let Some(first) = pages.first()
+                        && first.offset as u64 > start
+                    {
+                        ranges.push(start..first.offset as u64);
+                    }
+                    ranges.extend(selection.scan_ranges(pages));
+                }
+                _ => ranges.push(start..start + len),
+            }
+        }
+        ranges
+    }
+
     /// A reader over `rows` (local to row group `group`), which selects rows
     /// so that pages holding none of them are not fetched. Its batches never
     /// span row groups and stay near the byte bound.
@@ -826,37 +925,46 @@ impl Table {
         group: usize,
         rows: &[Range<usize>],
         projection: Option<&Projection>,
-    ) -> Result<ParquetRecordBatchReader> {
+    ) -> Result<GroupReader> {
         guard(self.name, || {
             let group_rows = self.group_rows(group);
-            let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                self.file.clone(),
-                self.meta.clone(),
-            )
-            .with_batch_size(self.batch_rows[group])
-            .with_row_groups(vec![group]);
-            if !matches!(rows, [r] if *r == (0..group_rows)) {
-                builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
-                    rows.iter().cloned(),
-                    group_rows,
-                ));
+            let selection = (!matches!(rows, [r] if *r == (0..group_rows)))
+                .then(|| RowSelection::from_consecutive_ranges(rows.iter().cloned(), group_rows));
+            self.file
+                .file
+                .prefetch(&self.group_ranges(group, selection.as_ref(), projection))?;
+            let lost = Lost::default();
+            let file = PosFile {
+                lost: Some(lost.clone()),
+                ..self.file.clone()
+            };
+            let mut builder =
+                ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.meta.clone())
+                    .with_batch_size(self.batch_rows[group])
+                    .with_row_groups(vec![group]);
+            if let Some(selection) = selection {
+                builder = builder.with_row_selection(selection);
             }
             if let Some(p) = projection {
                 builder = builder.with_projection(p.mask.clone());
             }
-            builder.build().map_err(|e| Error::corrupt_in(self.name, e))
+            let reader = builder.build().map_err(|e| parquet_error(self.name, e))?;
+            Ok(GroupReader { reader, lost })
         })
     }
 
     /// The next batch of `reader`, with the projection's column order applied.
     fn next_batch(
         &self,
-        reader: &mut ParquetRecordBatchReader,
+        reader: &mut GroupReader,
         projection: Option<&Projection>,
     ) -> Option<Result<RecordBatch>> {
-        let batch = match catch_unwind(AssertUnwindSafe(|| reader.next())) {
+        let batch = match catch_unwind(AssertUnwindSafe(|| reader.reader.next())) {
             Ok(None) => return None,
-            Ok(Some(batch)) => batch.map_err(|e| Error::corrupt_in(self.name, e)),
+            Ok(Some(batch)) => batch.map_err(|e| match nwdb_core::lock(&reader.lost).take() {
+                Some(io) => Error::Io(io),
+                None => Error::corrupt_in(self.name, e),
+            }),
             Err(payload) => Err(panicked(self.name, payload)),
         };
         Some(batch.and_then(|b| match projection {
@@ -1039,8 +1147,8 @@ pub(crate) fn check_sum(
 
 /// Length and CRC-32C of a file read in full. The file must still be `len`
 /// bytes long.
-pub(crate) fn file_checksum(name: &str, file: &File, len: u64) -> Result<FileChecksum> {
-    let now = file.metadata()?.len();
+pub(crate) fn file_checksum(name: &str, file: &dyn ReadAt, len: u64) -> Result<FileChecksum> {
+    let now = file.size()?;
     if now != len {
         return Err(Error::corrupt_in(
             name,
@@ -1052,7 +1160,7 @@ pub(crate) fn file_checksum(name: &str, file: &File, len: u64) -> Result<FileChe
     let mut pos = 0u64;
     while pos < len {
         let n = (len - pos).min(VERIFY_CHUNK as u64) as usize;
-        file.read_exact_at(&mut buf[..n], pos)
+        file.read_once(&mut buf[..n], pos)
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::UnexpectedEof => {
                     Error::corrupt_in(name, "file ended before its recorded length")
@@ -1121,7 +1229,7 @@ pub struct Scan {
     table: Arc<Table>,
     projection: Option<Projection>,
     groups: std::vec::IntoIter<usize>,
-    reader: Option<ParquetRecordBatchReader>,
+    reader: Option<GroupReader>,
     /// The batch read last, while its parts are being rebuilt and returned.
     pending: Option<Pending>,
     read: usize,
@@ -1206,7 +1314,7 @@ pub struct PartReader {
     dir: PathBuf,
     /// `traces.idx`, kept open so that `verify` reads the file the part was
     /// opened with, as the other files are, even after the directory is gone.
-    index_file: File,
+    index_file: Arc<dyn ReadAt>,
     index_len: u64,
     entries: Vec<TraceEntry>,
     checksums: FileChecksums,
@@ -1231,16 +1339,22 @@ impl PartReader {
     /// the Parquet files and the blocks of the piece store are not checksummed
     /// here; see [`verify`](Self::verify).
     pub fn open(part_dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = part_dir.as_ref();
-        let mut index_file =
-            File::open(dir.join(INDEX_FILE)).map_err(|e| Error::part_file_open(INDEX_FILE, e))?;
-        let mut index_bytes = Vec::new();
-        index_file.read_to_end(&mut index_bytes)?;
-        let index_len = index_bytes.len() as u64;
+        Self::open_from(&DirFiles::new(part_dir.as_ref()))
+    }
+
+    /// Like [`open`](Self::open), over the files of the part as `files` gives
+    /// them.
+    pub fn open_from(files: &dyn PartFiles) -> Result<Self> {
+        let index_file = files
+            .open(INDEX_FILE)
+            .map_err(|e| Error::part_file_open(INDEX_FILE, e))?;
+        let index_len = index_file.size()?;
+        let mut index_bytes = allocate(INDEX_FILE, index_len)?;
+        index_file.read_once(&mut index_bytes, 0)?;
         let decoded = index::decode(&index_bytes)?;
         let (entries, checksums) = (decoded.entries, decoded.checksums);
         let mut spans = Table::open(
-            dir,
+            files,
             SPANS_FILE,
             INDEX_FILE,
             &span_schema(),
@@ -1248,7 +1362,7 @@ impl PartReader {
             None,
         )?;
         let summary = Table::open(
-            dir,
+            files,
             SUMMARY_FILE,
             INDEX_FILE,
             &summary_schema(),
@@ -1259,14 +1373,14 @@ impl PartReader {
         // The store checks the lengths before it reads anything, and the
         // checksum of `pieces.idx`, which holds the checksum of every block, so
         // that files of another part, whatever their lengths, are refused.
-        let store = Arc::new(PieceReader::open_recorded(
-            dir,
+        let store = Arc::new(PieceReader::open_recorded_from(
+            files,
             checksums.pieces_blk,
             checksums.pieces_idx,
         )?);
         spans.store = Some(store.clone());
         let text = TextFiles::open(
-            dir,
+            files,
             &TextRecord {
                 index: checksums.text_index,
                 rows: checksums.text_rows,
@@ -1290,7 +1404,7 @@ impl PartReader {
             ));
         }
         Ok(Self {
-            dir: dir.to_path_buf(),
+            dir: files.location(),
             index_file,
             index_len,
             entries,
@@ -1374,7 +1488,7 @@ impl PartReader {
     /// like every other file, and refuses a file whose length has changed
     /// before it reads it.
     fn verify_index(&self) -> Result<()> {
-        let now = self.index_file.metadata()?.len();
+        let now = self.index_file.size()?;
         if now != self.index_len {
             return Err(Error::corrupt_in(
                 INDEX_FILE,
@@ -1385,7 +1499,7 @@ impl PartReader {
             ));
         }
         let mut bytes = vec![0u8; now as usize];
-        self.index_file.read_exact_at(&mut bytes, 0)?;
+        self.index_file.read_once(&mut bytes, 0)?;
         let now = index::decode(&bytes)?;
         if now.entries != self.entries || now.checksums != self.checksums {
             return Err(Error::corrupt_in(
@@ -1964,5 +2078,47 @@ mod tests {
             }
             assert!(refused > good.len(), "{name}: {refused}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pos_reader_tests {
+    use super::*;
+
+    fn reader(bytes: Vec<u8>, pos: u64, once: bool) -> PosReader {
+        PosReader {
+            len: bytes.len() as u64,
+            file: Arc::new(bytes),
+            pos,
+            once,
+            lost: None,
+        }
+    }
+
+    /// The Parquet footer is loaded through a 64 KiB buffer that asks for more
+    /// than the file has left. A read must give what is there and then end,
+    /// as a partial read of an open file does, and never ask the source for
+    /// bytes past its end.
+    #[test]
+    fn a_read_near_the_end_gives_what_is_left_then_ends() {
+        let bytes: Vec<u8> = (0..100u8).collect();
+        for once in [false, true] {
+            let mut r = reader(bytes.clone(), 90, once);
+            let mut buf = [0u8; 64];
+            assert_eq!(r.read(&mut buf).unwrap(), 10);
+            assert_eq!(&buf[..10], &bytes[90..]);
+            assert_eq!(r.read(&mut buf).unwrap(), 0);
+            assert_eq!(reader(bytes.clone(), 100, once).read(&mut buf).unwrap(), 0);
+            assert_eq!(reader(bytes.clone(), 400, once).read(&mut buf).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_buffered_reader_reads_the_tail_in_one_go() {
+        let bytes: Vec<u8> = (0..200u8).collect();
+        let mut r = BufReader::with_capacity(READ_BUFFER, reader(bytes.clone(), 192, true));
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, &bytes[192..]);
     }
 }

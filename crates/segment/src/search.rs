@@ -15,14 +15,13 @@
 use crate::index::FileChecksum;
 use crate::reader::{PartReader, check_sum, file_checksum};
 use crate::{TEXT_INDEX_FILE, TEXT_ROWS_FILE};
-use nwdb_core::{Error, Result};
+use nwdb_core::{Error, PartFiles, ReadAt, Result};
 use nwdb_payload::PieceReader;
 use nwdb_textindex::{
     IdListReader, IndexReader, Leaf, Query, contains_token, evaluate, phrase_candidates,
     phrase_matches,
 };
-use std::fs::File;
-use std::path::Path;
+use std::sync::Arc;
 
 /// How much work and memory one search of one part may use. A query over the
 /// limit is refused with [`Error::InvalidArgument`] saying which limit, and
@@ -87,10 +86,10 @@ pub(crate) struct TextRecord {
 /// store and the row count of its main table, which the caller passes, so any
 /// kind of part can use them.
 pub(crate) struct TextFiles {
-    index: IndexReader<File>,
-    rows: IdListReader<File>,
-    index_file: File,
-    rows_file: File,
+    index: IndexReader<Arc<dyn ReadAt>>,
+    rows: IdListReader<Arc<dyn ReadAt>>,
+    index_file: Arc<dyn ReadAt>,
+    rows_file: Arc<dyn ReadAt>,
     checksums: (FileChecksum, FileChecksum),
     recorded_by: &'static str,
     table: &'static str,
@@ -127,9 +126,16 @@ fn check_footer(file: &str, recorded_by: &str, found: u32, recorded: u32) -> Res
     Ok(())
 }
 
-fn open_file(dir: &Path, name: &str, recorded_by: &str, recorded_len: u64) -> Result<File> {
-    let file = File::open(dir.join(name)).map_err(|e| Error::part_file_open(name, e))?;
-    let len = file.metadata()?.len();
+fn open_file(
+    files: &dyn PartFiles,
+    name: &str,
+    recorded_by: &str,
+    recorded_len: u64,
+) -> Result<Arc<dyn ReadAt>> {
+    let file = files
+        .open(name)
+        .map_err(|e| Error::part_file_open(name, e))?;
+    let len = file.size()?;
     if len != recorded_len {
         return Err(Error::corrupt_in(
             name,
@@ -147,14 +153,12 @@ impl TextFiles {
     /// segment or a group is checked against those when it is read, so every
     /// later read is bound to `traces.idx` without reading the files now. The
     /// whole-file checksums are not read here; see [`PartReader::verify`].
-    pub(crate) fn open(dir: &Path, sums: &TextRecord, pieces: u64) -> Result<Self> {
+    pub(crate) fn open(files: &dyn PartFiles, sums: &TextRecord, pieces: u64) -> Result<Self> {
         let by = sums.recorded_by;
-        let index_file = open_file(dir, TEXT_INDEX_FILE, by, sums.index.len)?;
-        let rows_file = open_file(dir, TEXT_ROWS_FILE, by, sums.rows.len)?;
-        let index =
-            IndexReader::open(index_file.try_clone()?).map_err(|e| named(TEXT_INDEX_FILE, e))?;
-        let rows =
-            IdListReader::open(rows_file.try_clone()?).map_err(|e| named(TEXT_ROWS_FILE, e))?;
+        let index_file = open_file(files, TEXT_INDEX_FILE, by, sums.index.len)?;
+        let rows_file = open_file(files, TEXT_ROWS_FILE, by, sums.rows.len)?;
+        let index = IndexReader::open(index_file.clone()).map_err(|e| named(TEXT_INDEX_FILE, e))?;
+        let rows = IdListReader::open(rows_file.clone()).map_err(|e| named(TEXT_ROWS_FILE, e))?;
         check_footer(TEXT_INDEX_FILE, by, index.footer_crc(), sums.index_footer)?;
         check_footer(TEXT_ROWS_FILE, by, rows.meta().footer_crc, sums.rows_footer)?;
         // Both files are made for exactly this part's pieces.
@@ -262,7 +266,7 @@ impl TextFiles {
             (TEXT_INDEX_FILE, &self.index_file, self.checksums.0),
             (TEXT_ROWS_FILE, &self.rows_file, self.checksums.1),
         ] {
-            let now = file_checksum(name, file, want.len)?;
+            let now = file_checksum(name, &**file, want.len)?;
             check_sum(name, self.recorded_by, want.len, now, want)?;
         }
         self.index.verify().map_err(|e| named(TEXT_INDEX_FILE, e))?;

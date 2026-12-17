@@ -37,7 +37,9 @@
 //! # What does not belong here
 //!
 //! - File or network I/O, `async`, threads. Crates that touch the disk or the
-//!   network build on these types.
+//!   network build on these types. The one piece of I/O here is the way to
+//!   read a part's files ([`ReadAt`], [`PartFiles`], [`DirFiles`]), so that
+//!   every part reader can be given a source other than a local file.
 //! - Protobuf or OTLP decoding. The raw columns of the span table hold OTLP
 //!   messages as bytes; core never parses them.
 //! - Parquet, the write-ahead log, the manifest, compaction policy, query
@@ -59,6 +61,7 @@ mod part;
 mod payload;
 mod record;
 mod schema;
+mod source;
 mod summary;
 mod summary_batch;
 mod util;
@@ -80,6 +83,7 @@ pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
 pub use record::SpanRecord;
 pub use schema::{Table, annotation_schema, col, log_schema, span_schema, table_of};
+pub use source::{DirFiles, PartFiles, ReadAt, Unavailable, is_unavailable, unavailable_in};
 pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};

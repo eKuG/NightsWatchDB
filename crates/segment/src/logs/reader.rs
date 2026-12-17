@@ -10,12 +10,10 @@ use crate::{PIECES_BLK, PIECES_IDX, SearchLimits, TEXT_INDEX_FILE, TEXT_ROWS_FIL
 use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use nwdb_core::{Error, PartKind, PartMeta, Result, TraceId, col, log_schema};
+use nwdb_core::{DirFiles, Error, PartFiles, PartKind, PartMeta, Result, TraceId, col, log_schema};
 use nwdb_payload::PieceReader;
 use nwdb_textindex::Query;
-use std::fs::{self, File};
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -115,7 +113,12 @@ impl LogPartReader {
     /// No block of `logs.idx` and no data page is read. See
     /// [`verify`](Self::verify) for the rest.
     pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self> {
-        let dir = part_dir.as_ref();
+        Self::open_from(&DirFiles::new(part_dir.as_ref()), meta)
+    }
+
+    /// Like [`open`](Self::open), over the files of the part as `files` gives
+    /// them.
+    pub fn open_from(files: &dyn PartFiles, meta: &PartMeta) -> Result<Self> {
         if meta.kind != PartKind::Logs {
             return Err(Error::corrupt(format!(
                 "the part's metadata is of a {:?} part, not a log part",
@@ -123,16 +126,17 @@ impl LogPartReader {
             )));
         }
         check_log_format_version(meta.format_version)?;
-        let file = File::open(dir.join(LOG_INDEX_FILE))
+        let file = files
+            .open(LOG_INDEX_FILE)
             .map_err(|e| Error::part_file_open(LOG_INDEX_FILE, e))?;
-        let len = file.metadata()?.len();
+        let len = file.size()?;
         if len < FOOTER_BYTES as u64 {
             return Err(bad(format!(
                 "file has {len} bytes, fewer than the {FOOTER_BYTES} of the footer"
             )));
         }
         let mut f = [0u8; FOOTER_BYTES];
-        file.read_exact_at(&mut f, len - FOOTER_BYTES as u64)?;
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)?;
         if &f[0..4] != MAGIC {
             return Err(bad("bad magic: not a log part"));
         }
@@ -211,9 +215,10 @@ impl LogPartReader {
             (TEXT_INDEX_FILE, footer.text_index.len),
             (TEXT_ROWS_FILE, footer.text_rows.len),
         ] {
-            let on_disk = fs::metadata(dir.join(name))
+            let on_disk = files
+                .open(name)
                 .map_err(|e| Error::part_file_open(name, e))?
-                .len();
+                .size()?;
             if on_disk != recorded {
                 return Err(Error::corrupt_in(
                     name,
@@ -230,13 +235,13 @@ impl LogPartReader {
                 ));
             }
         }
-        let store = Arc::new(PieceReader::open_recorded(
-            dir,
+        let store = Arc::new(PieceReader::open_recorded_from(
+            files,
             footer.pieces_blk,
             footer.pieces_idx,
         )?);
         let text = TextFiles::open(
-            dir,
+            files,
             &TextRecord {
                 index: footer.text_index,
                 rows: footer.text_rows,
@@ -248,7 +253,7 @@ impl LogPartReader {
             store.totals().pieces,
         )?;
         let mut logs = Table::open(
-            dir,
+            files,
             LOGS_FILE,
             LOG_INDEX_FILE,
             &log_schema(),
@@ -267,7 +272,7 @@ impl LogPartReader {
             ));
         }
         Ok(Self {
-            dir: dir.to_path_buf(),
+            dir: files.location(),
             meta: meta.clone(),
             footer,
             blocks,

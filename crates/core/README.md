@@ -33,6 +33,14 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   its piece store. For a metric part `rows` is the number of points, `traces`
   the number of series rows, `min_start_ns` and `max_end_ns` the smallest and
   largest point time, `files` its three files and `payload` zero totals.
+- `ReadAt` and `PartFiles`: positioned reads over the files of a part, which
+  every part reader reads through, with `DirFiles` for a local directory and
+  an impl for `std::fs::File`. `read_once` is for bytes the caller keeps (a
+  footer, a whole index, a checksum pass), `prefetch` announces ranges about
+  to be read; both are no-ops for a local file. A source that could not fetch
+  bytes puts `Unavailable` in its `io::Error` (`is_unavailable` tests for it),
+  so readers report an I/O failure and not damage (`unavailable_in` finds it in
+  the chain of sources of a library error).
 - `RecordDecoder` (replaying the write-ahead log) and `PayloadSplitter` with
   `RawColumn`: the interface through which the part writer asks the OTLP crate
   which bytes of a raw column to store out of line, once per distinct content

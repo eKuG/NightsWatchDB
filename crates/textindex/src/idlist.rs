@@ -23,7 +23,7 @@ use crate::codec::{
 };
 use crate::format::{corrupt, le32, le64};
 use crate::ids::is_ascending;
-use crate::source::{ReadAt, Sink, read_checked};
+use crate::source::{ReadAt, Sink, read_checked, read_checked_once};
 
 const MAGIC: &[u8; 4] = b"NWIL";
 const VERSION: u32 = 2;
@@ -207,7 +207,7 @@ impl<S: ReadAt> IdListReader<S> {
             return corrupt("file is too short to be an id-list file");
         }
         let mut f = [0u8; FOOTER];
-        src.read_exact_at(&mut f, len - FOOTER as u64)?;
+        src.read_once(&mut f, len - FOOTER as u64)?;
         if &f[36..40] != MAGIC {
             return corrupt("not an id-list file: bad magic");
         }
@@ -222,7 +222,7 @@ impl<S: ReadAt> IdListReader<S> {
         if index_len > body || index_offset != body - index_len {
             return corrupt("group index does not fit the file");
         }
-        let index = read_checked(&src, len, index_offset, index_len, "group index")?;
+        let index = read_checked_once(&src, len, index_offset, index_len, "group index")?;
         if crc32c::crc32c_append(crc32c::crc32c(&index), &f[..32]) != u32_at(32) {
             return corrupt("footer checksum mismatch");
         }

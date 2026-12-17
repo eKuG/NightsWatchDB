@@ -26,7 +26,7 @@ use crate::format::{
 };
 use crate::ids::DocIds;
 use crate::meta::IndexMeta;
-use crate::source::{ReadAt, read_checked};
+use crate::source::{ReadAt, read_checked_once};
 use crate::tokenizer::{LONG_MARK, MAX_KEY_LEN, MAX_TOKEN_LEN, long_aware_key};
 
 /// Bytes a cursor reads ahead when it walks a posting list block by block,
@@ -176,7 +176,7 @@ impl Segment {
         let (mut crc, mut done) = (0u32, 0u64);
         while done < total {
             let n = (total - done).min(buf.len() as u64) as usize;
-            src.read_exact_at(&mut buf[..n], self.postings_at + done)?;
+            src.read_once(&mut buf[..n], self.postings_at + done)?;
             crc = crc32c::crc32c_append(crc, &buf[..n]);
             done += n as u64;
         }
@@ -664,14 +664,14 @@ impl<S: ReadAt> IndexReader<S> {
             return corrupt("file is too short to be an index");
         }
         let mut fb = [0u8; FOOTER];
-        src.read_exact_at(&mut fb, len - FOOTER as u64)?;
+        src.read_once(&mut fb, len - FOOTER as u64)?;
         let (f, stored_crc) = decode_footer(&fb)?;
         let after_segments = len - FOOTER as u64;
         let dir_len = u64::from(f.segments) * DIR_ENTRY as u64;
         if dir_len > after_segments || f.directory_offset != after_segments - dir_len {
             return corrupt("directory does not fit the file");
         }
-        let dir = read_checked(&src, len, f.directory_offset, dir_len, "directory")?;
+        let dir = read_checked_once(&src, len, f.directory_offset, dir_len, "directory")?;
         if footer_crc(&dir, &fb) != stored_crc {
             return corrupt("footer checksum mismatch");
         }
@@ -699,7 +699,7 @@ impl<S: ReadAt> IndexReader<S> {
             };
             Self::check_entry(&e, prev_hi)?;
             let sparse_at = e.offset + e.postings_len + e.dict_len;
-            let raw_sparse = read_checked(&src, len, sparse_at, e.sparse_len, "sparse index")?;
+            let raw_sparse = read_checked_once(&src, len, sparse_at, e.sparse_len, "sparse index")?;
             if crc32c::crc32c(&raw_sparse) != e.sparse_crc {
                 return corrupt("sparse index checksum mismatch");
             }

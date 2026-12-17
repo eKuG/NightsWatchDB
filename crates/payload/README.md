@@ -154,7 +154,13 @@ because their checksum differs. A `pieces.blk` of the same length alone, with
 this store's `pieces.idx`, is not refused by open, which does not read the
 blocks: its blocks are caught by their checksums when they are read and by
 `verify`. `PieceReader::open(dir)` is the same
-without a record to compare with. Either way `pieces.idx` is checked completely
+without a record to compare with. Both wrap a local directory;
+`open_from(files)` and `open_recorded_from(files, blocks, index)` take any
+`nwdb_core::PartFiles`, and the reader holds its two files as
+`Arc<dyn ReadAt>`. `pieces.idx` and the checksum passes are read with
+`read_once`, and `read_sorted` passes the ranges of the blocks it is about to
+read to `prefetch` first (a no-op for a local file). A read that fails with
+`Unavailable` is `Error::Io`. Either way `pieces.idx` is checked completely
 and the length of `pieces.blk` is compared with what the table says. A block is
 read with a positioned read, its CRC-32C is checked every time it is
 decompressed, and the decompressed length must equal the recorded one: any
