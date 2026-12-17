@@ -2489,11 +2489,17 @@ dependencies = [
 name = "nwdb-store"
 version = "0.0.1"
 dependencies = [
+ "arrow-array",
+ "arrow-select",
  "bytes",
  "futures",
  "nwdb-core",
  "nwdb-manifest",
+ "nwdb-payload",
+ "nwdb-segment",
+ "nwdb-textindex",
  "object_store",
+ "rand 0.9.5",
  "tempfile",
  "tokio",
  "url",

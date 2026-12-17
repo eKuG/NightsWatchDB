@@ -15,13 +15,19 @@ use std::path::Path;
 use bytes::Bytes;
 
 mod bucket;
+mod cache;
 pub mod conformance;
+mod counted;
 mod object;
+mod part;
 mod runtime;
 pub mod testing;
 
 pub use bucket::BucketVersionFiles;
+pub use cache::{BLOCK_SIZE, BlockCache, BlockKey};
+pub use counted::{Counted, Counts};
 pub use object::ObjectRemote;
+pub use part::{DeleteQueue, PartSet, Tiered, delete_part, part_key};
 
 /// The result of [`Remote::put_if_absent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

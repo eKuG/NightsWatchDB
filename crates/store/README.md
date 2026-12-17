@@ -108,6 +108,40 @@ from three rules, and a violation of any is `Error::Fatal`, never `Conflict`
 It assumes a list right after a create sees the created object (true for S3,
 Azure and GCS; the conformance set checks it).
 
+## Reading a part that lives in a bucket
+
+`PartSet` is the sources of one part. It is built from the `Remote`, a shared
+`BlockCache`, the part's id, the part's files as (name, size) exactly as the
+manifest records them, and optionally the local directory that holds them. It
+implements `nwdb_core::PartFiles`: `open(name)` returns the one shared source
+of that file (a `Tiered`), and a name the part does not have is `NotFound`.
+Objects are named `parts/<20-digit id>/<name>`. Sizes are trusted: no request
+asks the bucket for a size, and no request is a suffix range.
+
+A `Tiered` reads the local file while there is one and the bucket after.
+Remote, `read_exact_at` goes through the block cache (256 KiB blocks, bounded
+in bytes, least recently used out first; the missing blocks of one read come
+in one request); `read_once` fetches exactly the range and caches nothing;
+`prefetch` fetches the missing blocks of all its ranges in one `get_ranges`
+call. Every failure of the bucket, a missing object included, is an
+`io::Error` that carries `nwdb_core::Unavailable`, so readers report it as an
+I/O failure and never as damage. Two threads that miss the same block may both
+fetch it; the bytes are the same.
+
+`PartSet::evict_local()` renames the local directory to `<id>.tmp`, takes
+every open file out of the sources (waiting for reads in flight), removes the
+directory and returns the bytes freed. Reads running at the same time never
+fail and never see other bytes; later reads go to the bucket.
+
+Every `Tiered` keeps the part's shared inner object alive. After
+`PartSet::doom()` (the part left the manifest), the last holder to let go
+pushes the part id on a `DeleteQueue` (a leaf lock; no I/O in any `Drop`).
+The maintenance thread drains it and calls `delete_part`, which deletes the
+part's objects and does not mind objects that are already gone.
+
+`Counted` wraps any `Remote` and counts calls and bytes per kind. Take a
+`snapshot()` before and after a step and subtract them; `Counts` prints.
+
 ## Test helpers
 
 * `testing::Faulty` wraps any `Remote`: fail the nth call of a kind, either
