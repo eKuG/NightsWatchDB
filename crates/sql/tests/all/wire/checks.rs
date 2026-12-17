@@ -303,20 +303,31 @@ async fn prepared_statements_hold_a_bounded_multiple_of_their_text() {
         let mut c = Client::connect(srv.addr).await;
         let sql = format!("select 1 as v where 1 in ({})", ones(64 * 1024));
         let k = 4;
-        let mut msgs: Vec<Vec<u8>> = (0..k).map(|i| parse(&format!("s{i}"), &sql, &[])).collect();
-        msgs.push(sync());
-        c.send_all(&msgs).await;
-        let r = c.until_ready().await;
-        assert!(r.errors().is_empty(), "{:?}", r.errors());
-        assert_eq!(r.tags(), format!("{}Z", "1".repeat(k)));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let with = alloc::live();
-        let mut msgs: Vec<Vec<u8>> = (0..k).map(|i| close(b'S', &format!("s{i}"))).collect();
-        msgs.push(sync());
-        c.send_all(&msgs).await;
-        c.until_ready().await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let held = with.saturating_sub(alloc::live());
+        // The count of live bytes is the whole process's, and the other tests of this binary
+        // allocate and free while this one runs: what they free between the two readings is
+        // added to what the statements seem to hold, and what they allocate is taken off it. One
+        // round can be off either way, so the middle of three rounds is judged.
+        let mut rounds = Vec::new();
+        for _ in 0..3 {
+            let mut msgs: Vec<Vec<u8>> =
+                (0..k).map(|i| parse(&format!("s{i}"), &sql, &[])).collect();
+            msgs.push(sync());
+            c.send_all(&msgs).await;
+            let r = c.until_ready().await;
+            assert!(r.errors().is_empty(), "{:?}", r.errors());
+            assert_eq!(r.tags(), format!("{}Z", "1".repeat(k)));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let with = alloc::live();
+            let mut msgs: Vec<Vec<u8>> =
+                (0..k).map(|i| close(b'S', &format!("s{i}"))).collect();
+            msgs.push(sync());
+            c.send_all(&msgs).await;
+            c.until_ready().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            rounds.push(with.saturating_sub(alloc::live()));
+        }
+        rounds.sort_unstable();
+        let held = rounds[1];
         let text = k * sql.len();
         let times = held as f64 / text as f64;
         eprintln!("{k} statements of {} bytes hold {held} bytes ({times:.0}x)", sql.len());
