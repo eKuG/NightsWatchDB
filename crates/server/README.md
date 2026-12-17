@@ -136,12 +136,67 @@ Both `--flag value` and `--flag=value` work.
 | `--retention` | `NWDB_RETENTION` | unset: keep everything; otherwise a positive whole number and a unit `s`, `m`, `h` or `d`, such as `7d` |
 | `--no-compaction` | `NWDB_NO_COMPACTION` | off; a switch like `--accept-lost-log`: do not merge parts |
 | `--compaction-quiet` | `NWDB_COMPACTION_QUIET` | `60s`; the same syntax as `--retention` |
+| `--object-store` | `NWDB_OBJECT_STORE` | unset: local mode, the files in the data directory are the database; otherwise a bucket URL (see Bucket mode) |
+| `--local-bytes` | `NWDB_LOCAL_BYTES` | `21474836480` (20 GiB); a whole number of bytes; bucket mode only |
+| `--store-cache-bytes` | `NWDB_STORE_CACHE_BYTES` | `268435456` (256 MiB); a whole number of bytes; bucket mode only |
+| `--take-over` | `NWDB_TAKE_OVER` | off; a switch like `--accept-lost-log`; bucket mode only |
+| `--discard-local-log` | none | off; a switch; bucket mode only; the command line only |
 | `--help` | | print the options |
 | `--version` | | print the version |
 
 Addresses are `IP:PORT`; host names are not resolved. The data directory is
 locked: a second process on the same directory fails to start. An argument or
 a `NWDB_*` variable that is not valid UTF-8 is a usage error (exit code 2).
+
+### Bucket mode
+
+`--object-store URL` keeps the manifest and the parts in an object store:
+`az://container/prefix`, `s3://bucket/prefix`, `gs://bucket/prefix`,
+`file:///dir` or `memory://` (the last two are for tests). The container or
+bucket must exist; the server does not create it. Credentials come from the
+environment variables of the provider (`AZURE_STORAGE_ACCOUNT_NAME`,
+`AZURE_STORAGE_ACCOUNT_KEY` and the others, `AWS_*`, `GOOGLE_*`; the store
+crate's README lists them). The data directory then holds the write-ahead log,
+a `node-id` file and the most recent parts, at most `--local-bytes` of them;
+older parts are read from the bucket through a block cache of
+`--store-cache-bytes` of memory. The engine README, "Bucket mode", says what is
+written when. Without `--object-store` nothing changes: the database is the
+files in the data directory.
+
+At start in bucket mode one line names the bucket (scheme, container and
+prefix only; a query string or user info in the URL is never printed) and the
+two bounds. `GET /api/v1/stats` gains an object `bucket_requests`: the calls
+and bytes the process has asked of the bucket since it started, by kind
+(`puts`, `conditional_puts`, `gets`, `range_gets`, `multi_gets`, `ranges`,
+`lists`, `deletes`, `bytes_up`, `bytes_down`). It is absent in local mode; no
+other field changes.
+
+One process owns a bucket. Three more switches decide what a start may do to
+the owner:
+
+- `--take-over` (`NWDB_TAKE_OVER`): set it for a deployment whose disk is
+  disposable. It lets a node with an empty disk take a bucket whose manifest
+  names another writer. That writer stops at its next commit, and what it
+  acknowledged after its last flush is lost. Without it such a start is
+  refused and nothing in the bucket is changed.
+- `--discard-local-log`: for a node whose id is no longer the manifest's
+  writer (another node took the bucket). It deletes this node's `wal/` and
+  local `parts/`, giving up the records this node acknowledged after its last
+  flush, and takes the bucket back. It is a command-line flag only: the
+  environment variable of that name is not read, so a template that sets
+  variables cannot discard a log by accident.
+- `--local-bytes`, `--store-cache-bytes`, `--take-over` and
+  `--discard-local-log` without `--object-store` are usage errors (exit code 2).
+
+A fatal engine error ends the process with exit code 1. When it is the older of
+two writers finding out that another one owns the bucket, the last line says
+`another writer owns the bucket`.
+
+The cargo feature `object-store`, on by default, adds the Azure, S3 and GCS
+clients. A build without it (`--no-default-features --features sql`) still
+opens `file://` and `memory://` and refuses the other schemes at start with a
+message that names the feature. `scripts/bucket-check.sh` runs the whole
+life cycle against the Azurite emulator.
 
 ### SQL endpoint
 

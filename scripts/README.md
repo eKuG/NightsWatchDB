@@ -198,6 +198,51 @@ network and volume; the images stay.
 scripts/semconv-check.sh
 ```
 
+## bucket-check.sh
+
+Checks bucket mode end to end against the Azurite emulator (the image
+`mcr.microsoft.com/azure-storage/azurite:3.38.0-arm64`, or `-amd64` on other
+machines), with the server image `nightswatchdb:e2e` built as `e2e.sh` does it.
+Needs Docker and `python3` (standard library only). The server takes OTLP over
+gRPC only, so a Collector container forwards hand-written JSON, as in
+`semconv-check.sh`.
+
+The script creates the storage container (neither Azurite nor the database
+does), ingests spans, logs, metric points and an annotation, waits for the
+flush and records the answers of fixed queries over the HTTP API and `psql`.
+Then:
+
+- every part the newest manifest names is in the bucket with every file at its
+  recorded size, and nothing else is under `parts/`;
+- a second server on an empty disk without `--take-over` exits non-zero, its
+  last lines name the writer and the flag, and the bucket gains no manifest
+  version;
+- after a clean stop and the removal of the first server's disk, a server on
+  a new empty disk with `--take-over` gives every recorded answer and uploads
+  no part;
+- a copy of a bucket-mode disk started in local mode is refused (this check
+  needs the engine to refuse a directory that holds a `node-id`; it is marked
+  in the output);
+- a third server with `--take-over` makes the older one exit by itself with a
+  last line saying another writer owns the bucket; the bucket is whole after the
+  newer one restarts;
+- with `--local-bytes 1` the local parts go away, the answers do not change and
+  the stats show ranged reads of the bucket;
+- `NWDB_DISCARD_LOCAL_LOG=1` in the environment does not let a replaced node
+  start; the flag on the command line does.
+
+Compaction is off in every server, so the bucket does not change between
+checks. The emulator's development key is read at run time from the Azurite
+image (a constant in the emulator's source) and kept in a shell variable
+for the helper `bucket-check.py`, which creates the container and lists the
+bucket; no key is stored in the repository. If it cannot be read, the script
+fails. Output, exit code and clean-up are as for `semconv-check.sh`; it ends
+with `OK: N checks`.
+
+```sh
+scripts/bucket-check.sh
+```
+
 ## bench.sh
 
 Benchmarks the server image: one dataset on one resource profile.

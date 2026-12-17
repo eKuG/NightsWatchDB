@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// What the process was asked to do.
+// One value of this type exists, at start-up; boxing the config would only
+// change every place that matches on it.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     /// Run the server.
@@ -40,6 +43,19 @@ pub struct Config {
     /// How long a window must go without a new part before its parts are
     /// merged into one; `None` is the engine's default (see the README).
     pub compaction_quiet: Option<Duration>,
+    /// The object store URL; `None` is local mode (see the README).
+    pub object_store: Option<String>,
+    /// Most bytes of parts kept on the local disk in bucket mode; `None` is
+    /// the engine's default.
+    pub local_bytes: Option<u64>,
+    /// Bytes of memory for blocks read from the bucket; `None` is the
+    /// engine's default.
+    pub store_cache_bytes: Option<u64>,
+    /// Let a node with an empty disk take a bucket another writer owns.
+    pub take_over: bool,
+    /// Delete the local log and parts of a node that was replaced. Only ever
+    /// set by the command line.
+    pub discard_local_log: bool,
 }
 
 /// The text printed by `--help`.
@@ -72,6 +88,32 @@ Options (each also reads an environment variable; a flag wins):
                            same syntax as --retention; a time window that has
                            received no new part for this long is merged into
                            one part
+  --object-store URL       NWDB_OBJECT_STORE     [off: local disk only]
+                           keep the manifest and the parts in a bucket:
+                           az://container/prefix, s3://bucket/prefix,
+                           gs://bucket/prefix, file:///dir or memory://.
+                           Credentials come from the AZURE_*, AWS_* and
+                           GOOGLE_* environment variables. The data directory
+                           then keeps only the write-ahead log, a node id and
+                           the most recent parts
+  --local-bytes N          NWDB_LOCAL_BYTES      [21474836480]
+                           bucket mode: the most bytes of parts kept on the
+                           local disk; older parts are read from the bucket
+  --store-cache-bytes N    NWDB_STORE_CACHE_BYTES [268435456]
+                           bucket mode: bytes of memory for blocks read from
+                           the bucket
+  --take-over              NWDB_TAKE_OVER        [off]
+                           bucket mode: set it for a deployment whose disk is
+                           disposable. A node with an empty disk may then take
+                           a bucket whose manifest names another writer; that
+                           writer stops at its next commit, and what it
+                           acknowledged after its last flush is lost
+  --discard-local-log                            [off]
+                           bucket mode, command line only (no environment
+                           variable): a node that another writer replaced
+                           deletes its local write-ahead log and local parts,
+                           giving up the records it acknowledged after its
+                           last flush, and takes the bucket back
   --help                   print this text
   --version                print the version
 
@@ -95,6 +137,11 @@ pub fn parse(
     let mut quiet = None;
     let mut accept_lost_log = false;
     let mut no_compaction = false;
+    let mut discard_local_log = false;
+    let mut take_over_flag = false;
+    let mut object_store = None;
+    let mut local_bytes = None;
+    let mut cache_bytes = None;
     let mut args = args.into_iter().map(|a| {
         a.into_string()
             .map_err(|a| format!("argument {a:?} is not valid UTF-8"))
@@ -105,14 +152,18 @@ pub fn parse(
             Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
             _ => (arg, None),
         };
-        if name == "--accept-lost-log" || name == "--no-compaction" {
+        if matches!(
+            name.as_str(),
+            "--accept-lost-log" | "--no-compaction" | "--take-over" | "--discard-local-log"
+        ) {
             if inline.is_some() {
                 return Err(format!("`{name}` takes no value"));
             }
-            if name == "--accept-lost-log" {
-                accept_lost_log = true;
-            } else {
-                no_compaction = true;
+            match name.as_str() {
+                "--accept-lost-log" => accept_lost_log = true,
+                "--no-compaction" => no_compaction = true,
+                "--take-over" => take_over_flag = true,
+                _ => discard_local_log = true,
             }
             continue;
         }
@@ -126,6 +177,9 @@ pub fn parse(
             "--api-allowed-hosts" => &mut hosts,
             "--retention" => &mut retention,
             "--compaction-quiet" => &mut quiet,
+            "--object-store" => &mut object_store,
+            "--local-bytes" => &mut local_bytes,
+            "--store-cache-bytes" => &mut cache_bytes,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = match inline {
@@ -195,7 +249,51 @@ pub fn parse(
             other => Err(format!("{var} `{other}` is not one of 1, true, 0, false")),
         }
     };
+    // A flag is parsed as given; an empty variable counts as unset.
+    let bytes = |flag: Option<String>, var: &str, what: &str| -> Result<Option<u64>, String> {
+        let text = match flag {
+            Some(v) => v,
+            None => match pick(None, var, "")?.as_str() {
+                "" => return Ok(None),
+                v => v.to_owned(),
+            },
+        };
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("{what} `{text}` is not a whole number of bytes"));
+        }
+        text.parse()
+            .map(Some)
+            .map_err(|_| format!("{what} `{text}` is too large"))
+    };
+    let local_bytes = bytes(local_bytes, "NWDB_LOCAL_BYTES", "local bytes")?;
+    let store_cache_bytes = bytes(cache_bytes, "NWDB_STORE_CACHE_BYTES", "store cache bytes")?;
+    let take_over = switch(take_over_flag, "NWDB_TAKE_OVER")?;
+    let object_store = match object_store {
+        Some(v) if v.is_empty() => return Err("`--object-store` needs a URL".to_owned()),
+        Some(v) => Some(v),
+        None => match pick(None, "NWDB_OBJECT_STORE", "")?.as_str() {
+            "" => None,
+            v => Some(v.to_owned()),
+        },
+    };
+    if object_store.is_none() {
+        for (given, what) in [
+            (local_bytes.is_some(), "--local-bytes"),
+            (store_cache_bytes.is_some(), "--store-cache-bytes"),
+            (take_over, "--take-over"),
+            (discard_local_log, "--discard-local-log"),
+        ] {
+            if given {
+                return Err(format!("{what} needs --object-store"));
+            }
+        }
+    }
     Ok(Command::Run(Config {
+        object_store,
+        local_bytes,
+        store_cache_bytes,
+        take_over,
+        discard_local_log,
         data_dir: pick(data_dir, "NWDB_DATA_DIR", "./data")?.into(),
         otlp_grpc_addr: addr(
             pick(otlp, "NWDB_OTLP_GRPC_ADDR", "127.0.0.1:4317")?,
@@ -457,5 +555,91 @@ mod tests {
         assert!(r.unwrap_err().contains("NWDB_DATA_DIR"));
         let var = bad;
         assert!(parse([], move |k| (k == "NWDB_API_ADDR").then(|| var.clone())).is_err());
+    }
+
+    #[test]
+    fn bucket_flags_and_their_variables() {
+        let get = |args: &[&str], env: &[(&str, &str)]| match run(args, env) {
+            Ok(Command::Run(c)) => Ok(c),
+            Ok(_) => panic!(),
+            Err(e) => Err(e),
+        };
+        let c = get(&[], &[]).unwrap();
+        assert_eq!(c.object_store, None);
+        assert_eq!((c.local_bytes, c.store_cache_bytes), (None, None));
+        assert!(!c.take_over && !c.discard_local_log);
+
+        let c = get(
+            &["--object-store=az://box/p", "--local-bytes", "1000"],
+            &[
+                ("NWDB_STORE_CACHE_BYTES", "77"),
+                ("NWDB_TAKE_OVER", "1"),
+                ("NWDB_LOCAL_BYTES", "5"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(c.object_store.as_deref(), Some("az://box/p"));
+        assert_eq!(c.local_bytes, Some(1000), "the flag wins");
+        assert_eq!(c.store_cache_bytes, Some(77));
+        assert!(c.take_over && !c.discard_local_log);
+
+        let c = get(&[], &[("NWDB_OBJECT_STORE", "memory://")]).unwrap();
+        assert_eq!(c.object_store.as_deref(), Some("memory://"));
+        // An empty variable is unset.
+        assert_eq!(
+            get(&[], &[("NWDB_OBJECT_STORE", "")]).unwrap().object_store,
+            None
+        );
+
+        for bad in ["", "-1", "1k", "1.5", " 1", "99999999999999999999999"] {
+            assert!(
+                get(&["--object-store=memory://", "--local-bytes", bad], &[]).is_err(),
+                "`{bad}`"
+            );
+        }
+        assert!(get(&["--object-store"], &[]).is_err());
+        assert!(get(&["--object-store="], &[]).is_err());
+        assert!(get(&["--take-over=1", "--object-store=memory://"], &[]).is_err());
+    }
+
+    #[test]
+    fn bucket_options_without_a_bucket_are_errors() {
+        for args in [
+            &["--local-bytes", "1"][..],
+            &["--store-cache-bytes", "1"],
+            &["--take-over"],
+            &["--discard-local-log"],
+        ] {
+            let e = run(args, &[]).unwrap_err();
+            assert!(e.contains("needs --object-store"), "{args:?}: {e}");
+        }
+        for (var, v) in [
+            ("NWDB_LOCAL_BYTES", "1"),
+            ("NWDB_STORE_CACHE_BYTES", "1"),
+            ("NWDB_TAKE_OVER", "1"),
+        ] {
+            assert!(run(&[], &[(var, v)]).is_err(), "{var}");
+        }
+        // A variable that says no is not "given".
+        assert!(run(&[], &[("NWDB_TAKE_OVER", "0")]).is_ok());
+    }
+
+    #[test]
+    fn discard_local_log_is_never_read_from_the_environment() {
+        let env = [
+            ("NWDB_DISCARD_LOCAL_LOG", "1"),
+            ("DISCARD_LOCAL_LOG", "1"),
+            ("NWDB_OBJECT_STORE", "memory://"),
+        ];
+        let Ok(Command::Run(c)) = run(&[], &env) else {
+            panic!()
+        };
+        assert!(!c.discard_local_log);
+        let Ok(Command::Run(c)) = run(&["--discard-local-log"], &env) else {
+            panic!()
+        };
+        assert!(c.discard_local_log);
+        // The variable alone, without a bucket, is not an error either.
+        assert!(run(&[], &[("NWDB_DISCARD_LOCAL_LOG", "1")]).is_ok());
     }
 }

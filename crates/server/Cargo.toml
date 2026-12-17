@@ -16,15 +16,19 @@ name = "nightswatchdb"
 path = "src/main.rs"
 
 [features]
-default = ["sql"]
+default = ["sql", "object-store"]
 # The PostgreSQL wire endpoint. Only the binary uses it; the library does not
 # link the SQL library, so the test binaries stay small.
 sql = ["dep:nwdb-sql"]
+# The Azure, S3 and GCS clients for `--object-store`. Without it only file://
+# and memory:// work.
+object-store = ["nwdb-store/cloud"]
 
 [dependencies]
 nwdb-sql = { path = "../sql", optional = true }
 nwdb-core = { path = "../core" }
 nwdb-engine = { path = "../engine" }
+nwdb-store = { path = "../store" }
 nwdb-otlp = { path = "../otlp" }
 nwdb-otap = { path = "../otap" }
 nwdb-wal = { path = "../wal" }

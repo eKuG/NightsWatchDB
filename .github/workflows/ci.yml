@@ -79,3 +79,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/semconv-check.sh
+
+  # Builds the container image and runs bucket mode against the Azurite
+  # emulator: ingest, flush, take over from an empty disk, two writers,
+  # eviction.
+  bucket:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/bucket-check.sh

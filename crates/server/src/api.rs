@@ -600,6 +600,20 @@ async fn stats(State(api): State<Api>) -> Response {
         "metric_points": s.metric_points,
         "metric_points_deduplicated": s.metric_points_deduplicated,
     });
+    if let Some(c) = api.engine.request_counts() {
+        body["bucket_requests"] = json!({
+            "puts": c.puts,
+            "conditional_puts": c.conditional_puts,
+            "gets": c.gets,
+            "range_gets": c.range_gets,
+            "multi_gets": c.multi_gets,
+            "ranges": c.ranges,
+            "lists": c.lists,
+            "deletes": c.deletes,
+            "bytes_up": c.bytes_up,
+            "bytes_down": c.bytes_down,
+        });
+    }
     for (name, n) in api.arrow.fields() {
         body[name] = n.into();
     }

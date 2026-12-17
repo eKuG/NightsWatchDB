@@ -144,6 +144,13 @@ async fn run(config: Config) -> ExitCode {
     let mut options = ServerOptions::new(&config.data_dir);
     options.otlp_grpc_addr = config.otlp_grpc_addr;
     options.api_addr = config.api_addr;
+    options.engine.store = match nwdb_server::store::store_options(&config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nightswatchdb: {e}");
+            return ExitCode::from(2);
+        }
+    };
     options.api_allowed_hosts = config.api_allowed_hosts;
     options.engine.accept_lost_log = config.accept_lost_log;
     options.engine.retention = config.retention;
@@ -157,6 +164,20 @@ async fn run(config: Config) -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         config.data_dir.display()
     );
+    if let (Some(url), Some(store)) = (&config.object_store, &options.engine.store) {
+        eprintln!(
+            "nightswatchdb: bucket mode on {}: at most {} bytes of parts on the local disk, \
+             {} bytes of block cache{}",
+            nwdb_server::store::redact_url(url),
+            store.local_bytes,
+            store.cache_bytes,
+            if store.take_over {
+                ", take-over allowed"
+            } else {
+                ""
+            }
+        );
+    }
     // Recovery can take long. A signal that arrives meanwhile ends the process
     // at once: nothing has been accepted yet, and recovery is redone at the
     // next start.
@@ -169,6 +190,21 @@ async fn run(config: Config) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("nightswatchdb: cannot start: {e}");
+            if e.to_string().contains("take_over") {
+                eprintln!(
+                    "nightswatchdb: the bucket belongs to another writer. To take it over, \
+                     stopping that writer at its next commit and losing what it \
+                     acknowledged after its last flush, pass --take-over (or set \
+                     NWDB_TAKE_OVER=1)."
+                );
+            }
+            if e.to_string().contains("discard_local_log") {
+                eprintln!(
+                    "nightswatchdb: this node was replaced by another writer. To delete its \
+                     local log and parts and take the bucket back, pass --discard-local-log \
+                     (a command-line flag only; no environment variable sets it)."
+                );
+            }
             if e.to_string().contains("accept_lost_log") {
                 eprintln!(
                     "nightswatchdb: log files were lost. To start anyway and give up the \
@@ -222,6 +258,11 @@ async fn run(config: Config) -> ExitCode {
         () = server.fatal() => { eprintln!("fatal engine error, shutting down"); true }
     };
     let mut failed = fatal;
+    let fatal_error = if fatal {
+        server.engine().stats().last_error
+    } else {
+        None
+    };
     // The write-ahead log makes a quick exit safe: what was acknowledged is
     // replayed at the next start. A second signal asks for exactly that.
     // The SQL sessions end first: their scans read the engine, which the
@@ -241,6 +282,14 @@ async fn run(config: Config) -> ExitCode {
     if let Err(e) = result {
         eprintln!("error during shutdown: {e}");
         failed = true;
+    }
+    if let Some(e) = fatal_error {
+        // Last on purpose: this is what an operator reads first.
+        if e.contains("another writer") {
+            eprintln!("nightswatchdb: another writer owns the bucket, stopping: {e}");
+        } else {
+            eprintln!("nightswatchdb: stopped on a fatal engine error: {e}");
+        }
     }
     if failed {
         ExitCode::FAILURE

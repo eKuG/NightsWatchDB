@@ -9,6 +9,7 @@ pub mod config;
 mod door;
 pub mod limits;
 mod serve;
+pub mod store;
 
 pub use door::{
     DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, METRICS_DOOR_FACTOR,
