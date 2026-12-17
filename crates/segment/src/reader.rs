@@ -48,7 +48,7 @@ use nwdb_payload::rope::{self, RopeError, Segment};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-    ParquetRecordBatchReaderBuilder, RowSelection,
+    ParquetRecordBatchReaderBuilder, RowSelection, RowSelectionPolicy,
 };
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
@@ -943,7 +943,14 @@ impl Table {
                     .with_batch_size(self.batch_rows[group])
                     .with_row_groups(vec![group]);
             if let Some(selection) = selection {
-                builder = builder.with_row_selection(selection);
+                // Selectors skip the pages that hold no selected row. The
+                // default policy turns a scattered selection into a mask,
+                // which reads every page of the column, and the pages outside
+                // the announced ranges would each be a request on a remote
+                // source.
+                builder = builder
+                    .with_row_selection(selection)
+                    .with_row_selection_policy(RowSelectionPolicy::Selectors);
             }
             if let Some(p) = projection {
                 builder = builder.with_projection(p.mask.clone());

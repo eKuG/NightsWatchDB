@@ -123,9 +123,13 @@ Remote, `read_exact_at` goes through the block cache (256 KiB blocks, bounded
 in bytes, least recently used out first; the missing blocks of one read come
 in one request); `read_once` fetches exactly the range and caches nothing;
 `prefetch` fetches the missing blocks of all its ranges in one `get_ranges`
-call. Every failure of the bucket, a missing object included, is an
-`io::Error` that carries `nwdb_core::Unavailable`, so readers report it as an
-I/O failure and never as damage. Two threads that miss the same block may both
+call. A failure to reach the bucket (a timeout, a connection error, any other
+error of the call) is an `io::Error` that carries `nwdb_core::Unavailable`, so
+readers report it as an I/O failure and never as damage. An object that is not
+there (`NotFound`) and an answer of the wrong length carry no marker, are
+`UnexpectedEof` (the kind readers report as damage) and name the part and the
+file, so readers report a damaged part as they do for a local file that is
+missing or short. Two threads that miss the same block may both
 fetch it; the bytes are the same.
 
 `PartSet::evict_local()` renames the local directory to `<id>.tmp`, takes

@@ -13,10 +13,17 @@ struct Mem {
     files: Mutex<BTreeMap<u64, Vec<u8>>>,
     fatal_create: AtomicBool,
     no_prune_on_commit: bool,
+    /// Set for one `list` call: it tells the test it is inside, then waits.
+    list_gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl VersionFiles for Mem {
     fn list(&self) -> Result<Vec<u64>> {
+        let gate = self.list_gate.lock().unwrap().take();
+        if let Some((inside, release)) = gate {
+            inside.send(()).unwrap();
+            release.recv().unwrap();
+        }
         Ok(self.files.lock().unwrap().keys().copied().collect())
     }
     fn read(&self, version: u64) -> Result<Option<Vec<u8>>> {
@@ -179,4 +186,40 @@ fn must_exist_on_empty_files_is_not_found() {
     .err()
     .unwrap();
     assert!(matches!(err, Error::NotFound(_)), "{err}");
+}
+
+#[test]
+fn a_commit_does_not_wait_for_a_prune_that_is_listing() {
+    let files = Arc::new(Mem {
+        no_prune_on_commit: true,
+        ..Mem::default()
+    });
+    let m = Arc::new(open(files.clone(), 2));
+    for _ in 0..5 {
+        m.commit(Edit::default()).unwrap();
+    }
+    let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *files.list_gate.lock().unwrap() = Some((inside_tx, release_rx));
+    let pruner = {
+        let m = m.clone();
+        std::thread::spawn(move || m.prune().unwrap())
+    };
+    inside_rx.recv().unwrap();
+    // The prune is inside `list` now. The commit runs on its own thread so
+    // that a wait on the writer lock fails the test instead of hanging it.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let committer = {
+        let m = m.clone();
+        std::thread::spawn(move || done_tx.send(m.commit(Edit::default()).is_ok()))
+    };
+    let committed = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+    release_tx.send(()).unwrap();
+    pruner.join().unwrap();
+    committer.join().unwrap().ok();
+    assert_eq!(committed, Ok(true), "the commit waited for the prune");
+    // The prune decided on the version it saw: 5 and 6 are kept at least.
+    let left = files.list().unwrap();
+    assert!(left.contains(&5) && left.contains(&6), "{left:?}");
+    assert!(!left.contains(&1), "{left:?}");
 }

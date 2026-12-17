@@ -87,8 +87,35 @@ fn eof() -> io::Error {
 }
 
 impl Tiered {
-    fn unavailable(&self, e: io::Error) -> io::Error {
-        Unavailable::error(format!("{}: {e}", self.key))
+    /// A failed call of the bucket. Only a failure to reach it is
+    /// `Unavailable`, which readers report as an I/O failure to try again. An
+    /// object that is not there, or a store that says the object ends early,
+    /// is a damaged part, as a local file that is missing or short is. Both
+    /// come out as `UnexpectedEof`, the kind the readers already report as
+    /// damage: an object that is not there holds none of the bytes the
+    /// manifest records for it.
+    fn remote_failed(&self, e: io::Error) -> io::Error {
+        match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof => io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "part {} file {} ({}): the object is missing or ends early in the store: {e}",
+                    self.part.id, self.part.files[self.file as usize].0, self.key
+                ),
+            ),
+            _ => Unavailable::error(format!("{}: {e}", self.key)),
+        }
+    }
+
+    /// The store answered with `got` bytes where `want` were asked for.
+    fn wrong_length(&self, got: u64, want: u64) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "part {} file {} ({}): the store returned {got} bytes, {want} were asked for",
+                self.part.id, self.part.files[self.file as usize].0, self.key
+            ),
+        )
     }
 
     fn has_local(&self) -> bool {
@@ -149,9 +176,9 @@ impl Tiered {
                 .part
                 .remote
                 .get_range(&self.key, want.clone())
-                .map_err(|e| self.unavailable(e))?;
+                .map_err(|e| self.remote_failed(e))?;
             if got.len() as u64 != want.end - want.start {
-                return Err(self.unavailable(eof()));
+                return Err(self.wrong_length(got.len() as u64, want.end - want.start));
             }
             let fetched = self.keep(f, l - f + 1, &got);
             for (i, block) in fetched.into_iter().enumerate() {
@@ -197,9 +224,9 @@ impl ReadAt for Tiered {
             .part
             .remote
             .get_range(&self.key, offset..end)
-            .map_err(|e| self.unavailable(e))?;
+            .map_err(|e| self.remote_failed(e))?;
         if got.len() != buf.len() {
-            return Err(self.unavailable(eof()));
+            return Err(self.wrong_length(got.len() as u64, buf.len() as u64));
         }
         buf.copy_from_slice(&got);
         Ok(())
@@ -236,14 +263,16 @@ impl ReadAt for Tiered {
             .part
             .remote
             .get_ranges(&self.key, &want)
-            .map_err(|e| self.unavailable(e))?;
-        if got.len() != want.len()
-            || got
-                .iter()
-                .zip(&want)
-                .any(|(g, w)| g.len() as u64 != w.end - w.start)
+            .map_err(|e| self.remote_failed(e))?;
+        if got.len() != want.len() {
+            return Err(self.wrong_length(got.len() as u64, want.len() as u64));
+        }
+        if let Some((g, w)) = got
+            .iter()
+            .zip(&want)
+            .find(|(g, w)| g.len() as u64 != w.end - w.start)
         {
-            return Err(self.unavailable(eof()));
+            return Err(self.wrong_length(g.len() as u64, w.end - w.start));
         }
         for ((first, n), bytes) in runs.into_iter().zip(&got) {
             self.keep(first, n, bytes);

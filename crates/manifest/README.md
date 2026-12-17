@@ -220,7 +220,8 @@ An implementation whose `prunes_on_commit` answers `false` is not pruned inside
 `commit` (the bucket does not want the extra requests, nor the removal under the
 commit lock). The owner then calls `Manifest::prune()`, which removes every
 version older than the newest `keep_versions` relative to the handle's own
-current version.
+current version. It holds the writer lock only to read that version, not while
+it lists and removes, so a commit never waits for the requests of a prune.
 
 ## The writer
 

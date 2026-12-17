@@ -247,7 +247,7 @@ calls and there is no cursor, so one reader serves many threads.
   (offsets ascend inside the dictionary, first terms ascend).
 - The first time a segment is used (any `term`, `prefix` or `intersect`, or
   `verify`): the checksum of its postings and dictionary is computed in
-  64 KiB reads and compared. **The first search therefore reads the whole file
+  4 MiB reads (one request per read on a remote source) and compared. **The first search therefore reads the whole file
   once.** A caller that cannot afford that on the query path calls
   `IndexReader::verify` when it loads the file, off the query path. Each
   segment is verified **at most once per reader**: a once-only cell per

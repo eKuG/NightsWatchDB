@@ -718,10 +718,147 @@ fn a_missing_object_and_an_unknown_file_are_told_apart() {
     );
     let f = set.open("gone").unwrap();
     assert!(Arc::ptr_eq(&f, &set.open("gone").unwrap()));
-    let e = f.read_exact_at(&mut [0u8; 4], 0).unwrap_err();
-    assert!(is_unavailable(&e), "{e:?}");
-    let e = f.read_once(&mut [0u8; 4], 0).unwrap_err();
-    assert!(is_unavailable(&e), "{e:?}");
-    let e = f.prefetch(std::slice::from_ref(&(0..10))).unwrap_err();
-    assert!(is_unavailable(&e), "{e:?}");
+    // The object is not there: damage, not a request to try again, and the
+    // message names the part and the file.
+    let mut errors = vec![
+        f.read_exact_at(&mut [0u8; 4], 0).unwrap_err(),
+        f.read_once(&mut [0u8; 4], 0).unwrap_err(),
+        f.prefetch(std::slice::from_ref(&(0..10))).unwrap_err(),
+    ];
+    for e in errors.drain(..) {
+        assert!(!is_unavailable(&e), "{e:?}");
+        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{e:?}");
+        assert!(e.to_string().contains("missing"), "{e}");
+        assert!(e.to_string().contains(&part_key(5, "gone")), "{e}");
+    }
+}
+
+/// An answer of the wrong length, either way, is damage too.
+struct WrongLength {
+    inner: Arc<dyn Remote>,
+    delta: i64,
+}
+
+impl Remote for WrongLength {
+    fn put_file(&self, key: &str, file: &Path) -> std::io::Result<()> {
+        self.inner.put_file(key, file)
+    }
+    fn put_if_absent(&self, key: &str, bytes: &[u8]) -> std::io::Result<nwdb_store::Created> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn get_range(&self, key: &str, range: std::ops::Range<u64>) -> std::io::Result<bytes::Bytes> {
+        let got = self.inner.get_range(key, range)?;
+        Ok(self.bend(got))
+    }
+    fn get_ranges(
+        &self,
+        key: &str,
+        ranges: &[std::ops::Range<u64>],
+    ) -> std::io::Result<Vec<bytes::Bytes>> {
+        let got = self.inner.get_ranges(key, ranges)?;
+        Ok(got.into_iter().map(|b| self.bend(b)).collect())
+    }
+    fn list(&self, prefix: &str) -> std::io::Result<Vec<nwdb_store::Listed>> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, keys: &[String]) -> std::io::Result<()> {
+        self.inner.delete(keys)
+    }
+}
+
+impl WrongLength {
+    fn bend(&self, b: bytes::Bytes) -> bytes::Bytes {
+        if self.delta < 0 {
+            b.slice(..b.len() - 1)
+        } else {
+            let mut v = b.to_vec();
+            v.push(0);
+            v.into()
+        }
+    }
+}
+
+#[test]
+fn an_answer_of_the_wrong_length_is_damage_not_a_request_to_try_again() {
+    for delta in [-1, 1] {
+        let store = memory();
+        let data: Vec<u8> = (0..300_000u32).map(|n| n as u8).collect();
+        store.put_if_absent(&part_key(5, "x"), &data).unwrap();
+        let fx = Fixture::over(
+            Arc::new(WrongLength {
+                inner: store,
+                delta,
+            }),
+            1 << 20,
+        );
+        let set = PartSet::new(
+            fx.remote.clone(),
+            fx.cache.clone(),
+            fx.queue.clone(),
+            5,
+            vec![("x".into(), data.len() as u64)],
+            None,
+        );
+        let f = set.open("x").unwrap();
+        for e in [
+            f.read_exact_at(&mut [0u8; 4], 0).unwrap_err(),
+            f.read_once(&mut [0u8; 4], 0).unwrap_err(),
+            f.prefetch(std::slice::from_ref(&(0..10))).unwrap_err(),
+        ] {
+            assert!(!is_unavailable(&e), "{delta}: {e:?}");
+            assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof, "{e:?}");
+            assert!(e.to_string().contains(&part_key(5, "x")), "{e}");
+        }
+    }
+}
+
+#[test]
+fn a_part_with_one_object_gone_reads_as_damaged_through_the_readers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut at_open, mut at_read, mut corrupt) = (0, 0, 0);
+    for part in all_parts(tmp.path()) {
+        let name = part.name();
+        for (file, size) in part.files() {
+            if size == 0 {
+                // Nothing is ever requested of an empty object.
+                continue;
+            }
+            let store = memory();
+            part.upload(&*store);
+            store.delete(&[part_key(part.id, &file)]).unwrap();
+            let fx = Fixture::over(store, 64 << 20);
+            let set = part.set(&fx, false);
+            let (e, opened) = match part.open_from(&set) {
+                Err(e) => {
+                    at_open += 1;
+                    (e, false)
+                }
+                Ok(o) => {
+                    let e = err_of(o.answer().and_then(|_| o.verify().map(|_| 0)));
+                    at_read += 1;
+                    (e, true)
+                }
+            };
+            // Some reads of a small file (an index, a footer, a batch of
+            // blocks) pass a short answer on as an I/O error of the kind
+            // `UnexpectedEof`; the Parquet reads report damage. Neither is
+            // ever "try again".
+            let ok = match &e {
+                Error::Corrupt(_) => {
+                    corrupt += 1;
+                    true
+                }
+                Error::Io(io) => {
+                    !is_unavailable(io) && io.kind() == std::io::ErrorKind::UnexpectedEof
+                }
+                _ => false,
+            };
+            assert!(ok, "{name}/{file} (open succeeded: {opened}): {e:?}");
+        }
+    }
+    assert!(at_open > 0 && at_read > 0, "{at_open} {at_read}");
+    assert!(corrupt > 0, "no reader reported damage");
 }

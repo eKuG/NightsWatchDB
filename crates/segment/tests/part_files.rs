@@ -381,3 +381,66 @@ fn no_reader_holds_a_file() {
         mem.verify().unwrap();
     }
 }
+
+#[test]
+fn a_scattered_selection_stays_inside_what_was_announced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rng = StdRng::seed_from_u64(11);
+    let w = log_support::world(&mut rng);
+    // Bodies of 40 KB with no splitter: a column chunk of many pages, about
+    // 25 rows each, so that every 40th row leaves some pages unread.
+    let mut rows = log_support::rows(&mut rng, &w, 3_200, 30);
+    for (i, r) in rows.iter_mut().enumerate() {
+        let text = format!("row {i} ").repeat(6_000);
+        let mut body = vec![0x0a];
+        log_support::varint(&mut body, text.len());
+        body.extend_from_slice(text.as_bytes());
+        r.body = Some(body);
+    }
+    let options = WriterOptions {
+        row_group_rows: 1_600,
+        ..WriterOptions::default()
+    };
+    let (meta, _) = log_support::write_part(tmp.path(), 5, &rows, 100, options);
+    let dir = log_support::part_dir(tmp.path(), 5);
+    let mem = MemParts::from_dir(&dir);
+    let r = LogPartReader::open_from(&mem, &meta).unwrap();
+
+    let wanted: Vec<u32> = (0..3_200).step_by(40).collect();
+    mem.clear();
+    let got = r.read_selected(&wanted, Some(&["seq", "body"])).unwrap();
+    assert_eq!(
+        got.iter().map(|b| b.num_rows()).sum::<usize>(),
+        wanted.len()
+    );
+
+    let calls = mem.calls();
+    let file = calls
+        .iter()
+        .find(|c| c.kind == Kind::Exact)
+        .expect("nothing was read")
+        .file
+        .clone();
+    let mut prefetched: Vec<Range<u64>> = Vec::new();
+    let mut announced_at = None;
+    for (at, c) in calls.iter().enumerate() {
+        if c.kind == Kind::Prefetch && c.file == file {
+            announced_at.get_or_insert(at);
+            prefetched.push(c.offset..c.offset + c.len);
+        }
+    }
+    let announced_at = announced_at.expect("nothing was announced");
+    for (at, c) in calls.iter().enumerate() {
+        if c.kind == Kind::Exact && c.file == file {
+            assert!(at > announced_at, "read before anything was announced");
+            assert!(
+                covered(&prefetched, c.offset..c.offset + c.len),
+                "read {c:?} is outside the announced ranges"
+            );
+        }
+    }
+    // Pages that hold no selected row are not announced.
+    let announced: u64 = prefetched.iter().map(|r| r.end - r.start).sum();
+    let size = mem.bytes(&file).len() as u64;
+    assert!(announced < size, "{announced} of {size} bytes");
+}

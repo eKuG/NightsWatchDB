@@ -29,6 +29,11 @@ use crate::meta::IndexMeta;
 use crate::source::{ReadAt, read_checked_once};
 use crate::tokenizer::{LONG_MARK, MAX_KEY_LEN, MAX_TOKEN_LEN, long_aware_key};
 
+/// Bytes read per request by the checksum pass. Each `read_once` is one
+/// request on a remote source, and the pass runs inside a query, so a large
+/// piece keeps a 64 MiB segment to 16 requests instead of a thousand.
+const CHECKSUM_PIECE: u64 = 4 << 20;
+
 /// Bytes a cursor reads ahead when it walks a posting list block by block,
 /// but only when it is the only list the search has open. A search with
 /// several lists open reads exactly the block it needs, so what a search
@@ -172,7 +177,7 @@ impl Segment {
 
     fn checksum<S: ReadAt>(&self, src: &S) -> Result<()> {
         let total = self.e.postings_len + self.e.dict_len;
-        let mut buf = vec![0u8; total.min(64 * 1024) as usize];
+        let mut buf = vec![0u8; total.min(CHECKSUM_PIECE) as usize];
         let (mut crc, mut done) = (0u32, 0u64);
         while done < total {
             let n = (total - done).min(buf.len() as u64) as usize;

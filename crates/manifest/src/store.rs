@@ -290,9 +290,18 @@ impl Manifest {
     /// local files `commit` already does it. A failure to remove is returned;
     /// the versions left are removed by the next call.
     pub fn prune(&self) -> Result<()> {
-        let _w = self.lock_writer();
-        self.check_poisoned()?;
-        self.prune_below(self.current().version)
+        // The writer lock is held only to read the newest version: listing
+        // and removing over a bucket can take a long time, and a commit
+        // must not wait for that. This is safe because the newest version is
+        // never removed, a removed version is at least `keep_versions`
+        // behind the newest known when this was decided, and versions only
+        // grow, so it stays that far behind whatever commits meanwhile.
+        let newest = {
+            let _w = self.lock_writer();
+            self.check_poisoned()?;
+            self.current().version
+        };
+        self.prune_below(newest)
     }
 
     fn prune_below(&self, newest: u64) -> Result<()> {
