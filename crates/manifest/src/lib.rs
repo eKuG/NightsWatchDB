@@ -10,9 +10,12 @@
 //! crash rules.
 
 mod file;
+mod files;
 mod state;
 mod store;
 
+pub use file::{parse_version_file_name, version_file_name};
+pub use files::VersionFiles;
 pub use state::{Edit, MAX_NEXT_PART_ID, ManifestState, PART_ID_LEFTOVER_WINDOW};
 pub use store::{
     Manifest, ManifestOptions, OpenMode, has_part_dirs, highest_part_dir_id, unreferenced_part_dirs,

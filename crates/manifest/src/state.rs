@@ -15,8 +15,13 @@ use serde::{Deserialize, Serialize};
 /// they refuse a version-4 file by its version.
 pub(crate) const FORMAT_VERSION: u32 = 4;
 
+/// The format version of a file that names a writer. Version 5 adds `writer`
+/// and nothing else, so a state without one is still written as version 4
+/// and an older build keeps reading every file that does not need the field.
+pub(crate) const WRITER_FORMAT_VERSION: u32 = 5;
+
 /// Format versions this crate reads.
-pub(crate) const READABLE_VERSIONS: [u32; 4] = [1, 2, 3, FORMAT_VERSION];
+pub(crate) const READABLE_VERSIONS: [u32; 5] = [1, 2, 3, FORMAT_VERSION, WRITER_FORMAT_VERSION];
 
 /// Largest `next_part_id` accepted on load or in an edit. A real database
 /// never gets near 2^62 parts; a larger value is a damaged or hostile file,
@@ -53,6 +58,11 @@ pub struct ManifestState {
     pub parts: Vec<PartMeta>,
     /// When this version was created, Unix milliseconds.
     pub created_unix_ms: u64,
+    /// The process that owns a manifest kept in a bucket, set by its start-up
+    /// claim and carried forward by every later commit. Absent for a manifest
+    /// in a local directory; then the file is written as version 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<String>,
 }
 
 /// A change to the set of parts, applied atomically as one new version.
@@ -68,6 +78,8 @@ pub struct Edit {
     /// absent it becomes the larger of the current value and the largest added
     /// id plus one.
     pub next_part_id: Option<u64>,
+    /// New writer. When absent the current writer is kept.
+    pub writer: Option<String>,
 }
 
 impl ManifestState {
@@ -80,6 +92,7 @@ impl ManifestState {
             wal_flushed_lsn: 0,
             parts: Vec::new(),
             created_unix_ms: 0,
+            writer: None,
         }
     }
 
@@ -195,13 +208,19 @@ impl ManifestState {
                 last.part_id
             )));
         }
+        let writer = edit.writer.clone().or_else(|| self.writer.clone());
         Ok(Self {
-            format_version: FORMAT_VERSION,
+            format_version: if writer.is_some() {
+                WRITER_FORMAT_VERSION
+            } else {
+                FORMAT_VERSION
+            },
             version,
             next_part_id,
             wal_flushed_lsn,
             parts,
             created_unix_ms: now_unix_ms,
+            writer,
         })
     }
 }

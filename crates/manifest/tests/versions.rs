@@ -24,7 +24,7 @@ fn json(format_version: u32, kind: &str) -> String {
 
 #[test]
 fn a_newer_manifest_with_a_kind_this_build_does_not_know_is_refused_by_its_version() {
-    for (version, kind) in [(5, "metrics"), (5, "logs"), (9, "profiles")] {
+    for (version, kind) in [(6, "metrics"), (6, "logs"), (9, "profiles")] {
         let err = ManifestState::decode("m", &file(&json(version, kind))).expect_err("refused");
         let msg = err.to_string();
         assert!(

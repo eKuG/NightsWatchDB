@@ -39,11 +39,12 @@ crc32c:<8 lowercase hex digits>\n
 
 The checksum is CRC-32C over the bytes of the JSON line, without its newline.
 Unknown JSON fields are ignored on read, so a newer writer that only adds
-fields does not break an older reader. The format version is 4, and every
-commit writes it. Version 2 added `kind` to every part (`spans` or
+fields does not break an older reader. The format version is 4 (5 when a
+writer is named), and every commit writes it. Version 2 added `kind` to every part (`spans` or
 `annotations`; absent means `spans`), so a manifest can list annotation parts.
 Version 3 added the kind `logs`, so a manifest can list log parts, and version
-4 adds the kind `metrics`, so it can list metric parts. A build that
+4 adds the kind `metrics`, so it can list metric parts. Version 5 adds the
+field `writer` and nothing else; see "The writer" below. A build that
 knows only version 2 does not refuse such a file by its version: it reports the
 unknown kind (an invalid JSON error), because it parses the whole file first.
 This build reads `format_version` alone before anything else, so a file of a
@@ -52,8 +53,8 @@ if it holds a kind this build does not know. Version 1 files (span parts only),
 version 2 and version 3 files are still read, and a file that lists a kind its
 version could not have written (annotations in version 1, logs in version 1 or
 2, metrics in version 1 to 3) is refused as damaged. The next commit writes
-version 4. A `format_version` other than 1, 2, 3 or 4 is refused, with a message naming the version found and the
-versions understood, because a reader cannot know what a changed layout means. A
+version 4, or version 5 when the state names a writer. A `format_version` other than 1, 2, 3, 4 or 5 is refused,
+with a message naming the version found and the versions understood, because a reader cannot know what a changed layout means. A
 part of a kind this build does not know, in a file of a version it reads, is
 refused as well.
 
@@ -199,3 +200,33 @@ in flight its directory is unreferenced too.
 Directory sync is done on Unix only. The create-if-absent behaviour of hard
 links is relied on from the local filesystem; network filesystems with weak
 link semantics are not supported.
+
+## Where the files live: `VersionFiles`
+
+The numbered files sit behind the trait `VersionFiles`: list the versions
+present, read one (absent is `None`, not an error), create one from bytes, remove
+one, and two provided methods (`sync`, `prunes_on_commit`).
+`Manifest::open(dir, ..)` uses the local directory implementation described
+above, unchanged. `Manifest::open_with(files, mode, options)` takes any other,
+for example the bucket one in `nwdb-store`.
+
+`create` returns `Conflict` when the version (or a higher one) exists and
+nothing changed, any other error when nothing was created, and `Fatal` when
+the files cannot tell whether the version was created. `commit` poisons the
+handle on a `Fatal` from `create` exactly as it does on a failed directory
+sync after the link: the process must restart and recover.
+
+An implementation whose `prunes_on_commit` answers `false` is not pruned inside
+`commit` (the bucket does not want the extra requests, nor the removal under the
+commit lock). The owner then calls `Manifest::prune()`, which removes every
+version older than the newest `keep_versions` relative to the handle's own
+current version.
+
+## The writer
+
+`ManifestState::writer` is an optional text, set by an `Edit` and carried
+forward by every later commit that does not set it. It names the process that
+owns a manifest kept in a bucket. A state without a writer is written exactly
+as before (format version 4, no new field); a state with one is written as
+version 5. One edit can set the writer and raise `next_part_id` together, which
+is how a process claims a bucket at start-up. Local mode never sets it.

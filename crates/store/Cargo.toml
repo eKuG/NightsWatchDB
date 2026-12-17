@@ -1,0 +1,29 @@
+[package]
+name = "nwdb-store"
+description = "A blocking facade over object stores, and the manifest version files kept in a bucket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[features]
+# Azure, S3 and GCS. They bring an HTTP client and a TLS stack, so they are
+# off unless asked for.
+cloud = ["object_store/azure", "object_store/aws", "object_store/gcp"]
+
+[dependencies]
+nwdb-core = { path = "../core" }
+nwdb-manifest = { path = "../manifest" }
+bytes.workspace = true
+url = "=2.5.9"
+futures = "=0.3.34"
+object_store = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

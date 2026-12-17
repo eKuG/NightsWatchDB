@@ -1,15 +1,16 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nwdb_core::{Error, Result};
 
-use crate::file::{TEMP_PREFIX, file_name, parse_file_name};
+use crate::file::{TEMP_PREFIX, version_file_name};
+use crate::files::{CommitHook, LocalFiles, VersionFiles};
 use crate::state::{Edit, MAX_NEXT_PART_ID, ManifestState, PART_ID_LEFTOVER_WINDOW};
 
 /// Options for [`Manifest::open`].
@@ -39,10 +40,6 @@ pub enum OpenMode {
     MustExist,
 }
 
-/// Test hook: runs inside `commit`, after the temporary file is written and
-/// before the link, with the writer lock held.
-type CommitHook = Arc<dyn Fn() + Send + Sync>;
-
 /// A handle on a manifest directory.
 ///
 /// One writer per data directory: the engine takes an exclusive lock on the
@@ -54,7 +51,10 @@ type CommitHook = Arc<dyn Fn() + Send + Sync>;
 /// Readers ([`current`](Self::current)) take only a short read lock on the
 /// published pointer and never wait for a commit in progress.
 pub struct Manifest {
-    dir: PathBuf,
+    files: Arc<dyn VersionFiles>,
+    /// The same object as `files` when the files are a local directory; only
+    /// the test hooks need it.
+    local: Option<Arc<LocalFiles>>,
     keep_versions: u64,
     /// The last state known to be durable. Held only to clone or swap the
     /// pointer, never across I/O.
@@ -65,7 +65,6 @@ pub struct Manifest {
     next_reserved: Mutex<u64>,
     /// Set when a failure after the link left the outcome unknown.
     poisoned: AtomicBool,
-    commit_hook: Mutex<Option<CommitHook>>,
     fail_dir_sync: AtomicBool,
 }
 
@@ -119,27 +118,47 @@ impl Manifest {
                 }
             }
         }
-        let state = match load_highest(&dir)? {
+        let local = Arc::new(LocalFiles::new(dir));
+        if mode == OpenMode::MustExist && local.list()?.is_empty() {
+            return Err(Error::not_found(format!(
+                "manifest directory {} holds no manifest file",
+                local.dir().display()
+            )));
+        }
+        let mut m = Self::open_with(local.clone(), mode, options)?;
+        m.local = Some(local);
+        Ok(m)
+    }
+
+    /// Opens the manifest over any [`VersionFiles`], for example a bucket.
+    ///
+    /// `mode` has the meaning it has for [`open`](Self::open) when the files
+    /// hold no version: `Create` starts at version 0, `MustExist` is
+    /// [`Error::NotFound`]. The highest version is loaded and
+    /// [`VersionFiles::sync`] is called before returning.
+    pub fn open_with(
+        files: Arc<dyn VersionFiles>,
+        mode: OpenMode,
+        options: ManifestOptions,
+    ) -> Result<Self> {
+        let state = match load_highest(files.as_ref())? {
             Some(s) => s,
             None if mode == OpenMode::MustExist => {
-                return Err(Error::not_found(format!(
-                    "manifest directory {} holds no manifest file",
-                    dir.display()
-                )));
+                return Err(Error::not_found("the manifest holds no version"));
             }
             None => ManifestState::empty(),
         };
         // The file we loaded may only be in the page cache.
-        sync_dir(&dir)?;
+        files.sync()?;
         let state = Arc::new(state);
         Ok(Self {
-            dir,
+            files,
+            local: None,
             keep_versions: options.keep_versions.max(1) as u64,
             next_reserved: Mutex::new(state.next_part_id),
             published: RwLock::new(state),
             writer: Mutex::new(()),
             poisoned: AtomicBool::new(false),
-            commit_hook: Mutex::new(None),
             fail_dir_sync: AtomicBool::new(false),
         })
     }
@@ -184,8 +203,8 @@ impl Manifest {
     pub fn reload(&self) -> Result<Arc<ManifestState>> {
         let _w = self.lock_writer();
         self.check_poisoned()?;
-        let state = load_highest(&self.dir)?.unwrap_or_else(ManifestState::empty);
-        sync_dir(&self.dir)?;
+        let state = load_highest(self.files.as_ref())?.unwrap_or_else(ManifestState::empty);
+        self.files.sync()?;
         let state = Arc::new(state);
         self.set_published(state.clone());
         Ok(state)
@@ -212,20 +231,26 @@ impl Manifest {
     ///   handle is poisoned: every later `commit` and `reload` returns
     ///   `Fatal`, and `current()` stays at the last state known durable. The
     ///   process must restart; `open` syncs the directory and reports
-    ///   whichever version survived.
+    ///   whichever version survived. The same holds when the files report
+    ///   `Fatal` from `create`.
     pub fn commit(&self, edit: Edit) -> Result<Arc<ManifestState>> {
         let _w = self.lock_writer();
         self.check_poisoned()?;
         let next = self.current().apply(&edit, now_unix_ms())?;
         let bytes = next.encode()?;
 
-        self.publish(&bytes, next.version)?;
+        if let Err(e) = self.files.create(next.version, &bytes) {
+            if matches!(e, Error::Fatal(_)) {
+                self.poisoned.store(true, Ordering::SeqCst);
+            }
+            return Err(e);
+        }
 
-        // From here the version exists on disk: any failure is Fatal.
+        // From here the version exists: any failure is Fatal.
         let synced = if self.fail_dir_sync.load(Ordering::SeqCst) {
             Err(Error::other("injected directory sync failure"))
         } else {
-            sync_dir(&self.dir)
+            self.files.sync()
         };
         if let Err(e) = synced {
             self.poisoned.store(true, Ordering::SeqCst);
@@ -237,15 +262,20 @@ impl Manifest {
         }
         let next = Arc::new(next);
         self.set_published(next.clone());
-        self.prune(next.version);
+        if self.files.prunes_on_commit() {
+            let _ = self.prune_below(next.version);
+        }
         Ok(next)
     }
 
-    /// Test only: runs `hook` inside every commit, after the temporary file
-    /// is written and before the link, with the writer lock held.
+    /// Test only: runs `hook` inside every commit of a manifest over a local
+    /// directory, after the temporary file is written and before the link,
+    /// with the writer lock held. Has no effect on other files.
     #[doc(hidden)]
     pub fn set_commit_hook(&self, hook: Option<CommitHook>) {
-        *nwdb_core::lock(&self.commit_hook) = hook;
+        if let Some(local) = &self.local {
+            local.set_hook(hook);
+        }
     }
 
     /// Test only: makes the directory sync after the link fail.
@@ -254,74 +284,28 @@ impl Manifest {
         self.fail_dir_sync.store(fail, Ordering::SeqCst);
     }
 
-    /// Writes `bytes` to a temporary file and links it to the name of
-    /// `version`, removing the temporary name afterwards in every case.
-    fn publish(&self, bytes: &[u8], version: u64) -> Result<()> {
-        // Defence only: with one writer per data directory nothing else
-        // removes our temporary file. A second handle's `open` would remove
-        // every temporary file it sees, including ours between the write and
-        // the link; the link then reports NotFound with nothing published, so
-        // writing again is safe. Bounded, so a persistent NotFound (for
-        // example a deleted directory) still surfaces.
-        let mut attempt = 0;
-        loop {
-            let temp = self.dir.join(format!(
-                "{TEMP_PREFIX}{}-{}-{}",
-                std::process::id(),
-                TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-                now_unix_ms()
-            ));
-            let result = self.write_and_link(&temp, bytes, version);
-            let _ = fs::remove_file(&temp);
-            attempt += 1;
-            match result {
-                Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound && attempt < 5 => {}
-                other => return other,
-            }
-        }
+    /// Removes every version older than the newest `keep_versions` of this
+    /// handle's current state. For files that do not prune inside
+    /// [`commit`](Self::commit) (see [`VersionFiles::prunes_on_commit`]); with
+    /// local files `commit` already does it. A failure to remove is returned;
+    /// the versions left are removed by the next call.
+    pub fn prune(&self) -> Result<()> {
+        let _w = self.lock_writer();
+        self.check_poisoned()?;
+        self.prune_below(self.current().version)
     }
 
-    fn write_and_link(&self, temp: &Path, bytes: &[u8], version: u64) -> Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(temp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-
-        let hook = nwdb_core::lock(&self.commit_hook).clone();
-        if let Some(h) = hook {
-            h();
-        }
-
-        // Kept even with a single writer: a handle that is far behind could
-        // otherwise publish a version that old-file cleanup has already
-        // removed, and no reader would ever load it. Refuse if this version
-        // or anything newer exists.
-        if highest_version(&self.dir)?.is_some_and(|h| h >= version) {
-            return Err(conflict(version));
-        }
-        match fs::hard_link(temp, self.dir.join(file_name(version))) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(conflict(version)),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Deletes files older than the newest `keep_versions`. Failures are
-    /// ignored: a leftover old file costs nothing, and the next commit tries
-    /// again.
-    fn prune(&self, newest: u64) {
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            let Some(v) = name.to_str().and_then(parse_file_name) else {
-                continue;
-            };
-            if v < newest && newest - v >= self.keep_versions {
-                let _ = fs::remove_file(entry.path());
+    fn prune_below(&self, newest: u64) -> Result<()> {
+        let mut first_err = None;
+        for v in self.files.list()? {
+            if v < newest
+                && newest - v >= self.keep_versions
+                && let Err(e) = self.files.remove(v)
+            {
+                first_err.get_or_insert(e);
             }
         }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Hands out `n` part ids for parts the caller is about to write.
@@ -350,13 +334,7 @@ impl Manifest {
     }
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn conflict(version: u64) -> Error {
-    Error::conflict(format!("manifest version {version} already exists"))
-}
-
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -364,41 +342,28 @@ fn now_unix_ms() -> u64 {
 
 /// Makes a link, creation or removal in `dir` durable.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
 /// Directories cannot be opened for syncing on this platform.
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The highest manifest version in `dir`; other files are ignored.
-fn highest_version(dir: &Path) -> Result<Option<u64>> {
-    let mut best = None;
-    for entry in fs::read_dir(dir)? {
-        if let Some(v) = entry?.file_name().to_str().and_then(parse_file_name) {
-            best = best.max(Some(v));
-        }
-    }
-    Ok(best)
-}
-
 /// Loads the highest-numbered manifest file, or `None` if there is none.
-fn load_highest(dir: &Path) -> Result<Option<ManifestState>> {
+fn load_highest(files: &dyn VersionFiles) -> Result<Option<ManifestState>> {
     // The file can disappear between listing and reading when another handle
     // commits and removes old files; listing again finds the newer one.
     for _ in 0..8 {
-        let Some(v) = highest_version(dir)? else {
+        let Some(v) = files.list()?.into_iter().max() else {
             return Ok(None);
         };
-        let name = file_name(v);
-        let bytes = match fs::read(dir.join(&name)) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let name = version_file_name(v);
+        let Some(bytes) = files.read(v)? else {
+            continue;
         };
         let state = ManifestState::decode(&name, &bytes)?;
         if state.version != v {

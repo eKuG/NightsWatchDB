@@ -2,7 +2,7 @@
 
 use nwdb_core::{Error, PartKind, Result};
 
-use crate::state::{FORMAT_VERSION, ManifestState, READABLE_VERSIONS};
+use crate::state::{ManifestState, READABLE_VERSIONS};
 
 const CRC_PREFIX: &str = "crc32c:";
 const SUFFIX: &str = ".json";
@@ -11,12 +11,12 @@ pub(crate) const TEMP_PREFIX: &str = ".tmp-";
 
 /// File name of a version: 20 decimal digits, the width of `u64::MAX`, so
 /// names sort in version order.
-pub(crate) fn file_name(version: u64) -> String {
+pub fn version_file_name(version: u64) -> String {
     format!("{version:020}{SUFFIX}")
 }
 
-/// The version a directory entry names, or `None` for any other file.
-pub(crate) fn parse_file_name(name: &str) -> Option<u64> {
+/// The version a file name stands for, or `None` for any other name.
+pub fn parse_version_file_name(name: &str) -> Option<u64> {
     let digits = name.strip_suffix(SUFFIX)?;
     if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -66,7 +66,7 @@ impl ManifestState {
         if !READABLE_VERSIONS.contains(&found) {
             // Guessing at a newer layout could resurrect deleted parts.
             return Err(bad(&format!(
-                "unsupported format_version {found}; this build reads versions 1, 2, 3 and {FORMAT_VERSION}"
+                "unsupported format_version {found}; this build reads versions 1, 2, 3, 4 and 5"
             )));
         }
         let state: Self =

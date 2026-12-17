@@ -94,6 +94,7 @@ fn known_answer_file_content_and_unknown_fields() {
         wal_flushed_lsn: 77,
         parts: vec![annotations, part(7)],
         created_unix_ms: 1_700_000_000_123,
+        writer: None,
     };
     let json = concat!(
         r#"{"format_version":2,"version":3,"next_part_id":8,"wal_flushed_lsn":77,"#,
@@ -567,8 +568,8 @@ fn a_logs_part_survives_commit_and_reload_and_an_unknown_kind_is_refused() {
 }
 
 #[test]
-fn manifest_version_5_is_refused_with_a_message() {
-    for found in [0u32, 5] {
+fn manifest_version_6_is_refused_with_a_message() {
+    for found in [0u32, 6] {
         let tmp = tempfile::tempdir().unwrap();
         write_file(tmp.path(), 1, &json_with_format(found));
         let before = fs::read(tmp.path().join(vname(1))).unwrap();
@@ -578,7 +579,7 @@ fn manifest_version_5_is_refused_with_a_message() {
         let msg = err.to_string();
         assert!(
             msg.contains(&format!("format_version {found}"))
-                && msg.contains("versions 1, 2, 3 and 4"),
+                && msg.contains("versions 1, 2, 3, 4 and 5"),
             "{msg}"
         );
         assert_eq!(file_names(tmp.path()), [vname(1)]);
