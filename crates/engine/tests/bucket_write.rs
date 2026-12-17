@@ -235,24 +235,24 @@ fn a_commit_whose_answer_was_lost_is_resolved_by_reading_it_back() {
 fn a_failed_delete_in_the_start_up_sweep_does_not_stop_the_start() {
     let b = Bucket::memory();
     let dir = tempfile::tempdir().unwrap();
-    let e = open(merging(bopts(dir.path(), &b)));
-    for t in 1..=2 {
-        ingest(&e, &one(t)).unwrap();
-        e.flush().unwrap();
-    }
-    e.run_maintenance().unwrap();
+    let e = open(bopts(dir.path(), &b));
+    ingest(&e, &one(1)).unwrap();
+    e.flush().unwrap();
     e.shutdown().unwrap();
-    // The two merged-away parts are still in the bucket.
+    // An object of a part no manifest names, below the next claim: what a
+    // crash between an upload and its commit leaves.
+    let stray = "parts/00000000000000000001/stray";
+    b.put(stray, b"x");
     let named: BTreeSet<u64> = b.manifest().parts.iter().map(|p| p.part_id).collect();
     assert!(b.part_ids().len() > named.len());
 
     b.faulty.fail_next(Call::Delete, Fault::Before);
     let e = open(bopts(dir.path(), &b));
     assert!(
-        b.part_ids().len() > named.len(),
+        b.raw.get(stray).unwrap().is_some(),
         "the failed delete deleted"
     );
-    assert_eq!(traces(&e), [1u128, 2].into_iter().collect());
+    assert_eq!(traces(&e), [1u128].into_iter().collect());
     e.shutdown().unwrap();
 
     // The next start finishes the job.
@@ -305,18 +305,19 @@ fn a_named_part_that_is_missing_or_changed_in_the_bucket_refuses_the_start() {
 }
 
 #[test]
-fn a_named_part_without_its_local_directory_refuses_the_start() {
+fn a_named_part_without_its_local_directory_is_read_from_the_bucket() {
     let b = Bucket::memory();
     let dir = tempfile::tempdir().unwrap();
     let (id, ..) = one_part(dir.path(), &b);
     std::fs::remove_dir_all(dir.path().join("parts").join(part_dir_name(id))).unwrap();
-    let versions = b.versions();
-    let err = open_err(bopts(dir.path(), &b));
+    let e = open(bopts(dir.path(), &b));
+    assert_eq!(traces(&e), [1u128].into_iter().collect());
     assert!(
-        matches!(&err, Error::Corrupt(m) if m.contains(&format!("part {id}"))),
-        "{err}"
+        !dir.path().join("parts").join(part_dir_name(id)).exists(),
+        "the part was copied back to the disk"
     );
-    assert_eq!(b.versions(), versions);
+    e.shutdown().unwrap();
+    b.assert_parts_are_exactly_the_manifest("after the start");
 }
 
 /// Two engines on one bucket, the second on a copy of the first's directory.

@@ -24,6 +24,7 @@ use nwdb_segment::{
     check_annotation_format_version, check_log_format_version, check_metric_format_version,
     decode_batch, encode_batch,
 };
+use nwdb_store::{Counted, Counts, PartSet};
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
 use crate::bucket::{self, Identity, StoreOptions};
@@ -287,6 +288,10 @@ pub enum Stage {
     /// The directory of one removed part was deleted (called once per
     /// directory), before the next one.
     PartDirDeleted,
+    /// Bucket mode: a part was evicted from the local disk (called once per
+    /// part), before the next one. The part's directory is gone and its reads
+    /// go to the bucket.
+    PartEvicted,
 }
 
 /// Calls the hook, if there is one.
@@ -475,6 +480,12 @@ pub(crate) struct Live<R> {
     /// When the part became live in this process (start-up for the parts the
     /// manifest listed): compaction waits for a window to be quiet by it.
     pub live_since: Instant,
+    /// Bucket mode: the sources the reader reads through, which the engine
+    /// evicts from the local disk and dooms when the part leaves the manifest.
+    pub set: Option<Arc<PartSet>>,
+    /// Whether the part's files are on the local disk. Only the maintenance
+    /// pass changes it, and only after a successful eviction.
+    pub local: AtomicBool,
 }
 
 impl<R> Live<R> {
@@ -483,7 +494,41 @@ impl<R> Live<R> {
             meta,
             reader,
             live_since: Instant::now(),
+            set: None,
+            local: AtomicBool::new(true),
         }
+    }
+
+    /// A part read through `set`; `local` says whether it is on this disk.
+    pub(crate) fn tiered(
+        meta: nwdb_core::PartMeta,
+        reader: R,
+        set: Arc<PartSet>,
+        local: bool,
+    ) -> Self {
+        Self {
+            set: Some(set),
+            local: AtomicBool::new(local),
+            ..Self::new(meta, reader)
+        }
+    }
+
+    /// The same, for a part that is on the local disk or not, as `set` is
+    /// given (`None` in local mode).
+    pub(crate) fn with_set(
+        meta: nwdb_core::PartMeta,
+        reader: R,
+        set: Option<Arc<PartSet>>,
+    ) -> Self {
+        match set {
+            Some(set) => Self::tiered(meta, reader, set, true),
+            None => Self::new(meta, reader),
+        }
+    }
+
+    /// Whether the part is read from the bucket only.
+    pub(crate) fn is_evicted(&self) -> bool {
+        self.set.is_some() && !self.local.load(Ordering::Acquire)
     }
 }
 
@@ -659,6 +704,8 @@ pub(crate) struct Inner {
     pub wal: RwLock<Option<Wal>>,
     pub manifest: Manifest,
     pub parts_dir: PathBuf,
+    /// Bucket mode: the counted bucket, the block cache, the delete queue.
+    pub tier: Option<Arc<bucket::Tier>>,
     /// One flush at a time.
     pub flush_gate: Mutex<()>,
     /// Held from just before a manifest commit that changes the part list
@@ -859,7 +906,7 @@ impl Engine {
     /// has more refusals, an identity decision and a claim; see the README,
     /// "Bucket mode".
     pub fn open(
-        options: EngineOptions,
+        mut options: EngineOptions,
         decoders: Vec<(u8, Arc<dyn RecordDecoder>)>,
     ) -> Result<Engine> {
         // 0. Arguments, before the disk is touched.
@@ -893,6 +940,14 @@ impl Engine {
                 )));
             }
         }
+
+        // In bucket mode every call to the bucket, the manifest's included,
+        // goes through one counting wrapper.
+        let tier = options.store.as_mut().map(|s| {
+            let counted = Arc::new(Counted::new(s.remote.clone()));
+            s.remote = counted.clone();
+            Arc::new(bucket::Tier::new(counted, s.cache_bytes))
+        });
 
         // 1. The directory and its lock. The lock is on the directory itself,
         // so deleting or replacing a file inside it cannot bypass it.
@@ -971,55 +1026,77 @@ impl Engine {
         let mut ann_parts = Vec::new();
         let mut log_parts = Vec::new();
         let mut metric_parts = Vec::new();
-        for meta in state.iter().flat_map(|s| s.parts.iter()) {
-            // The version the manifest recorded is checked first, so an old
-            // database is refused by version and not by what differs in its
-            // files.
-            let dir = parts_dir.join(nwdb_core::part_dir_name(meta.part_id));
-            if plan.is_some() {
-                // Parts are read from the local directory only for now.
-                bucket::check_local_part(&parts_dir, meta)?;
+        // One listing of the bucket: every file of every part the manifest
+        // names must be there at its recorded size. Before the parts are
+        // opened and before the claim, so a start that is refused here fences
+        // nobody.
+        if let (Some(store), Some(s)) = (&options.store, &state) {
+            bucket::check_objects(store.remote.as_ref(), s)?;
+        }
+        // Directories of named parts that are not whole: read from the bucket,
+        // and removed once every check has passed.
+        let mut stale_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(tier) = &tier {
+            // A part is on the local disk when its directory holds every file
+            // at the recorded size, and in the bucket only otherwise.
+            let mut jobs = Vec::new();
+            for meta in state.iter().flat_map(|s| s.parts.iter()) {
+                let dir = parts_dir.join(nwdb_core::part_dir_name(meta.part_id));
+                let local = bucket::local_part_complete(&parts_dir, meta);
+                if !local && dir.exists() {
+                    stale_dirs.push(dir.clone());
+                }
+                jobs.push((meta, tier.set(meta, local.then_some(dir)), local));
             }
-            match meta.kind {
-                PartKind::Spans => {
-                    nwdb_segment::check_format_version(meta.format_version)?;
-                    parts.push(Arc::new(LivePart::new(
-                        meta.clone(),
-                        PartReader::open(dir)?,
-                    )));
+            for opened in bucket::open_all(&jobs)? {
+                match opened {
+                    bucket::OpenedPart::Spans(p) => parts.push(p),
+                    bucket::OpenedPart::Annotations(p) => ann_parts.push(p),
+                    bucket::OpenedPart::Logs(p) => log_parts.push(p),
+                    bucket::OpenedPart::Metrics(p) => metric_parts.push(p),
                 }
-                PartKind::Annotations => {
-                    check_annotation_format_version(meta.format_version)?;
-                    ann_parts.push(Arc::new(LiveAnnotationPart::new(
-                        meta.clone(),
-                        AnnotationReader::open(dir, meta)?,
-                    )));
-                }
-                PartKind::Logs => {
-                    check_log_format_version(meta.format_version)?;
-                    log_parts.push(Arc::new(LiveLogPart::new(
-                        meta.clone(),
-                        LogPartReader::open(dir, meta)?,
-                    )));
-                }
-                PartKind::Metrics => {
-                    check_metric_format_version(meta.format_version)?;
-                    metric_parts.push(Arc::new(LiveMetricPart::new(
-                        meta.clone(),
-                        MetricPartReader::open(dir, meta)?,
-                    )));
+            }
+        } else {
+            for meta in state.iter().flat_map(|s| s.parts.iter()) {
+                // The version the manifest recorded is checked first, so an old
+                // database is refused by version and not by what differs in its
+                // files.
+                let dir = parts_dir.join(nwdb_core::part_dir_name(meta.part_id));
+                match meta.kind {
+                    PartKind::Spans => {
+                        nwdb_segment::check_format_version(meta.format_version)?;
+                        parts.push(Arc::new(LivePart::new(
+                            meta.clone(),
+                            PartReader::open(dir)?,
+                        )));
+                    }
+                    PartKind::Annotations => {
+                        check_annotation_format_version(meta.format_version)?;
+                        ann_parts.push(Arc::new(LiveAnnotationPart::new(
+                            meta.clone(),
+                            AnnotationReader::open(dir, meta)?,
+                        )));
+                    }
+                    PartKind::Logs => {
+                        check_log_format_version(meta.format_version)?;
+                        log_parts.push(Arc::new(LiveLogPart::new(
+                            meta.clone(),
+                            LogPartReader::open(dir, meta)?,
+                        )));
+                    }
+                    PartKind::Metrics => {
+                        check_metric_format_version(meta.format_version)?;
+                        metric_parts.push(Arc::new(LiveMetricPart::new(
+                            meta.clone(),
+                            MetricPartReader::open(dir, meta)?,
+                        )));
+                    }
                 }
             }
         }
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
         log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
         metric_parts.sort_by_key(|p: &Arc<LiveMetricPart>| p.meta.part_id);
-        // One listing of the bucket: every file of every part the manifest
-        // names must be there at its recorded size. Before the claim, so a
-        // start that is refused here fences nobody.
-        if let (Some(store), Some(s)) = (&options.store, &state) {
-            bucket::check_objects(store.remote.as_ref(), s)?;
-        }
 
         // 3. The log, which must reach back to the manifest's position and
         // must not end below it: the records in between were acknowledged
@@ -1088,6 +1165,12 @@ impl Engine {
             // The claim: at every start in bucket mode, one commit that names
             // this process as the writer and moves part ids clear of every id
             // seen so far. A failed claim refuses the start.
+            for d in &stale_dirs {
+                std::fs::remove_dir_all(d)?;
+            }
+            if !stale_dirs.is_empty() {
+                sync_dir(&parts_dir);
+            }
             let m = existing.expect("bucket mode has a manifest");
             let next = bucket::claim(&m, &parts_dir, &plan.node_id)?;
             if !plan.node_id_on_disk {
@@ -1181,6 +1264,7 @@ impl Engine {
             wal: RwLock::new(None),
             manifest,
             parts_dir,
+            tier,
             flush_gate: Mutex::new(()),
             publish_gate: Mutex::new(()),
             window_probes: AtomicU64::new(0),
@@ -1236,6 +1320,13 @@ impl Engine {
 
     pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.handle.inner
+    }
+
+    /// In bucket mode, what this engine has asked of the bucket since it was
+    /// opened (calls and bytes by kind); subtract two readings to count one
+    /// step. `None` in local mode.
+    pub fn request_counts(&self) -> Option<Counts> {
+        self.inner().tier.as_ref().map(|t| t.remote.snapshot())
     }
 
     /// Logs a request, makes it visible once it is durable, and then calls
@@ -2015,6 +2106,12 @@ impl Inner {
         self.queue.cv.notify_all();
         if let Some((_, applier)) = applier {
             let _ = applier.join();
+        }
+        // Objects of removed parts whose last reader has gone: one try, which
+        // the calls' own deadlines bound. What is left is found by the next
+        // start-up sweep.
+        if let Some(t) = &self.tier {
+            t.delete_released();
         }
         // Dropping the file releases the directory lock.
         drop(lock(&self.lock_file).take());

@@ -22,6 +22,7 @@ use nwdb_segment::{
     MAX_LOG_PART_ROWS, MetricPartReader, MetricPartWriter, PartReader, PartWriter, SeriesRow,
     WriterOptions,
 };
+use nwdb_store::PartSet;
 
 use crate::engine::{
     AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LogBuf, MetricBuf,
@@ -31,17 +32,20 @@ use crate::lock;
 use crate::rows::group_traces;
 use crate::split::{change_parts, gallop};
 
+/// A reader and, in bucket mode, the sources it reads through.
+type Opened<R> = (R, Option<Arc<PartSet>>);
+
 /// Parts written and committed by one flush, opened and not yet published.
 /// Holds the publish gate, which is released when the parts are published.
 struct Written<'a> {
     metas: Vec<PartMeta>,
-    readers: Vec<PartReader>,
+    readers: Vec<Opened<PartReader>>,
     ann_metas: Vec<PartMeta>,
-    ann_readers: Vec<AnnotationReader>,
+    ann_readers: Vec<Opened<AnnotationReader>>,
     log_metas: Vec<PartMeta>,
-    log_readers: Vec<LogPartReader>,
+    log_readers: Vec<Opened<LogPartReader>>,
     metric_metas: Vec<PartMeta>,
-    metric_readers: Vec<MetricPartReader>,
+    metric_readers: Vec<Opened<MetricPartReader>>,
     /// Annotation records written into parts, and annotations dropped.
     ann_written: u64,
     ann_dropped: u64,
@@ -181,7 +185,9 @@ impl Inner {
                     ann_metas
                         .into_iter()
                         .zip(ann_readers)
-                        .map(|(meta, reader)| Arc::new(LiveAnnotationPart::new(meta, reader))),
+                        .map(|(meta, (reader, set))| {
+                            Arc::new(LiveAnnotationPart::with_set(meta, reader, set))
+                        }),
                 );
                 let log_parts = rebuilt(
                     &old_logs,
@@ -189,7 +195,9 @@ impl Inner {
                     log_metas
                         .into_iter()
                         .zip(log_readers)
-                        .map(|(meta, reader)| Arc::new(LiveLogPart::new(meta, reader))),
+                        .map(|(meta, (reader, set))| {
+                            Arc::new(LiveLogPart::with_set(meta, reader, set))
+                        }),
                 );
                 let metric_parts = rebuilt(
                     &old_metrics,
@@ -197,13 +205,15 @@ impl Inner {
                     metric_metas
                         .into_iter()
                         .zip(metric_readers)
-                        .map(|(meta, reader)| Arc::new(LiveMetricPart::new(meta, reader))),
+                        .map(|(meta, (reader, set))| {
+                            Arc::new(LiveMetricPart::with_set(meta, reader, set))
+                        }),
                 );
                 let ann_windows = Arc::new(annotation_windows(&ann_parts));
                 let added = metas
                     .into_iter()
                     .zip(readers)
-                    .map(|(meta, reader)| Arc::new(LivePart::new(meta, reader)))
+                    .map(|(meta, (reader, set))| Arc::new(LivePart::with_set(meta, reader, set)))
                     .collect();
                 let (parts, split) = change_parts(&old_parts, &old_split, &[], added);
                 let split = Arc::new(split);
@@ -483,13 +493,13 @@ impl Inner {
             (windows.len() + ann_by_window.len() + log_cuts.len() + metric_cuts.len()) as u64,
         )?;
         let mut metas: Vec<PartMeta> = Vec::new();
-        let mut readers: Vec<PartReader> = Vec::new();
+        let mut readers: Vec<Opened<PartReader>> = Vec::new();
         let mut ann_metas: Vec<PartMeta> = Vec::new();
-        let mut ann_readers: Vec<AnnotationReader> = Vec::new();
+        let mut ann_readers: Vec<Opened<AnnotationReader>> = Vec::new();
         let mut log_metas: Vec<PartMeta> = Vec::new();
-        let mut log_readers: Vec<LogPartReader> = Vec::new();
+        let mut log_readers: Vec<Opened<LogPartReader>> = Vec::new();
         let mut metric_metas: Vec<PartMeta> = Vec::new();
-        let mut metric_readers: Vec<MetricPartReader> = Vec::new();
+        let mut metric_readers: Vec<Opened<MetricPartReader>> = Vec::new();
         let mut ann_written = 0u64;
         let mut gate = None;
         let mut upload_started = false;
@@ -517,7 +527,11 @@ impl Inner {
                 let meta = writer.finish()?;
                 // Recorded before the open so a failure still cleans it up.
                 metas.push(meta);
-                readers.push(PartReader::open(self.parts_dir.join(part_dir_name(id)))?);
+                readers.push(self.open_new(
+                    metas.last().expect("just pushed"),
+                    PartReader::open,
+                    PartReader::open_from,
+                )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
             for ((start, ns), records) in &ann_by_window {
@@ -529,9 +543,11 @@ impl Inner {
                 let meta = writer.finish(0)?;
                 ann_written += records.len() as u64;
                 ann_metas.push(meta);
-                ann_readers.push(AnnotationReader::open(
-                    self.parts_dir.join(part_dir_name(id)),
-                    ann_metas.last().expect("just pushed"),
+                let m = ann_metas.last().expect("just pushed");
+                ann_readers.push(self.open_new(
+                    m,
+                    |dir| AnnotationReader::open(dir, m),
+                    |f| AnnotationReader::open_from(f, m),
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
@@ -560,9 +576,11 @@ impl Inner {
                 }
                 let meta = writer.finish(0)?;
                 log_metas.push(meta);
-                log_readers.push(LogPartReader::open(
-                    self.parts_dir.join(part_dir_name(id)),
-                    log_metas.last().expect("just pushed"),
+                let m = log_metas.last().expect("just pushed");
+                log_readers.push(self.open_new(
+                    m,
+                    |dir| LogPartReader::open(dir, m),
+                    |f| LogPartReader::open_from(f, m),
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
@@ -582,9 +600,11 @@ impl Inner {
                     self.opts.batch_limits,
                 )?;
                 metric_metas.push(writer.finish(0)?);
-                metric_readers.push(MetricPartReader::open(
-                    self.parts_dir.join(part_dir_name(id)),
-                    metric_metas.last().expect("just pushed"),
+                let m = metric_metas.last().expect("just pushed");
+                metric_readers.push(self.open_new(
+                    m,
+                    |dir| MetricPartReader::open(dir, m),
+                    |f| MetricPartReader::open_from(f, m),
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }

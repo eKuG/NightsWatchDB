@@ -19,6 +19,7 @@ use nwdb_segment::{
     AnnotationReader, LogPartReader, MergeOptions, MetricPartReader, PartReader,
     merge_annotation_parts, merge_log_parts, merge_metric_parts, merge_parts,
 };
+use nwdb_store::PartSet;
 
 use crate::compaction::{MergeKey, MergePlan, PartInfo, Rule, choose_merge};
 use crate::engine::{
@@ -77,6 +78,31 @@ fn expired_ids<R>(
         .filter(|p| expired(&p.meta) && !removing.contains(&p.meta.part_id))
         .map(|p| p.meta.part_id)
         .collect()
+}
+
+/// A published part that may be evicted from the local disk.
+struct Candidate<'a> {
+    window_start_ns: i64,
+    part_id: u64,
+    bytes: u64,
+    set: Option<&'a Arc<PartSet>>,
+    local: &'a AtomicBool,
+}
+
+impl<'a> Candidate<'a> {
+    fn of(
+        meta: &nwdb_core::PartMeta,
+        set: &'a Option<Arc<PartSet>>,
+        local: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            window_start_ns: meta.window_start_ns,
+            part_id: meta.part_id,
+            bytes: meta.size_bytes(),
+            set: set.as_ref(),
+            local,
+        }
+    }
 }
 
 /// What a replacement did after its commit.
@@ -223,6 +249,7 @@ impl Inner {
         self.hook_before_commit(Stage::ReplaceMapBuilt)?;
 
         let removed;
+        let mut doomed: Vec<(nwdb_core::PartMeta, Option<Arc<PartSet>>)> = Vec::new();
         {
             let gate = lock(&self.publish_gate);
             let (old_parts, old_ann, old_logs, old_metrics) = {
@@ -351,14 +378,49 @@ impl Inner {
                     c.retention_epoch += 1;
                 }
             }
+            // The parts this commit removed, with their sources, for step 4.
+            if self.tier.is_some() {
+                doomed = old_parts
+                    .iter()
+                    .filter(|p| removing.contains(&p.meta.part_id))
+                    .map(|p| (p.meta.clone(), p.set.clone()))
+                    .chain(
+                        old_ann
+                            .iter()
+                            .filter(|p| removing.contains(&p.meta.part_id))
+                            .map(|p| (p.meta.clone(), p.set.clone())),
+                    )
+                    .chain(
+                        old_logs
+                            .iter()
+                            .filter(|p| removing.contains(&p.meta.part_id))
+                            .map(|p| (p.meta.clone(), p.set.clone())),
+                    )
+                    .chain(
+                        old_metrics
+                            .iter()
+                            .filter(|p| removing.contains(&p.meta.part_id))
+                            .map(|p| (p.meta.clone(), p.set.clone())),
+                    )
+                    .collect();
+            }
             drop(gate);
         }
         self.stage_after_commit(Stage::ReplacePublished);
 
-        // 3. The deletion. In bucket mode only the local directories go here:
-        // the objects of the removed parts stay in the bucket until the next
-        // start-up sweep, which deletes every unnamed part below its claim.
-        // The place to delete them at once is here, after the commit succeeded.
+        // 3. The deletion. The local directories go here (open files keep
+        // working). In bucket mode the removed parts are also doomed, now that
+        // the commit succeeded and the new list is published: the objects of a
+        // part are deleted by a maintenance pass once no snapshot holds it, and
+        // whatever a crash leaves is found by the next start-up sweep.
+        if let Some(tier) = &self.tier {
+            for (meta, set) in &doomed {
+                if let Some(set) = set {
+                    tier.doom(meta, set);
+                }
+            }
+        }
+        drop(doomed);
         let mut replaced = self.delete_dirs(dirs);
         replaced.removed = removed;
         Ok(replaced)
@@ -495,18 +557,33 @@ impl Inner {
     fn pass_steps(&self, merge: bool) -> Result<()> {
         let mut last_retention = Instant::now();
         let mut result = self.retention_step();
+        // Bucket mode: bound the local tier before merging, so a merge is
+        // chosen among what is on the disk now.
+        if self.tier.is_some() && !self.maintenance_stopping() {
+            let evicted = self.evict_step();
+            if result.is_ok() {
+                result = evicted;
+            }
+        }
         if merge && !self.maintenance_stopping() {
             let merged = self.choose_and_merge_parts(&mut last_retention);
             if result.is_ok() {
                 result = merged;
             }
         }
-        // A manifest in a bucket is not pruned inside the commit, which holds
-        // the publish gate; the pass does it, listing the versions once.
-        if self.remote().is_some() && !self.maintenance_stopping() {
-            let pruned = self.manifest.prune();
-            if result.is_ok() {
-                result = pruned;
+        if let Some(tier) = &self.tier {
+            // Delete the objects of removed parts that nobody reads any more
+            // (a failed delete is tried again by a later pass), then prune the
+            // manifest: a bucket's commit does not prune inside the publish
+            // gate, the pass does it, listing the versions once.
+            if !self.maintenance_stopping() {
+                tier.delete_released();
+            }
+            if !self.maintenance_stopping() {
+                let pruned = self.manifest.prune();
+                if result.is_ok() {
+                    result = pruned;
+                }
             }
         }
         result
@@ -522,6 +599,64 @@ impl Inner {
             }
         }
         result
+    }
+
+    /// Bucket mode: when the committed parts on the local disk are more than
+    /// `StoreOptions::local_bytes`, evicts whole parts, oldest window first
+    /// (ties by part id), until they are not. Only parts in the published
+    /// lists are candidates, so a part is never evicted before the commit that
+    /// names it is published. A part that cannot be evicted is reported and
+    /// left; the next pass tries again.
+    fn evict_step(&self) -> Result<()> {
+        let Some(store) = &self.opts.store else {
+            return Ok(());
+        };
+        let (parts, ann, logs, metrics) = {
+            let c = lock(&self.core);
+            (
+                c.vis.parts.clone(),
+                c.vis.ann_parts.clone(),
+                c.vis.log_parts.clone(),
+                c.vis.metric_parts.clone(),
+            )
+        };
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        for p in parts.iter() {
+            candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
+        }
+        for p in ann.iter() {
+            candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
+        }
+        for p in logs.iter() {
+            candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
+        }
+        for p in metrics.iter() {
+            candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
+        }
+        candidates.retain(|c| c.set.is_some() && c.local.load(Ordering::Acquire));
+        let mut total: u64 = candidates.iter().map(|c| c.bytes).sum();
+        candidates.sort_by_key(|c| (c.window_start_ns, c.part_id));
+        let mut first_error = None;
+        for c in candidates {
+            if total <= store.local_bytes || self.maintenance_stopping() {
+                break;
+            }
+            let Some(set) = c.set else { continue };
+            match set.evict_local() {
+                Ok(_) => {
+                    c.local.store(false, Ordering::Release);
+                    total = total.saturating_sub(c.bytes);
+                    self.stage_after_commit(Stage::PartEvicted);
+                }
+                Err(e) => {
+                    first_error.get_or_insert(Error::other(format!(
+                        "evicting part {} from the local disk: {e}",
+                        c.part_id
+                    )));
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Tries again the directories earlier passes could not delete.
@@ -712,6 +847,34 @@ impl Inner {
                 .collect();
             (c.compaction.damaged.clone(), waiting)
         };
+        // A part that has left the local disk is not merged: a merge reads
+        // every input twice (a check, then the merge), and doing that over the
+        // network for a whole window would cost more than the merge saves. So a
+        // (window, kind) with an evicted part is left alone. What this costs:
+        // late data for an old window stays in the small parts it arrived in.
+        let evicted: HashSet<MergeKey> = parts
+            .iter()
+            .filter(|p| p.is_evicted())
+            .map(|p| (p.meta.window_start_ns, p.meta.window_ns, PartKind::Spans))
+            .chain(ann.iter().filter(|p| p.is_evicted()).map(|p| {
+                (
+                    p.meta.window_start_ns,
+                    p.meta.window_ns,
+                    PartKind::Annotations,
+                )
+            }))
+            .chain(
+                logs.iter()
+                    .filter(|p| p.is_evicted())
+                    .map(|p| (p.meta.window_start_ns, p.meta.window_ns, PartKind::Logs)),
+            )
+            .chain(
+                metrics
+                    .iter()
+                    .filter(|p| p.is_evicted())
+                    .map(|p| (p.meta.window_start_ns, p.meta.window_ns, PartKind::Metrics)),
+            )
+            .collect();
         let max_pieces = self.writer_options().max_pieces as u64;
         let max_rows = log_part_rows() as u64;
         choose_merge(
@@ -719,7 +882,12 @@ impl Inner {
             &infos,
             max_pieces,
             max_rows,
-            &|key| damaged.contains(&key) || waiting.contains(&key) || failed_now.contains(&key),
+            &|key| {
+                damaged.contains(&key)
+                    || waiting.contains(&key)
+                    || failed_now.contains(&key)
+                    || evicted.contains(&key)
+            },
         )
     }
 
@@ -940,20 +1108,42 @@ impl Inner {
         let mut add = Added::default();
         match plan.kind {
             PartKind::Spans => {
-                let reader = PartReader::open(&dir).map_err(abandon)?;
-                add.spans.push(LivePart::new(meta, reader));
+                let (reader, set) = self
+                    .open_new(&meta, PartReader::open, PartReader::open_from)
+                    .map_err(abandon)?;
+                add.spans.push(LivePart::with_set(meta, reader, set));
             }
             PartKind::Annotations => {
-                let reader = AnnotationReader::open(&dir, &meta).map_err(abandon)?;
-                add.annotations.push(LiveAnnotationPart::new(meta, reader));
+                let (reader, set) = self
+                    .open_new(
+                        &meta,
+                        |d| AnnotationReader::open(d, &meta),
+                        |f| AnnotationReader::open_from(f, &meta),
+                    )
+                    .map_err(abandon)?;
+                add.annotations
+                    .push(LiveAnnotationPart::with_set(meta, reader, set));
             }
             PartKind::Logs => {
-                let reader = LogPartReader::open(&dir, &meta).map_err(abandon)?;
-                add.logs.push(LiveLogPart::new(meta, reader));
+                let (reader, set) = self
+                    .open_new(
+                        &meta,
+                        |d| LogPartReader::open(d, &meta),
+                        |f| LogPartReader::open_from(f, &meta),
+                    )
+                    .map_err(abandon)?;
+                add.logs.push(LiveLogPart::with_set(meta, reader, set));
             }
             PartKind::Metrics => {
-                let reader = MetricPartReader::open(&dir, &meta).map_err(abandon)?;
-                add.metrics.push(LiveMetricPart::new(meta, reader));
+                let (reader, set) = self
+                    .open_new(
+                        &meta,
+                        |d| MetricPartReader::open(d, &meta),
+                        |f| MetricPartReader::open_from(f, &meta),
+                    )
+                    .map_err(abandon)?;
+                add.metrics
+                    .push(LiveMetricPart::with_set(meta, reader, set));
             }
         }
         if let Some(since) = quiet_since {

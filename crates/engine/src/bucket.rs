@@ -1,6 +1,6 @@
 //! Bucket mode: the manifest and the parts live in an object store, the data
-//! directory keeps the write-ahead log, a node id and (in this stage) a copy
-//! of every part.
+//! directory keeps the write-ahead log, a node id and a bounded local tier of
+//! recent parts.
 //!
 //! The README's "Bucket mode" section walks through the start-up order and
 //! the write path. Everything here is only reached when
@@ -9,17 +9,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use nwdb_core::{Error, PartMeta, Result, part_dir_name};
+use nwdb_core::{Error, PartFiles, PartKind, PartMeta, Result, part_dir_name};
 use nwdb_manifest::{
     Edit, MAX_NEXT_PART_ID, Manifest, ManifestOptions, ManifestState, OpenMode, has_part_dirs,
     highest_part_dir_id,
 };
-use nwdb_store::{BucketVersionFiles, Remote};
+use nwdb_segment::{
+    AnnotationReader, LogPartReader, MetricPartReader, PartReader, check_annotation_format_version,
+    check_log_format_version, check_metric_format_version,
+};
+use nwdb_store::{
+    BlockCache, BucketVersionFiles, Counted, DeleteQueue, PartSet, Remote, delete_part,
+};
 
-use crate::engine::Inner;
+use crate::engine::{Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart};
+use crate::lock;
 
 /// How far above everything a process has seen its part ids start. A process
 /// that stopped being the writer may still hold reserved ids in memory; the
@@ -36,8 +44,12 @@ const PARTS_PREFIX: &str = "parts/";
 /// Keys sent in one delete call.
 const DELETE_BATCH: usize = 1000;
 
-/// The bucket of [`EngineOptions::store`](crate::EngineOptions::store), and
-/// the two switches that let a start take over a bucket another writer owns.
+/// Parts opened at the same time when start-up reads parts from the bucket.
+const OPEN_THREADS: usize = 16;
+
+/// The bucket of [`EngineOptions::store`](crate::EngineOptions::store), the
+/// two switches that let a start take over a bucket another writer owns, and
+/// the sizes of the read cache and of the local tier.
 #[derive(Clone)]
 pub struct StoreOptions {
     /// The bucket. The manifest is `manifest/<version>.json` under its prefix
@@ -52,15 +64,26 @@ pub struct StoreOptions {
     /// acknowledged after its last flush are lost. Default false. Never read
     /// from the environment by anything in this workspace.
     pub discard_local_log: bool,
+    /// Bytes of memory for blocks read from the bucket (shared by every part
+    /// that is not on the local disk). Default 256 MiB.
+    pub cache_bytes: u64,
+    /// The most bytes of committed parts kept on the local disk. When a
+    /// maintenance pass finds more, whole parts leave the disk, oldest window
+    /// first, and are read from the bucket after that. The bound is soft: it
+    /// is applied once per pass, and a part is never evicted before the
+    /// commit that names it. Default 20 GiB.
+    pub local_bytes: u64,
 }
 
 impl StoreOptions {
-    /// A bucket with both switches off.
+    /// A bucket with both switches off and the default sizes.
     pub fn new(remote: Arc<dyn Remote>) -> Self {
         Self {
             remote,
             take_over: false,
             discard_local_log: false,
+            cache_bytes: 256 << 20,
+            local_bytes: 20 << 30,
         }
     }
 }
@@ -70,6 +93,8 @@ impl std::fmt::Debug for StoreOptions {
         f.debug_struct("StoreOptions")
             .field("take_over", &self.take_over)
             .field("discard_local_log", &self.discard_local_log)
+            .field("cache_bytes", &self.cache_bytes)
+            .field("local_bytes", &self.local_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -246,26 +271,167 @@ pub(crate) fn discard_local_state(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// In this stage a part is read from the local directory only, so it must be
-/// there whole.
-pub(crate) fn check_local_part(parts_dir: &Path, meta: &PartMeta) -> Result<()> {
+/// Whether the directory of a part holds every file at its recorded size.
+/// Such a part is read from the local disk; any other is read from the bucket
+/// and its directory, if there is one, is a leftover.
+pub(crate) fn local_part_complete(parts_dir: &Path, meta: &PartMeta) -> bool {
     let dir = parts_dir.join(part_dir_name(meta.part_id));
-    for (name, size) in &meta.files {
-        let found = std::fs::metadata(dir.join(name)).map(|m| m.len());
-        if found.as_ref().ok() != Some(size) {
-            return Err(Error::corrupt(format!(
-                "part {} is in the manifest but {} is {} in the local directory (recorded \
-                 size {size}); opening a part from the bucket is not supported yet",
-                meta.part_id,
-                name,
-                match found {
-                    Ok(n) => format!("{n} bytes"),
-                    Err(_) => "missing".to_string(),
-                }
-            )));
+    meta.files.iter().all(|(name, size)| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == *size)
+    })
+}
+
+/// What bucket mode adds to the engine's state: the counted bucket, the block
+/// cache every remote read shares, and the deletes of removed parts.
+pub(crate) struct Tier {
+    pub remote: Arc<Counted>,
+    cache: Arc<BlockCache>,
+    queue: Arc<DeleteQueue>,
+    /// The file names of parts that left the manifest and whose objects are
+    /// not deleted yet, by part id. The queue only carries ids.
+    doomed: Mutex<HashMap<u64, Vec<String>>>,
+}
+
+impl Tier {
+    pub(crate) fn new(remote: Arc<Counted>, cache_bytes: u64) -> Self {
+        Self {
+            remote,
+            cache: Arc::new(BlockCache::new(cache_bytes)),
+            queue: Arc::new(DeleteQueue::new()),
+            doomed: Mutex::default(),
         }
     }
-    Ok(())
+
+    /// The sources of part `meta`, reading `local_dir` while it exists.
+    pub(crate) fn set(&self, meta: &PartMeta, local_dir: Option<PathBuf>) -> Arc<PartSet> {
+        Arc::new(PartSet::new(
+            self.remote.clone(),
+            self.cache.clone(),
+            self.queue.clone(),
+            meta.part_id,
+            meta.files.iter().map(|(n, s)| (n.clone(), *s)).collect(),
+            local_dir,
+        ))
+    }
+
+    /// Remembers the files of a part that left the manifest, then marks its
+    /// sources: when the last holder lets go its objects are queued.
+    pub(crate) fn doom(&self, meta: &PartMeta, set: &PartSet) {
+        lock(&self.doomed).insert(meta.part_id, meta.files.keys().cloned().collect());
+        set.doom();
+    }
+
+    /// Deletes the objects of every part whose last holder has let go. A
+    /// delete that fails is queued again for a later pass. Called from the
+    /// maintenance pass and from shutdown, never under a lock of the engine.
+    pub(crate) fn delete_released(&self) {
+        for id in self.queue.drain() {
+            let Some(files) = lock(&self.doomed).get(&id).cloned() else {
+                continue;
+            };
+            match delete_part(self.remote.as_ref(), id, &files) {
+                Ok(()) => {
+                    lock(&self.doomed).remove(&id);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "deleting the objects of part {id} failed, a later pass retries: {e}"
+                    );
+                    self.queue.push(id);
+                }
+            }
+        }
+    }
+}
+
+/// A part opened, of whichever kind.
+pub(crate) enum OpenedPart {
+    Spans(Arc<LivePart>),
+    Annotations(Arc<LiveAnnotationPart>),
+    Logs(Arc<LiveLogPart>),
+    Metrics(Arc<LiveMetricPart>),
+}
+
+/// Opens the part `meta` from its sources, after the format version it was
+/// written with is checked (so an old database is refused by version).
+pub(crate) fn open_from_set(
+    meta: &PartMeta,
+    set: &Arc<PartSet>,
+    local: bool,
+) -> Result<OpenedPart> {
+    let files: &dyn PartFiles = set.as_ref();
+    Ok(match meta.kind {
+        PartKind::Spans => {
+            nwdb_segment::check_format_version(meta.format_version)?;
+            let r = PartReader::open_from(files)?;
+            OpenedPart::Spans(Arc::new(LivePart::tiered(
+                meta.clone(),
+                r,
+                set.clone(),
+                local,
+            )))
+        }
+        PartKind::Annotations => {
+            check_annotation_format_version(meta.format_version)?;
+            let r = AnnotationReader::open_from(files, meta)?;
+            OpenedPart::Annotations(Arc::new(LiveAnnotationPart::tiered(
+                meta.clone(),
+                r,
+                set.clone(),
+                local,
+            )))
+        }
+        PartKind::Logs => {
+            check_log_format_version(meta.format_version)?;
+            let r = LogPartReader::open_from(files, meta)?;
+            OpenedPart::Logs(Arc::new(LiveLogPart::tiered(
+                meta.clone(),
+                r,
+                set.clone(),
+                local,
+            )))
+        }
+        PartKind::Metrics => {
+            check_metric_format_version(meta.format_version)?;
+            let r = MetricPartReader::open_from(files, meta)?;
+            OpenedPart::Metrics(Arc::new(LiveMetricPart::tiered(
+                meta.clone(),
+                r,
+                set.clone(),
+                local,
+            )))
+        }
+    })
+}
+
+/// Opens every part of the list, `OPEN_THREADS` at a time, and returns them in
+/// the order of the list, so the live lists end in the order the manifest has.
+/// The first error (in list order) is the result.
+pub(crate) fn open_all(jobs: &[(&PartMeta, Arc<PartSet>, bool)]) -> Result<Vec<OpenedPart>> {
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Result<OpenedPart>>>> =
+        jobs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..OPEN_THREADS.min(jobs.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((meta, set, local)) = jobs.get(i) else {
+                        return;
+                    };
+                    *lock(&slots[i]) = Some(open_from_set(meta, set, *local));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| Err(Error::other("a part was not opened")))
+        })
+        .collect()
 }
 
 /// The part id and file name in a key `parts/<20 digits>/<name>`.
@@ -382,6 +548,27 @@ pub(crate) fn sweep(remote: &dyn Remote, state: &ManifestState, claimed_next: u6
 }
 
 impl Inner {
+    /// Opens the reader of a part this process just wrote into its own
+    /// directory. In bucket mode through the part's sources (which read the
+    /// local copy until it is evicted), otherwise from the directory as in
+    /// local mode.
+    pub(crate) fn open_new<R>(
+        &self,
+        meta: &PartMeta,
+        plain: impl FnOnce(PathBuf) -> Result<R>,
+        from: impl FnOnce(&dyn PartFiles) -> Result<R>,
+    ) -> Result<(R, Option<Arc<PartSet>>)> {
+        let dir = self.parts_dir.join(part_dir_name(meta.part_id));
+        match &self.tier {
+            None => Ok((plain(dir)?, None)),
+            Some(t) => {
+                let set = t.set(meta, Some(dir));
+                let reader = from(set.as_ref())?;
+                Ok((reader, Some(set)))
+            }
+        }
+    }
+
     /// The bucket, in bucket mode.
     pub(crate) fn remote(&self) -> Option<&Arc<dyn Remote>> {
         self.opts.store.as_ref().map(|s| &s.remote)

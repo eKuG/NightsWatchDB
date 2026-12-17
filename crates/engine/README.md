@@ -515,11 +515,11 @@ failure, not a refusal, and the next start continues from where it stopped.
 
 ## Bucket mode
 
-With `EngineOptions::store` set the manifest lives in an object store
-(`nwdb-store`), and the data directory keeps the log, a node id (`node-id`) and,
-in this stage, a copy of every part that is read exactly as in local mode.
-Without a store nothing in this section applies and nothing differs from the
-rest of this document.
+With `EngineOptions::store` set the manifest and every part live in an object
+store (`nwdb-store`). The data directory keeps the log, a node id (`node-id`)
+and a bounded local tier: copies of the most recent parts, read from the disk
+while they are there and from the bucket after. Without a store nothing in this
+section applies and nothing differs from the rest of this document.
 
 **Start-up.** In this order, each refusal before anything on the disk or in the
 bucket changes:
@@ -536,10 +536,18 @@ bucket changes:
    node id but a log or parts): this node was replaced, refused unless
    `StoreOptions::discard_local_log`, which deletes `wal/` and `parts/` first.
    A refusal never calls `Wal::open`, which deletes files before it checks.
-3. Open the parts. In this stage every part the manifest names must be in the
-   local directory at its recorded sizes, else the start is refused; one
-   listing of `parts/` in the bucket must show every file of every named part at
-   its recorded size, else the start is refused naming the part and file.
+   Both work on a bucket that has parts: a node with an empty disk serves every
+   part from the bucket.
+3. One listing of `parts/` in the bucket must show every file of every named
+   part at its recorded size, else the start is refused naming the part and
+   file (before any part is opened and before the claim). Then every part is
+   opened. A part is local when its directory holds every file at the recorded
+   size, remote otherwise; a partial or stale directory of a remote part is
+   removed once the log has been checked. Remote parts are opened by up to 16
+   threads at a time (opening a part costs a few small ranged reads, 10 for a
+   span or log part, 6 for a metric part, 2 for an annotation part); the lists
+   of live parts are built in manifest order whatever order the threads finish
+   in.
 4. Open the log and check its records. For a takeover or a replaced node the
    log is empty and starts above `wal_flushed_lsn` (the log's lost-log switch,
    set by the engine for these two cases only), and one line on standard error
@@ -567,12 +575,56 @@ writer's version exists, or the outcome is unknown) takes the existing fatal
 path: the buffer stays, nothing is cleaned up, the flusher and the maintenance
 thread do not run again.
 
-**Maintenance.** A pass prunes old manifest versions (`Manifest::prune`); the
-bucket's commit does not.
+**Read path.** Every part reader is opened through the part's `PartSet` (one
+source per file, from `nwdb-store`), which the engine keeps with the live part.
+A source reads the local file while there is one and the bucket after; from the
+bucket an ordinary read goes through one memory cache of 256 KiB blocks shared
+by all parts (`StoreOptions::cache_bytes`, default 256 MiB), bytes a reader
+keeps (indexes, footers) are fetched exactly and not cached, and the ranges a
+row-group or piece read announces are fetched in one request. A failed fetch is
+an I/O error for that query only: the part is not marked damaged, the engine is
+not fatal, and the same query works when the bucket does. `Engine::request_counts`
+gives the calls and bytes the engine has asked of the bucket (`None` in local
+mode). Measured on the in-process test bucket: a start from an empty disk makes
+4 listings, 1 whole-object read (the newest manifest version), 1 conditional
+put (the claim), no upload and no delete, and 10 ranged reads per span part
+(so 10 N + 1 reads for N span parts); a
+trace by id on an evicted part makes 2 ranged requests (about 10 KB) the first
+time and none the second time, while the blocks stay cached.
 
-**Not yet.** Parts are not read from the bucket, nothing is evicted, and the
-objects of parts that a merge or retention removed stay in the bucket until the
-next start-up sweep.
+**The local tier.** `StoreOptions::local_bytes` (default 20 GiB) bounds the
+committed parts kept on the disk. A maintenance pass that finds more evicts
+whole parts, oldest window first (ties by part id), until the bound holds: the
+part's directory is renamed to `<id>.tmp` (a crash then leaves a name the
+start-up sweep removes), its files are closed once reads in flight are done,
+the directory is removed, and its reads go to the bucket (`PartEvicted`, once
+per part). Only parts in the published lists are candidates, so a part is never
+evicted before the commit that names it is published. Eviction runs before the
+merges of the pass, so merges are chosen among what is on the disk. The bound
+is soft: it is applied once per pass, on the maintenance thread, which a long
+merge keeps busy. A part never comes back to the disk. A merge plan is not run
+when its window has a part off the disk (its inputs would be read twice over
+the network, once to check and once to merge): late data for an old window
+stays in the small parts it arrived in.
+
+**Deletes.** A replacement (merge or retention) removes the local directory of
+a removed part as before, then, after the commit succeeded and the new list is
+published, dooms the part's sources and remembers its file names. When the last
+holder of the sources lets go (the last snapshot that can read the part), its
+id goes on a queue (a drop does no I/O and the queue's lock is a leaf), and the
+maintenance pass deletes the objects: a delete that fails is queued again for a
+later pass. A clean shutdown tries once more. The pass also prunes old manifest
+versions (`Manifest::prune`; the bucket's commit does not). Whatever is left
+after a crash, or while a snapshot is held at exit, is found by the next
+start-up sweep. So a snapshot taken before a merge or before retention removed a
+part, evicted or not, reads it to the end, and its objects go only after the
+snapshot is dropped and a pass has run.
+
+**Not built.** The log is not in the bucket: records acknowledged since the last
+flush are only on this node's disk. Only one process may write a bucket; a
+second one is detected at its next commit, the older stops. A part that left the
+disk is not brought back, and a window with a part off the disk is not merged.
+Opening is not lazy: every live part is opened at start-up.
 
 ## Threads
 
@@ -581,7 +633,7 @@ next start-up sweep.
 | log thread (in `nwdb-wal`) | writes and syncs groups, runs callbacks in order; its callbacks only push to a queue |
 | applier (`nwdb-applier`) | pops results in log order, inserts into the buffer, calls `on_durable` outside every lock |
 | flusher (`nwdb-flusher`) | waits for the size or age trigger, then flushes; after a failed flush waits one second before retrying |
-| maintenance (`nwdb-maintenance`) | wakes every `maintenance_interval` (default 10 s) and after every flush, and runs one pass: it retries directory deletions that failed, applies retention, then merges parts until the policy finds nothing to merge, applying retention again between merges once an interval has passed (see Retention and Compaction) |
+| maintenance (`nwdb-maintenance`) | wakes every `maintenance_interval` (default 10 s) and after every flush, and runs one pass: it retries directory deletions that failed, applies retention, (in bucket mode) evicts parts from the local tier, then merges parts until the policy finds nothing to merge, applying retention again between merges once an interval has passed (see Retention and Compaction), and (in bucket mode) deletes the objects of removed parts nobody reads any more and prunes the manifest |
 | callers | `flush()` runs on the calling thread, serialised with the flusher by a gate; it checks the closing state after taking the gate. `run_maintenance()` runs one pass on the calling thread, serialised with the thread |
 
 One mutex (`Core`) holds the visible state and counters, and is held only to
@@ -1398,6 +1450,8 @@ unique.
   `ReplaceCommitted` (before publishing),
   `ReplacePublished` (before any directory is deleted), `PartDirDeleted`
   (after each directory).
+- Bucket mode, in a maintenance pass: `PartEvicted` (after each part that left
+  the local disk).
 
 An error returned at a stage before the manifest commit is handled exactly as
 if that step had failed with that error (`Fatal` puts the engine in the fatal

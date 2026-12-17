@@ -40,7 +40,9 @@
 //!   a merge can be named by the abort variable.
 //! - `NWDB_STORE_URL=<url>` runs the engine in bucket mode on that object
 //!   store (a `file://` URL of a directory shared by the runs of one test).
-//!   `NWDB_TAKE_OVER=1` and `NWDB_DISCARD_LOCAL_LOG=1` set the two switches.
+//!   `NWDB_TAKE_OVER=1` and `NWDB_DISCARD_LOCAL_LOG=1` set the two switches and
+//!   `NWDB_LOCAL_BYTES=<n>` the bound of the local tier (parts leave the disk
+//!   at the first maintenance pass above it).
 //! - `NWDB_LOGS=with` also ingests a log record for each record id (two rows,
 //!   with the bodies `<id>a` and `<id>b`, in a window that depends on the id,
 //!   and now and then far in the future) and prints `L <id>` once it is
@@ -146,6 +148,9 @@ fn main() {
         let mut store = nwdb_engine::StoreOptions::new(Arc::new(remote));
         store.take_over = std::env::var("NWDB_TAKE_OVER").is_ok_and(|v| v == "1");
         store.discard_local_log = std::env::var("NWDB_DISCARD_LOCAL_LOG").is_ok_and(|v| v == "1");
+        if let Ok(n) = std::env::var("NWDB_LOCAL_BYTES") {
+            store.local_bytes = n.parse().expect("NWDB_LOCAL_BYTES");
+        }
         o.store = Some(store);
     }
     let seen = AtomicU64::new(0);
