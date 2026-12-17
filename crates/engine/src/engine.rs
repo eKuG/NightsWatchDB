@@ -706,6 +706,10 @@ pub(crate) struct Inner {
     pub parts_dir: PathBuf,
     /// Bucket mode: the counted bucket, the block cache, the delete queue.
     pub tier: Option<Arc<bucket::Tier>>,
+    /// Bucket mode: the end of the part ids this process has reserved so far.
+    /// Held while ids are reserved, and while the commit that raises
+    /// `next_part_id` over them is made.
+    pub reserved_ids: Mutex<u64>,
     /// One flush at a time.
     pub flush_gate: Mutex<()>,
     /// Held from just before a manifest commit that changes the part list
@@ -991,12 +995,10 @@ impl Engine {
         let mut plan = None;
         let existing = if let Some(store) = &options.store {
             let (manifest, p) = bucket::prepare(&dir, store, options.create_if_missing)?;
-            if p.identity == Identity::Replaced {
-                bucket::discard_local_state(&dir)?;
-            }
             plan = Some(p);
             Some(manifest)
         } else {
+            bucket::refuse_bucket_directory(&dir)?;
             match Manifest::open(
                 &manifest_dir,
                 OpenMode::MustExist,
@@ -1033,6 +1035,11 @@ impl Engine {
         if let (Some(store), Some(s)) = (&options.store, &state) {
             bucket::check_objects(store.remote.as_ref(), s)?;
         }
+        // A replaced node adopts none of its local parts: they are about to be
+        // removed, and every part is opened from the bucket.
+        let replaced = plan
+            .as_ref()
+            .is_some_and(|p| p.identity == Identity::Replaced);
         // Directories of named parts that are not whole: read from the bucket,
         // and removed once every check has passed.
         let mut stale_dirs: Vec<PathBuf> = Vec::new();
@@ -1042,8 +1049,8 @@ impl Engine {
             let mut jobs = Vec::new();
             for meta in state.iter().flat_map(|s| s.parts.iter()) {
                 let dir = parts_dir.join(nwdb_core::part_dir_name(meta.part_id));
-                let local = bucket::local_part_complete(&parts_dir, meta);
-                if !local && dir.exists() {
+                let local = !replaced && bucket::local_part_complete(&parts_dir, meta);
+                if !local && !replaced && dir.exists() {
                     stale_dirs.push(dir.clone());
                 }
                 jobs.push((meta, tier.set(meta, local.then_some(dir)), local));
@@ -1097,6 +1104,15 @@ impl Engine {
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
         log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
         metric_parts.sort_by_key(|p: &Arc<LiveMetricPart>| p.meta.part_id);
+
+        // Every refusal that can be made before the disk changes has been
+        // made. A replaced node now loses its log, its parts and its node id,
+        // which belong together: an id that outlived the state it names would
+        // make a later start count this node as the writer of a bucket whose
+        // records it never had.
+        if replaced {
+            bucket::discard_local_state(&dir)?;
+        }
 
         // 3. The log, which must reach back to the manifest's position and
         // must not end below it: the records in between were acknowledged
@@ -1172,7 +1188,8 @@ impl Engine {
                 sync_dir(&parts_dir);
             }
             let m = existing.expect("bucket mode has a manifest");
-            let next = bucket::claim(&m, &parts_dir, &plan.node_id)?;
+            let gap = options.store.as_ref().map_or(0, |s| s.claim_id_gap);
+            let next = bucket::claim(&m, &parts_dir, &plan.node_id, gap)?;
             if !plan.node_id_on_disk {
                 bucket::write_node_id(&dir, &plan.node_id)?;
             }
@@ -1257,6 +1274,7 @@ impl Engine {
                 last_maintenance_error: None,
                 compaction: Default::default(),
             }),
+            reserved_ids: Mutex::new(0),
             flusher_cv: Condvar::new(),
             maintenance_cv: Condvar::new(),
             idle_cv: Condvar::new(),

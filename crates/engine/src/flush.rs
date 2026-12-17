@@ -489,7 +489,7 @@ impl Inner {
         // Ids come from the manifest and are never reused, even by a retry
         // after an error. Span parts take the first ids, then annotation
         // parts, log parts and metric parts.
-        let mut ids = self.manifest.reserve_part_ids(
+        let mut ids = self.reserve_part_ids(
             (windows.len() + ann_by_window.len() + log_cuts.len() + metric_cuts.len()) as u64,
         )?;
         let mut metas: Vec<PartMeta> = Vec::new();

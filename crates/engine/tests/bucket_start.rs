@@ -281,3 +281,100 @@ fn local_mode_never_writes_a_node_id_or_a_writer() {
     assert_eq!(m.current().writer, None);
     assert_eq!(m.current().format_version, 4);
 }
+
+/// The old node of `database_with_log_and_parts`, replaced by a node that
+/// took the bucket over with an empty disk.
+fn replaced_node(b: &Bucket) -> tempfile::TempDir {
+    let old = tempfile::tempdir().unwrap();
+    database_with_log_and_parts(old.path(), b);
+    let fresh = tempfile::tempdir().unwrap();
+    let mut o = bopts(fresh.path(), b);
+    o.store.as_mut().unwrap().take_over = true;
+    open(o).shutdown().unwrap();
+    old
+}
+
+/// What a refused start must leave alone in the data directory.
+fn local_state(dir: &std::path::Path) -> std::collections::BTreeMap<String, (u64, u64)> {
+    support::tree(dir)
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("wal/") || k.starts_with("parts/") || k == "node-id")
+        .collect()
+}
+
+#[test]
+fn a_replaced_node_that_is_refused_after_the_switch_loses_nothing() {
+    let b = Bucket::memory();
+    let old = replaced_node(&b);
+    let part = b.manifest().parts[0].clone();
+    let (name, _) = part.files.iter().next().unwrap();
+    b.raw
+        .delete(&[format!("parts/{:020}/{name}", part.part_id)])
+        .unwrap();
+    let state = local_state(old.path());
+    assert!(state.keys().any(|k| k.starts_with("wal/")));
+    assert!(state.keys().any(|k| k.starts_with("parts/")));
+    let before = b.snapshot();
+
+    let mut o = bopts(old.path(), &b);
+    o.store.as_mut().unwrap().discard_local_log = true;
+    let err = open_err(o);
+    assert!(matches!(err, Error::Corrupt(_)), "{err}");
+    assert_eq!(local_state(old.path()), state, "a refused start discarded");
+    assert_eq!(b.snapshot(), before);
+}
+
+#[test]
+fn a_replaced_node_reads_the_bucket_discards_its_state_and_gets_a_new_id() {
+    let b = Bucket::memory();
+    let old = replaced_node(&b);
+    let old_id = std::fs::read_to_string(old.path().join("node-id")).unwrap();
+
+    let mut o = bopts(old.path(), &b);
+    o.store.as_mut().unwrap().discard_local_log = true;
+    let e = open(o);
+    assert_eq!(bucket_support::traces(&e), [1u128].into_iter().collect());
+    let id = std::fs::read_to_string(old.path().join("node-id")).unwrap();
+    assert_ne!(id, old_id);
+    assert_eq!(node_of(&b.manifest().writer.clone().unwrap()), id);
+    assert!(bucket_support::local_part_dirs(old.path()).is_empty());
+    e.shutdown().unwrap();
+}
+
+#[test]
+fn local_mode_refuses_a_directory_with_a_node_id_and_changes_nothing() {
+    let b = Bucket::memory();
+    let dir = tempfile::tempdir().unwrap();
+    database_with_log_and_parts(dir.path(), &b);
+    let before = tree(dir.path());
+    let err = open_err(opts(dir.path()));
+    assert!(
+        matches!(&err, Error::Corrupt(m) if m.contains("bucket mode")),
+        "{err}"
+    );
+    assert_eq!(tree(dir.path()), before);
+}
+
+#[test]
+fn the_take_over_refusal_of_a_database_that_never_flushed_says_it_may_be_a_first_start() {
+    let b = Bucket::memory();
+    // A first start that stopped after its claim and before it wrote its id.
+    let first = tempfile::tempdir().unwrap();
+    open(bopts(first.path(), &b)).shutdown().unwrap();
+    std::fs::remove_file(first.path().join("node-id")).unwrap();
+    let err = open_err(bopts(first.path(), &b));
+    let m = match &err {
+        Error::Conflict(m) => m.clone(),
+        e => panic!("{e}"),
+    };
+    assert!(m.contains("take_over"), "{m}");
+    assert!(m.contains("first start") && m.contains("safe"), "{m}");
+
+    // A bucket that holds data gets the plain message.
+    let b2 = Bucket::memory();
+    let old = tempfile::tempdir().unwrap();
+    database_with_log_and_parts(old.path(), &b2);
+    let fresh = tempfile::tempdir().unwrap();
+    let m = open_err(bopts(fresh.path(), &b2)).to_string();
+    assert!(m.contains("take_over") && !m.contains("first start"), "{m}");
+}

@@ -976,9 +976,9 @@ impl Inner {
             if newer {
                 return Ok(Replaced::default());
             }
-            self.manifest.reserve_part_ids(1)?.start
+            self.reserve_part_ids(1)?.start
         } else {
-            self.manifest.reserve_part_ids(1)?.start
+            self.reserve_part_ids(1)?.start
         };
         let dir = self.parts_dir.join(part_dir_name(id));
         let level = metas

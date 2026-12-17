@@ -73,6 +73,10 @@ pub struct StoreOptions {
     /// is applied once per pass, and a part is never evicted before the
     /// commit that names it. Default 20 GiB.
     pub local_bytes: u64,
+    /// How far above everything it has seen a start claims its part ids, and
+    /// so how far a writer may reserve ids without committing them (half of
+    /// it; see the README). Leave it alone; tests lower it. Default 2^20.
+    pub claim_id_gap: u64,
 }
 
 impl StoreOptions {
@@ -84,6 +88,7 @@ impl StoreOptions {
             discard_local_log: false,
             cache_bytes: 256 << 20,
             local_bytes: 20 << 30,
+            claim_id_gap: CLAIM_ID_GAP,
         }
     }
 }
@@ -95,6 +100,7 @@ impl std::fmt::Debug for StoreOptions {
             .field("discard_local_log", &self.discard_local_log)
             .field("cache_bytes", &self.cache_bytes)
             .field("local_bytes", &self.local_bytes)
+            .field("claim_id_gap", &self.claim_id_gap)
             .finish_non_exhaustive()
     }
 }
@@ -227,9 +233,11 @@ pub(crate) fn prepare(
         ));
     };
     let writer_node = writer.split_once(':').map_or(writer, |(n, _)| n);
+    // A replaced node's id goes with its local state (see `discard_local_state`),
+    // so it gets a new one, written after the claim like any new id.
     let (identity, node_id, on_disk) = match node_id {
         Some(id) if id == writer_node => (Identity::Same, id, true),
-        Some(id) => (Identity::Replaced, id, true),
+        Some(_) => (Identity::Replaced, random_hex(), false),
         None if has_log || has_parts => (Identity::Replaced, random_hex(), false),
         None => (Identity::TakeOver, random_hex(), false),
     };
@@ -238,7 +246,14 @@ pub(crate) fn prepare(
             return Err(Error::conflict(format!(
                 "the bucket's manifest names the writer {writer} and this node has no id and no \
                  data: starting would stop that writer at its next commit and lose the \
-                 records it acknowledged after its last flush; start with take_over to do it"
+                 records it acknowledged after its last flush; start with take_over to do it{}",
+                if state.parts.is_empty() && state.wal_flushed_lsn == 0 {
+                    ". This is also what a first start looks like that stopped after it \
+                     claimed the bucket and before it recorded its node id; if this \
+                     database never held data, take_over is safe"
+                } else {
+                    ""
+                }
             )));
         }
         Identity::Replaced if !store.discard_local_log => {
@@ -259,13 +274,32 @@ pub(crate) fn prepare(
     Ok((manifest, plan))
 }
 
-/// Case "replaced": the local log and the local parts go, as the switch says.
+/// A start without a store refuses a data directory that holds a node id: it
+/// belongs to a database in bucket mode, and local mode would create a
+/// manifest next to a log whose records the bucket is waiting for.
+pub(crate) fn refuse_bucket_directory(dir: &Path) -> Result<()> {
+    if dir.join(NODE_ID_FILE).exists() {
+        return Err(Error::corrupt(format!(
+            "{} holds a node-id file, so it belongs to a database in bucket mode; \
+             refusing to start it without the object store",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Case "replaced": the local log, the local parts and the node id go, as the
+/// switch says.
 pub(crate) fn discard_local_state(dir: &Path) -> Result<()> {
     for sub in ["wal", "parts"] {
         match std::fs::remove_dir_all(dir.join(sub)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
+    }
+    match std::fs::remove_file(dir.join(NODE_ID_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
     }
     crate::engine::sync_dir(dir);
     Ok(())
@@ -495,14 +529,14 @@ pub(crate) fn check_objects(remote: &dyn Remote, state: &ManifestState) -> Resul
 /// The claim: one commit that makes this process the writer and moves
 /// `next_part_id` clear of every id seen so far. Returns the claimed
 /// `next_part_id`, the bound the bucket sweep stays below.
-pub(crate) fn claim(manifest: &Manifest, parts_dir: &Path, node_id: &str) -> Result<u64> {
+pub(crate) fn claim(manifest: &Manifest, parts_dir: &Path, node_id: &str, gap: u64) -> Result<u64> {
     let current = manifest.current();
     let local = highest_part_dir_id(parts_dir, current.next_part_id)?
         .map_or(0, |highest| highest.saturating_add(1));
     let next = current
         .next_part_id
         .max(local)
-        .checked_add(CLAIM_ID_GAP)
+        .checked_add(gap)
         .filter(|&n| n <= MAX_NEXT_PART_ID)
         .ok_or_else(|| Error::invalid_argument("part id space exhausted"))?;
     let writer = format!("{node_id}:{:016x}", rand::random::<u64>());
@@ -567,6 +601,31 @@ impl Inner {
                 Ok((reader, Some(set)))
             }
         }
+    }
+
+    /// Reserves `n` part ids. In bucket mode, first commits an edit that
+    /// raises `next_part_id` over the ids reserved so far when they are more
+    /// than half the claim gap above the newest version this process
+    /// committed: a flush that cannot reach the bucket reserves new ids at
+    /// every attempt, and a newer writer's claim, one gap above the manifest,
+    /// must stay above everything this process may still upload. A failed
+    /// commit fails the reservation, so nothing is uploaded; a fenced writer
+    /// learns it here (`Fatal`).
+    pub(crate) fn reserve_part_ids(&self, n: u64) -> Result<std::ops::Range<u64>> {
+        let Some(store) = &self.opts.store else {
+            return self.manifest.reserve_part_ids(n);
+        };
+        let mut reserved = lock(&self.reserved_ids);
+        let committed = self.manifest.current().next_part_id;
+        if *reserved > committed.saturating_add(store.claim_id_gap / 2) {
+            self.manifest.commit(Edit {
+                next_part_id: Some(*reserved),
+                ..Edit::default()
+            })?;
+        }
+        let ids = self.manifest.reserve_part_ids(n)?;
+        *reserved = ids.end;
+        Ok(ids)
     }
 
     /// The bucket, in bucket mode.

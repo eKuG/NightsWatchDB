@@ -524,6 +524,9 @@ section applies and nothing differs from the rest of this document.
 **Start-up.** In this order, each refusal before anything on the disk or in the
 bucket changes:
 
+0. A start without a store refuses a data directory that holds a `node-id`
+   (it belongs to a database in bucket mode), before it creates or changes
+   anything. This is the only change to local mode.
 1. Refuse a data directory that has a local `manifest/` (it belongs to a
    database in local mode), a bucket with no manifest next to a data directory
    that has a node id, log records or part directories (a wrong URL), a bucket
@@ -534,21 +537,33 @@ bucket changes:
    data, manifest names a writer: this node takes the bucket over, refused
    unless `StoreOptions::take_over`. A node id that is not the writer's (or no
    node id but a log or parts): this node was replaced, refused unless
-   `StoreOptions::discard_local_log`, which deletes `wal/` and `parts/` first.
-   A refusal never calls `Wal::open`, which deletes files before it checks.
-   Both work on a bucket that has parts: a node with an empty disk serves every
-   part from the bucket.
+   `StoreOptions::discard_local_log`. A replaced node takes a new node id (it
+   is written after the claim), because an id must not outlive the local state
+   it belongs to: otherwise a node that was the writer of bucket B, was moved
+   to bucket A, acknowledged records and is pointed at B again would count as
+   B's writer and replay A's records into B. This does not cover a bucket that
+   was copied (two buckets whose manifests name the same writer): the node id
+   cannot tell them apart. A refusal never calls `Wal::open`, which deletes
+   files before it checks. Both work on a bucket that has parts: a node with an
+   empty disk serves every part from the bucket. The refusal of a take-over
+   says, when the manifest has no parts and its log position is 0, that this is
+   also what a first start looks like that stopped between its claim and the
+   write of its node id, and that `take_over` is then safe.
 3. One listing of `parts/` in the bucket must show every file of every named
    part at its recorded size, else the start is refused naming the part and
    file (before any part is opened and before the claim). Then every part is
    opened. A part is local when its directory holds every file at the recorded
-   size, remote otherwise; a partial or stale directory of a remote part is
+   size, remote otherwise (a replaced node adopts no local directory: every
+   part is opened from the bucket); a partial or stale directory of a remote part is
    removed once the log has been checked. Remote parts are opened by up to 16
    threads at a time (opening a part costs a few small ranged reads, 10 for a
    span or log part, 6 for a metric part, 2 for an annotation part); the lists
    of live parts are built in manifest order whatever order the threads finish
    in.
-4. Open the log and check its records. For a takeover or a replaced node the
+4. A replaced node with the switch now discards `wal/`, `parts/` and `node-id`,
+   after every check that can refuse; from here the claim is the only step
+   that can still fail (it leaves a node with no id and no data, which the next
+   start treats as a take-over). Then open the log and check its records. For a takeover or a replaced node the
    log is empty and starts above `wal_flushed_lsn` (the log's lost-log switch,
    set by the engine for these two cases only), and one line on standard error
    says the previous writer's records after its last flush are not in the
@@ -557,7 +572,13 @@ bucket changes:
    `next_part_id` to the larger of its value and the highest local part id plus
    one, plus 2^20. A failed claim refuses the start. The gap keeps the ids of
    two process lifetimes apart, so an older process that is still running can
-   never write an object a newer one uses. `node-id` is written after the first
+   never write an object a newer one uses. The gap is `StoreOptions::claim_id_gap`
+   (leave it alone; tests lower it). A writer that cannot reach the bucket
+   reserves new ids at every failed flush attempt, so before ids are reserved,
+   if the ones reserved so far are more than half the gap above the
+   `next_part_id` of the newest version this process committed, one commit
+   raises `next_part_id` over them. A failed commit fails the attempt before
+   anything is uploaded; a fenced writer learns it there (`Fatal`). `node-id` is written after the first
    claim succeeded (a crash between the two makes the next start a takeover).
    `IdsRaised`.
 6. Replay, then the local sweep as in local mode, then the bucket sweep: one

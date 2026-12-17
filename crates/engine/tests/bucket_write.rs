@@ -466,20 +466,26 @@ fn the_maintenance_pass_prunes_the_manifest_and_the_commit_does_not() {
     let mut o = bopts(dir.path(), &b);
     o.maintenance_interval = Duration::from_secs(3600);
     let e = open(o);
-    for t in 1..=25 {
+    // Every flush wakes the background pass, which prunes. A delete that
+    // takes a second keeps that pass from finishing while the flushes run, and
+    // would also hold up any commit that pruned.
+    b.faulty.delay(Call::Delete, Duration::from_secs(1));
+    for t in 1..=12 {
         ingest(&e, &one(t)).unwrap();
         e.flush().unwrap();
     }
+    let unpruned = b.versions();
+    assert!(unpruned.len() > 10, "the commit pruned: {unpruned:?}");
     e.run_maintenance().unwrap();
     let versions = b.versions();
     let newest = *versions.last().unwrap();
-    assert!(newest >= 26);
+    assert!(newest >= 13);
     assert_eq!(versions.len(), 10, "{versions:?}");
     assert_eq!(versions[0], newest - 9);
     e.shutdown().unwrap();
     // A restart loads the newest version and everything is there.
     let e = open(bopts(dir.path(), &b));
-    assert_eq!(traces(&e).len(), 25);
+    assert_eq!(traces(&e).len(), 12);
     e.shutdown().unwrap();
 }
 
@@ -568,4 +574,105 @@ fn a_run_with_merges_and_retention_leaves_the_bucket_equal_to_the_manifest_and_a
         }
     }
     e.shutdown().unwrap();
+}
+
+/// Options with a small claim gap, so that the reservations of failed
+/// attempts cross half of it quickly. The flusher stays out of the way.
+fn with_gap(mut o: nwdb_engine::EngineOptions, gap: u64) -> nwdb_engine::EngineOptions {
+    o.store.as_mut().unwrap().claim_id_gap = gap;
+    o.flush_interval = Duration::from_secs(3600);
+    o
+}
+
+/// The part ids a writer reserves while its uploads fail must stay within
+/// half the claim gap of what it has committed: a newer writer claims one gap
+/// above the manifest, and the older one's ids must stay below that.
+#[test]
+fn a_writer_cut_off_from_the_bucket_keeps_its_reserved_ids_within_half_the_gap() {
+    const GAP: u64 = 16;
+    let b = Bucket::memory();
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(with_gap(bopts(dir.path(), &b), GAP));
+    // One flush that works tells how many uploads one attempt makes.
+    ingest(&e, &one(1)).unwrap();
+    e.flush().unwrap();
+    let files = b.faulty.calls(Call::PutFile);
+    assert!(files >= 1);
+
+    ingest(&e, &one(2)).unwrap();
+    let versions = b.versions().len();
+    for _ in 0..60 {
+        let c = b.faulty.calls(Call::PutFile);
+        for n in 1..=files {
+            b.faulty.fail_nth(Call::PutFile, c + n, Fault::Before);
+        }
+        let err = e.flush().unwrap_err();
+        assert!(!matches!(err, Error::Fatal(_)), "{err}");
+    }
+    let committed = b.manifest().next_part_id;
+    assert!(
+        b.versions().len() >= versions + 3,
+        "next_part_id was raised {} times by 60 failed attempts",
+        b.versions().len() - versions
+    );
+
+    // With the bucket back the flush goes through, on an id that is within
+    // half the gap of the committed value.
+    e.flush().unwrap();
+    let newest = b.manifest().parts.iter().map(|p| p.part_id).max().unwrap();
+    assert!(
+        newest <= committed + GAP / 2 + 1,
+        "the part has id {newest}, the committed next_part_id was {committed}, gap {GAP}"
+    );
+    ingest(&e, &one(3)).unwrap();
+    e.flush().unwrap();
+    assert_eq!(traces(&e), [1u128, 2, 3].into_iter().collect());
+    e.shutdown().unwrap();
+}
+
+/// A writer that another writer has fenced, and whose uploads fail, learns it
+/// at the commit that raises its ids, before that attempt uploads anything.
+#[test]
+fn a_fenced_writer_that_drifts_past_half_the_gap_stops_before_it_uploads() {
+    const GAP: u64 = 16;
+    let b = Bucket::memory();
+    let d1 = tempfile::tempdir().unwrap();
+    let mut o = with_gap(bopts(d1.path(), &b), GAP);
+    let own = Arc::new(nwdb_store::testing::Faulty::new(b.raw.clone()));
+    o.store.as_mut().unwrap().remote = own.clone();
+    let e1 = open(o);
+    ingest(&e1, &one(1)).unwrap();
+    e1.flush().unwrap();
+    let files = own.calls(Call::PutFile);
+
+    let d2 = tempfile::tempdir().unwrap();
+    copy_dir(d1.path(), d2.path());
+    let e2 = open(with_gap(bopts(d2.path(), &b), GAP));
+    let versions = b.versions();
+
+    ingest(&e1, &one(2)).unwrap();
+    let mut attempts = 0;
+    let err = loop {
+        attempts += 1;
+        assert!(attempts < 40, "the fenced writer was never stopped");
+        let c = own.calls(Call::PutFile);
+        for n in 1..=files {
+            own.fail_nth(Call::PutFile, c + n, Fault::Before);
+        }
+        let puts = e1.request_counts().unwrap().puts;
+        let err = e1.flush().unwrap_err();
+        if matches!(err, Error::Fatal(_)) {
+            assert_eq!(
+                e1.request_counts().unwrap().puts,
+                puts,
+                "the attempt that was stopped uploaded"
+            );
+            break err;
+        }
+    };
+    assert!(attempts > 1, "{err}");
+    assert!(e1.stats().fatal);
+    assert_eq!(b.versions(), versions, "the fenced writer wrote a version");
+    e2.shutdown().unwrap();
+    let _ = e1.shutdown();
 }
