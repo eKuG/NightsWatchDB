@@ -38,6 +38,9 @@
 //!   period, so the maintenance thread merges the parts of a window as soon
 //!   as it has n of them (the first pass runs at start-up), and the stages of
 //!   a merge can be named by the abort variable.
+//! - `NWDB_STORE_URL=<url>` runs the engine in bucket mode on that object
+//!   store (a `file://` URL of a directory shared by the runs of one test).
+//!   `NWDB_TAKE_OVER=1` and `NWDB_DISCARD_LOCAL_LOG=1` set the two switches.
 //! - `NWDB_LOGS=with` also ingests a log record for each record id (two rows,
 //!   with the bodies `<id>a` and `<id>b`, in a window that depends on the id,
 //!   and now and then far in the future) and prints `L <id>` once it is
@@ -136,6 +139,14 @@ fn main() {
         o.compaction.max_parts = o.compaction.max_parts.max(o.compaction.min_parts);
         o.compaction.quiet = Duration::ZERO;
         o.compaction.retry_backoff = Duration::ZERO;
+    }
+    if let Ok(url) = std::env::var("NWDB_STORE_URL") {
+        let remote = nwdb_store::ObjectRemote::new(&url, std::iter::empty::<(String, String)>())
+            .expect("open the object store");
+        let mut store = nwdb_engine::StoreOptions::new(Arc::new(remote));
+        store.take_over = std::env::var("NWDB_TAKE_OVER").is_ok_and(|v| v == "1");
+        store.discard_local_log = std::env::var("NWDB_DISCARD_LOCAL_LOG").is_ok_and(|v| v == "1");
+        o.store = Some(store);
     }
     let seen = AtomicU64::new(0);
     o.stage_hook = Some(Arc::new(move |stage: Stage| {

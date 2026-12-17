@@ -174,3 +174,19 @@ fn damage_in_a_file_that_is_still_needed_is_still_an_error() {
         Err(Error::Corrupt(_))
     ));
 }
+
+#[test]
+fn a_directory_holds_records_only_when_a_log_file_is_longer_than_its_header() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("wal");
+    assert!(!nwdb_wal::dir_has_records(&dir).unwrap());
+
+    let (wal, _) = Wal::open(&dir, with_min(1)).unwrap();
+    wal.shutdown().unwrap();
+    assert!(!nwdb_wal::dir_has_records(&dir).unwrap());
+
+    let before = listing(&dir);
+    fill(&dir, &opts(100), 1);
+    assert!(nwdb_wal::dir_has_records(&dir).unwrap());
+    assert_ne!(listing(&dir), before);
+}

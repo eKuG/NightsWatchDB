@@ -513,6 +513,67 @@ flush made by the replay can leave the start-up half done (some parts written,
 some manifest versions committed, the leftovers not yet deleted). That is a
 failure, not a refusal, and the next start continues from where it stopped.
 
+## Bucket mode
+
+With `EngineOptions::store` set the manifest lives in an object store
+(`nwdb-store`), and the data directory keeps the log, a node id (`node-id`) and,
+in this stage, a copy of every part that is read exactly as in local mode.
+Without a store nothing in this section applies and nothing differs from the
+rest of this document.
+
+**Start-up.** In this order, each refusal before anything on the disk or in the
+bucket changes:
+
+1. Refuse a data directory that has a local `manifest/` (it belongs to a
+   database in local mode), a bucket with no manifest next to a data directory
+   that has a node id, log records or part directories (a wrong URL), a bucket
+   with parts but no manifest, and a bucket manifest that names no writer.
+2. Decide who this start is, before the log is opened. The node id is the
+   random id in `node-id`; the manifest's `writer` is `<node id>:<per-start
+   value>`. Same node part: recover as in local mode. No node id and no local
+   data, manifest names a writer: this node takes the bucket over, refused
+   unless `StoreOptions::take_over`. A node id that is not the writer's (or no
+   node id but a log or parts): this node was replaced, refused unless
+   `StoreOptions::discard_local_log`, which deletes `wal/` and `parts/` first.
+   A refusal never calls `Wal::open`, which deletes files before it checks.
+3. Open the parts. In this stage every part the manifest names must be in the
+   local directory at its recorded sizes, else the start is refused; one
+   listing of `parts/` in the bucket must show every file of every named part at
+   its recorded size, else the start is refused naming the part and file.
+4. Open the log and check its records. For a takeover or a replaced node the
+   log is empty and starts above `wal_flushed_lsn` (the log's lost-log switch,
+   set by the engine for these two cases only), and one line on standard error
+   says the previous writer's records after its last flush are not in the
+   bucket. `OpenChecked`.
+5. The claim, at every start: one manifest commit that sets `writer` and raises
+   `next_part_id` to the larger of its value and the highest local part id plus
+   one, plus 2^20. A failed claim refuses the start. The gap keeps the ids of
+   two process lifetimes apart, so an older process that is still running can
+   never write an object a newer one uses. `node-id` is written after the first
+   claim succeeded (a crash between the two makes the next start a takeover).
+   `IdsRaised`.
+6. Replay, then the local sweep as in local mode, then the bucket sweep: one
+   fresh listing of `parts/`, and the objects of part ids the manifest does not
+   name **and** that are below this start's claim are deleted. A newer writer's
+   ids are all above the claim, so a sweep cannot delete what it names. A failed
+   delete is reported and does not stop the start.
+
+**Write path.** A flush or merge builds the part locally as before, then
+uploads every file to `parts/<20-digit id>/<name>` (the files of a part in
+parallel) before the publish gate is taken (`Uploaded`), then commits, publishes
+and trims as before. A failure that is not `Fatal` removes the local directory
+and the objects that attempt uploaded. A `Fatal` from the commit (another
+writer's version exists, or the outcome is unknown) takes the existing fatal
+path: the buffer stays, nothing is cleaned up, the flusher and the maintenance
+thread do not run again.
+
+**Maintenance.** A pass prunes old manifest versions (`Manifest::prune`); the
+bucket's commit does not.
+
+**Not yet.** Parts are not read from the bucket, nothing is evicted, and the
+objects of parts that a merge or retention removed stay in the bucket until the
+next start-up sweep.
+
 ## Threads
 
 | Thread | Does |
@@ -1315,14 +1376,17 @@ unique.
   `IdsRaised`, `ReplayFinished`, `LeftoversDeleted`.
 - A flush: `FlushFrozen`, `PartWritten` (once per part of any kind: span,
   annotation, log, then metric parts), `AllPartsWritten`
-  (before the commit), `Committed` (before publishing), `Published`
+  (before the commit; in bucket mode `Uploaded` follows it, with the files in
+  the bucket and nothing committed, before the publish gate is taken),
+  `Committed` (before publishing), `Published`
   (before the log is rotated), `LogRotated` (before the trim), `Trimmed`.
 - A merge: `MergeStarting` (before the merge takes its id and calls the merge
   function; nothing is written; an error returned here is the merge's own
   error; a flush may publish here), `MergeWritten` (its output is written and open; nothing is
   replaced yet). An error returned here abandons the merge: its directory is
   deleted and nothing else changes (`Fatal` puts the engine in the fatal
-  state and the directory is left for the next start).
+  state and the directory is left for the next start). In bucket mode
+  `Uploaded` follows: the output is in the bucket, with the same rule.
 - Retention: `RetentionDecided` (a pass found an expired window and the
   replacement has not looked at the part list yet; no gate is held; an error
   returned here changes nothing, `Fatal` puts the engine in the fatal state).
@@ -2163,6 +2227,11 @@ from `FlushFrozen` to `Trimmed` through the stage hook. Two kinds of test run it
   reports how many kills found a flush in progress (the marker covers the
   trim) and how many left a temporary or an unreferenced finished part
   directory behind, looking at the directory without opening the manifest.
+- `tests/bucket_crash.rs` does the same with the child in bucket mode
+  (`NWDB_STORE_URL` is a `file://` URL of a directory the test shares, and
+  `NWDB_TAKE_OVER` and `NWDB_DISCARD_LOCAL_LOG` set the two switches), at every
+  stage of a flush, of a merge and of start-up including `Uploaded`, and checks
+  that bucket and disk hold exactly what the manifest names after the restart.
 - `tests/crash_stages.rs` makes the child abort itself (`std::process::abort`)
   at a named stage on its n-th occurrence, so every flush stage, every
   replacement stage and every start-up stage is hit deterministically. For each it checks the on-disk state

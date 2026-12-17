@@ -101,6 +101,10 @@ A crash leaves a log that opens, whichever step it hit:
   nothing. A caller whose position is higher than the log's end still gets the
   lost-log refusal below.
 
+`dir_has_records(dir)` says, without opening or changing anything, whether any log
+file is longer than its header. A caller that must decide what to do with a log
+before `Wal::open` removes files from it (the engine, in bucket mode) uses it.
+
 ## Recovery
 
 `Wal::open` lists the files and checks them in order.

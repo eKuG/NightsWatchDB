@@ -19,6 +19,7 @@
 //! [`Snapshot::list_traces`] and [`Snapshot::aggregate_tokens`] until the parts
 //! are merged (see [`CompactionOptions`]); a merge keeps one copy.
 
+mod bucket;
 mod compaction;
 mod engine;
 mod flush;
@@ -46,6 +47,7 @@ mod scan_tests;
 #[cfg(test)]
 mod search_tests;
 
+pub use bucket::StoreOptions;
 pub use compaction::CompactionOptions;
 pub use engine::{
     ANNOTATION_RECORD_TAG, Annotated, Clock, Engine, EngineOptions, EngineStats, Stage, StageHook,

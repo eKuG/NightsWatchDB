@@ -492,6 +492,7 @@ impl Inner {
         let mut metric_readers: Vec<MetricPartReader> = Vec::new();
         let mut ann_written = 0u64;
         let mut gate = None;
+        let mut upload_started = false;
         let result: Result<()> = (|| {
             for (w, range) in windows.iter() {
                 let id = ids.next().expect("an id was reserved for each window");
@@ -588,6 +589,20 @@ impl Inner {
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
             run_hook(&self.opts.stage_hook, Stage::AllPartsWritten)?;
+            // Bucket mode: every file is in the bucket before the manifest
+            // names the parts, and before the publish gate is taken, so a slow
+            // upload holds nothing but this flush.
+            if let Some(remote) = self.remote() {
+                upload_started = true;
+                let all: Vec<&PartMeta> = metas
+                    .iter()
+                    .chain(&ann_metas)
+                    .chain(&log_metas)
+                    .chain(&metric_metas)
+                    .collect();
+                self.upload_parts(remote.as_ref(), &all)?;
+                run_hook(&self.opts.stage_hook, Stage::Uploaded)?;
+            }
             // From here to the publish no replacement may commit: its edit and
             // ours must each see the list the other left. Taken only now, so
             // the long work above never holds it.
@@ -648,6 +663,16 @@ impl Inner {
                     {
                         let _ =
                             std::fs::remove_dir_all(self.parts_dir.join(part_dir_name(m.part_id)));
+                    }
+                    if upload_started {
+                        let keys: Vec<String> = metas
+                            .iter()
+                            .chain(&ann_metas)
+                            .chain(&log_metas)
+                            .chain(&metric_metas)
+                            .flat_map(crate::bucket::keys_of)
+                            .collect();
+                        self.delete_uploaded(&keys);
                     }
                 }
                 Err(e)

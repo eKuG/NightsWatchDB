@@ -721,6 +721,29 @@ impl Drop for Wal {
     }
 }
 
+/// Whether any log file in `dir` is longer than its header, that is, whether
+/// a record may have been written there. A missing directory holds none. Looks
+/// only at file names and sizes and changes nothing, so a caller can decide
+/// what to do with a log before [`Wal::open`] (which removes files) runs.
+pub fn dir_has_records(dir: impl AsRef<Path>) -> Result<bool> {
+    let rd = match std::fs::read_dir(dir.as_ref()) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let entry = entry?;
+        let is_log = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| format::parse_file_name(n).is_some());
+        if is_log && entry.metadata()?.len() > HEADER_LEN {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The refusal for a log that ends below the caller's position. `from` is the
 /// first record the log lacks, `below` the caller's `min_next_lsn`.
 fn lost_log(dir: &Path, from: Lsn, below: Lsn) -> Error {

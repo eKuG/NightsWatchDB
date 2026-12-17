@@ -2374,6 +2374,7 @@ dependencies = [
  "nwdb-core",
  "nwdb-manifest",
  "nwdb-segment",
+ "nwdb-store",
  "nwdb-testkit",
  "nwdb-textindex",
  "nwdb-wal",

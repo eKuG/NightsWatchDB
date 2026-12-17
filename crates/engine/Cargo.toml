@@ -14,12 +14,13 @@ nwdb-wal = { path = "../wal" }
 nwdb-segment = { path = "../segment" }
 nwdb-textindex = { path = "../textindex" }
 nwdb-manifest = { path = "../manifest" }
+nwdb-store = { path = "../store" }
+rand.workspace = true
 arrow-array.workspace = true
 
 [dev-dependencies]
 arrow-schema.workspace = true
 tempfile.workspace = true
-rand.workspace = true
 nwdb-testkit = { path = "../testkit" }
 
 [lints]

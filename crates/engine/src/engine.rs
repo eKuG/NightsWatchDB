@@ -26,6 +26,7 @@ use nwdb_segment::{
 };
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
 
+use crate::bucket::{self, Identity, StoreOptions};
 use crate::compaction::{CompactionOptions, PartInfo, can_merge_more};
 use crate::flush::log_part_rows;
 use crate::lock;
@@ -196,6 +197,11 @@ pub struct EngineOptions {
     pub clock: Option<Clock>,
     /// When and how parts are merged (see [`CompactionOptions`]).
     pub compaction: CompactionOptions,
+    /// A bucket for the manifest and the parts. `None` is local mode, which
+    /// behaves as it always did. With a bucket the manifest lives there, every
+    /// part is uploaded before it is committed, and start-up claims the bucket
+    /// (see the README, "Bucket mode"). Default `None`.
+    pub store: Option<StoreOptions>,
 }
 
 /// The type of [`EngineOptions::stage_hook`].
@@ -215,7 +221,8 @@ pub enum Stage {
     /// every log record the replay will decode.
     OpenChecked,
     /// The first manifest version exists if the database is new, and part ids
-    /// on disk are below `next_part_id`.
+    /// on disk are below `next_part_id`. In bucket mode: the claim was
+    /// committed.
     IdsRaised,
     /// The log was replayed (including any flushes it needed).
     ReplayFinished,
@@ -227,6 +234,12 @@ pub enum Stage {
     PartWritten,
     /// All parts are written and open, before the manifest commit.
     AllPartsWritten,
+    /// Bucket mode only: every file of the new part or parts is in the bucket,
+    /// and nothing is committed yet. In a flush this is before the publish gate
+    /// is taken; in a merge, before the replacement. An error returned here
+    /// fails the flush or merge like any error before the commit, and the
+    /// uploads are deleted.
+    Uploaded,
     /// The manifest commit returned, before the parts are published to
     /// queries.
     Committed,
@@ -304,6 +317,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("retention", &self.retention)
             .field("clock", &self.clock.as_ref().map(|_| "<clock>"))
             .field("compaction", &self.compaction)
+            .field("store", &self.store)
             .finish()
     }
 }
@@ -334,6 +348,7 @@ impl EngineOptions {
             retention: None,
             clock: None,
             compaction: CompactionOptions::default(),
+            store: None,
         }
     }
 }
@@ -839,6 +854,10 @@ impl Engine {
     /// directories the manifest does not reference; and start the threads. A
     /// log record with an unknown tag or that does not decode is
     /// [`Error::Corrupt`] and stops start-up.
+    ///
+    /// With [`EngineOptions::store`] the manifest is the bucket's and start-up
+    /// has more refusals, an identity decision and a claim; see the README,
+    /// "Bucket mode".
     pub fn open(
         options: EngineOptions,
         decoders: Vec<(u8, Arc<dyn RecordDecoder>)>,
@@ -910,26 +929,40 @@ impl Engine {
         // part directories is a lost manifest, never an empty database.
         let parts_dir = dir.join("parts");
         let manifest_dir = dir.join("manifest");
-        let existing = match Manifest::open(
-            &manifest_dir,
-            OpenMode::MustExist,
-            ManifestOptions::default(),
-        ) {
-            Ok(m) => Some(m),
-            Err(Error::NotFound(why)) => {
-                if has_part_dirs(&parts_dir)? {
-                    return Err(Error::corrupt(format!(
-                        "{} holds part directories but no manifest ({why}); \
-                         refusing to start as if the database were empty",
-                        parts_dir.display()
-                    )));
-                }
-                if !options.create_if_missing {
-                    return Err(Error::NotFound(why));
-                }
-                None
+        // In bucket mode the manifest is the bucket's, and who this start is
+        // (a new database, the writer itself, a node taking over, a node that
+        // was replaced) is decided here, before the log is opened. Every
+        // refusal of that decision leaves the disk and the bucket as they were.
+        let mut plan = None;
+        let existing = if let Some(store) = &options.store {
+            let (manifest, p) = bucket::prepare(&dir, store, options.create_if_missing)?;
+            if p.identity == Identity::Replaced {
+                bucket::discard_local_state(&dir)?;
             }
-            Err(e) => return Err(e),
+            plan = Some(p);
+            Some(manifest)
+        } else {
+            match Manifest::open(
+                &manifest_dir,
+                OpenMode::MustExist,
+                ManifestOptions::default(),
+            ) {
+                Ok(m) => Some(m),
+                Err(Error::NotFound(why)) => {
+                    if has_part_dirs(&parts_dir)? {
+                        return Err(Error::corrupt(format!(
+                            "{} holds part directories but no manifest ({why}); \
+                             refusing to start as if the database were empty",
+                            parts_dir.display()
+                        )));
+                    }
+                    if !options.create_if_missing {
+                        return Err(Error::NotFound(why));
+                    }
+                    None
+                }
+                Err(e) => return Err(e),
+            }
         };
         // A new database is at position 0.
         let state = existing.as_ref().map(Manifest::current);
@@ -943,6 +976,10 @@ impl Engine {
             // database is refused by version and not by what differs in its
             // files.
             let dir = parts_dir.join(nwdb_core::part_dir_name(meta.part_id));
+            if plan.is_some() {
+                // Parts are read from the local directory only for now.
+                bucket::check_local_part(&parts_dir, meta)?;
+            }
             match meta.kind {
                 PartKind::Spans => {
                     nwdb_segment::check_format_version(meta.format_version)?;
@@ -977,14 +1014,25 @@ impl Engine {
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
         log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
         metric_parts.sort_by_key(|p: &Arc<LiveMetricPart>| p.meta.part_id);
+        // One listing of the bucket: every file of every part the manifest
+        // names must be there at its recorded size. Before the claim, so a
+        // start that is refused here fences nobody.
+        if let (Some(store), Some(s)) = (&options.store, &state) {
+            bucket::check_objects(store.remote.as_ref(), s)?;
+        }
 
         // 3. The log, which must reach back to the manifest's position and
         // must not end below it: the records in between were acknowledged
         // and are gone. The log may repair its own torn tail and remove
         // files that lie wholly inside parts; it changes nothing else.
+        // In bucket mode a node that took over or was replaced has no log that
+        // reaches the manifest's position: the previous writer's records after
+        // its last flush are not in the bucket. The log is then started above
+        // the position. Only these two cases set the switch themselves.
+        let foreign_log = plan.as_ref().is_some_and(|p| p.identity.log_is_foreign());
         let wal_options = WalOptions {
             min_next_lsn: Some(flushed.saturating_add(1)),
-            allow_lost_log: options.accept_lost_log,
+            allow_lost_log: options.accept_lost_log || foreign_log,
             ..options.wal.clone()
         };
         let (wal, recovery) = Wal::open(dir.join("wal"), wal_options).map_err(|e| match e {
@@ -993,6 +1041,12 @@ impl Engine {
             )),
             e => e,
         })?;
+        if foreign_log {
+            eprintln!(
+                "starting a new log above position {flushed}: records the previous writer \
+                 acknowledged after its last flush are not in the bucket and are lost"
+            );
+        }
         if recovery.first_lsn > flushed + 1 {
             return Err(Error::corrupt(format!(
                 "the log starts at record {} but the manifest says records up to {flushed} are in \
@@ -1030,30 +1084,46 @@ impl Engine {
         // manifest version at once, so part directories without a manifest
         // can only mean a lost manifest, never a crash before the first
         // commit.
-        let manifest = match existing {
-            Some(m) => m,
-            None => {
-                let m =
-                    Manifest::open(&manifest_dir, OpenMode::Create, ManifestOptions::default())?;
-                if m.current().version == 0 {
-                    m.commit(Edit::default())?;
-                }
-                m
+        let (manifest, claimed_next) = if let Some(plan) = &plan {
+            // The claim: at every start in bucket mode, one commit that names
+            // this process as the writer and moves part ids clear of every id
+            // seen so far. A failed claim refuses the start.
+            let m = existing.expect("bucket mode has a manifest");
+            let next = bucket::claim(&m, &parts_dir, &plan.node_id)?;
+            if !plan.node_id_on_disk {
+                bucket::write_node_id(&dir, &plan.node_id)?;
             }
+            (m, Some(next))
+        } else {
+            let m = match existing {
+                Some(m) => m,
+                None => {
+                    let m = Manifest::open(
+                        &manifest_dir,
+                        OpenMode::Create,
+                        ManifestOptions::default(),
+                    )?;
+                    if m.current().version == 0 {
+                        m.commit(Edit::default())?;
+                    }
+                    m
+                }
+            };
+            // Part ids that exist on disk must never be handed out again. A
+            // directory far above `next_part_id` (see `PART_ID_LEFTOVER_WINDOW`)
+            // cannot be a leftover of this database and is ignored here; it is
+            // deleted with the other unreferenced directories after the replay.
+            if let Some(highest) = highest_part_dir_id(&parts_dir, m.current().next_part_id)?
+                && let Some(next) = highest.checked_add(1)
+                && next > m.current().next_part_id
+            {
+                m.commit(Edit {
+                    next_part_id: Some(next),
+                    ..Edit::default()
+                })?;
+            }
+            (m, None)
         };
-        // Part ids that exist on disk must never be handed out again. A
-        // directory far above `next_part_id` (see `PART_ID_LEFTOVER_WINDOW`)
-        // cannot be a leftover of this database and is ignored here; it is
-        // deleted with the other unreferenced directories after the replay.
-        if let Some(highest) = highest_part_dir_id(&parts_dir, manifest.current().next_part_id)?
-            && let Some(next) = highest.checked_add(1)
-            && next > manifest.current().next_part_id
-        {
-            manifest.commit(Edit {
-                next_part_id: Some(next),
-                ..Edit::default()
-            })?;
-        }
         run_hook(&options.stage_hook, Stage::IdsRaised)?;
 
         let inner = Arc::new(Inner {
@@ -1145,6 +1215,11 @@ impl Engine {
         }
         if !leftovers.is_empty() {
             sync_dir(&inner.parts_dir);
+        }
+        // The bucket's leftovers, below the claim only, from a listing made
+        // now: a newer writer's parts are above it whatever the listing shows.
+        if let (Some(remote), Some(claimed)) = (inner.remote(), claimed_next) {
+            bucket::sweep(remote.as_ref(), &inner.manifest.current(), claimed);
         }
         run_hook(&inner.opts.stage_hook, Stage::LeftoversDeleted)?;
         *inner.wal.write().unwrap_or_else(|e| e.into_inner()) = Some(wal);

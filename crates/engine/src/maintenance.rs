@@ -355,7 +355,10 @@ impl Inner {
         }
         self.stage_after_commit(Stage::ReplacePublished);
 
-        // 3. The deletion.
+        // 3. The deletion. In bucket mode only the local directories go here:
+        // the objects of the removed parts stay in the bucket until the next
+        // start-up sweep, which deletes every unnamed part below its claim.
+        // The place to delete them at once is here, after the commit succeeded.
         let mut replaced = self.delete_dirs(dirs);
         replaced.removed = removed;
         Ok(replaced)
@@ -496,6 +499,14 @@ impl Inner {
             let merged = self.choose_and_merge_parts(&mut last_retention);
             if result.is_ok() {
                 result = merged;
+            }
+        }
+        // A manifest in a bucket is not pruned inside the commit, which holds
+        // the publish gate; the pass does it, listing the versions once.
+        if self.remote().is_some() && !self.maintenance_stopping() {
+            let pruned = self.manifest.prune();
+            if result.is_ok() {
+                result = pruned;
             }
         }
         result
@@ -889,9 +900,18 @@ impl Inner {
         // (`Corrupt`); an error from opening or checking the output, or from
         // the replacement, is an ordinary failure of the merge: the window
         // backs off and is tried again.
+        let uploaded = std::cell::Cell::new(false);
+        let output_keys = if self.remote().is_some() {
+            crate::bucket::keys_of(&meta)
+        } else {
+            Vec::new()
+        };
         let abandon = |e: Error| {
             if !matches!(e, Error::Fatal(_)) {
                 let _ = std::fs::remove_dir_all(&dir);
+                if uploaded.get() {
+                    self.delete_uploaded(&output_keys);
+                }
             }
             match e {
                 Error::Corrupt(m) => {
@@ -901,6 +921,7 @@ impl Inner {
             }
         };
         let output_bytes = meta.size_bytes();
+        let output_meta = self.remote().map(|_| meta.clone());
         // The inputs were all quiet when the final rule chose them and
         // nothing new is in the output, so it is as quiet as they were: the
         // window can go on to its next merge at once, not after another quiet
@@ -950,6 +971,12 @@ impl Inner {
             }
         }
         run_hook(&self.opts.stage_hook, Stage::MergeWritten).map_err(abandon)?;
+        if let (Some(remote), Some(out)) = (self.remote(), &output_meta) {
+            uploaded.set(true);
+            self.upload_parts(remote.as_ref(), &[out])
+                .map_err(abandon)?;
+            run_hook(&self.opts.stage_hook, Stage::Uploaded).map_err(abandon)?;
+        }
         let remove: Vec<u64> = metas.iter().map(|m| m.part_id).collect();
         let replaced = self.replace_parts(&remove, add).map_err(abandon)?;
 
