@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [████████████░░░░]  12 of 16 checkpoints
+Progress  [█████████████░░░]  13 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -23,7 +23,7 @@ Progress  [████████████░░░░]  12 of 16 checkpoin
 | 10 | SQL and a Postgres-compatible endpoint | done |
 | 11 | OTel-Arrow door | done |
 | 12 | Semantic-convention mapping | done |
-| 13 | Object-store backend | |
+| 13 | Object-store backend | done |
 | 14 | Entity graph | |
 | 15 | Profiles | |
 
@@ -2560,3 +2560,679 @@ psql -h 127.0.0.1 -p 4322 -U any -d nwdb \
   -c "select count(*) from spans where attr(attrs, 'http.request.method') = 'GET'"
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last&semconv=off'
 ```
+
+## Checkpoint 13: object-store backend
+
+Until now the database was the files in one directory on one disk. This
+checkpoint lets the same process keep its parts and its manifest in an object
+store (a bucket on Azure Blob Storage, S3 or Google Cloud Storage), so that the
+disk of the node can be small, or thrown away and replaced. One process still
+owns the database; a flag chooses a disk or a bucket, and without the flag
+nothing differs from checkpoint 12.
+
+In bucket mode the bucket holds the manifest and a copy of every part, and the
+node's disk holds the write-ahead log, a file with the node's id and the most
+recent parts, up to a byte bound. Older parts are read from the bucket through
+a memory cache. What it costs: data that was acknowledged but not yet flushed
+exists only in the log on the node's disk, so losing that disk loses it; the
+cloud clients add 7.0 MB to the binary; a start from an empty disk makes ten
+requests for each span part. What it does not do: it does not put the log in
+the bucket, it does not allow a second process on a bucket, and it was run only
+against the Azure emulator. S3 and Google Cloud Storage are compiled and
+untested, and real Azure has not been run.
+
+The pass mark was set before the work: a server image and the Azurite
+emulator; ingest; flush; stop; wipe the data volume; start on the bucket alone
+with `--take-over`; every query answers as before; the bucket holds exactly the
+manifest's parts. Two more conditions: local mode must be unchanged against
+checkpoint 12, and bucket mode is measured by request counts, not by the
+emulator's latency. The first condition is met, by `scripts/bucket-check.sh`
+(233 checks). The second is met as far as the bench shows: ingest rate, bytes
+per span, peak memory and the query medians are inside the spread between runs.
+Bucket mode is measured by request counts for a start, a flush and each query,
+on small parts only (see "Measurements").
+
+What was built:
+
+- **A new crate**, `nwdb-store` (`crates/store`). A blocking interface to a
+  bucket (`Remote`), an implementation over the `object_store` library, the
+  manifest's version files kept in a bucket, and the sources a part is read
+  from when it lives in a bucket.
+- **Readers read through a trait.** Every part reader (spans, logs, metrics,
+  annotations, the piece store, the text index) takes its bytes from `ReadAt`
+  in `nwdb-core`. A local file is one implementation and a part in a bucket is
+  another.
+- **Engine.** Start-up in bucket mode, the upload of a part, the claim of
+  the bucket, the bounded local tier, the deletion of objects, in
+  `crates/engine/src/bucket.rs` and the engine's start-up.
+- **Server.** Five flags (`--object-store`, `--local-bytes`,
+  `--store-cache-bytes`, `--take-over`, `--discard-local-log`), a
+  `bucket_requests` object in `/api/v1/stats`, and `scripts/bucket-check.sh`.
+
+### What is in the bucket and what is on the disk
+
+In the bucket, under the prefix of the URL:
+
+```
+manifest/<20 digits>.json        one file per manifest version, never overwritten
+parts/<20-digit part id>/<name>  every file of every part, as in local mode
+```
+
+On the disk of the node, in the data directory:
+
+```
+wal/        the write-ahead log (not in the bucket)
+node-id     a random id that names this node (see "One writer")
+parts/      copies of the most recent parts, at most --local-bytes of them
+```
+
+A data directory of local mode has a `manifest/` directory and no `node-id`;
+a data directory of bucket mode is the other way round. The two are never
+mixed (see the table of refusals below).
+
+The manifest is the only list of what exists. A part is live when the newest
+manifest version names it, and the manifest records the name and size of every
+file of every part. Objects in `parts/` that the manifest does not name are
+leftovers of a failed upload or of a deleted part, and a sweep at start-up
+removes some of them (see "One writer").
+
+### The write path
+
+A request is acknowledged as before: appended to the log on the local disk and
+acknowledged after the sync. Nothing about that changes, and that is why the log
+stays local: a log in the bucket would be a write to the bucket for every group
+commit. The cost is the one named above: what was acknowledged after the last
+flush is only on the disk of the node. A flush is made every 30 seconds or
+at 256 MiB by default.
+
+A flush (or a merge) then goes as follows:
+
+1. The part is built on the local disk, as before.
+2. Every file of it is uploaded to `parts/<id>/<name>`, the files of a part in
+   parallel. A file up to 16 MiB is one request; above that it is a multipart
+   upload.
+3. Only then is the manifest committed, naming the part. This is the one commit
+   point: before it the part does not exist, after it the part is live.
+4. The new part list is published to readers and the log is trimmed, as before.
+
+The upload happens inside the flush, before the gate that publishes. The other
+order (commit locally, upload behind) would make two commit points: the
+manifest would name a part that the bucket does not hold yet, and a node lost
+in between would take committed parts with it. If an upload or the commit fails
+with an error that is not fatal, the local directory and the objects of that
+attempt are removed and the flush is tried again. A fatal error from the commit
+takes the path that existed already: the buffer stays, nothing is cleaned up,
+and the flusher and the maintenance thread stop.
+
+A slow or unreachable bucket delays the flush. The buffer then fills and ingest
+pushes back on senders, as it does for a slow disk.
+
+**A commit that uploads nothing.** A flush fails harmlessly while the bucket is
+out of reach, because its upload fails first. A retention commit and the commit
+that raises the reserved part ids upload nothing and would go straight to the
+manifest's create. A create whose outcome cannot be learned is fatal (see the
+next section), so an outage could have stopped the writer. Before such a commit
+the engine reads the newest manifest version back from the bucket (one small
+get). If that fails, the pass or the attempt fails with an ordinary error,
+nothing is committed, and it is tried again later. One window remains: a bucket
+that goes away between that read and the create. There the process still ends
+with exit code 1, and the next start is refused until the bucket answers. No
+acknowledged record is lost, because the records are in the log and are replayed
+at the next start.
+
+### How a commit is made safe in a bucket
+
+On a disk the manifest relies on a directory lock and on a hard link that fails
+if the name exists. A bucket has neither. What a bucket offers is a conditional
+put: "create this object only if it does not exist". Two writers that both try
+to create version 17 cannot both win. A conditional put alone is not enough,
+for three reasons:
+
+- The answer can be lost. A put can take effect and the reply can fail. If that
+  were read as "not written", the writer would try version 17 again and find
+  its own file.
+- A number can come back. Pruning removes old version files, which frees their
+  numbers. A writer that stalled (a long pause of the process, a partition) and
+  then tries to create an old number would succeed, though newer versions exist.
+- A lost race is not an ordinary conflict. The engine retries a conflict, and a
+  retry here would write over what another writer decided.
+
+So the commit follows three rules, and a violation of any of them is a fatal
+error, never a conflict (`crates/store/src/bucket.rs`):
+
+1. **Create, then read back.** `create` is a conditional put. On "exists", or
+   on any error, the version is read back. Our own bytes: it worked. Other
+   bytes: another writer made this version, which is fatal. Nothing there: put
+   again with the same bytes, at most five times, and then fatal, because the
+   outcome is unknown.
+2. **List after every create.** After a create, `manifest/` is listed. A version
+   above ours means another writer is ahead, which is fatal. This is what stops
+   the stalled writer: its put may succeed on a freed number, but a freed number
+   means a newer version exists, and the listing shows it. It assumes that a
+   list made right after a create sees the created object, which holds for
+   Azure, S3 and Google Cloud Storage; the conformance set checks it.
+3. **Pruning is not part of the commit.** The owner calls `Manifest::prune`,
+   which removes only versions older than the newest `keep_versions` of its own
+   handle. The newest version is never removed. The maintenance pass calls it.
+   Prune does not hold the manifest's writer lock across requests (the first
+   version did, and a slow bucket then stopped commits).
+
+### One writer
+
+Only one process may write a bucket. This is enforced, not assumed, with these
+parts:
+
+- **A node id.** A random id kept in `node-id` in the data directory. It is
+  written after the first claim succeeded.
+- **A claim at every start.** The first commit of every start sets the
+  manifest's `writer` to `<node id>:<a value of this start>` and raises the
+  next part id by 2^20 above everything seen (the highest local part id and the
+  committed value). The gap keeps the part ids of two lifetimes apart, so an
+  older process that still runs cannot write an object that a newer one uses.
+  A failed claim refuses the start.
+- **The older writer stops.** It learns of the newer one at its next commit,
+  which fails with a fatal error. The process ends with exit code 1 and its last
+  line says `another writer owns the bucket`. Until then it goes on serving
+  reads (see the limits).
+- **The sweep is bounded.** At start, after replay, the objects in `parts/` that
+  the manifest does not name are deleted, but only those with a part id below
+  this start's own claim. The ids of a newer writer are all above the claim, so
+  a sweep cannot delete what a newer writer committed. A failed delete is
+  reported and does not stop the start.
+- **The id gap is watched.** A writer that cannot reach the bucket reserves new
+  part ids at every failed flush, about once a second. At that rate the gap of
+  2^20 would last about 7 hours, and then ids would collide with a newer
+  writer's. So before a process reserves more than half of the gap above the
+  newest id it committed, one commit raises the committed id over the reserved
+  ones. That commit uploads nothing, so the bucket is read first (see "A commit
+  that uploads nothing"). A writer that has been fenced learns it at that commit
+  and stops.
+- **A node id belongs to one bucket.** It is deleted with the local state it
+  belongs to. Without this, a node that wrote bucket B, was moved to bucket A,
+  acknowledged records there and was pointed at B again would count as the
+  writer of B and replay A's records into B. A copied bucket (two buckets whose
+  manifests name the same writer) is not covered, because the node id cannot
+  tell them apart.
+
+Every start refuses what it cannot be sure of, before anything on the disk or
+in the bucket changes. The log is never opened before the refusals that protect
+it, because opening it deletes files.
+
+| What the start finds | What happens | How to go on |
+|---|---|---|
+| A data directory with a `manifest/` (local mode), started with a bucket | Refused: the sweep would delete every part the bucket does not name | Use another data directory, or leave the bucket flag out. No flag lifts it |
+| A bucket with no manifest, and a data directory with a node id, log records or parts | Refused: a wrong URL would make a used database a new empty one | Correct the URL. No flag lifts it |
+| A bucket with parts and no manifest | Refused: the manifest is lost, and the sweep would delete every part | Restore the manifest. No flag lifts it |
+| A bucket manifest that names no writer | Refused: it was not made in bucket mode | No flag lifts it |
+| An empty disk (no node id, no log, no parts) and a manifest that names a writer | Refused. Taking the bucket stops that writer at its next commit and loses what it acknowledged after its last flush | `--take-over`. Meant for deployments whose disk is disposable |
+| A node id that is not the manifest's writer, or no node id with a log or parts | Refused. The node was replaced and its log is not in the bucket | `--discard-local-log`, on the command line only. It deletes `wal/`, `parts/` and `node-id`, and the records of this node after its last flush are lost |
+| A data directory with a `node-id`, started without `--object-store` | Refused: local mode would create a manifest next to a log that the bucket is waiting for | Pass `--object-store` |
+| A named part with a file missing or of another size | Refused, naming the part and the file, before any part is opened and before the claim | Restore the object. No flag lifts it |
+
+`--local-bytes`, `--store-cache-bytes`, `--take-over` and `--discard-local-log`
+without `--object-store` are usage errors (exit code 2). `--discard-local-log`
+is read from the command line only. An environment variable of that name is not
+read, so a template that sets variables cannot discard a log by accident.
+
+Two crashes leave a state that the next start reads as a take-over: one between
+the first claim and the write of the node id, and one between a discard and the
+claim. Each needs `--take-over`. The refusal says so when the manifest has no
+parts and its log position is 0, which is what a first start that stopped there
+looks like.
+
+### The read path
+
+**The seam.** A part reader asks a `ReadAt` for the size of a file and for
+exact byte ranges. Four calls matter: `size`, `read_exact_at` (the ordinary
+read), `read_once` (for bytes the caller keeps, such as a footer or a whole
+index) and `prefetch` (the ranges about to be read). A fifth call, `is_remote()`, is false
+for a local file. Readers announce pages, call `prefetch` and choose a row
+selection that skips pages only when it is true. So for a local file the read
+path of `read_sorted` and `group_reader` is the code of checkpoint 12 again, and
+`read_once` and `prefetch` do nothing special. For a file in a bucket:
+
+- **Sizes come from the manifest.** No request ever asks the bucket for a size,
+  and no request is a suffix range ("the last N bytes"). The Azure emulator
+  answers a suffix range wrongly, and the database knows every size anyway.
+- **Exact reads at open.** The footer and the indexes a reader keeps are
+  fetched with `read_once`: exactly the range, nothing cached. This gives the
+  counts under Measurements: 10 ranged requests to open a span part or a log
+  part, 6 for a metric part and 2 for an annotation part.
+- **The block cache.** An ordinary read goes through one memory cache shared by
+  all parts, in blocks of 256 KiB, bounded in bytes (256 MiB by default,
+  `--store-cache-bytes`), least recently used out first. The missing blocks of
+  one read come in one request. Two threads that miss the same block may both
+  fetch it; the bytes are the same.
+- **One request per row group.** Before a row group is read, the reader
+  announces the pages its row selection needs, and `prefetch` fetches the
+  missing blocks of all of them in one `get_ranges` call. The text index checks
+  a checksum on first use, which was one request for every 64 KiB; it is now
+  3 requests for a 9 MiB segment (see the examinations).
+- **A failure to reach the bucket** is an I/O error for that query only. The
+  part is not marked damaged, the engine is not fatal, and the same query works
+  when the bucket does. Only the store's own "not found" answer means that an
+  object is missing, and an answer of the wrong length is damage, as a missing
+  or short local file is. Every other error from the store (a timeout, a
+  connection error, a connection cut off in the middle of an answer) is a
+  failure to reach it. A cut-off body has the same I/O kind as a file that ends
+  early, and an earlier version reported it as damage; a test now covers it.
+- **A lost object is damage wherever it is first met.** Every open-time read of
+  every reader goes through `Error::read_failed(name, e)` in `nwdb-core`: an
+  error marked unavailable is an I/O error, an early end of file is "corrupt"
+  and names the file, and anything else is an I/O error. A part's files are
+  opened once each and held (`crates/segment/src/held.rs`).
+
+**The local tier.** `--local-bytes` (20 GiB by default) bounds the bytes of
+committed parts kept on the disk. A maintenance pass that finds more evicts whole
+parts, the oldest window first (ties by part id), until the bound holds. The
+directory is renamed to `<id>.tmp` first, so a crash leaves a name the start-up
+sweep removes. Reads in flight finish, never fail and never see other bytes;
+later reads go to the bucket. A part is evicted only after the commit that names
+it has been published. A part never comes back to the disk.
+
+**What is not merged any more.** A merge plan is not run when its window has a
+part that is off the disk: its inputs would cross the network twice, once to
+check and once to merge. Late data for an old window stays in the small parts it
+arrived in. Eviction runs before the merges of a pass, so merges are chosen among
+what is on the disk.
+
+**Opening is not lazy.** Every live part is opened at start-up, as before. From
+an empty disk that costs the requests under Measurements, up to 16 parts at a
+time.
+
+### Deletes
+
+When a merge or retention removes a part, the commit that does it comes first.
+Then the part's sources are marked doomed. When the last reader that can read
+the part lets go (the last snapshot, or a SQL portal until its deadline), the
+part id goes on a queue. A drop does no I/O and the queue's lock is a leaf. The
+maintenance pass drains the queue and deletes the objects; a delete that fails
+is queued again for a later pass. The objects of released parts are deleted in batches (the start-up sweep
+deletes the same way), and the stop flag is looked at between batches. A clean
+shutdown tries once, and starts no new call after 5 seconds
+(`SHUTDOWN_DELETE_BUDGET`). What is left after a crash, or while a snapshot is
+held at exit, is found by the sweep of the next start. The first version waited
+for one call per removed part, each with its own retries: with 8 calls delayed
+500 ms each, a stop took 4.0 s in a failing test.
+
+So a snapshot taken before a merge reads the removed part to the end, evicted or
+not, and its objects go only after the snapshot is dropped and a pass has run.
+
+### The independent examinations
+
+Three examinations by independent agents were made.
+
+**Of the design, before any code.** It found six faults that would lose data or
+wipe a database, all in fencing and start-up, and eleven lesser items. All were
+taken into the design before the build, except two that were cut (see "What was
+cut"). The six:
+
+1. A fenced commit was retried, never fatal.
+2. Pruning reopened version numbers for a stalled writer.
+3. The start-up sweep could delete the committed parts of a newer writer.
+4. The part ids of two writers collided, and a plain put overwrote.
+5. The log was opened, and files deleted, before the refusal that protects them.
+6. A directory of local mode started on a bucket, or a wrong URL with a used
+   directory, was swept.
+
+**Of the built code** (the first five commits, read-only: it could add failing
+tests but could not change code). It found no interleaving that breaks the fence.
+Of the must-fix items of the first examination, all but one were confirmed
+closed in the code. It re-did by hand three of the claims of the form "we removed
+the rule and a test failed", and all three were true. Its findings, fixed in three
+commits after it (7, 8 and 10), all landed:
+
+| Finding | What was done |
+|---|---|
+| A decision made while the design was settled was wrong: it cut the database id, and a node id was not tied to a bucket. A node that had written two buckets replayed one's records into the other. A failing test proved it | The node id is discarded with the local state it belongs to |
+| The gap of 2^20 part ids did not bound a writer cut off from the bucket: a failed flush reserves ids about once a second, so the gap would be crossed in about 7 hours | One commit raises the committed id before more than half the gap is reserved |
+| A lost or short object read as "try again", never as damage | Reported as damage at every open-time read (commit 10); a failure to reach the bucket stays an I/O error. The third examination found this over-corrected (below) |
+| Local mode adopted a data directory of bucket mode. A failing test proved it | Refused (see the table of refusals) |
+| Prune held the manifest's writer lock across requests | It does not |
+| Local reads paid for remote bookkeeping | Readers do the bookkeeping for a remote source only (finished in commit 10: for a local file the read path is the code of checkpoint 12) |
+| The text index's first-use checksum was one request per 64 KiB: 141 requests for a 9 MiB segment | Three requests |
+| A scattered row selection read every page of a column instead of the pages announced (found while settling an open question of the examination) | Only the announced pages are read |
+| The discard of the local log ran before later refusals | It runs after every check that can refuse |
+| A confusing message | Reworded |
+| A test that could not fail on half its name | Made able to fail |
+
+**Of the whole, a third time** (commits 6 to 10: remote reads, eviction, deletes,
+the fixes of the examination before it, the server flags and the script;
+read-only, it could add failing tests). What held:
+
+- No path was found that deletes an object the current manifest names. A part is
+  marked for deletion only after the commit that removed it succeeded, every
+  holder of a part's bytes holds its sources, and ids are never reused.
+- Eviction and merges run on one thread in one pass, and only published parts
+  are evicted.
+- A replaced node opens all its parts from the bucket, so the discard of its
+  local state invalidates nothing.
+- The id gap holds. After a writer's last successful commit with next id C, its
+  ids stay below C + 2^19 plus one reservation, and a newer writer's claim starts
+  at C + 2^20 or above. An overlap would need a single reservation of more than
+  524,288 ids.
+- Option parsing, what is printed at start, and the exit on a fatal error found
+  by the maintenance thread.
+- The fixes of the examination before it are closed, except one that was
+  over-corrected (first row below).
+- A mutation check. With the mark-for-deletion call removed and the merge filter
+  always passing, 6 of the 18 tests of `crates/engine/tests/bucket_read.rs`
+  failed. With eviction made a no-op, 8 failed.
+
+Its findings, all fixed or written down, in one commit (commit 11):
+
+| Finding | What was done |
+|---|---|
+| A connection that dropped in the middle of a response was reported as a damaged part. The fix for "a lost object is damage" looked at the kind of the I/O error inside the store's error, and a body cut off has the same kind as a file that ends early. A start from the bucket would have been refused over a healthy part. A failing test proved it | Only the store's own "not found" answer means the object is not there. An answer of the wrong length is damage. Every other error from the store is a failure to reach it |
+| A stop waited for one delete call per removed part, each with its own retries. A failing test proved it (8 calls delayed 500 ms each: 4.0 s) | Objects of released parts are deleted in batches, the stop flag is looked at between batches, and the drain at a stop starts no new call after 5 seconds. What is left is found by the next start |
+| An outage could stop the writer. A retention commit and the raise of the part id upload nothing, went straight to the manifest's create, and a create whose outcome cannot be learned is fatal. A failing test proved it | Before a commit that uploads nothing, the engine reads the newest manifest version back from the bucket. If that fails, the pass or the attempt fails and is tried again later, and nothing is committed. The window between that read and the create remains (see "Known limits") |
+| A failed eviction left `<id>.tmp` on the disk, counted nowhere | The next pass removes `.tmp` directories of live part ids |
+| Opening the parts went on after one had failed | It stops handing out parts |
+| A doc comment said nothing reads `discard_local_log` from the environment, but the crash-test tool does | The comment is true now: the server never does |
+| The end-to-end script did not check the HTTP status of 10 of its 17 recorded answers, compared only bucket-mode servers with each other, and never ran a merge or retention against the emulator | Every status is checked; a local-mode server gets the same input and its 25 answers must equal the bucket-mode server's; a new phase runs a server with compaction and retention on until parts were merged, expired and their objects deleted, after which the bucket holds exactly what the manifest names |
+
+Three of these findings (the dropped body, the shutdown time and the outage that
+stops the writer) were proven by a failing test before they were fixed. The tests
+are in the tree: `crates/store/tests/dropped_body.rs` and
+`crates/engine/tests/bucket_outage.rs` (7 tests).
+
+**What has not been examined.** The fixes of this third examination (commit 11)
+have had no further independent examination. Their checks are their own tests,
+the three proof tests above, and the runs of the script and of the test suite.
+
+Two of the findings of the second examination (the node id and a data directory of
+bucket mode taken by local mode) were proven by a failing test before they were
+fixed.
+
+### Measurements
+
+Request counts, on an in-process bucket. They count calls and do not depend on
+the provider:
+
+| Step | Requests |
+|---|---|
+| Open one part from the bucket | 10 ranged requests for a span part, 10 for a log part, 6 for a metric part, 2 for an annotation part; nothing goes into the block cache |
+| Start from an empty disk with N span parts | 10 ranged reads per part, 1 get (the manifest), 4 lists, 1 conditional put (the claim), 0 puts, 0 deletes |
+| A trace by id on a part that left the disk | 2 ranged requests (9,857 bytes) the first time, none the second |
+
+For the second row, N = 2, 8 and 16 gave 20, 80 and 160 ranged reads exactly, and
+a test asserts it. In the store crate's own test, on a larger part, the same
+lookup was one batched request of 3 ranges and 2 MiB, then none.
+
+The cost of the cloud clients, in a cold release build on the development
+machine (one run's figures):
+
+| | Without the clients | With them | Change |
+|---|---|---|---|
+| Release binary, bytes | 122,253,960 | 129,284,272 | +7.0 MB, +5.7% |
+| Cold build, seconds | 180 | 201 | +12% |
+| Crates | 381 | 416 | +35 |
+
+The runtime image also gains CA certificates: without them the Azure client does
+not start.
+
+End to end, `scripts/bucket-check.sh` against the Azurite emulator, version
+3.38.0, ends with `OK: 233 checks` (0 failed) on the final tree. 25
+queries (17 over HTTP and 8 in SQL) answer exactly the same after a take-over
+from an empty disk, after a second take-over, after a restart, after every part
+has left the disk, and after the replaced node returns. A server in local mode
+that gets the same input gives the same 25 answers. The script also checks that
+the bucket holds exactly what the manifest names, that a second server without
+`--take-over` changes nothing, that of two writers the older one stops by
+itself, and that the HTTP status of every recorded answer is right. A last phase
+runs a server with compaction and retention on (`--compaction-quiet 20s`,
+`--retention 1h`) on a bucket prefix of its own until parts were merged, parts
+were removed by retention and their objects were deleted. Three fresh traces
+answer as recorded, the expired trace is a 404, and the bucket equals the newest
+manifest while the server runs and after a clean stop.
+
+Other checks on the final tree: `scripts/semconv-check.sh` ran 142 checks with 0
+failed, and `scripts/e2e.sh` passed. The server also builds without the cloud
+feature (`cargo build -p nightswatchdb --no-default-features`), and its tests
+pass (40 unit tests and the 4 of `tests/bucket_mode.rs`, one of which checks
+that an `az://` URL is refused with a message naming the feature). No CI job
+runs that build.
+
+The whole workspace on the final tree, `scripts/test.sh`: 2,140 tests passed, 0
+failed and 12 were ignored, in 265 test binaries, with the formatter and the
+lints clean.
+
+Two memory-measuring tests of the SQL crate from checkpoint 10 proved unstable
+under load while this checkpoint was built: each reads the process-wide
+allocator while about 300 other tests of the same binary run. Both were made
+steadier (one judges the middle of three rounds, the other takes the least of up
+to sixteen attempts). Neither is in code this checkpoint changed. One retention
+timing test failed once in a run under heavy load and passed in every other run.
+
+Measured by experiment before the build: on Azurite, create-if-absent held in a
+16-way race over 50 rounds (exactly one winner each round). It answers 409 where
+Azure may answer 412, and it answers a suffix range wrongly (the whole blob),
+which is one reason no request uses one.
+
+**Local mode against checkpoint 12.** The same method as the table of checkpoint
+12: `scripts/bench.sh --dataset d2 --profile small`, three runs of each tree,
+alternating, each run on an image built from its own tree. The three values are
+the three runs.
+
+| | Checkpoint 12 | Checkpoint 13 |
+|---|---|---|
+| Spans per second | 41,358 / 41,185 / 41,194 | 41,047 / 41,220 / 41,203 |
+| Server CPU seconds per million spans | 5.31 / 5.21 / 5.16 | 4.91 / 4.88 / 4.87 |
+| Bytes per span | 43.1 | 43.1 |
+| Server peak memory during load, MiB | 1,146.0 / 1,138.8 / 1,148.0 | 1,158.0 / 1,147.7 / 1,134.3 |
+| Clean restart, ms | 138.5 / 136.6 / 130.7 | 132.5 / 143.2 / 133.3 |
+| Crash restart, ms | 136.7 / 142.0 / 140.6 | 146.7 / 133.5 / 140.5 |
+| Open a trace, median ms | 0.677 / 0.774 / 0.721 | 0.737 / 0.664 / 0.709 |
+| Newest 50 traces, median ms | 0.698 / 0.708 / 0.702 | 0.705 / 0.706 / 0.696 |
+| Token sums over the range, median ms | 310.9 / 298.6 / 295.9 | 307.1 / 297.9 / 297.9 |
+| Text search for a word, median ms | 0.211 / 0.214 / 0.215 | 0.219 / 0.231 / 0.211 |
+| Text search with "not", median ms | 3.188 / 3.087 / 3.090 | 3.207 / 3.184 / 3.143 |
+| List by annotation value, median ms | 240.7 / 243.6 / 240.6 | 235.6 / 236.7 / 234.7 |
+
+Of the 25 timed queries and the rows above, two differ by more than the spread
+between runs of one tree, both lower at this checkpoint: the CPU per million
+spans (6.5% lower) and the list by annotation value (2.5% lower). Why was not
+looked into, so neither is claimed as a gain. Every other row is inside the
+spread. The peak memory during load, which checkpoint 12 left unsettled at +8%,
+is the same in both trees here. The load of the machine at the start of the six
+runs was between 2.8 and 3.8.
+
+**Bucket mode, by requests.** Counted as the difference of `bucket_requests`
+in `/api/v1/stats` before and after a step, against the emulator, with
+compaction off. The counts do not depend on the provider; no time is given.
+
+| Step | Requests | Bytes up |
+|---|---|---|
+| A flush that writes one span part (7 files) | 7 puts and 1 conditional put (the manifest) | 14,210, then 460 more at each later flush |
+| A flush that writes a span part, a log part and a metric part (16 files) | 16 puts and 1 conditional put | 33,419, then 1,285 more at each later flush |
+| 60 seconds with no ingest and no query | 6 lists, nothing else | 0 |
+
+Each was done three times with equal counts. A flush is one put for each file of
+each part and one conditional put, whatever the size of the batch, until a file
+passes 16 MiB and becomes a multipart upload. The bytes grow from flush to
+flush, which fits a manifest that names one more part each time (not checked
+further). An idle server lists `manifest/` once in each maintenance pass, every
+10 seconds: 6 lists a minute, 8,640 a day. The window of each flush also held 6
+lists. They include the list the commit makes after its create and the lists of
+the passes that fell into the window, and these were not told apart.
+
+Queries with every part off the local disk (`--local-bytes 1`), on a server with
+one span part, one log part and one metric part. Each query was run first on a
+server started for it, so its block cache was empty, and then a second time.
+"Requests" are gets and ranged gets together.
+
+| Query | Requests, first run | Bytes down | Requests, second run |
+|---|---|---|---|
+| A trace by id | 2 | 9,625 | 0 |
+| The trace list, with or without a service filter | 1 | 3,271 | 0 |
+| A trace that does not exist | 0 | 0 | 0 |
+| Text search for a word | 4 | 10,036 | 0 |
+| Text search for a phrase | 5 | 10,132 | 0 |
+| Text search for a word nobody wrote | 2 | 438 | 0 |
+| The log list | 2 | 5,690 | 0 |
+| Log text search for a word | 5 | 6,056 | 0 |
+| Metric names | 0 | 0 | 0 |
+| Metric series | 2 | 5,341 | 0 |
+| A metric query | 3 | 10,787 | 0 |
+| SQL over spans | 1 | 9,529 | 0 |
+| SQL over traces | 1 | 3,271 | 0 |
+| SQL over logs | 1 | 5,630 | 0 |
+| SQL over metric points | 3 | 10,787 | 0 |
+
+No query made a request the second time: the block cache held what it needed.
+These parts are tiny (a few spans), so the table shows how many requests a query
+makes for each part it must read, not what a query over a large store costs. That
+grows with the parts and row groups a query touches, and it was not measured on
+a large data set.
+
+Not measured:
+
+- Bucket mode on a large data set: the ingest rate with uploads, and queries
+  over many parts that left the disk.
+- Anything against a real provider. The emulator's latency is not a provider's
+  and is not a figure to quote.
+
+### What was cut, and why
+
+- **The write-ahead log in the bucket.** It would be a write to the bucket for
+  every group commit.
+- **More than one process on a bucket, and readers on other nodes.** One writer
+  is enforced; a second is stopped.
+- **Bringing parts back to the local disk once they left it.** A part that left
+  is read from the bucket from then on.
+- **Merging a window that has a part off the disk.** Late data for an old window
+  stays small.
+- **Lazy opening.** Every live part is opened at start-up, as before: 10
+  requests for each span part from an empty disk, and the memory for every
+  footer and index as before.
+- **A replaced node returning without a flag after a clean stop.** It would need
+  a marker "flushed through this position". It was cut; the flag is needed.
+- **A database id.** The node id's lifetime does the job, except for a copied
+  bucket. This cut was wrong, as the second examination showed (see above): the node
+  id is now tied to the local state, and a copied bucket stays uncovered.
+- **Storage classes, lifecycle rules and encryption settings.**
+- **Testing S3 and Google Cloud Storage.** Only the in-memory store, a
+  directory and the Azure emulator were run. S3 and GCS compile and are
+  untested. No free, maintained S3 emulator was found that could be trusted for
+  conditional puts. Real Azure is the next step.
+
+### Known limits at this checkpoint
+
+- A second writer is noticed only at the older writer's next commit. Until
+  then the older one serves reads, and they can fail on objects the newer one
+  deleted.
+- The local bound is soft. Eviction runs on the maintenance thread, and a long
+  merge delays it.
+- A slow or unreachable bucket delays the flush. The buffer fills and ingest
+  pushes back.
+- An outage can still end the process. A commit that uploads nothing reads the
+  bucket first and fails harmlessly if it cannot. If the bucket goes away
+  between that read and the create, the outcome is unknown, the error is fatal
+  and the process exits with code 1. It starts again when the bucket answers.
+  No acknowledged record is lost.
+- The log is on the local disk only. Losing the disk loses what was
+  acknowledged after the last flush.
+- A crash between a first claim and the write of the node id, and one between a
+  discard and the claim, make the next start a take-over (it needs
+  `--take-over`).
+- A copied bucket is not covered by the node id.
+- `file://` stores do not sync and are for tests.
+- Azurite caps a blob at 2 GiB. A merge output above that fails on the emulator
+  only.
+- Deletes wait for the longest reader of a part, for example a SQL portal until
+  its deadline.
+- A start from an empty disk costs requests in proportion to the number of
+  parts.
+- A part evicted in the middle of a read. A read looks once, at its start,
+  whether its source is remote. A read that began while the part was local and
+  loses it half way fetches the rest one page at a time (about one request per
+  MiB of the projected row group at worst), and a failure to reach the bucket
+  inside that one read is reported as damage. Only reads in flight at the moment
+  of an eviction are affected, and the bytes are right.
+- The local copy of a part is trusted by its sizes. A local copy damaged after
+  the upload is not replaced by the good copy in the bucket. A start removes a
+  local directory that lacks a file or has one of another size and reads that
+  part from the bucket, so removing a part's directory on a stopped node has the
+  same effect.
+- Prefetched blocks can be pushed out of the block cache before they are read (a
+  small cache, many readers), and the bytes are then fetched twice.
+  `--store-cache-bytes 0` is accepted and means no caching.
+- One delete call can still take as long as its own deadline when the bucket is
+  down.
+- An idle server in bucket mode lists `manifest/` in every maintenance pass: 6
+  list requests a minute, 8,640 a day, with nothing to do.
+- Bucket mode was not measured on a large data set.
+- The build without the cloud feature was built and tested once by hand. No CI
+  job runs it.
+- Only the Azure emulator has been run. S3 and Google Cloud Storage compile and
+  are untested; real Azure has not been run.
+- The fixes of the third examination (commit 11) have had no further independent
+  examination.
+
+### How to run it
+
+```sh
+scripts/bucket-check.sh                  # the end-to-end check against the Azurite emulator
+scripts/test.sh                          # format, lints and every test, in a Linux container
+```
+
+The flags (each also has an environment variable, except the last):
+
+| Flag | Meaning |
+|---|---|
+| `--object-store URL` | `az://container/prefix`, `s3://bucket/prefix`, `gs://bucket/prefix`, or `file:///dir` and `memory://` for tests. The container or bucket must exist: the server does not create it |
+| `--local-bytes N` | the most bytes of parts kept on the disk, default 21474836480 (20 GiB) |
+| `--store-cache-bytes N` | memory for blocks read from the bucket, default 268435456 (256 MiB) |
+| `--take-over` | let a node with an empty disk take a bucket another writer owns |
+| `--discard-local-log` | let a replaced node delete its log and its parts and take the bucket back; command line only |
+
+Credentials are the provider's own environment variables. For Azure:
+
+- `AZURE_STORAGE_ACCOUNT_NAME`, and one of `AZURE_STORAGE_ACCOUNT_KEY`,
+  `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_TOKEN` (a bearer token), or
+  `AZURE_STORAGE_CLIENT_ID` with `AZURE_STORAGE_CLIENT_SECRET` and
+  `AZURE_STORAGE_TENANT_ID`. With none of them the client tries a managed
+  identity, a workload identity and the Azure CLI, in that order.
+- `AZURE_STORAGE_ENDPOINT` for a private endpoint or an emulator, and
+  `AZURE_ALLOW_HTTP=true` for an endpoint that is not HTTPS.
+- `AZURE_STORAGE_USE_EMULATOR=true` selects the emulator's built-in development
+  account and plain HTTP. The emulator's address is `http://127.0.0.1:10000`
+  unless `AZURITE_BLOB_STORAGE_URL` says otherwise.
+
+AWS uses `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`,
+`AWS_ENDPOINT` and `AWS_ALLOW_HTTP`; Google Cloud Storage uses
+`GOOGLE_SERVICE_ACCOUNT` and the like. Only variables that start `AZURE_`,
+`AWS_` or `GOOGLE_` are passed to the client.
+
+`scripts/bucket-check.sh` pulls the Azurite image, builds the server image,
+starts a Collector to forward hand-written OTLP JSON, creates the storage
+container (neither the emulator nor the database does), and prints one line for
+each check, `ok:` or `FAIL:`. It ends with `OK: N checks` and removes its
+containers, network and volumes on exit. It needs Docker and `python3`.
+
+The server's test binaries now link the cloud clients. With 7 parallel jobs and
+10 GB of memory the linker was killed for memory once, while an image build ran
+beside it. 5 CPUs with 9 GB, and 6 with 10 GB, alone, were fine.
+
+To try bucket mode by hand against the emulator, with no key in any file: start
+Azurite (`azurite-blob --blobHost 0.0.0.0`, or its container image) and create a
+container in it with any Azure client that supports the emulator's development
+storage. The script does it with a small helper that reads the emulator's
+development key out of the emulator image when it runs, and keeps it in a shell
+variable only. The server itself needs no key: with `AZURE_STORAGE_USE_EMULATOR=true`
+it uses the emulator's built-in account.
+
+```sh
+docker run -d --name nwdb \
+  -e AZURE_STORAGE_USE_EMULATOR=true \
+  -e AZURITE_BLOB_STORAGE_URL=http://<emulator host>:10000 \
+  -v nwdb-data:/var/lib/nightswatchdb \
+  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
+  nightswatchdb --object-store az://<container>/nwdb
+curl http://127.0.0.1:4320/api/v1/stats     # the object "bucket_requests" counts the calls
+```
+
+At start one line names the bucket (scheme, container and prefix only; a query
+string or user info in the URL is never printed) and the two bounds. To see
+the disk become small, add `--local-bytes 1`: the parts leave the disk, the
+answers do not change, and `bucket_requests` shows ranged reads.

@@ -84,7 +84,8 @@ store that has no server behind it (`memory://`, `file://`) is opened once and
 shared by both; two `memory://` stores would be two empty buckets.
 
 The cloud providers are behind the cargo feature `cloud` (Azure, S3 and GCS
-together), which is off by default. It adds reqwest and rustls (with `aws-lc-rs`
+together), which is off by default in this crate and is turned on by the
+server's default feature `object-store`. It adds reqwest and rustls (with `aws-lc-rs`
 as the crypto provider) to the build. `file://` does not fsync; it is for tests.
 
 ## `BucketVersionFiles`
@@ -128,10 +129,10 @@ in one request); `read_once` fetches exactly the range and caches nothing;
 call. A failure to reach the bucket (a timeout, a connection error, any other
 error of the call) is an `io::Error` that carries `nwdb_core::Unavailable`, so
 readers report it as an I/O failure and never as damage; that includes a
-connection that drops in the middle of the answer. Only an object that is not
-there (the store's `NotFound`) and an answer of the wrong length carry no marker, are
-`UnexpectedEof` (the kind readers report as damage) and name the part and the
-file, so readers report a damaged part as they do for a local file that is
+connection that drops in the middle of the answer. Two answers carry no such
+marker: an object that is not there (the store's `NotFound`) and an answer of
+the wrong length. Both come out as `UnexpectedEof`, naming the part and the
+file, and readers report a damaged part, as they do for a local file that is
 missing or short. Two threads that miss the same block may both
 fetch it; the bytes are the same.
 

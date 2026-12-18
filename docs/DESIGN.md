@@ -50,6 +50,13 @@ that is already queryable. When the buffer reaches its byte budget it is
 written out as immutable parts, the manifest is advanced, and the log is
 trimmed. A compactor merges parts in the background.
 
+**Bucket mode.** With a bucket the manifest and every part are in an object
+store, the log stays on the local disk, and a bounded set of the most recent
+parts is kept on the disk as well. A flush uploads the parts, then commits the
+manifest, and the commit is the only point at which they exist. Older parts are
+read from the bucket through a memory cache (decisions 47 to 58). Without a
+bucket nothing differs.
+
 **Read path.** A reader takes a snapshot: one manifest version plus the
 current buffer. Files never change after they are written, so readers and
 writers do not wait for each other and there are no row locks.
@@ -106,6 +113,11 @@ without it.
     metrics.idx              stream directory: each stream's series and point ranges
 ```
 
+In bucket mode the manifest and the parts have the same names and contents in
+the bucket (`manifest/<20 digits>.json` and `parts/<20-digit id>/<file>`), and
+the data directory holds `wal/`, a `node-id` file and a bounded set of the
+most recent parts.
+
 A span part covers one time window (15 minutes by trace start); a log part
 covers one window by the record's own time; a metric part covers 2 hours by
 the point's own time. Annotation parts are not shown. Retention removes whole
@@ -161,6 +173,18 @@ windows.
 | 44 | The table is generated at a pinned upstream tag by a Go program and checked in; the build never fetches. The same tag and overrides give the same bytes, and the generator fails on input it does not know | A build that fetched the conventions could change what is matched, and what is promoted at ingest, between two builds. A pinned, checked-in table shows its changes as a diff. The generator has one dependency, a YAML parser, and it is not part of the Rust build. Failing on an unknown kind of change or shape of `deprecated` means an upstream change in form cannot be read as no change. The GenAI conventions moved to their own repository at 1.46 and publish no machine-readable renames, so three renames made there are added by hand with the changelog quoted. Cost: a newer tag is a regeneration and a look at the diff. |
 | 45 | Ingest promotion is the only place where the table affects what is written. The promoted span columns name only their current key in the code and take their older names from the table, and a test pins every list by hand. Stored parts and promoted columns are not rewritten or backfilled | A regenerated table that would change what a column holds must fail a test first, not change the data silently. At v1.46.0 the lists are exactly the ones the decoder had by hand before (the provider from `gen_ai.system`, the token counts from `gen_ai.usage.prompt_tokens` and `gen_ai.usage.completion_tokens`). The first design would have equated `enduser.id` with `user.id` and written it into the user id column for good, which no later read could undo; it is not a name of `user.id`. Cost: rows written before a name was in a list keep what they had. |
 | 46 | Values are not translated | A rename of a key can change its values (`db.system` to `db.system.name`, `aws_sqs` to `aws.sqs`; `ip_tcp` to `tcp`; `publish` to `send`). The value changes are not renames of names, and a wrong translation would change data. The names match and the values stay as sent; the keys are listed in the checkpoint. Cost: a filter on a value finds the spelling that was stored. |
+| 47 | In bucket mode the bucket is the system of record for the manifest and the parts, and the write-ahead log stays on the local disk. Acknowledged data reaches the bucket at the next flush (30 s or 256 MiB by default) | It is the write path of the design: a log in the bucket would be a write to the bucket for every group commit, and was cut. Cost: losing the disk of the node loses what was acknowledged after the last flush. |
+| 48 | A part is built on the local disk, uploaded whole, and then named by a manifest commit, which is the only commit point. The upload happens inside the flush, before the publish gate | Committing locally and uploading behind would make a second commit point: the manifest could name a part the bucket does not hold, and a node lost in between would take committed parts with it. Cost: a slow bucket delays the flush, the buffer fills and ingest pushes back. |
+| 49 | A manifest commit in a bucket is a conditional put (create if absent), then a read-back on "exists" or on any error (own bytes: written; other bytes: another writer; nothing there: put the same bytes again, five times at most), then a listing after every create (any higher version means another writer is ahead). Every failure of these is fatal, never a conflict | A conditional put alone is not enough: its answer can be lost after it took effect, and pruning frees old version numbers, so a stalled writer could create one again. The listing is what notices that. The engine retries conflicts, so a lost race must not look like one. Cost: a list after every commit, and the assumption that a list right after a create sees it (true for Azure, S3 and GCS; the conformance set checks it). |
+| 50 | One writer per bucket, enforced: a claim commit at every start (the writer is the node id and a value of that start, and the part ids are raised by 2^20), a node id file in the data directory, a sweep that removes only part ids below the process's own claim, and a commit that raises the committed id before a process reserves more than half of the gap. The older writer stops at its next commit. A commit that uploads nothing reads the newest manifest version back first (decision 57) | A second writer must be stopped by the bucket's own rules and not by hope. The sweep could delete a newer writer's committed parts until it was bounded by the claim. A writer cut off from the bucket reserves ids at every failed flush, about once a second, so the gap alone would be crossed in about 7 hours. Cost: the older writer is noticed at its next commit only, and until then it serves reads that can fail on objects the newer one deleted. After a writer's last successful commit with next id C, its ids stay below C + 2^19 plus one reservation and a newer claim starts at C + 2^20 or above; an overlap would need one reservation of more than 524,288 ids (a third independent examination checked this). |
+| 51 | A start refuses rather than guesses, before anything on the disk or in the bucket changes: a data directory of local mode on a bucket, a bucket without a manifest next to a used directory, a bucket with parts and no manifest, a manifest with no writer, an empty disk taking a bucket another writer owns (lifted by `--take-over`), a replaced node (lifted by `--discard-local-log`, on the command line only), a bucket-mode directory started in local mode, and a named object that is missing or of another size. A node id is discarded with the local state it belongs to | Each of these would otherwise sweep or overwrite a database: opening the log deletes files, and the sweep deletes every part the manifest does not name. An independent examination showed that a node id not tied to one bucket replays the records of one bucket into another (a failing test proved it). Cost: a take-over needs a flag, and a copied bucket, whose manifest names the same writer, is not covered. |
+| 52 | Part readers read through a trait, `ReadAt`: `size`, `read_exact_at`, `read_once` (bytes the caller keeps) `prefetch` (ranges about to be read) and `is_remote()` (false for a local file; readers announce pages and select pages only when it is true). Sizes come from the manifest: no request asks the bucket for a size and no request is a suffix range | One reader code serves a local file and a part in a bucket. The database knows every size, and the Azure emulator answers a suffix range wrongly. Cost: every part reader changed, and a size in the manifest that is wrong is a damaged part. For a local file the read path is the code of checkpoint 12 again. Only the store's own "not found" answer means that an object is missing (decision 58). |
+| 53 | Remote reads go through a memory cache of 256 KiB blocks (256 MiB by default), with exact uncached reads at open and one batched request for the pages a row group's selection needs | Footers and indexes are read once and kept, so caching them would hold the same bytes twice. A request costs far more than a byte, so the pages of a row group come in one request. Opening a span or log part is 10 ranged requests, a metric part 6, an annotation part 2. Cost: every live part is still opened at start-up (10 requests per span part from an empty disk), and two threads that miss the same block may both fetch it. |
+| 54 | The local disk is a tier bounded in bytes (20 GiB by default): whole parts leave it, oldest window first, and never come back. A window with a part off the disk is not merged | A tier of whole parts keeps the rule that a part is one set of files. A merge of a window with a part off the disk would read its inputs over the network twice. Cost: late data for an old window stays in small parts, the bound is soft (eviction runs on the maintenance thread, which a long merge keeps busy), and a part that left is read from the bucket for good. |
+| 55 | The objects of a part that left the manifest are deleted when the last in-process reader lets go: a doomed part queues its id from its drop, and the maintenance pass deletes | A snapshot taken before a merge must read the removed part to the end. A drop does no I/O. Cost: a delete waits for the longest reader of a part (a SQL portal until its deadline), and a crash leaves objects that only the next start-up sweep finds. The objects of released parts are deleted in batches, the stop flag is looked at between batches, and a clean stop starts no new call after 5 seconds. |
+| 56 | The cloud clients (Azure, S3, GCS) are a cargo feature, `object-store`, on by default | A build without them still opens `file://` and `memory://` and says which feature is missing. Cost of the clients, in a cold release build: +7.0 MB in the binary (122,253,960 to 129,284,272 bytes), +12% build time and 35 crates. The build without the feature was built and tested once by hand; no CI job runs it. |
+| 57 | A manifest commit that uploads nothing (retention's replacement, the raise of the reserved part ids) is preceded by a read of the newest manifest version back from the bucket. If the read fails, the pass or the attempt fails with an ordinary error and nothing is committed | A flush fails harmlessly in an outage, because its upload fails first. A commit with nothing to upload went straight to the create, and a create whose outcome cannot be learned is fatal, so an outage could stop the writer (a failing test proved it). Cost: one small get before such a commit, and a window between that read and the create in which the process still ends with exit code 1. No acknowledged record is lost, they are in the log. |
+| 58 | Only the store's own "not found" answer means that an object is missing, and an answer of the wrong length is damage. Every other error from the store is a failure to reach it, an I/O error for that query | A connection cut off in the middle of an answer has the same I/O kind as a file that ends early, and reading it as damage would have refused the start of a healthy bucket (a failing test proved it). Cost: a store that answers an unusual error for a lost object is read as an outage, not as damage. |
 
 ## Crate layers
 
@@ -168,9 +192,10 @@ A crate may depend only on crates in lower layers.
 
 | Layer | Crates |
 |---|---|
-| 5 | `nightswatchdb` (the binary) |
-| 4 | `nwdb-sql` (the only crate that uses the SQL library; holds the wire front end; optional) |
-| 3 | `nwdb-engine`, `nwdb-otlp`, `nwdb-otap` |
+| 6 | `nightswatchdb` (the binary) |
+| 5 | `nwdb-sql` (the only crate that uses the SQL library; holds the wire front end; optional) |
+| 4 | `nwdb-engine` |
+| 3 | `nwdb-store` (the bucket; the cloud clients are behind a feature), `nwdb-otlp`, `nwdb-otap` |
 | 2 | `nwdb-manifest`, later: summaries, entity graph |
 | 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex` |
 | 0 | `nwdb-core`, `nwdb-semconv` |
@@ -184,6 +209,12 @@ composed by the binary. OTel-Arrow added `nwdb-otap`, the decoder, and its door
 is in the binary's server module beside the OTLP door.
 Semantic conventions added `nwdb-semconv`: static tables and lookups with no
 dependencies; `nwdb-otlp`, `nwdb-sql` and the binary use it.
+The object-store backend added `nwdb-store`: a blocking interface to a bucket,
+the manifest's version files kept in one, and the sources a part is read from.
+It depends on `nwdb-core` and `nwdb-manifest`, so it is in layer 3, and
+`nwdb-engine`, which uses it, moved to layer 4 and the layers above it by one.
+The readers in `nwdb-segment`, `nwdb-payload` and `nwdb-textindex` read through
+the `ReadAt` trait in `nwdb-core` and do not know about it.
 
 ## Open items
 
@@ -198,7 +229,16 @@ dependencies; `nwdb-otlp`, `nwdb-sql` and the binary use it.
   (`open-telemetry/otel-arrow#5081`); the receiver cannot restore it.
 - A zstd window above 8 MiB on an OTel-Arrow stream is refused and the exporter
   retries.
-- The object-store backend is designed and not yet built.
+- The object-store backend (decisions 47 to 58) has one writer, and its log is
+  on the local disk: what was acknowledged after the last flush is lost with
+  the disk. A second writer is noticed at the older writer's next commit. The
+  log in the bucket, several processes on one bucket, readers on other nodes,
+  bringing parts back to the disk and merging a window with a part off the disk
+  are not built, and neither is lazy opening: every live part is opened at
+  start-up, 10 requests per span part from an empty disk. An outage between the read
+  that precedes a commit and the create still ends the process with exit code 1
+  (decision 57). A copied bucket is not covered by the node id. Only the Azure emulator has been run: S3 and GCS are
+  compiled and untested, and real Azure has not been run.
 - Profiles are planned as a later signal.
 - Metrics have no label index: an attribute filter or a `by` reads the series
   rows of the stream in each part of the range.

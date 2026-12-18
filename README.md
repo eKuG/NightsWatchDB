@@ -17,7 +17,9 @@ store.
 > speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and Grafana
 > can run SQL over all of it. Names that OpenTelemetry renamed find each other at
 > query time (SQL `attr()` and the metric routes), one way where the new name is
-> wider; stored data and values are not changed (see checkpoint 12). It is not ready for production: there is no
+> wider; stored data and values are not changed (see checkpoint 12). With
+> `--object-store` the manifest and the parts live in a bucket (checkpoint 13;
+> only the Azure emulator has been run). It is not ready for production: there is no
 > authentication or TLS on any listener, and no PromQL (metrics are queried
 > through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
@@ -257,6 +259,40 @@ curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=gen_ai.client.operation.du
 curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operation.duration'
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last'
 ```
+
+### Keeping the data in a bucket
+
+With `--object-store` the manifest and a copy of every part are kept in an
+object store, and the disk holds the write-ahead log and the most recent parts
+(`--local-bytes`, 20 GiB by default). Older parts are read from the bucket
+through a memory cache (`--store-cache-bytes`, 256 MiB by default).
+
+```sh
+docker run -d --name nwdb \
+  -e AZURE_STORAGE_ACCOUNT_NAME=<account> -e AZURE_STORAGE_ACCOUNT_KEY=<key> \
+  -v nwdb-data:/var/lib/nightswatchdb \
+  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
+  nightswatchdb --object-store az://<container>/<prefix>
+```
+
+The container must exist. `s3://` and `gs://` URLs take the provider's usual
+environment variables. The limits that matter when choosing it:
+
+- **The log is local.** What was acknowledged after the last flush (every 30
+  seconds or 256 MiB by default) is only on the node's disk. Losing the disk
+  loses it.
+- **One writer.** A start from an empty disk on a bucket that another process
+  owns is refused unless `--take-over` is given; the older process then stops at
+  its next commit. A replaced node needs `--discard-local-log`.
+- **Tested on the Azure emulator only.** S3 and Google Cloud Storage compile
+  and have not been run; real Azure has not been run either.
+- A part that left the disk is read from the bucket from then on, and a window
+  with such a part is no longer merged. A start from an empty disk makes 10
+  requests for each span part.
+
+The details, the refusals and the measurements are in
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 13, and the flags in the
+[server README](crates/server/README.md).
 
 ### Sending with OpenTelemetry Arrow
 
