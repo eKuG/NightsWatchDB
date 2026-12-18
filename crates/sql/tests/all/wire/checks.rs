@@ -356,9 +356,11 @@ async fn the_read_buffer_stays_within_the_message_limit() {
         let bytes = [bind("", "", &[], &[Some(big.as_slice())], &[]), sync()].concat();
         drop(big);
         // Other tests of the binary allocate at the same time and only add to what is measured: the
-        // smallest of a few attempts is the cost of the message itself.
+        // smallest of a few attempts is the cost of the message itself. On a loaded machine four
+        // attempts were all disturbed once (a peak of 10.6 MiB against a bound of 10 MiB), so
+        // there are sixteen; the loop stops at the first quiet one.
         let (mut peak, mut kept) = (usize::MAX, usize::MAX);
-        for _ in 0..4 {
+        for _ in 0..16 {
             let base = alloc::live();
             alloc::reset_peak();
             c.send_raw(&bytes).await;
