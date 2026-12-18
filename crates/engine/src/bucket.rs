@@ -10,21 +10,19 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nwdb_core::{Error, PartFiles, PartKind, PartMeta, Result, part_dir_name};
 use nwdb_manifest::{
-    Edit, MAX_NEXT_PART_ID, Manifest, ManifestOptions, ManifestState, OpenMode, has_part_dirs,
-    highest_part_dir_id,
+    Edit, MAX_NEXT_PART_ID, Manifest, ManifestOptions, ManifestState, OpenMode, VersionFiles,
+    has_part_dirs, highest_part_dir_id,
 };
 use nwdb_segment::{
     AnnotationReader, LogPartReader, MetricPartReader, PartReader, check_annotation_format_version,
     check_log_format_version, check_metric_format_version,
 };
-use nwdb_store::{
-    BlockCache, BucketVersionFiles, Counted, DeleteQueue, PartSet, Remote, delete_part,
-};
+use nwdb_store::{BlockCache, BucketVersionFiles, Counted, DeleteQueue, PartSet, Remote};
 
 use crate::engine::{Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart};
 use crate::lock;
@@ -61,8 +59,9 @@ pub struct StoreOptions {
     pub take_over: bool,
     /// Allow a start on a node that another writer has replaced: the local
     /// log and the local parts are deleted, and the records this node
-    /// acknowledged after its last flush are lost. Default false. Never read
-    /// from the environment by anything in this workspace.
+    /// acknowledged after its last flush are lost. Default false. The server
+    /// never reads it from the environment; only the crash-test tool, which
+    /// exists for tests, does.
     pub discard_local_log: bool,
     /// Bytes of memory for blocks read from the bucket (shared by every part
     /// that is not on the local disk). Default 256 MiB.
@@ -355,23 +354,49 @@ impl Tier {
         set.doom();
     }
 
-    /// Deletes the objects of every part whose last holder has let go. A
-    /// delete that fails is queued again for a later pass. Called from the
+    /// Deletes the objects of every part whose last holder has let go, in
+    /// calls of up to `DELETE_BATCH` keys (a part is never split). `give_up`
+    /// is asked before each call: the parts of the calls not made, and of a
+    /// call that fails, are queued again for a later pass. Called from the
     /// maintenance pass and from shutdown, never under a lock of the engine.
-    pub(crate) fn delete_released(&self) {
+    pub(crate) fn delete_released(&self, give_up: &dyn Fn() -> bool) {
+        let mut batches: Vec<(Vec<u64>, Vec<String>)> = Vec::new();
         for id in self.queue.drain() {
             let Some(files) = lock(&self.doomed).get(&id).cloned() else {
                 continue;
             };
-            match delete_part(self.remote.as_ref(), id, &files) {
-                Ok(()) => {
-                    lock(&self.doomed).remove(&id);
+            let keys = files.iter().map(|f| part_key(id, f));
+            match batches.last_mut() {
+                Some((ids, all)) if all.len() + files.len() <= DELETE_BATCH => {
+                    ids.push(id);
+                    all.extend(keys);
                 }
-                Err(e) => {
-                    eprintln!(
-                        "deleting the objects of part {id} failed, a later pass retries: {e}"
-                    );
+                _ => batches.push((vec![id], keys.collect())),
+            }
+        }
+        let mut stop = false;
+        for (ids, keys) in batches {
+            stop = stop || give_up();
+            let failed = !stop
+                && match self.remote.delete(&keys) {
+                    Ok(()) => false,
+                    Err(e) => {
+                        eprintln!(
+                            "deleting the objects of {} removed parts failed, a later pass \
+                             retries: {e}",
+                            ids.len()
+                        );
+                        true
+                    }
+                };
+            if stop || failed {
+                for id in ids {
                     self.queue.push(id);
+                }
+            } else {
+                let mut doomed = lock(&self.doomed);
+                for id in &ids {
+                    doomed.remove(id);
                 }
             }
         }
@@ -440,20 +465,29 @@ pub(crate) fn open_from_set(
 
 /// Opens every part of the list, `OPEN_THREADS` at a time, and returns them in
 /// the order of the list, so the live lists end in the order the manifest has.
-/// The first error (in list order) is the result.
+/// The first error (in list order) is the result. Once a part has failed no
+/// new part is started; the parts already being opened finish.
 pub(crate) fn open_all(jobs: &[(&PartMeta, Arc<PartSet>, bool)]) -> Result<Vec<OpenedPart>> {
     let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     let slots: Vec<Mutex<Option<Result<OpenedPart>>>> =
         jobs.iter().map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..OPEN_THREADS.min(jobs.len()) {
             s.spawn(|| {
                 loop {
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((meta, set, local)) = jobs.get(i) else {
                         return;
                     };
-                    *lock(&slots[i]) = Some(open_from_set(meta, set, *local));
+                    let opened = open_from_set(meta, set, *local);
+                    if opened.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *lock(&slots[i]) = Some(opened);
                 }
             });
         }
@@ -618,6 +652,7 @@ impl Inner {
         let mut reserved = lock(&self.reserved_ids);
         let committed = self.manifest.current().next_part_id;
         if *reserved > committed.saturating_add(store.claim_id_gap / 2) {
+            self.probe_bucket()?;
             self.manifest.commit(Edit {
                 next_part_id: Some(*reserved),
                 ..Edit::default()
@@ -626,6 +661,19 @@ impl Inner {
         let ids = self.manifest.reserve_part_ids(n)?;
         *reserved = ids.end;
         Ok(ids)
+    }
+
+    /// In bucket mode, reads the newest manifest version back from the bucket.
+    /// Called before a commit that uploads nothing: such a commit has no
+    /// upload to fail first, and a manifest write that cannot reach the bucket
+    /// ends in the fatal state. A failed read here is an ordinary error, the
+    /// operation is retried later and nothing is committed.
+    pub(crate) fn probe_bucket(&self) -> Result<()> {
+        let Some(store) = &self.opts.store else {
+            return Ok(());
+        };
+        BucketVersionFiles::new(store.remote.clone()).read(self.manifest.current().version)?;
+        Ok(())
     }
 
     /// The bucket, in bucket mode.

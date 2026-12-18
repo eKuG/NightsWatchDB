@@ -39,6 +39,9 @@ use crate::query::{AggQuery, ListQuery, Snapshot, TokenAgg};
 use crate::search::{SearchQuery, SearchResults};
 use crate::split::SplitMap;
 
+/// After this long, shutdown starts no new delete call for removed parts.
+const SHUTDOWN_DELETE_BUDGET: Duration = Duration::from_secs(5);
+
 /// How long the background flusher waits after a failed flush before it tries
 /// again. An explicit [`Engine::flush`] is never delayed by it.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -2125,11 +2128,12 @@ impl Inner {
         if let Some((_, applier)) = applier {
             let _ = applier.join();
         }
-        // Objects of removed parts whose last reader has gone: one try, which
-        // the calls' own deadlines bound. What is left is found by the next
-        // start-up sweep.
+        // Objects of removed parts whose last reader has gone: one try, no
+        // new call after `SHUTDOWN_DELETE_BUDGET`. What is left is found by
+        // the next start-up sweep.
         if let Some(t) = &self.tier {
-            t.delete_released();
+            let end = Instant::now() + SHUTDOWN_DELETE_BUDGET;
+            t.delete_released(&|| Instant::now() >= end);
         }
         // Dropping the file releases the directory lock.
         drop(lock(&self.lock_file).take());

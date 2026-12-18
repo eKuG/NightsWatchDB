@@ -21,8 +21,10 @@ about futures or about which provider is behind a URL.
 | `delete(keys)` | an absent key is not an error |
 
 Keys are relative to the prefix of the URL. Errors are `io::Error` with the
-true kind: `NotFound`, `TimedOut` (the overall deadline of the call passed) or
-`Other`. A range that is not fully inside the object is an error, not a short
+true kind: `NotFound` (only the store's own "not found" answer), `TimedOut` (the
+overall deadline of the call passed) or `Other`. An error whose causes include
+an I/O error of kind end-of-file or not-found (a connection cut off in the
+middle of an answer) is `Other`: the object is not known to be missing. A range that is not fully inside the object is an error, not a short
 answer. Suffix ranges ("the last N bytes") are never sent: the Azurite emulator
 answers them wrongly, and the database knows every size.
 
@@ -125,8 +127,9 @@ in one request); `read_once` fetches exactly the range and caches nothing;
 `prefetch` fetches the missing blocks of all its ranges in one `get_ranges`
 call. A failure to reach the bucket (a timeout, a connection error, any other
 error of the call) is an `io::Error` that carries `nwdb_core::Unavailable`, so
-readers report it as an I/O failure and never as damage. An object that is not
-there (`NotFound`) and an answer of the wrong length carry no marker, are
+readers report it as an I/O failure and never as damage; that includes a
+connection that drops in the middle of the answer. Only an object that is not
+there (the store's `NotFound`) and an answer of the wrong length carry no marker, are
 `UnexpectedEof` (the kind readers report as damage) and name the part and the
 file, so readers report a damaged part as they do for a local file that is
 missing or short. Two threads that miss the same block may both

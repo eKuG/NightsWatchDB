@@ -577,8 +577,9 @@ bucket changes:
    reserves new ids at every failed flush attempt, so before ids are reserved,
    if the ones reserved so far are more than half the gap above the
    `next_part_id` of the newest version this process committed, one commit
-   raises `next_part_id` over them. A failed commit fails the attempt before
-   anything is uploaded; a fenced writer learns it there (`Fatal`). `node-id` is written after the first
+   raises `next_part_id` over them. The bucket is read first (see "A commit
+   that uploads nothing" below); a failed read or commit fails the attempt
+   before anything is uploaded; a fenced writer learns it there (`Fatal`). `node-id` is written after the first
    claim succeeded (a crash between the two makes the next start a takeover).
    `IdsRaised`.
 6. Replay, then the local sweep as in local mode, then the bucket sweep: one
@@ -596,6 +597,20 @@ writer's version exists, or the outcome is unknown) takes the existing fatal
 path: the buffer stays, nothing is cleaned up, the flusher and the maintenance
 thread do not run again.
 
+**A commit that uploads nothing.** A flush that cannot reach the bucket fails
+harmlessly, because its upload fails first. A commit with no upload in front of
+it (retention's replacement, a merge that produces no output, the commit that
+raises the reserved ids) goes straight to the manifest's create, which after
+five attempts with an unknown outcome is fatal. So in bucket mode the engine
+first reads the newest manifest version back from the bucket (one `get` of a
+small object, counted in `request_counts`); if that fails the operation fails
+with an ordinary error, nothing is committed, and the pass or the flush attempt
+is tried again later. One window remains: a bucket that goes away between that
+read and the create ends in the fatal state. The operator then sees the process
+exit with code 1, and a restart is refused until the bucket answers (the claim
+needs it). No acknowledged record is lost: they are in the log on the disk and
+are replayed at the next start.
+
 **Read path.** Every part reader is opened through the part's `PartSet` (one
 source per file, from `nwdb-store`), which the engine keeps with the live part.
 A source reads the local file while there is one and the bucket after; from the
@@ -604,7 +619,9 @@ by all parts (`StoreOptions::cache_bytes`, default 256 MiB), bytes a reader
 keeps (indexes, footers) are fetched exactly and not cached, and the ranges a
 row-group or piece read announces are fetched in one request. A failed fetch is
 an I/O error for that query only: the part is not marked damaged, the engine is
-not fatal, and the same query works when the bucket does. `Engine::request_counts`
+not fatal, and the same query works when the bucket does. That includes a
+connection cut off in the middle of an answer. Only the store's own "not found"
+and an answer whose length is not the length asked for are damage. `Engine::request_counts`
 gives the calls and bytes the engine has asked of the bucket (`None` in local
 mode). Measured on the in-process test bucket: a start from an empty disk makes
 4 listings, 1 whole-object read (the newest manifest version), 1 conditional
@@ -619,7 +636,9 @@ whole parts, oldest window first (ties by part id), until the bound holds: the
 part's directory is renamed to `<id>.tmp` (a crash then leaves a name the
 start-up sweep removes), its files are closed once reads in flight are done,
 the directory is removed, and its reads go to the bucket (`PartEvicted`, once
-per part). Only parts in the published lists are candidates, so a part is never
+per part). If the removal fails, the `<id>.tmp` directory is left, and the next
+pass removes the `.tmp` directory of every live part (a writer's `.tmp` is for
+an id that is not live yet, and is not touched). Only parts in the published lists are candidates, so a part is never
 evicted before the commit that names it is published. Eviction runs before the
 merges of the pass, so merges are chosen among what is on the disk. The bound
 is soft: it is applied once per pass, on the maintenance thread, which a long
@@ -633,8 +652,11 @@ a removed part as before, then, after the commit succeeded and the new list is
 published, dooms the part's sources and remembers its file names. When the last
 holder of the sources lets go (the last snapshot that can read the part), its
 id goes on a queue (a drop does no I/O and the queue's lock is a leaf), and the
-maintenance pass deletes the objects: a delete that fails is queued again for a
-later pass. A clean shutdown tries once more. The pass also prunes old manifest
+maintenance pass deletes the objects of all such parts together, in calls of up
+to 1000 keys (a part is never split): a call that fails puts its parts back
+for a later pass, and the stop flag is looked at between calls. A clean
+shutdown tries once more, and starts no new call after 5 seconds; what is left
+is found by the next start-up sweep. The pass also prunes old manifest
 versions (`Manifest::prune`; the bucket's commit does not). Whatever is left
 after a crash, or while a snapshot is held at exit, is found by the next
 start-up sweep. So a snapshot taken before a merge or before retention removed a
@@ -703,7 +725,10 @@ returns `Unavailable`. Verifying one input (a sequential read of its files) and
 the writer's `finish` at the end are not interrupted, so shutdown waits for the
 longer of those and one chunk, not for one chunk in all cases. A merge that has already written its output is finished: shutdown then
 waits for one open, one commit and one publish. No further merge is started.
-If shutdown arrives while a replacement is deleting its directories, the ones
+In bucket mode the objects of removed parts are deleted in batches, the stop
+flag is looked at between batches, and the drain at shutdown starts no batch
+after 5 seconds; a batch that has started is bounded only by its own call
+deadline (the retry budget, 20 s, when the bucket is down). If shutdown arrives while a replacement is deleting its directories, the ones
 not yet reached stay on disk, unreferenced; the next start-up deletes them. A
 pass that is waiting for the publish gate waits for a flush's commit and
 publish, which is the same order of time. Nothing in a pass waits for ingest,

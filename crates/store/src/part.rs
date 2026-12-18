@@ -89,11 +89,12 @@ fn eof() -> io::Error {
 impl Tiered {
     /// A failed call of the bucket. Only a failure to reach it is
     /// `Unavailable`, which readers report as an I/O failure to try again. An
-    /// object that is not there, or a store that says the object ends early,
-    /// is a damaged part, as a local file that is missing or short is. Both
-    /// come out as `UnexpectedEof`, the kind the readers already report as
-    /// damage: an object that is not there holds none of the bytes the
-    /// manifest records for it.
+    /// object that is not there, or an answer of the wrong length, is a damaged
+    /// part, as a local file that is missing or short is. Both come out as
+    /// `UnexpectedEof`, the kind the readers already report as damage: an
+    /// object that is not there holds none of the bytes the manifest records
+    /// for it. Every other error, a body cut off in the middle included, is
+    /// unavailable.
     fn remote_failed(&self, e: io::Error) -> io::Error {
         match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof => io::Error::new(

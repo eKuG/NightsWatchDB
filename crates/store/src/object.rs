@@ -183,8 +183,11 @@ fn open(
     }
 }
 
-/// An `io::Error` of the kind the failure deserves. An I/O error somewhere in
-/// the chain of causes keeps its kind (a timeout stays a timeout).
+/// An `io::Error` of the kind the failure deserves. Only the store's own "not
+/// found" answer is `NotFound`. An I/O error somewhere in the chain of causes
+/// keeps its kind (a timeout stays a timeout), except the two kinds that
+/// readers take to mean damage: a connection cut off in the middle of a body is
+/// a failure to reach the store, not a part that ends early.
 fn to_io(e: object_store::Error) -> io::Error {
     use std::error::Error;
     let kind = match &e {
@@ -195,7 +198,12 @@ fn to_io(e: object_store::Error) -> io::Error {
             let mut kind = io::ErrorKind::Other;
             while let Some(c) = cause {
                 if let Some(io) = c.downcast_ref::<io::Error>() {
-                    kind = io.kind();
+                    kind = match io.kind() {
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound => {
+                            io::ErrorKind::Other
+                        }
+                        k => k,
+                    };
                     break;
                 }
                 cause = c.source();

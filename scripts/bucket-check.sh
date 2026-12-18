@@ -15,8 +15,18 @@
 #   - with a tiny --local-bytes the parts leave the local disk, the answers do
 #     not change, and the bucket serves the reads;
 #   - --discard-local-log has no effect when it comes from the environment.
+#   - a server on the local disk only, given the same input, answers the same
+#     25 queries as the bucket-mode server does (so bucket mode is compared with
+#     the reference too, not only with itself);
+#   - a server with compaction on and a short --retention, over a bucket of its
+#     own, merges and uploads, deletes the objects of the parts it removed, and
+#     leaves the bucket holding exactly the parts its newest manifest names,
+#     while the answers about data that did not expire do not change.
+# Every recorded answer's HTTP status is checked too: 200, or 404 for the one
+# query about a trace that does not exist.
 # Negative checks are as many as positive ones. Compaction is off in every
-# server so that the bucket's contents do not change under the checks.
+# server but the one of the last phase but one, so that the bucket's contents do
+# not change under the other checks.
 #
 # Azurite does not create the storage container and the database does not
 # either: this script does. Its account key is read at run time out of the
@@ -123,9 +133,10 @@ up() {
   docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g \
     -e AZURE_STORAGE_USE_EMULATOR=true -e "AZURITE_BLOB_STORAGE_URL=http://$AZ:10000" \
     -v "$vol":$DATA -p 127.0.0.1::4320 "$SERVER_IMAGE" \
-    --no-compaction "$@" >/dev/null
+    $COMPACT_FLAGS "$@" >/dev/null
   API=$(docker port "$cn" 4320/tcp 2>/dev/null | head -n 1)
 }
+COMPACT_FLAGS=--no-compaction
 BUCKET_ARGS="--object-store az://$CONT/$PREFIX"
 
 # ready CONTAINER: waits until the server answers, or fails the run.
@@ -158,7 +169,8 @@ logs_tail() { docker logs --tail "$2" "$1" 2>&1 | tr '\n' '|'; }
 # stats API: the stats document.
 stats() { curl -fsS "http://$1/api/v1/stats" || fail "GET stats failed"; }
 
-# wait_flushed: nothing of the ingested data is buffered any more.
+# wait_flushed [N]: nothing of the ingested data is buffered any more, and at
+# least N flushes (default 1) have been made.
 wait_flushed() {
   i=0
   while :; do
@@ -167,7 +179,7 @@ wait_flushed() {
     for k in buffered_bytes metrics_buffered logs_buffered annotations_buffered; do
       [ "$(jnum "$st" $k)" = 0 ] || z=1
     done
-    [ "$z" = 0 ] && [ "$(jnum "$st" flushes)" -ge 1 ] && break
+    [ "$z" = 0 ] && [ "$(jnum "$st" flushes)" -ge "${1:-1}" ] && break
     i=$((i + 1))
     [ "$i" -le 150 ] || fail "nothing was flushed within 150 s: $st"
     sleep 1
@@ -272,9 +284,11 @@ with_collector() {
   stop_collector
 }
 
+# The annotation's time is fixed, so that it is the same on every server (the
+# default is the time of the request).
 annotate() {
   code=$(curl -sS -o "$OUT/reply" -w '%{http_code}' -H 'Content-Type: application/json' \
-    -d "{\"annotations\":[{\"trace_id\":\"$(printf '%032x' 1)\",\"name\":\"quality\",\"source\":\"judge\",\"value\":0.9,\"label\":\"good\"}]}" \
+    -d "{\"annotations\":[{\"trace_id\":\"$(printf '%032x' 1)\",\"name\":\"quality\",\"source\":\"judge\",\"time_ns\":$SPAN_AT,\"value\":0.9,\"label\":\"good\"}]}" \
     "http://$API/api/v1/annotations") || fail "annotating failed"
   [ "$code" = 200 ] || fail "annotating: status $code: $(cat "$OUT/reply")"
   [ "$(has "$(cat "$OUT/reply")" '"accepted":1')" = yes ] || fail "annotating: $(cat "$OUT/reply")"
@@ -326,30 +340,47 @@ snapshot() {
   mkdir -p "$1"
   server=${2:-}
   n=0
-  queries | while IFS='|' read -r label path; do
+  ${QFN:-queries} | while IFS='|' read -r label path; do
     n=$((n + 1))
     code=$(curl -sS -o "$1/$n.body" -w '%{http_code}' "http://$API$path") || fail "GET $path failed"
     { sed -E 's/"[a-z_]*lsn":[0-9]+,?//g' "$1/$n.body"; echo; echo "status $code"; } > "$1/$n"
     rm "$1/$n.body"
   done
   n=100
-  sql_queries | while IFS='|' read -r label stmt; do
+  ${SQFN:-sql_queries} | while IFS='|' read -r label stmt; do
     n=$((n + 1))
     sq "$server" "$stmt" > "$1/$n"
   done
 }
 
-# same_answers LABEL RECORDED NOW: one check per query.
+# same_answers LABEL RECORDED NOW: one check per query: the status of both
+# answers is the expected one (404 for the query about a trace that does not
+# exist, 200 for every other) and the answers are the same.
 same_answers() {
-  n=0
-  (queries | cut -d'|' -f1; sql_queries | cut -d'|' -f1 | sed 's/^/sql: /') > "$OUT/labels"
+  qfn=${QFN:-queries}
+  sqfn=${SQFN:-sql_queries}
+  nq=$($qfn | wc -l | tr -d ' ')
+  ($qfn | cut -d'|' -f1; $sqfn | cut -d'|' -f1 | sed 's/^/sql: /') > "$OUT/labels"
   i=0
   while IFS= read -r label; do
     i=$((i + 1))
     f=$i
-    [ "$i" -le "$(queries | wc -l | tr -d ' ')" ] || f=$((100 + i - $(queries | wc -l | tr -d ' ')))
-    if cmp -s "$2/$f" "$3/$f"; then r=yes; else r=no; fi
-    check "$1: $label answers as recorded" "$r" yes
+    r=yes
+    if [ "$i" -le "$nq" ]; then
+      want=200
+      [ "$label" != "trace that does not exist" ] || want=404
+      for d in "$2" "$3"; do
+        [ "$(tail -n 1 "$d/$f")" = "status $want" ] || r=no
+      done
+    else
+      f=$((100 + i - nq))
+    fi
+    if ! cmp -s "$2/$f" "$3/$f"; then
+      r=no
+      echo "  difference in $label (recorded, now):"
+      diff "$2/$f" "$3/$f" | cut -c 1-400 | head -n 6
+    fi
+    check "$1: $label answers as recorded (status included)" "$r" yes
   done < "$OUT/labels"
 }
 
@@ -357,7 +388,7 @@ same_answers() {
 # A delete that is queued may take a few seconds, so this retries.
 bucket_whole() {
   i=0
-  until BUCKET=$(python3 -I "$ROOT/scripts/bucket-check.py" inspect "$AZHOST" $ACCOUNT $CONT $PREFIX 2>"$OUT/bucket.err"); do
+  until BUCKET=$(python3 -I "$ROOT/scripts/bucket-check.py" inspect "$AZHOST" $ACCOUNT $CONT "${1:-$PREFIX}" 2>"$OUT/bucket.err"); do
     i=$((i + 1))
     if [ "$i" -gt 15 ]; then
       echo "$BUCKET"
@@ -442,6 +473,19 @@ docker rm -f -v "$S2" >/dev/null
 API=$API1
 snapshot "$OUT/now1" "$S1"
 same_answers "the first server, still running" "$OUT/rec1" "$OUT/now1"
+
+echo "== a server on the local disk only, given the same input"
+S12=$NAME-server12
+up "$S12" "$NAME-v12"
+ready "$S12"
+API12=$API
+with_collector "$S12" send_set1
+annotate
+wait_flushed
+snapshot "$OUT/loc" "$S12"
+same_answers "the local-mode server (the reference)" "$OUT/rec1" "$OUT/loc"
+docker rm -f -v "$S12" >/dev/null
+API=$API1
 
 echo "== stop the first server, remove its disk, take the bucket over on a new disk"
 docker stop -t 60 "$S1" >/dev/null
@@ -565,6 +609,61 @@ up "$S10" "$NAME-v3" $BUCKET_ARGS --discard-local-log
 ready "$S10"
 snapshot "$OUT/now10" "$S10"
 same_answers "the replaced node with the flag on the command line" "$OUT/rec2" "$OUT/now10"
+
+echo "== compaction on and a short retention, over a bucket of its own"
+# The data of the first phases is from January 2026 and expires at once; the
+# traces sent here are minutes old and do not. A window is merged after 20 s
+# without a new part.
+RP=retention
+FT=$(( $(date +%s) - 300 ))000000000
+fresh_queries() {
+  cat <<Q
+fresh trace 41 by id|/api/v1/traces/$(printf '%032x' 41)
+fresh trace 42 by id|/api/v1/traces/$(printf '%032x' 42)
+fresh trace 43 by id|/api/v1/traces/$(printf '%032x' 43)
+fresh trace list|/api/v1/traces?from=$FT&to=$((FT + 3600000000000))
+fresh text search: refund|/api/v1/search?q=refund&from=$FT&to=$((FT + 3600000000000))
+Q
+}
+no_sql() { :; }
+S11=$NAME-server11
+COMPACT_FLAGS="--compaction-quiet 20s --retention 1h"
+up "$S11" "$NAME-v11" --object-store "az://$CONT/$RP"
+ready "$S11"
+API11=$API
+with_collector "$S11" send_set1
+annotate
+wait_flushed
+F=$(jnum "$(stats "$API11")" flushes)
+SPAN_AT=$((FT + 1000000000))
+for n in 41 42 43; do
+  with_collector "$S11" send_trace "$n" fresh
+  F=$((F + 1))
+  wait_flushed "$F"
+done
+QFN=fresh_queries SQFN=no_sql
+snapshot "$OUT/fresh0" ""
+check "the fresh traces are in the recorded answers" "$(grep -o '"trace_id"' "$OUT/fresh0/4" | wc -l | tr -d ' ')" 3
+echo "waiting for a merge and for the removal of the expired parts"
+i=0
+while :; do
+  ST11=$(stats "$API11")
+  [ "$(jnum "$ST11" merges_done)" -ge 1 ] && [ "$(jnum "$ST11" retention_parts_removed)" -ge 1 ] && [ "$(jnum "$ST11" deletes)" -ge 1 ] && break
+  i=$((i + 1))
+  [ "$i" -le 180 ] || break
+  sleep 1
+done
+check "the server merged parts" "$([ "$(jnum "$ST11" merges_done)" -ge 1 ] && echo yes || echo no)" yes
+check "retention removed parts" "$([ "$(jnum "$ST11" retention_parts_removed)" -ge 1 ] && echo yes || echo no)" yes
+check "the server deleted objects" "$([ "$(jnum "$ST11" deletes)" -ge 1 ] && echo yes || echo no)" yes
+snapshot "$OUT/fresh1" ""
+same_answers "after merge and retention" "$OUT/fresh0" "$OUT/fresh1"
+QFN= SQFN=
+check "the expired trace is gone" "$(curl -s -o /dev/null -w '%{http_code}' "http://$API11/api/v1/traces/$(printf '%032x' 1)")" 404
+check "the bucket holds exactly the parts of the newest manifest after merges and removals" "$(bucket_whole "$RP" >"$OUT/b11" && echo yes || { cat "$OUT/b11"; echo no; })" yes
+docker stop -t 60 "$S11" >/dev/null
+check "the server stops cleanly" "$(exit_code "$S11")" 0
+check "the bucket is whole after the stop" "$(bucket_whole "$RP" >"$OUT/b11" && echo yes || { cat "$OUT/b11"; echo no; })" yes
 
 echo "== result"
 [ "$BAD" = 0 ] || { echo "FAIL: $BAD of $N checks failed" >&2; exit 1; }

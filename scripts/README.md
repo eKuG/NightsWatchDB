@@ -229,10 +229,19 @@ Then:
 - with `--local-bytes 1` the local parts go away, the answers do not change and
   the stats show ranged reads of the bucket;
 - `NWDB_DISCARD_LOCAL_LOG=1` in the environment does not let a replaced node
-  start; the flag on the command line does.
+  start; the flag on the command line does;
+- a server on the local disk only, given the same input, gives the same
+  answers to the same 25 queries as the bucket-mode server (the reference);
+- a server with compaction on (`--compaction-quiet 20s`) and `--retention 1h`,
+  over a bucket prefix of its own, is sent the January data (which expires) and
+  three fresh traces (which do not): merges upload, retention removes parts,
+  the stats show deletes, the answers about the fresh traces do not change, the
+  expired trace is gone, and the bucket holds exactly the parts of the newest
+  manifest, also after a clean stop.
 
-Compaction is off in every server, so the bucket does not change between
-checks. The emulator's development key is read at run time from the Azurite
+Every recorded answer's HTTP status is part of the comparison: 200, or 404 for
+the one query about a trace that does not exist. Compaction is off in every
+server but the last one, so the bucket does not change between checks. The emulator's development key is read at run time from the Azurite
 image (a constant in the emulator's source) and kept in a shell variable
 for the helper `bucket-check.py`, which creates the container and lists the
 bucket; no key is stored in the repository. If it cannot be read, the script

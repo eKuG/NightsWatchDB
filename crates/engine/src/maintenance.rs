@@ -330,6 +330,13 @@ impl Inner {
             // The last point where nothing has changed yet.
             self.hook_before_commit(Stage::BeforeReplaceCommit)?;
 
+            // Nothing was uploaded for this commit: make sure the bucket
+            // answers before it is attempted (see `probe_bucket`).
+            if add.is_empty() && add_ann.is_empty() && add_logs.is_empty() && add_metrics.is_empty()
+            {
+                self.probe_bucket()?;
+            }
+
             // 1. The commit.
             let edit = Edit {
                 add: add
@@ -577,7 +584,7 @@ impl Inner {
             // manifest: a bucket's commit does not prune inside the publish
             // gate, the pass does it, listing the versions once.
             if !self.maintenance_stopping() {
-                tier.delete_released();
+                tier.delete_released(&|| self.maintenance_stopping());
             }
             if !self.maintenance_stopping() {
                 let pruned = self.manifest.prune();
@@ -620,6 +627,15 @@ impl Inner {
                 c.vis.metric_parts.clone(),
             )
         };
+        self.remove_evicted_leftovers(
+            parts
+                .iter()
+                .map(|p| p.meta.part_id)
+                .chain(ann.iter().map(|p| p.meta.part_id))
+                .chain(logs.iter().map(|p| p.meta.part_id))
+                .chain(metrics.iter().map(|p| p.meta.part_id))
+                .collect(),
+        );
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         for p in parts.iter() {
             candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
@@ -657,6 +673,30 @@ impl Inner {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Removes `<id>.tmp` directories of live parts. An eviction renames the
+    /// directory to that name before it deletes it; if the delete failed, the
+    /// directory is left, and is counted nowhere. A writer's own `.tmp`
+    /// directory is for an id that is not live yet, so it is never touched.
+    fn remove_evicted_leftovers(&self, live: HashSet<u64>) {
+        let Ok(entries) = std::fs::read_dir(&self.parts_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .filter(|n| n.len() == 20)
+                .and_then(|n| n.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if live.contains(&id) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
     }
 
     /// Tries again the directories earlier passes could not delete.
