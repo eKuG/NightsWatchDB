@@ -242,22 +242,23 @@ type shapeCount struct {
 }
 
 type truth struct {
-	w          *world
-	calls      map[string]*callAcc
-	inv        map[string]*invAcc
-	tools      map[string]*toolAcc
-	chats      map[string]*chatAcc
-	edges      map[string]*edgeAcc
-	mcps       map[string]*mcpAcc
-	shapes     map[string]*shapeCount
-	traces     int64
-	spans      int64 // distinct spans
-	sends      int64
-	missing    int64
-	duplicates int64
-	errTraces  int64
-	minStart   int64
-	maxEnd     int64
+	w                          *world
+	calls                      map[string]*callAcc
+	inv                        map[string]*invAcc
+	tools                      map[string]*toolAcc
+	chats                      map[string]*chatAcc
+	edges                      map[string]*edgeAcc
+	mcps                       map[string]*mcpAcc
+	shapes                     map[string]*shapeCount
+	traces                     int64
+	spans                      int64 // distinct spans
+	sends                      int64
+	missing                    int64
+	duplicates                 int64
+	errTraces                  int64
+	minStart                   int64
+	maxEnd                     int64
+	nestChat, nestDB, sidecars int64
 }
 
 func get[T any](m map[string]*T, init T) *T {
@@ -329,7 +330,8 @@ func (t *truth) doc(seed uint64, flags map[string]any) map[string]any {
 		"oddities": map[string]any{
 			"traces": t.traces, "spans": t.spans, "span_sends": t.sends,
 			"missing_parent_spans": t.missing, "duplicate_sends": t.duplicates, "error_traces": t.errTraces,
-			"by_shape": t.shapes,
+			"by_shape": t.shapes, "nested_http_under_chat": t.nestChat, "nested_http_under_database": t.nestDB,
+			"sidecar_pairs": t.sidecars,
 		},
 	}
 }
@@ -352,6 +354,7 @@ type loc struct{ svc, pod int }
 
 type tb struct {
 	r      *rand.Rand
+	n      *rand.Rand // decides and shapes the nests, so the other draws of a trace do not move
 	sp     []*tsp
 	tid    [16]byte
 	pairs  [][2]*tsp // client, server
@@ -365,6 +368,13 @@ func (b *tb) rid() (id [8]byte) {
 		id[i] = byte(v >> (8 * i))
 	}
 	return
+}
+
+// nest runs f with the nest stream in place of the main one.
+func (b *tb) nest(f func()) {
+	b.r, b.n = b.n, b.r
+	f()
+	b.r, b.n = b.n, b.r
 }
 
 func (b *tb) ms(lo, hi int) int64 { return int64(lo+b.r.IntN(hi-lo+1)) * 1e6 }
@@ -420,6 +430,32 @@ func (b *tb) db(parent *tsp, from loc, sys, ns, addr string, port int64, op stri
 		tr.call(from.svc, callee{Database: &dbRef{sys, addr, port, ns}}, sp)
 	})
 	b.leaves = append(b.leaves, t)
+	if sys == "redis" { // a cache client that speaks HTTP: its HTTP span is part of the same call
+		b.nest(func() {
+			if b.r.IntN(3) == 0 {
+				l := b.lat(start, end)
+				h := b.add(t, from, kindClient, "POST", start+l, end-l, str("http.request.method", "POST"),
+					str("server.address", addr), num("server.port", port))
+				h.on(func(tr *truth, _ *span) { tr.nestDB++ })
+			}
+		})
+	}
+}
+
+// sidecar puts an outbound and an inbound proxy span between an rpc client and
+// its server: client, client of the same service, server, server of the same service.
+func (b *tb) sidecar(c, s *tsp) {
+	dl := (s.span.start - c.span.start) / 3
+	m := c.span.attrs[0].parts[0]
+	out := b.add(c, c.loc, kindClient, "outbound proxy "+c.span.name, c.span.start+dl, c.span.end-dl,
+		str("http.request.method", string(m)), str("server.address", host(s.loc.svc)), num("server.port", 8080),
+		num("http.response.status_code", 200))
+	in := b.add(out, s.loc, kindServer, "inbound proxy "+c.span.name, c.span.start+2*dl, c.span.end-2*dl,
+		str("http.request.method", string(m)), num("http.response.status_code", 200))
+	c.kids = slices.DeleteFunc(c.kids, func(k *tsp) bool { return k == s })
+	s.par, s.span.parent = in, in.span.id
+	in.kids = append(in.kids, s)
+	out.on(func(tr *truth, _ *span) { tr.sidecars++ })
 }
 
 // within returns the sub-interval of [lo,hi] between fractions f and g.
@@ -433,7 +469,12 @@ func (b *tb) web() {
 	gw := b.at(sGateway)
 	root := b.root(gw, "GET", "/api/orders", d)
 	s0, e0 := within(0, d, 0.05, 0.95)
-	_, so := b.rpc(root, gw, b.at(sOrders), "GET", "/orders", s0, e0)
+	c, so := b.rpc(root, gw, b.at(sOrders), "GET", "/orders", s0, e0)
+	b.nest(func() {
+		if b.r.IntN(3) == 0 {
+			b.sidecar(c, so)
+		}
+	})
 	a, z := within(so.span.start, so.span.end, 0.05, 0.25)
 	b.db(so, so.loc, "postgresql", "orders", "orders-db.shop.svc.cluster.local", 5432, "SELECT", a, z)
 	a, z = within(so.span.start, so.span.end, 0.27, 0.35)
@@ -521,6 +562,14 @@ func (b *tb) chat(parent *tsp, a agentCtx, start, dur int64) int64 {
 		num(names.InTokens, in), num(names.OutTokens, out), str("server.address", providerHost[m.provider]), num("server.port", 443),
 		str(names.Conversation, b.conv), str(names.AgentName, a.name),
 		attr{key: names.FinishReasons, kind: kStrArr, strs: []string{"stop"}})
+	b.nest(func() { // the HTTP request under the chat span is part of the same call
+		if b.r.IntN(2) == 0 {
+			l := b.lat(start, start+dur)
+			h := b.add(t, a.l, kindClient, "POST", start+l, start+dur-l, str("http.request.method", "POST"),
+				str("server.address", providerHost[m.provider]), num("server.port", 443), num("http.response.status_code", 200))
+			h.on(func(tr *truth, _ *span) { tr.nestChat++ })
+		}
+	})
 	svc, agent, prov, mod := a.l.svc, a.name, m.provider, m.name
 	t.on(func(tr *truth, sp *span) {
 		tr.call(svc, callee{Model: &modelRef{prov, mod}}, sp)
@@ -657,7 +706,7 @@ func (b *tb) agent() {
 // shifts them to base and fixes the oddities.
 func buildTrace(w *world, tr *truth, seed uint64, idx, n int, base int64, seq *int) []*tsp {
 	r := rand.New(rand.NewPCG(seed, 0xda942042e4dd58b5))
-	b := &tb{r: r}
+	b := &tb{r: r, n: rand.New(rand.NewPCG(seed, 0x6e657374))}
 	for i := range b.tid {
 		b.tid[i] = byte(r.Uint32())
 	}

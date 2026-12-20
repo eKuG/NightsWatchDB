@@ -336,9 +336,19 @@ remote sub-agent (CLIENT `invoke_agent` for `summarizer`, answered by a SERVER i
 `invoke_agent` with a chat). More chats, tools, MCP tools, handoffs, remote calls and `critic` sub-agents (nested
 `invoke_agent` with no handoff) follow until the target length is reached.
 
+Nests, drawn per span or trace from a separate random stream, so they do not move any other draw of a trace. A nest
+is one call: only the outermost CLIENT span counts, with its duration and error, and the SERVER spans under one chain
+are one answer.
+
+| Nest | Share | Spans |
+|---|---|---|
+| HTTP under chat | half of the `chat` CLIENT spans | A CLIENT child in the same service and pod, inside the chat span, with `http.request.method` POST, the chat span's `server.address`, `server.port` 443 and status code 200, no SERVER child and no `gen_ai` attributes. The chat is still one call to the model and none to the address |
+| HTTP under database | a third of the Redis CLIENT spans (web shape) | A CLIENT child in the same service and pod, inside the database span, with `http.request.method` POST and the same `server.address` and `server.port`, no SERVER child. The database call stays one |
+| Sidecar pair | a third of the web traces | On the `gateway` to `orders` edge: CLIENT (`gateway`), CLIENT `outbound proxy` (`gateway`, same resource), SERVER `inbound proxy` (`orders`), then the usual `orders` SERVER. Still one call from `gateway` to `orders` |
+
 Oddities, each drawn per trace: 2% of traces get status ERROR (and `error.type`, status code 500) on one CLIENT and
 its SERVER child (only shapes that have such a pair); 1.5% have a leaf database or external CLIENT span whose
-parent id is never sent; 1.5% send one span twice, the second copy in a later request.
+parent id is never sent (a Redis span that has an HTTP child is one of them, and its child keeps it as parent); 1.5% send one span twice, the second copy in a later request.
 
 ### Export order
 
@@ -368,12 +378,12 @@ All numbers are integers; durations and times are nanoseconds. A service is `{na
 | `agents.chat_calls` | `service`, `agent`, `provider`, `model`, `calls` |
 | `agents.agent_calls` | `caller` and `callee` (`service`, `agent`), `how` (`nested`, `handoff`, `remote`), `calls` |
 | `agents.mcp_calls` | `service`, `agent`, `tool`, `mcp_server` (service), `calls` |
-| `oddities` | `traces`, `spans` (distinct), `span_sends` (with duplicates), `missing_parent_spans`, `duplicate_sends`, `error_traces`, `by_shape` (`traces`, `spans` per shape) |
+| `oddities` | `traces`, `spans` (distinct), `span_sends` (with duplicates), `missing_parent_spans`, `duplicate_sends`, `error_traces`, `by_shape` (`traces`, `spans` per shape), and the nests sent: `nested_http_under_chat`, `nested_http_under_database`, `sidecar_pairs` |
 
 Calls, agents and the span counts count each span once; a duplicate adds only to `span_sends`, `duplicate_sends` and
 the resource `spans`. All lists are sorted, so for a seed and count the file is the same apart from times.
 
-Fast, with a truth file (about 335 bytes a span, 14 spans a trace on average):
+Fast, with a truth file (about 318 bytes a span, 16 spans a trace on average):
 
     ./tracegen --topology --traces 100000 --trace-rate 50 --out-file /tmp/topo.bin --truth-file /tmp/truth.json
 

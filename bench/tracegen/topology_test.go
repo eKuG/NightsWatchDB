@@ -194,6 +194,13 @@ func stripTimes(t *testing.T, b []byte) []byte {
 	return out
 }
 
+// nested reports whether d is a client under a client of the same service, or a
+// server under a server of the same service: one call or one answer, not a new one.
+func nested(d, p *dsp) bool {
+	return d.kind == p.kind && d.ns == p.ns && d.svc == p.svc &&
+		(d.kind == ptrace.SpanKindClient || d.kind == ptrace.SpanKindServer)
+}
+
 func TestTopologyStructure(t *testing.T) {
 	o := topoRunWith(t, 1, 1500, false, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	all := decodeAll(t, o.sink.frames)
@@ -207,14 +214,19 @@ func TestTopologyStructure(t *testing.T) {
 		p := x.parent(d)
 		if d.par != "" && p == nil {
 			danglers++
-			if d.kind != ptrace.SpanKindClient || len(x.kids[d.trace+d.id]) != 0 {
-				t.Fatalf("span %q lost its parent but is not a leaf client", d.name)
+			if d.kind != ptrace.SpanKindClient {
+				t.Fatalf("span %q lost its parent but is not a client", d.name)
+			}
+			for _, k := range x.kids[d.trace+d.id] {
+				if !nested(k, d) {
+					t.Fatalf("span %q lost its parent but has a child that is not a nest", d.name)
+				}
 			}
 			continue
 		}
 		switch d.kind {
 		case ptrace.SpanKindServer:
-			if p != nil && p.kind != ptrace.SpanKindClient {
+			if p != nil && p.kind != ptrace.SpanKindClient && !nested(d, p) {
 				t.Fatalf("server %q has parent kind %v", d.name, p.kind)
 			}
 			if p != nil && !(d.start > p.start && d.end < p.end) {
@@ -239,7 +251,7 @@ func TestTopologyStructure(t *testing.T) {
 				t.Fatalf("%q (%v) lies outside its parent %q", d.name, d.kind, p.name)
 			}
 		}
-		if d.kind == ptrace.SpanKindClient && p != nil && p.kind == ptrace.SpanKindClient {
+		if d.kind == ptrace.SpanKindClient && p != nil && p.kind == ptrace.SpanKindClient && !nested(d, p) {
 			t.Fatalf("client %q under client", d.name)
 		}
 		if d.attrs["gen_ai.transfer.target.name"] != "" {
@@ -339,7 +351,26 @@ func recount(t *testing.T, all []*dsp) map[string]string {
 	x := index(all)
 	calls := map[string]*acc{}
 	counts := map[string]int64{}
+	// serverBelow finds the server a client call was answered by, looking through
+	// clients of the same service.
+	var serverBelow func(d *dsp) *dsp
+	serverBelow = func(d *dsp) *dsp {
+		for _, k := range x.kids[d.trace+d.id] {
+			if k.kind == ptrace.SpanKindServer {
+				return k
+			}
+			if nested(k, d) {
+				if s := serverBelow(k); s != nil {
+					return s
+				}
+			}
+		}
+		return nil
+	}
 	for _, d := range x.spans {
+		if p := x.parent(d); p != nil && nested(d, p) {
+			continue // part of the call or answer above it
+		}
 		caller := d.ns + "/" + d.svc
 		var ce string
 		switch {
@@ -352,13 +383,7 @@ func recount(t *testing.T, all []*dsp) map[string]string {
 		case d.kind == ptrace.SpanKindClient && d.op() == "chat":
 			ce = "model:" + d.attrs["gen_ai.provider.name"] + "/" + d.attrs["gen_ai.request.model"]
 		case d.kind == ptrace.SpanKindClient:
-			var srv *dsp
-			for _, k := range x.kids[d.trace+d.id] {
-				if k.kind == ptrace.SpanKindServer {
-					srv = k
-				}
-			}
-			if srv != nil {
+			if srv := serverBelow(d); srv != nil {
 				ce = calleeKey(srv.ns, srv.svc)
 			} else {
 				m := map[string]string{}
@@ -626,5 +651,70 @@ func TestTopologySendOrder(t *testing.T) {
 		if paced && o.clock.slept < 10*time.Second {
 			t.Errorf("slept only %v", o.clock.slept)
 		}
+	}
+}
+
+func TestTopologyNests(t *testing.T) {
+	o := topoRunWith(t, 5, 1500, false, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	x := index(decodeAll(t, o.sink.frames))
+	var chats, chatHTTP, dbs, dbHTTP, sidecars int
+	inside := func(d, p *dsp) bool { return d.start > p.start && d.end < p.end }
+	for _, d := range x.spans {
+		if d.kind == ptrace.SpanKindClient && d.op() == "chat" {
+			chats++
+		}
+		if d.kind == ptrace.SpanKindClient && d.attrs["db.system.name"] == "redis" {
+			dbs++
+		}
+		p := x.parent(d)
+		if p == nil || !nested(d, p) || d.kind != ptrace.SpanKindClient {
+			continue
+		}
+		if !inside(d, p) || p.res["k8s.pod.name"] != d.res["k8s.pod.name"] {
+			t.Fatalf("nested %q is not inside %q on the same pod", d.name, p.name)
+		}
+		switch {
+		case p.op() == "chat":
+			chatHTTP++
+			if d.attrs["http.request.method"] != "POST" || d.attrs["server.address"] != p.attrs["server.address"] ||
+				d.attrs["server.port"] != "443" || d.attrs["gen_ai.operation.name"] != "" || len(x.kids[d.trace+d.id]) != 0 {
+				t.Fatalf("bad http span under chat: %v", d.attrs)
+			}
+		case p.attrs["db.system.name"] == "redis":
+			dbHTTP++
+			if d.attrs["http.request.method"] == "" || d.attrs["server.address"] != p.attrs["server.address"] ||
+				d.attrs["server.port"] != p.attrs["server.port"] || d.attrs["db.system.name"] != "" || len(x.kids[d.trace+d.id]) != 0 {
+				t.Fatalf("bad http span under database: %v", d.attrs)
+			}
+		case p.svc == "gateway":
+			sidecars++
+			in := x.kids[d.trace+d.id]
+			if len(in) != 1 || in[0].kind != ptrace.SpanKindServer || in[0].svc != "orders" || !inside(in[0], d) {
+				t.Fatalf("outbound proxy %q has no inbound proxy server", d.name)
+			}
+			app := x.kids[in[0].trace+in[0].id]
+			if len(app) != 1 || app[0].kind != ptrace.SpanKindServer || app[0].svc != "orders" || !nested(app[0], in[0]) || !inside(app[0], in[0]) {
+				t.Fatalf("inbound proxy %q has no app server", in[0].name)
+			}
+		default:
+			t.Fatalf("unexpected nest %q under %q", d.name, p.name)
+		}
+	}
+	if chatHTTP < chats/3 || chatHTTP > chats*2/3 || dbHTTP < dbs/5 || dbHTTP > dbs/2 || sidecars == 0 {
+		t.Errorf("shares: chat %d of %d, redis %d of %d, sidecars %d", chatHTTP, chats, dbHTTP, dbs, sidecars)
+	}
+	var tf struct {
+		Oddities struct {
+			Chat    int `json:"nested_http_under_chat"`
+			DB      int `json:"nested_http_under_database"`
+			Sidecar int `json:"sidecar_pairs"`
+		}
+	}
+	if err := json.Unmarshal(o.truth, &tf); err != nil {
+		t.Fatal(err)
+	}
+	got := [3]int{tf.Oddities.Chat, tf.Oddities.DB, tf.Oddities.Sidecar}
+	if got != [3]int{chatHTTP, dbHTTP, sidecars} {
+		t.Errorf("truth says %v nests, spans have %v", got, [3]int{chatHTTP, dbHTTP, sidecars})
 	}
 }
