@@ -277,6 +277,9 @@ pub fn parse(
     let local_bytes = bytes(local_bytes, "NWDB_LOCAL_BYTES", "local bytes")?;
     let store_cache_bytes = bytes(cache_bytes, "NWDB_STORE_CACHE_BYTES", "store cache bytes")?;
     let graph_max_spans = bytes(graph_spans, "NWDB_GRAPH_MAX_SPANS", "graph max spans")?;
+    if graph_max_spans == Some(0) {
+        return Err("graph max spans must be at least 1".to_owned());
+    }
     let take_over = switch(take_over_flag, "NWDB_TAKE_OVER")?;
     let object_store = match object_store {
         Some(v) if v.is_empty() => return Err("`--object-store` needs a URL".to_owned()),
@@ -628,6 +631,8 @@ mod tests {
         );
         assert!(get(&["--graph-max-spans", "-1"], &[]).is_err());
         assert!(get(&[], &[("NWDB_GRAPH_MAX_SPANS", "1k")]).is_err());
+        assert!(get(&["--graph-max-spans=0"], &[]).is_err());
+        assert!(get(&[], &[("NWDB_GRAPH_MAX_SPANS", "0")]).is_err());
     }
 
     #[test]

@@ -282,6 +282,43 @@ fn duplicate_span_in_two_parts_and_in_buffer_kept_once_smallest_arrival() {
     assert_eq!(again, got);
 }
 
+/// The copy that arrived first wins even when the part that holds it comes
+/// later in the part list. Span 1 of trace 1 arrives first in window 1; a copy
+/// of it arrives next in window 0, in a part of its own; then two parts of
+/// window 1 are merged, and the merged part, which holds the first copy, is
+/// listed after the part with the copy that lost. A walk that picked the
+/// lowest part would give the second copy.
+#[test]
+fn copy_that_arrived_first_wins_though_its_part_is_listed_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(compact_opts(dir.path()));
+    let mut m = Model::default();
+    ing(
+        &e,
+        &mut m,
+        &[span(1, 1, 1_500, "first"), span(1, 2, 1_600, "first")],
+    );
+    e.flush().unwrap();
+    ing(&e, &mut m, &[span(1, 1, 150, "second")]);
+    e.flush().unwrap();
+    ing(&e, &mut m, &[span(1, 4, 1_700, "later")]);
+    e.flush().unwrap();
+    let names = |e: &Engine| {
+        let (got, st) = walk(&e.snapshot(), 0, 2_000);
+        (names_of(&got, 1), st)
+    };
+    let want = ["first-1-1", "first-1-2", "later-1-4"];
+    let (before, st) = names(&e);
+    assert_eq!(before, want);
+    assert_eq!(st.duplicates_dropped, 1);
+    compact_fully(&e);
+    assert_eq!(e.stats().parts, 2, "window 1 is one part, after window 0's");
+    let (after, st) = names(&e);
+    assert_eq!(after, want, "the first copy wins after the merge too");
+    assert_eq!(st.duplicates_dropped, 1);
+    check(&e.snapshot(), &m, 0, 2_000, "against the model");
+}
+
 #[test]
 fn range_rule_is_merged_start_like_list_traces() {
     let dir = tempfile::tempdir().unwrap();

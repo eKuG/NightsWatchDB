@@ -2132,18 +2132,43 @@ snapshot and needs no async runtime.
   `InvalidArgument` ("narrow the range"). A trace with more spans than
   `max_trace_spans` (by the indexes: the rows of every holder and of the
   buffers) is not read and not handed out; it is counted in `traces_over_cap`
-  and `spans_in_traces_over_cap`, and takes no part in the caps. The spans
-  counted by the plan are an upper bound: copies are counted until the walk
-  drops them.
+  and `spans_in_traces_over_cap`, and takes no part in the caps. A trace is
+  also over the cap when the bytes of the rows read for it, from all its
+  parts, with what the walk holds besides, pass `state_bytes`: what was read
+  is dropped, the trace is counted the same way, and the walk goes on. So
+  "over the cap" is spans (`max_trace_spans`) or bytes (`state_bytes`). The
+  spans counted by the plan are an upper bound: copies are counted until the
+  walk drops them. Split reads are made exactly as planned. Evicted reads are
+  counted from memory by the plan, and again when they are made: a part can
+  leave the disk after the plan, so the read that would pass
+  `max_evicted_reads` is not made and the walk fails with `Unavailable` ("parts
+  left the disk during the walk"), the error the stop flag gives; try again.
 - *Memory.* `ScanLimits.state_bytes` bounds what is held besides the batches
-  read: 16 bytes for each part, the grouping of the buffered rows (charged
-  before it is built, as for `scan_traces`), 64 bytes for each minute of the
-  plan, 8 for each row group of the part being scanned, and for the trace in
-  hand 64 bytes for each of its spans by the indexes and 160. Over it is
-  `InvalidArgument`. The stop flag is checked for every trace, every batch,
-  every read of another holder and while the buffer is grouped and the plan is
-  made; a stopped walk returns `Unavailable`. An error of `each` ends the walk
-  and is returned as it is; so is the error of a damaged or unavailable part.
+  read: 16 bytes for each part; for the buffers, 24 bytes for each buffered
+  row (its trace id and start, 48 while they are sorted) in a first pass, then
+  for the traces that can start before `to_ns` only (their earliest start over
+  the buffers and their parts is below it) the grouping of their rows (96 bytes
+  a row, 80 a trace, charged from the real counts before it is built) and
+  about 150 bytes a trace; 64 bytes for each minute of the plan (charged
+  before the minute is added); 8 for each row group of the part being scanned;
+  and for the trace in hand 64 bytes for each of its spans by the indexes, 160,
+  and the bytes of its rows read from the parts. Rows of the buffers outside
+  the range are not grouped, so a busy buffer does not refuse a walk of a range
+  that holds none of its traces: the walk of a buffer full to its limit with
+  20-span traces needs about 107 bytes a row (the buffer itself about 230 to
+  260). Over the limit is `InvalidArgument`, except for the bytes of one trace
+  (above). The copies dropped inside the buffers and the ids of the buffered
+  traces are counted in the 150 bytes a trace.
+- *Stopping.* The stop flag is checked once for every trace, once for every
+  batch read (a batch is one row group), before every read of another holder,
+  every few thousand rows while the buffer is grouped and the plan is made;
+  a stopped walk returns `Unavailable`. So a walk ends at its next check after
+  the flag is set: the worst case is one slow read (a row group of the part
+  being scanned, or all columns of one trace of one holder, which on a part off
+  the disk is 2 ranged requests) plus one call of `each`. An error of `each`
+  ends the walk and is returned as it is; so is the error of a damaged or
+  unavailable part, which `Error::Io` carries for an unavailable bucket as for
+  `get_trace`.
 - *What is held alive.* The walk copies the part list and the split map out of
   the snapshot and lets go of the rest of it (the buffers, the annotations, the
   logs, the metrics) as soon as the buffers are grouped. The grouped buffer is
@@ -2151,13 +2176,16 @@ snapshot and needs no async runtime.
   is scanned, so a long part phase does not pin buffered memory (the walk
   keeps the 16-byte ids of the buffered traces, to skip them in the parts).
   The parts stay open through the snapshot, so a merge or retention that runs
-  meanwhile removes no file the walk needs. A caller that cloned the snapshot
-  still holds the buffers.
+  meanwhile cannot take away what the walk reads: it removes the part's
+  directory, but the open files stay readable and their disk space stays in
+  use until the walk ends. A caller that cloned the snapshot still holds the
+  buffers.
 - *Cost.* The plan reads no row: one pass over the in-memory trace index of
   each part that can hold a trace of the range, a hash lookup in the split map
   and a binary search in the buffered ids for each entry in range, and a
   binary search in every other holder of a split trace. From memory: the
-  buffered rows, grouped once for the whole walk. From the disk or the bucket:
+  buffered rows, passed over once for their traces and, for the traces of the
+  range, grouped once for the whole walk. From the disk or the bucket:
   for each part, the row groups that are not below the range, with the asked
   columns and `trace_id`, `span_id` and `arrival` (`attrs`, `events` and
   `links` are rebuilt only when asked); and for each split trace one

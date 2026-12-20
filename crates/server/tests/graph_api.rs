@@ -10,7 +10,7 @@ use nwdb_server::{Server, ServerOptions};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value as V};
 use opentelemetry_proto::tonic::resource::v1::Resource;
-use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use prost::Message;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -736,6 +736,21 @@ fn fixture_requests() -> Vec<Vec<u8>> {
     out
 }
 
+/// The ids of the traces of the fixture, as the answer prints them.
+fn fixture_trace_ids() -> BTreeSet<String> {
+    fixture_requests()
+        .iter()
+        .flat_map(|r| {
+            ExportTraceServiceRequest::decode(&r[..])
+                .unwrap()
+                .resource_spans
+        })
+        .flat_map(|rs| rs.scope_spans)
+        .flat_map(|ss| ss.spans)
+        .map(|sp| sp.trace_id.iter().map(|b| format!("{b:02x}")).collect())
+        .collect()
+}
+
 fn fixture_truth() -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -783,6 +798,8 @@ type EdgeKey = (String, String, String);
 struct Ent {
     kind: String,
     key: BTreeMap<String, String>,
+    first_ns: i64,
+    last_ns: i64,
 }
 
 impl Ent {
@@ -799,6 +816,8 @@ impl Ent {
 struct Answer {
     ents: HashMap<String, Ent>,
     edges: BTreeMap<EdgeKey, Stat>,
+    /// The example trace ids of each edge that has calls.
+    examples: BTreeMap<EdgeKey, Vec<String>>,
 }
 
 fn parse_answer(v: &Value) -> Answer {
@@ -813,6 +832,8 @@ fn parse_answer(v: &Value) -> Answer {
         let ent = Ent {
             kind: e["type"].as_str().unwrap().to_owned(),
             key,
+            first_ns: e["first_ns"].as_i64().unwrap(),
+            last_ns: e["last_ns"].as_i64().unwrap(),
         };
         assert!(
             ents.insert(e["id"].as_str().unwrap().to_owned(), ent)
@@ -820,6 +841,7 @@ fn parse_answer(v: &Value) -> Answer {
         );
     }
     let mut edges = BTreeMap::new();
+    let mut examples = BTreeMap::new();
     for e in v["edges"].as_array().unwrap() {
         let src = ents[e["src"].as_str().unwrap()].label();
         let dst = ents[e["dst"].as_str().unwrap()].label();
@@ -835,10 +857,23 @@ fn parse_answer(v: &Value) -> Answer {
                 timed: true,
             }
         };
+        if kind != "on" {
+            let ids = e["examples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap().to_owned())
+                .collect();
+            examples.insert((src.clone(), dst.clone(), kind.clone()), ids);
+        }
         let was = edges.insert((src.clone(), dst.clone(), kind.clone()), stat);
         assert!(was.is_none(), "two edges {src} {kind} {dst}");
     }
-    Answer { ents, edges }
+    Answer {
+        ents,
+        edges,
+        examples,
+    }
 }
 
 fn svc(v: &Value) -> String {
@@ -932,6 +967,10 @@ struct Expected {
     edges: BTreeMap<EdgeKey, Stat>,
     /// The entities every resource of the truth makes.
     resource_entities: BTreeSet<String>,
+    /// For each of them, the earliest span start and the latest span start
+    /// over the resources that make it. The truth has span starts only, so
+    /// the latest end of an entity is known to be at or after the second.
+    resource_times: BTreeMap<String, (u64, u64)>,
 }
 
 fn put(m: &mut BTreeMap<EdgeKey, Stat>, src: String, dst: String, kind: &str, s: Stat) {
@@ -1041,7 +1080,12 @@ fn expected(truth: &Value) -> Expected {
     }
 
     let mut resource_entities = BTreeSet::new();
+    let mut resource_times: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for r in truth["resources"].as_array().unwrap() {
+        let seen = (
+            r["first_span_start_unix_nano"].as_u64().unwrap(),
+            r["last_span_start_unix_nano"].as_u64().unwrap(),
+        );
         let a = &r["attributes"];
         let get = |k: &str| a.get(k).map(text);
         let service = label(
@@ -1095,10 +1139,26 @@ fn expected(truth: &Value) -> Expected {
         link(&pod, &workload);
         link(&workload, &namespace);
         link(&namespace, &cluster);
+        // Every entity this resource names, new or not, has these times.
+        for e in [
+            Some(&service),
+            host.as_ref(),
+            cluster.as_ref(),
+            namespace.as_ref(),
+        ]
+        .into_iter()
+        .chain([node.as_ref(), workload.as_ref(), pod.as_ref()])
+        .flatten()
+        {
+            let t = resource_times.entry(e.clone()).or_insert(seen);
+            t.0 = t.0.min(seen.0);
+            t.1 = t.1.max(seen.1);
+        }
     }
     Expected {
         edges,
         resource_entities,
+        resource_times,
     }
 }
 
@@ -1174,6 +1234,45 @@ fn disagreements(answer: &Value, truth: &Value) -> Vec<String> {
     }
     for e in got_ents.difference(&want_ents) {
         bad.push(format!("unexpected entity {e}"));
+    }
+    // Times of the entities the resources make: `first_ns` is the earliest
+    // span start of the resources that carry it; `last_ns` is the latest end,
+    // so at or after their latest start.
+    for e in got.ents.values() {
+        if let Some(&(first, last)) = want.resource_times.get(&e.label()) {
+            if e.first_ns != first as i64 {
+                bad.push(format!(
+                    "entity {}: first_ns {} but the earliest span start is {first}",
+                    e.label(),
+                    e.first_ns
+                ));
+            }
+            if e.last_ns < last as i64 {
+                bad.push(format!(
+                    "entity {}: last_ns {} is before the latest span start {last}",
+                    e.label(),
+                    e.last_ns
+                ));
+            }
+        }
+    }
+    // Examples: 1 to 3 distinct traces of the fixture on every edge with
+    // calls.
+    let known = fixture_trace_ids();
+    for (k, ids) in &got.examples {
+        let calls = got.edges[k].calls;
+        let distinct: BTreeSet<&String> = ids.iter().collect();
+        if calls > 0 && !(1..=3).contains(&ids.len()) {
+            bad.push(format!("edge {k:?}: {} examples", ids.len()));
+        }
+        if distinct.len() != ids.len() {
+            bad.push(format!("edge {k:?}: an example twice: {ids:?}"));
+        }
+        for id in ids {
+            if !known.contains(id) {
+                bad.push(format!("edge {k:?}: example {id} is not a trace sent"));
+            }
+        }
     }
     // The counters.
     let odd = &truth["oddities"];
@@ -1364,5 +1463,126 @@ async fn graph_matches_the_truth_file_of_the_topology_profile() {
     assert_eq!(s["graph_refused_busy"], 0);
     assert_eq!(s["graph_cut_by_cap"], 0);
     assert_eq!(s["graph_stopped_by_deadline"], 0);
+    server.shutdown().await.unwrap();
+}
+
+// ---- examples and copies, with the answers known exactly ----
+
+fn trace_hex(t: u8) -> String {
+    format!("{t:02x}").repeat(16)
+}
+
+/// An edge fed by four traces that arrive out of order, one with an error:
+/// the examples are the error trace, then the two smallest ids of the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn examples_are_the_error_trace_then_the_smallest_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(opts(dir.path())).await.unwrap();
+    let api = server.api_addr();
+    let t0 = now_ns() - 10 * MINUTE;
+    let failed = Some(Status {
+        code: 2,
+        ..Default::default()
+    });
+    let (mut clients, mut servers) = (Vec::new(), Vec::new());
+    for (i, t) in [7u8, 3, 9, 5].into_iter().enumerate() {
+        let start = t0 + i as u64 * 1_000;
+        let mut c = span(t, 1, 0, CLIENT, start, start + 500, &[]);
+        let mut s = span(t, 2, 1, SERVER, start + 10, start + 400, &[]);
+        if t == 9 {
+            c.status = failed.clone();
+            s.status = failed.clone();
+        }
+        clients.push(c);
+        servers.push(s);
+    }
+    send(&server, request("a", clients)).await;
+    send(&server, request("b", servers)).await;
+    let (from, to) = (t0 - MINUTE, t0 + MINUTE);
+    let v = get(api, &format!("/api/v1/graph?from={from}&to={to}")).await;
+    let n = names(&v);
+    let e = v["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| n[e["src"].as_str().unwrap()] == "a" && n[e["dst"].as_str().unwrap()] == "b")
+        .unwrap_or_else(|| panic!("no edge a to b: {v}"));
+    assert_eq!(e["calls"], 4);
+    assert_eq!(e["errors"], 1);
+    assert_eq!(
+        e["examples"],
+        serde_json::json!([trace_hex(9), trace_hex(3), trace_hex(5)])
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// A span sent twice, the copies differing in the peer address that decides
+/// the entity on the other end of the edge: the copy that arrived first wins,
+/// with the copies in two parts and after they are merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_copy_of_a_span_wins_in_parts_and_after_a_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    o.engine.compaction = CompactionOptions {
+        enabled: true,
+        quiet: Duration::ZERO,
+        retry_backoff: Duration::ZERO,
+        background: false,
+        ..CompactionOptions::default()
+    };
+    let server = Server::start(o).await.unwrap();
+    let api = server.api_addr();
+    let t0 = now_ns() - 10 * MINUTE;
+    let copy = |address: &str| {
+        request(
+            "a",
+            vec![span(
+                1,
+                1,
+                0,
+                CLIENT,
+                t0,
+                t0 + 1_000,
+                &[("server.address", address)],
+            )],
+        )
+    };
+    send(&server, copy("first.example")).await;
+    flush(&server).await;
+    send(&server, copy("second.example")).await;
+    flush(&server).await;
+    assert_eq!(server.engine().stats().parts, 2);
+    let (from, to) = (t0 - MINUTE, t0 + MINUTE);
+    let query = format!("/api/v1/graph?from={from}&to={to}");
+    let check = |v: &Value, when: &str| {
+        let n: BTreeSet<String> = names(v).into_values().collect();
+        assert!(
+            n.iter().any(|x| x.contains("first.example")),
+            "{when}: {n:?}"
+        );
+        assert!(
+            !n.iter().any(|x| x.contains("second.example")),
+            "{when}: the later copy won: {n:?}"
+        );
+        assert_eq!(v["counts"]["spans"], 1, "{when}");
+    };
+    let v = get(api, &query).await;
+    check(&v, "in two parts");
+    assert_eq!(v["counts"]["duplicates_dropped"], 1);
+    let engine = server.engine().clone();
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..300 {
+            engine.run_maintenance().unwrap();
+            if engine.stats().windows_with_many_parts == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the parts did not merge");
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.engine().stats().parts, 1);
+    check(&get(api, &query).await, "merged");
     server.shutdown().await.unwrap();
 }

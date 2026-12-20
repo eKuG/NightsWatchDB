@@ -1496,6 +1496,8 @@ mod tests {
                 max_spans: 1,
                 deadline: Duration::from_secs(30),
                 pause: Default::default(),
+                shutdown: tokio::sync::watch::channel(false).1,
+                gate: Arc::new(Semaphore::new(1)),
             })),
         };
         let slots = Arc::new(Semaphore::new(1));

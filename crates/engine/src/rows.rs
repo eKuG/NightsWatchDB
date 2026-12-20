@@ -49,7 +49,13 @@ const CHECK_EVERY: usize = 8_192;
 /// rows twice (while they are sorted), and the traces twice (a vector that
 /// grew, or one that is sorted), counting every row as a trace of its own.
 pub(crate) fn grouping_bytes(rows: usize) -> usize {
-    rows.saturating_mul(2 * size_of::<Entry>() + 2 * size_of::<TraceRange>())
+    grouping_bytes_of(rows, rows)
+}
+
+/// [`grouping_bytes`] when the number of traces is known.
+pub(crate) fn grouping_bytes_of(rows: usize, traces: usize) -> usize {
+    rows.saturating_mul(2 * size_of::<Entry>())
+        .saturating_add(traces.saturating_mul(2 * size_of::<TraceRange>()))
 }
 
 /// Sorts `v` by `cmp`. With a check the sort is made of runs of
@@ -57,7 +63,7 @@ pub(crate) fn grouping_bytes(rows: usize) -> usize {
 /// second vector, and the check is called between runs and every
 /// [`CHECK_EVERY`] values merged; the result is that of one sort of values
 /// that `cmp` totally orders.
-fn sort_checked<T: Copy>(
+pub(crate) fn sort_checked<T: Copy>(
     v: &mut Vec<T>,
     cmp: impl Fn(&T, &T) -> Ordering,
     check: &mut Option<Check<'_>>,
@@ -113,10 +119,21 @@ pub(crate) fn group_traces(cols: &[SpanColumns<'_>]) -> Grouped {
 /// returned. The result does not depend on the check.
 pub(crate) fn group_traces_checked(
     cols: &[SpanColumns<'_>],
-    mut check: Option<Check<'_>>,
+    check: Option<Check<'_>>,
 ) -> Result<Grouped> {
     let total: usize = cols.iter().map(SpanColumns::len).sum();
-    let mut entries = Vec::with_capacity(total);
+    group_traces_where(cols, check, |_| true, total)
+}
+
+/// [`group_traces_checked`] over the rows whose trace id `keep` accepts;
+/// `capacity` is the number of rows expected to be kept.
+pub(crate) fn group_traces_where(
+    cols: &[SpanColumns<'_>],
+    mut check: Option<Check<'_>>,
+    keep: impl Fn(&[u8; 16]) -> bool,
+    capacity: usize,
+) -> Result<Grouped> {
+    let mut entries = Vec::with_capacity(capacity);
     for (b, c) in cols.iter().enumerate() {
         for row in 0..c.len() {
             if row % CHECK_EVERY == 0
@@ -125,6 +142,9 @@ pub(crate) fn group_traces_checked(
                 check()?;
             }
             let r = c.record(row);
+            if !keep(&r.trace_id.0) {
+                continue;
+            }
             entries.push(Entry {
                 trace: r.trace_id.0,
                 span: r.span_id.0,

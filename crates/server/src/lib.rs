@@ -161,6 +161,8 @@ pub struct Server {
     door: Arc<door::Shared>,
     grpc: JoinHandle<()>,
     api: JoinHandle<()>,
+    /// Held by the graph or entities query in flight, if any.
+    graph_gate: Arc<Semaphore>,
 }
 
 impl Server {
@@ -255,6 +257,7 @@ impl Server {
             },
         ));
 
+        let graph_gate = Arc::new(Semaphore::new(1));
         let listener = TcpListener::bind(options.api_addr).await?;
         let api_addr = listener.local_addr()?;
         let hosts = api::HostCheck::new(&options.api_allowed_hosts);
@@ -271,6 +274,8 @@ impl Server {
                 max_spans: options.graph_max_spans,
                 deadline: options.graph_deadline,
                 pause: options.graph_pause.clone(),
+                shutdown: stop.subscribe(),
+                gate: graph_gate.clone(),
             },
         ));
         let h1 = serve::h1_builder();
@@ -296,6 +301,7 @@ impl Server {
             door: door_state,
             grpc,
             api,
+            graph_gate,
         })
     }
 
@@ -341,7 +347,10 @@ impl Server {
 
     /// Stops accepting and asks open connections to finish. After
     /// [`ServerOptions::drain_timeout`] the ones still open are dropped, so
-    /// this always returns. Then it flushes and closes the engine. Returns the
+    /// this always returns. A graph or entities walk in flight is stopped, and
+    /// the engine is closed only after it has ended, which takes at most one
+    /// stop check of the walk (see the README, "Entity graph"). Then it
+    /// flushes and closes the engine. Returns the
     /// first error met.
     pub async fn shutdown(self) -> Result<()> {
         let _ = self.stop.send(true);
@@ -351,6 +360,9 @@ impl Server {
                 first.get_or_insert(Error::other(e));
             }
         }
+        // A graph or entities walk is told to stop by the same signal; it
+        // ends at its next stop check. The engine is closed after that.
+        let _ = self.graph_gate.acquire().await;
         let engine = self.engine;
         let closed = tokio::task::spawn_blocking(move || engine.shutdown())
             .await

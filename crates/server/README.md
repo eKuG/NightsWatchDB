@@ -784,7 +784,8 @@ that now have more than one part of a kind, span, annotation, log and metric
 parts counted apart; `0` means everything is settled), `merging` (a merge is running),
 `last_compaction_error`, and what the graph routes did since the start
 (`graph_queries`, `graph_refused_busy`, `graph_cut_by_cap`,
-`graph_stopped_by_deadline`, `graph_spans_walked`: see "Entity graph"), and for annotations `annotations_buffered` (in the
+`graph_stopped_by_deadline`, `graph_stopped_client_gone`, `graph_spans_walked`:
+see "Entity graph"), and for annotations `annotations_buffered` (in the
 memory buffers, not yet in parts), `annotation_parts` and `annotation_bytes`
 (the annotation parts on disk and their size), `annotations_written` (records
 written into parts since the start), `annotations_dropped` (annotations
@@ -1210,7 +1211,8 @@ root in at most `depth` steps (1 to 4, default 2) going `out` (along the edges),
 `in` (against them) or `both` (default). `depth` and `direction` need `root`. A
 `root` that is not an entity of the answer is a 404. `limit` is 1 to 10000
 (default 1000): `/graph` cuts the edges, by `calls` descending then source,
-destination and type; `/entities` cuts the list, sorted by type, name and id.
+destination and type, and the entities (see "The reply"); `/entities` cuts the
+list, sorted by type, name and id.
 `type` is an entity type (exact: `service`, `host`, `k8s.cluster`,
 `k8s.namespace`, `k8s.node`, `k8s.workload`, `k8s.pod`, `database`,
 `messaging.destination`, `external`, `model`, `agent`, `tool`) and `q` a
@@ -1237,7 +1239,10 @@ curl 'http://127.0.0.1:4320/api/v1/graph?from=1766224800000000000&to=17662284000
 only the traces that start at or after it are in the answer, the newest ones.
 `complete` is false when a trace was skipped because it has more than 100,000
 spans (`counts.traces_over_cap` and `counts.spans_in_traces_over_cap` say how
-many and how large). `truncated` is true when `limit` cut the answer. An entity
+many and how large; a trace is over the cap when it has more than 100,000 spans
+or when the bytes of its rows pass the walk's state limit, 256 MiB with what
+the walk holds besides). `truncated` is true when `limit` cut the answer: an
+edge or an entity was left out. An entity
 has `id` (32 lower-case hexadecimal characters), `type`, `name` (cut to 256
 bytes), `key` (the identity attributes, an object of text), `strong` (false for
 an identity that can merge distinct things: a name that repeats, an IP address),
@@ -1246,32 +1251,55 @@ latest end). An edge has `src`, `dst`, `type` (`calls`, `publishes`,
 `consumes`, `runs`, `uses`, `invokes` or `on`) and, except for `on`, `calls`,
 `errors`, `duration_sum_ns`, `duration_max_ns` and `examples` (at most three
 trace ids, traces with an error on the edge first, then the smallest). `on`
-edges carry only `src`, `dst` and `type`. `/graph` returns every entity of the
-answer when nothing was cut and no `root` was given; with a `root` the entities
-it reaches; when `limit` cut the edges, the entities the returned edges name
-(and the root). `counts` holds what the walk did (`traces`, `spans`,
+edges carry only `src`, `dst` and `type`. `/graph` returns at most `limit`
+edges and at most 3 x `limit` entities: the entities the returned edges name,
+the root when there is one, and, when there is no `root`, entities that have no
+edge at all, up to `limit` of them (sorted by type, name and id); with a `root`
+the entities its walk reaches, within `depth`. An entity that has edges, all of
+which were cut, is left out, and `truncated` says so. `counts` holds what the walk did (`traces`, `spans`,
 `split_traces`: traces put together from more than one part or the buffer,
 `split_reads`, `evicted_reads`, `duplicates_dropped`) and the counters of the
 rules (`parent_missing`, `unnamed_calls`, `unreadable_attrs`).
 
 **Limits.** One graph or entities query runs at a time, both routes together: a
 second gets a 503 with `Retry-After: 1` at once and does not wait. A query that
-runs 30 s is stopped and gets a 503 that says to narrow the range. The walk runs
-on one thread, takes no more than `--graph-max-spans` spans (20,000,000), and
-checks its other caps from memory before it reads: 20,000 reads of a trace from
-a part other than the one that emits it, 1,000 of those from parts that are off
-the disk, 100,000 spans in one trace (a larger trace is skipped and counted).
-When a cap would be passed, the walk starts later, at a minute boundary, and
-says so in `covered_from_ns`; when the newest minute alone is over a cap, the
-request is a 400 with the engine's message. An answer with more than 100,000
+runs 30 s is stopped and gets a 503 that says to narrow the range. The walk
+stops on its own flag, which is set by the deadline, by the client leaving
+(its request is dropped) and by the server shutting down, so none of the three
+depends on the request being alive; the gate is free as soon as the walk has
+stopped, and shutdown waits for that before it closes the engine. A walk ends
+at its next stop check: one is made for every trace and every row group read,
+so it runs past a stop request by at most one slow read (a row group, or the
+read of one trace from one part, 2 ranged requests on a part off the disk)
+plus one trace handed to the graph (up to 100,000 spans); the building of the
+reply is not checked, but it is the work of at most 100,000 entities and
+200,000 edges. The walk runs on one thread, takes no more than
+`--graph-max-spans` spans (at least 1; 20,000,000), and checks its other caps
+from memory before it reads: 20,000 reads of a trace from a part other than the
+one that emits it, 1,000 of those from parts that are off the disk, 100,000
+spans in one trace (a larger trace is skipped and counted). The reads from
+parts off the disk are also counted as they are made: parts can leave the disk
+after the check, and when the count passes 1,000 the walk fails with a 503
+("parts left the disk during the walk", try again). When a cap would be
+passed before the walk starts, it starts later, at a minute boundary, and
+says so in `covered_from_ns` (the span cap, the split-read cap or the
+evicted-read cap can each move it); when the newest minute alone is over a
+cap, the request is a 400 with the engine's message. An answer with more than 100,000
 entities or 200,000 edges is a 400 ("narrow the range"), whatever the order the
 traces were read in; only the output is cut by `limit`. Status codes: 400 for a
 bad parameter or a cap, 404 for an unknown `root`, 503 for a busy server, the
-deadline, or an engine that is fatal or a bucket that cannot be read.
+deadline, parts that left the disk during the walk, or an engine that is fatal.
+A bucket read that fails gives what it gives on every other route: the engine
+reports it as an I/O error, which the API maps to 500 (only the engine's
+"unavailable" and "fatal" errors map to 503), with the error text. Numbers are
+plain JSON numbers: a time in nanoseconds (about 1.8 x 10^18) is past what a
+JavaScript number holds exactly, as on the other routes.
 
 **Counters** in `/api/v1/stats`, since the start: `graph_queries` (queries that
 took the gate), `graph_refused_busy`, `graph_cut_by_cap` (queries that a cap
-shortened or failed), `graph_stopped_by_deadline` and `graph_spans_walked`.
+shortened or failed), `graph_stopped_by_deadline` (the deadline alone), `graph_stopped_client_gone`
+(the client left) and `graph_spans_walked` (spans of every walk, finished or
+stopped).
 
 Left out: a `step` that splits the answer by time, a filter by edge type, a
 parallel scan, folding a host seen by name and by id into one, `gen_ai.main_agent.id`,

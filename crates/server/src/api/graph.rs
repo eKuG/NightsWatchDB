@@ -15,10 +15,9 @@ use nwdb_otlp::graph::{
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, oneshot, watch};
 
 const DEFAULT_LIMIT: usize = 1000;
 const MAX_LIMIT: usize = 10_000;
@@ -45,6 +44,11 @@ pub(crate) struct GraphSettings {
     /// Tests only: while set, a query that holds the gate waits (until the
     /// flag is cleared or the deadline passes) before it walks.
     pub pause: Arc<AtomicBool>,
+    /// Turns true when the server shuts down; a walk in flight is stopped.
+    pub shutdown: watch::Receiver<bool>,
+    /// The gate: one graph or entities query at a time. The server keeps a
+    /// handle to wait for the walk in flight when it shuts down.
+    pub gate: Arc<Semaphore>,
 }
 
 #[derive(Default)]
@@ -53,12 +57,12 @@ struct Counts {
     refused_busy: AtomicU64,
     cut_by_cap: AtomicU64,
     stopped_by_deadline: AtomicU64,
+    stopped_client_gone: AtomicU64,
     spans_walked: AtomicU64,
 }
 
 /// The gate, the settings and the counters of the two routes.
 pub(super) struct GraphState {
-    gate: Arc<Semaphore>,
     settings: GraphSettings,
     counts: Counts,
 }
@@ -66,14 +70,13 @@ pub(super) struct GraphState {
 impl GraphState {
     pub(super) fn new(settings: GraphSettings) -> Self {
         Self {
-            gate: Arc::new(Semaphore::new(1)),
             settings,
             counts: Counts::default(),
         }
     }
 
     /// The fields `/api/v1/stats` adds.
-    pub(super) fn fields(&self) -> [(&'static str, u64); 5] {
+    pub(super) fn fields(&self) -> [(&'static str, u64); 6] {
         let c = &self.counts;
         let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         [
@@ -81,6 +84,7 @@ impl GraphState {
             ("graph_refused_busy", get(&c.refused_busy)),
             ("graph_cut_by_cap", get(&c.cut_by_cap)),
             ("graph_stopped_by_deadline", get(&c.stopped_by_deadline)),
+            ("graph_stopped_client_gone", get(&c.stopped_client_gone)),
             ("graph_spans_walked", get(&c.spans_walked)),
         ]
     }
@@ -129,15 +133,34 @@ enum Outcome {
     Body(Vec<u8>),
     Refused(ApiError),
     Deadline,
+    /// Stopped because the client left or the server shut down: nobody waits
+    /// for the answer.
+    Gone,
     Failed(Error),
 }
 
-/// Aborts the deadline timer when the request is done or dropped.
-struct Timer(JoinHandle<()>);
+/// Why a walk was told to stop, the first reason that came.
+const RUNNING: u8 = 0;
+const DEADLINE: u8 = 1;
+const CLIENT_GONE: u8 = 2;
+const SHUTDOWN: u8 = 3;
 
-impl Drop for Timer {
+/// Sets the stop flag of a walk, with the reason, unless it is set already.
+fn stop_for(stop: &AtomicBool, why: &AtomicU8, reason: u8) {
+    let _ = why.compare_exchange(RUNNING, reason, Ordering::SeqCst, Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+}
+
+/// Dropped with the request: a client that left, or a server that dropped
+/// the connection, stops the walk. After a walk that is over it does nothing.
+struct ClientGone {
+    stop: Arc<AtomicBool>,
+    why: Arc<AtomicU8>,
+}
+
+impl Drop for ClientGone {
     fn drop(&mut self) {
-        self.0.abort();
+        stop_for(&self.stop, &self.why, CLIENT_GONE);
     }
 }
 
@@ -147,6 +170,7 @@ fn walk(
     from_ns: i64,
     to_ns: i64,
     stop: &Arc<AtomicBool>,
+    walked: &mut u64,
 ) -> nwdb_core::Result<Walked> {
     while st.settings.pause.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
@@ -169,6 +193,7 @@ fn walk(
         .snapshot()
         .whole_traces(from_ns, to_ns, &GRAPH_COLUMNS, &limits, |t| {
             let mut spans = Vec::with_capacity(t.rows.len());
+            *walked += t.rows.len() as u64;
             graph_spans(t.batches, t.rows, &mut spans)?;
             graph.add_trace(t.trace_id, &spans)
         })?;
@@ -196,30 +221,41 @@ async fn query(
         return Err(ApiError::bad("`from` must be before `to`").into());
     }
     let st = api.graph.clone();
-    let Ok(permit) = st.gate.clone().try_acquire_owned() else {
+    let Ok(permit) = st.settings.gate.clone().try_acquire_owned() else {
         st.counts.refused_busy.fetch_add(1, Ordering::Relaxed);
         return Err(Fail::Busy);
     };
     st.counts.queries.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
-    let fired = Arc::new(AtomicBool::new(false));
-    let _timer = Timer(tokio::spawn({
-        let (stop, fired, after) = (stop.clone(), fired.clone(), st.settings.deadline);
+    let why = Arc::new(AtomicU8::new(RUNNING));
+    // The deadline and the server's shutdown stop the walk from a task that
+    // lives as long as the walk, not as long as the request: the walk goes on
+    // on the blocking pool when the request is dropped.
+    let (over, over_rx) = oneshot::channel::<()>();
+    tokio::spawn({
+        let (stop, why, after) = (stop.clone(), why.clone(), st.settings.deadline);
+        let mut shutdown = st.settings.shutdown.clone();
         async move {
-            tokio::time::sleep(after).await;
-            fired.store(true, Ordering::SeqCst);
-            stop.store(true, Ordering::SeqCst);
+            tokio::select! {
+                () = tokio::time::sleep(after) => stop_for(&stop, &why, DEADLINE),
+                _ = shutdown.wait_for(|down| *down) => stop_for(&stop, &why, SHUTDOWN),
+                _ = over_rx => {}
+            }
         }
-    }));
+    });
+    let _gone = ClientGone {
+        stop: stop.clone(),
+        why: why.clone(),
+    };
     let outcome = api
         .run(slot, move |engine| {
-            let _permit = permit;
+            let (_permit, _over) = (permit, over);
             let counts = &st.counts;
-            Ok(match walk(&engine, &st, from_ns, to_ns, &stop) {
+            let mut walked = 0;
+            let result = walk(&engine, &st, from_ns, to_ns, &stop, &mut walked);
+            counts.spans_walked.fetch_add(walked, Ordering::Relaxed);
+            Ok(match result {
                 Ok(w) => {
-                    counts
-                        .spans_walked
-                        .fetch_add(w.stats.spans, Ordering::Relaxed);
                     if w.stats.covered_from_ns > from_ns || w.stats.traces_over_cap > 0 {
                         counts.cut_by_cap.fetch_add(1, Ordering::Relaxed);
                     }
@@ -228,9 +264,18 @@ async fn query(
                         Err(e) => Outcome::Refused(e),
                     }
                 }
-                Err(_) if fired.load(Ordering::SeqCst) => {
-                    counts.stopped_by_deadline.fetch_add(1, Ordering::Relaxed);
-                    Outcome::Deadline
+                Err(Error::Unavailable(_)) if stop.load(Ordering::SeqCst) => {
+                    match why.load(Ordering::SeqCst) {
+                        DEADLINE => {
+                            counts.stopped_by_deadline.fetch_add(1, Ordering::Relaxed);
+                            Outcome::Deadline
+                        }
+                        CLIENT_GONE => {
+                            counts.stopped_client_gone.fetch_add(1, Ordering::Relaxed);
+                            Outcome::Gone
+                        }
+                        _ => Outcome::Gone,
+                    }
                 }
                 Err(e) => {
                     if matches!(e, Error::InvalidArgument(_)) {
@@ -250,6 +295,11 @@ async fn query(
                 "the query ran past {} s; narrow the range",
                 api.graph.settings.deadline.as_secs_f64()
             ),
+        )
+        .into()),
+        Outcome::Gone => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the query was stopped because its client left or the server is shutting down",
         )
         .into()),
         Outcome::Failed(e) => Err(api.error(&e).into()),
@@ -435,7 +485,8 @@ pub(super) async fn graph(
         let mut edges = std::mem::take(&mut w.edges);
         let mut entities: HashMap<EntityId, &Entity> =
             w.entities.iter().map(|e| (e.id, e)).collect();
-        let mut keep: Option<HashSet<EntityId>> = None;
+        // Entities with no edge at all, found before any edge is cut.
+        let linked: HashSet<EntityId> = edges.iter().flat_map(|e| [e.src, e.dst]).collect();
         if let Some(root) = &root {
             if !entities.contains_key(&root.id) {
                 return Err(ApiError::new(
@@ -443,9 +494,7 @@ pub(super) async fn graph(
                     "`root` is not an entity of the answer",
                 ));
             }
-            let (seen, taken) = reach(root, edges);
-            edges = taken;
-            keep = Some(seen);
+            edges = reach(root, edges).1;
         }
         // calls descending, then ids: a total order.
         edges.sort_by(|a, b| {
@@ -453,18 +502,25 @@ pub(super) async fn graph(
                 .cmp(&a.calls)
                 .then_with(|| (a.src, a.dst, a.kind).cmp(&(b.src, b.dst, b.kind)))
         });
-        let truncated = edges.len() > limit;
+        let mut truncated = edges.len() > limit;
         edges.truncate(limit);
-        let named: HashSet<EntityId> = if truncated {
-            // Only what the returned edges name, and the root.
-            edges
-                .iter()
-                .flat_map(|e| [e.src, e.dst])
-                .chain(root.as_ref().map(|r| r.id))
-                .collect()
-        } else {
-            keep.unwrap_or_else(|| entities.keys().copied().collect())
-        };
+        // The entities the returned edges name, the root, and, without a
+        // root, entities that have no edge, up to `limit` of them.
+        let mut named: HashSet<EntityId> = edges
+            .iter()
+            .flat_map(|e| [e.src, e.dst])
+            .chain(root.as_ref().map(|r| r.id))
+            .collect();
+        if root.is_none() {
+            let mut alone: Vec<&Entity> = entities
+                .values()
+                .copied()
+                .filter(|e| !linked.contains(&e.id))
+                .collect();
+            alone.sort_by(|a, b| (a.kind, &a.name, a.id).cmp(&(b.kind, &b.name, b.id)));
+            truncated |= alone.len() > limit;
+            named.extend(alone.into_iter().take(limit).map(|e| e.id));
+        }
         entities.retain(|id, _| named.contains(id));
         let mut shown: Vec<&Entity> = entities.into_values().collect();
         shown.sort_by_key(|e| e.id);
