@@ -33,6 +33,7 @@ mod rows;
 mod scan;
 mod search;
 mod split;
+mod whole;
 
 #[cfg(test)]
 extern crate self as nwdb_engine;
@@ -63,6 +64,7 @@ pub use query::{
 };
 pub use scan::ScanLimits;
 pub use search::{SearchHit, SearchQuery, SearchResults, SearchStats};
+pub use whole::{WholeLimits, WholeStats, WholeTrace};
 
 /// Limits of a search. `max_confirm_bytes` is one budget for all the parts of
 /// one engine search.

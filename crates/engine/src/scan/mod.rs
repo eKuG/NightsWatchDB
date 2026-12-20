@@ -17,6 +17,7 @@ mod traces;
 pub(crate) use spans::SpanScanStats;
 
 /// Limits of one scan.
+#[derive(Clone, Debug)]
 pub struct ScanLimits {
     /// Set by the caller to end the scan: the iterator returns
     /// [`Error::Unavailable`] at its next check, once, and then ends. That is

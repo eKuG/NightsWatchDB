@@ -2084,6 +2084,89 @@ spans, and the root fields come from the root with the smallest `(name,
 service)`. A malformed trace with several roots therefore shows the smallest
 root, not the earliest.
 
+## Whole traces
+
+`Snapshot::whole_traces(self, from_ns, to_ns, columns, &WholeLimits, each)`
+(in `src/whole.rs`) calls `each` once for every trace that starts in the
+range, with all its spans, as Arrow rows. It knows nothing about what the
+spans mean: it takes column names and hands out `WholeTrace { trace_id,
+batches, rows }`, the batches of the asked columns in the order asked and the
+`(batch, row)` of each span. It is synchronous, runs on one thread, owns the
+snapshot and needs no async runtime.
+
+- *The range rule.* A trace is walked when its earliest span start, over every
+  part and buffer that holds it, is in `[covered_from_ns, to_ns)`; it is then
+  taken whole, whatever the times of its other spans. This is the rule of
+  `list_traces` and `scan_traces`, so the two give the same trace ids for the
+  same range. A long trace counts in the range it started in, and its later
+  spans can be after `to_ns`. The window of a part plays no part.
+- *The copy rule.* One row for each `(trace id, span id)`: among the copies in
+  parts the smallest `arrival` wins (among equal values the lowest part in the
+  list), and a buffered copy is used only when no part has the span. This is
+  the copy `get_trace` shows, before and after any merge, and the copies left
+  out are counted in `duplicates_dropped`. Copies inside the buffers are
+  dropped by the grouping `list_traces` uses; they are counted too.
+- *How a split trace is put together.* A trace in the buffers is emitted from
+  the buffers, first, with the rows of every part that holds it (the split map,
+  or the one part whose in-memory index has it) read by `read_trace`; no part
+  emits it again. Any other trace is emitted by one part, the holder with the
+  earliest `start_ns` in its index (the lowest part on a tie, as in
+  `scan_traces`), which scans its own rows and reads the other holders with
+  `read_trace`, in or out of the range, on the disk or in the bucket. No set of
+  the traces seen is kept. The parts are scanned with the lower bound of the
+  range only: a row group is pruned when its `start_ns` statistics are all
+  below `covered_from_ns`, never by the upper bound, because a trace that
+  starts just before `to_ns` keeps its later spans in later groups, whose rows
+  can all start after `to_ns`. A part is left when its next trace starts at or
+  after `to_ns` (the traces of a part are in order of their start).
+- *The plan and the caps.* Before anything is read, from the in-memory
+  indexes alone, the walk counts for the traces of the range, for each minute
+  of trace start, their spans, their split reads (reads of a trace from a part
+  other than its emitter; for a buffered trace, every part that holds it) and
+  their evicted reads (the split reads that go to the bucket, `is_evicted`).
+  `WholeLimits` caps the three totals (`max_spans`, `max_split_reads`,
+  `max_evicted_reads`). When the whole range does not fit, `covered_from_ns`
+  is moved later, to the boundary of a minute, the earliest one from which all
+  three totals fit, and the answer is exact for `[covered_from_ns, to_ns)`.
+  If the newest minute alone does not fit, the walk fails with
+  `InvalidArgument` ("narrow the range"). A trace with more spans than
+  `max_trace_spans` (by the indexes: the rows of every holder and of the
+  buffers) is not read and not handed out; it is counted in `traces_over_cap`
+  and `spans_in_traces_over_cap`, and takes no part in the caps. The spans
+  counted by the plan are an upper bound: copies are counted until the walk
+  drops them.
+- *Memory.* `ScanLimits.state_bytes` bounds what is held besides the batches
+  read: 16 bytes for each part, the grouping of the buffered rows (charged
+  before it is built, as for `scan_traces`), 64 bytes for each minute of the
+  plan, 8 for each row group of the part being scanned, and for the trace in
+  hand 64 bytes for each of its spans by the indexes and 160. Over it is
+  `InvalidArgument`. The stop flag is checked for every trace, every batch,
+  every read of another holder and while the buffer is grouped and the plan is
+  made; a stopped walk returns `Unavailable`. An error of `each` ends the walk
+  and is returned as it is; so is the error of a damaged or unavailable part.
+- *What is held alive.* The walk copies the part list and the split map out of
+  the snapshot and lets go of the rest of it (the buffers, the annotations, the
+  logs, the metrics) as soon as the buffers are grouped. The grouped buffer is
+  dropped when the buffered traces have been handed out, before the first part
+  is scanned, so a long part phase does not pin buffered memory (the walk
+  keeps the 16-byte ids of the buffered traces, to skip them in the parts).
+  The parts stay open through the snapshot, so a merge or retention that runs
+  meanwhile removes no file the walk needs. A caller that cloned the snapshot
+  still holds the buffers.
+- *Cost.* The plan reads no row: one pass over the in-memory trace index of
+  each part that can hold a trace of the range, a hash lookup in the split map
+  and a binary search in the buffered ids for each entry in range, and a
+  binary search in every other holder of a split trace. From memory: the
+  buffered rows, grouped once for the whole walk. From the disk or the bucket:
+  for each part, the row groups that are not below the range, with the asked
+  columns and `trace_id`, `span_id` and `arrival` (`attrs`, `events` and
+  `links` are rebuilt only when asked); and for each split trace one
+  `read_trace` of each other holder, which decodes a data page of each
+  column read and, on an evicted part, makes 2 ranged requests the first time.
+  The walk does not call `get_trace` for each trace, which would scan the
+  buffer each time. The batches handed to `each` are views on what was read;
+  they are valid during the call.
+
 ## Search
 
 `Snapshot::search(&SearchQuery { query, from_ns, to_ns, limit })` returns the
