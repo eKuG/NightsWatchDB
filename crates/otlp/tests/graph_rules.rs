@@ -912,7 +912,7 @@ fn consumer_under_producer_gives_no_calls() {
 }
 
 #[test]
-fn server_child_of_producer_in_another_service_consumes() {
+fn each_server_child_of_a_producer_in_another_service_consumes_once() {
     let o = one(vec![
         sp(1, 0, PRODUCER, "topic").a(&msg(&[
             ("messaging.system", "pubsub"),
@@ -926,7 +926,7 @@ fn server_child_of_producer_in_another_service_consumes() {
         o.lines(),
         l(&[
             "service:topic Publishes messaging.destination:hooks calls=1",
-            "messaging.destination:hooks Consumes service:webhook calls=1"
+            "messaging.destination:hooks Consumes service:webhook calls=2"
         ])
     );
 }

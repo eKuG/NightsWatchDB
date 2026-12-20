@@ -5,9 +5,9 @@
 //! trace more than once per span.
 //!
 //! `attrs` is read only for the spans that need it: CLIENT, PRODUCER and
-//! CONSUMER spans (their peer attributes) and the outermost span of a tool
-//! chain (its transfer target). Reading it is the cost that matters, so no
-//! other span has its attributes touched.
+//! CONSUMER spans (their peer, database and messaging attributes) and the
+//! outermost span of a tool chain (its transfer target). Reading it is the
+//! cost that matters, so no other span has its attributes touched.
 
 use super::ident::{self, ParsedResource, Peer, Spec};
 use super::{EdgeType, Entity, EntityId, GraphCounts, GraphSpan};
@@ -44,7 +44,8 @@ pub(super) struct Acc {
 pub(super) struct LocalEnt {
     pub(super) first: i64,
     pub(super) last: i64,
-    /// Set when the graph does not hold the entity yet.
+    /// Set when the graph does not hold the entity yet, and always for the
+    /// entities of a resource; of several the smallest name is kept.
     pub(super) desc: Option<Entity>,
 }
 
@@ -81,6 +82,26 @@ impl Local {
         e.last = e.last.max(end);
     }
 
+    /// Like `touch` for an entity that is shown by an attribute other than
+    /// its identity: the description is always kept, the smallest name wins.
+    fn touch_shown(&mut self, d: &Entity, start: i64, end: i64) {
+        let e = self.ents.entry(d.id).or_insert_with(|| LocalEnt {
+            first: start,
+            last: end,
+            desc: None,
+        });
+        e.first = e.first.min(start);
+        e.last = e.last.max(end);
+        match &mut e.desc {
+            Some(x) => {
+                if d.name < x.name {
+                    x.name.clone_from(&d.name);
+                }
+            }
+            None => e.desc = Some(d.clone()),
+        }
+    }
+
     fn ent(
         &mut self,
         known: &HashMap<EntityId, Entity>,
@@ -96,9 +117,9 @@ impl Local {
     fn edge(&mut self, src: EntityId, dst: EntityId, kind: EdgeType, st: Option<St>) {
         let a = self.edges.entry((src, dst, kind)).or_default();
         if let Some(st) = st {
-            a.calls += 1;
-            a.errors += u64::from(st.err);
-            a.sum += st.dur;
+            a.calls = a.calls.saturating_add(1);
+            a.errors = a.errors.saturating_add(u64::from(st.err));
+            a.sum = a.sum.saturating_add(st.dur);
             a.max = a.max.max(st.dur);
         }
     }
@@ -134,15 +155,20 @@ pub(super) fn canonical(spans: &[GraphSpan<'_>]) -> Vec<usize> {
 }
 
 /// Makes the entities of each resource of the trace, and their `on` edges.
+/// A resource flagged in `merged` was made by an earlier trace: the caller
+/// only widens its times.
 pub(super) fn resource_entities(
     res: &[Arc<ParsedResource>],
     times: &[(i64, i64)],
-    known: &HashMap<EntityId, Entity>,
+    merged: &[bool],
     out: &mut Local,
 ) {
-    for (r, &(start, end)) in res.iter().zip(times) {
+    for (k, (r, &(start, end))) in res.iter().zip(times).enumerate() {
+        if merged[k] {
+            continue;
+        }
         for e in &r.entities {
-            out.touch(known, e.id, start, end, || e.clone());
+            out.touch_shown(e, start, end);
         }
         for &(s, d) in &r.on {
             out.edge(s, d, EdgeType::On, None);
@@ -407,18 +433,28 @@ pub(super) fn derive<'s>(
             (agents.len() - 1) as u32
         })
     };
-    // The agent context is memoised by preorder: parents come first.
+    // The agent context is memoised by preorder: parents come first. `ctx`
+    // looks through every ancestor (the caller agent of an agent span and of a
+    // handoff); `ctx_own` stops at a service boundary (the agent a model or a
+    // tool belongs to).
     let mut inner = vec![NONE; n];
+    let mut inner_own = vec![NONE; n];
     let mut ctx = vec![NONE; n];
+    let mut ctx_own = vec![NONE; n];
     for &i in &pre {
         let i = i as usize;
         let p = parent[i];
-        inner[i] = if is_inproc[i] {
-            agent(svc[i], present(sp[i].agent_name).unwrap_or_default(), &svcs)
-        } else if p != NONE {
-            inner[p as usize]
-        } else {
-            NONE
+        let me = is_inproc[i]
+            .then(|| agent(svc[i], present(sp[i].agent_name).unwrap_or_default(), &svcs));
+        inner[i] = match (me, p) {
+            (Some(a), _) => a,
+            (None, NONE) => NONE,
+            (None, p) => inner[p as usize],
+        };
+        inner_own[i] = match (me, p) {
+            (Some(a), _) => a,
+            (None, p) if p != NONE && svc[p as usize] == svc[i] => inner_own[p as usize],
+            _ => NONE,
         };
         // A remote `invoke_agent` call names its callee, not the caller.
         let own = if kind[i] == CLIENT && sp[i].operation == Some("invoke_agent") {
@@ -426,9 +462,19 @@ pub(super) fn derive<'s>(
         } else {
             present(sp[i].agent_name)
         };
-        ctx[i] = match (inner[i], own) {
-            (NONE, Some(name)) if svc[i] != NONE => agent(svc[i], name, &svcs),
-            (c, _) => c,
+        let named_own = match own {
+            Some(name) if svc[i] != NONE => Some(agent(svc[i], name, &svcs)),
+            _ => None,
+        };
+        ctx[i] = if inner[i] == NONE {
+            named_own.unwrap_or(NONE)
+        } else {
+            inner[i]
+        };
+        ctx_own[i] = if inner_own[i] == NONE {
+            named_own.unwrap_or(NONE)
+        } else {
+            inner_own[i]
         };
     }
     let mut named: HashMap<&str, Named> = HashMap::new();
@@ -452,16 +498,27 @@ pub(super) fn derive<'s>(
         out.touch(known, ag.id, s, e, || agent_spec(svcs, ag).entity());
     };
 
-    // Call chains: maximal runs of CLIENT spans of one service.
+    // Call chains: maximal runs of CLIENT spans, PRODUCER spans and INTERNAL
+    // spans with model identity, of one service.
     struct Chain {
         outer: u32,
+        /// The first span with an identity, from the outermost inward.
         best: u32,
+        /// The first span with a peer name, in the same order.
+        named: u32,
     }
     let mut chains: Vec<Chain> = Vec::new();
     let mut chain_of = vec![NONE; n];
+    // From the outermost inward: shallowest, then earliest, then id.
+    let order_key = |j: usize| (depth[j], sp[j].start_ns, j);
     for &i in &pre {
         let i = i as usize;
-        if kind[i] != CLIENT || svc[i] == NONE {
+        let member = match kind[i] {
+            CLIENT | PRODUCER => true,
+            INTERNAL => ident_of[i] == ID_MODEL,
+            _ => false,
+        };
+        if !member || svc[i] == NONE {
             continue;
         }
         let p = parent[i];
@@ -471,17 +528,20 @@ pub(super) fn derive<'s>(
             chains.push(Chain {
                 outer: i as u32,
                 best: NONE,
+                named: NONE,
             });
             (chains.len() - 1) as u32
         };
         chain_of[i] = c;
-        if ident_of[i] != ID_NONE {
-            let ch = &mut chains[c as usize];
-            // From the outermost inward: shallowest, then earliest, then id.
-            let key = |j: usize| (depth[j], sp[j].start_ns, j);
-            if ch.best == NONE || key(i) < key(ch.best as usize) {
-                ch.best = i as u32;
-            }
+        let ch = &mut chains[c as usize];
+        if ident_of[i] != ID_NONE && (ch.best == NONE || order_key(i) < order_key(ch.best as usize))
+        {
+            ch.best = i as u32;
+        }
+        if peers[i].as_ref().is_some_and(Peer::has_name)
+            && (ch.named == NONE || order_key(i) < order_key(ch.named as usize))
+        {
+            ch.named = i as u32;
         }
     }
     // The services that answer each chain.
@@ -529,7 +589,7 @@ pub(super) fn derive<'s>(
         match which {
             ID_MESSAGING => {
                 if let Some(p) = &peers[m] {
-                    messaging(out, known, p, CLIENT, a_id, stats, os, oe);
+                    messaging(out, known, p, kind[m], a_id, stats, os, oe);
                 }
             }
             ID_DATABASE => {
@@ -545,8 +605,8 @@ pub(super) fn derive<'s>(
                     present(sp[m].request_model).unwrap_or_default(),
                 );
                 let id = out.ent(known, &spec, os, oe);
-                if ctx[o] != NONE {
-                    let ag = &agents[ctx[o] as usize];
+                if ctx_own[o] != NONE {
+                    let ag = &agents[ctx_own[o] as usize];
                     touch_agent(out, &svcs, ag, os, oe);
                     out.edge(ag.id, id, EdgeType::Uses, Some(stats));
                 } else {
@@ -560,7 +620,7 @@ pub(super) fn derive<'s>(
                     let from = nm.by_pre.partition_point(|&(t, _)| t <= tin[o]);
                     nm.by_pre.get(from).is_some_and(|&(t, _)| t < tout[o])
                 });
-                if !answered.is_empty() && in_process {
+                if in_process {
                     others(out, &svcs, false);
                 } else {
                     let addr = peers[m].as_ref().and_then(|p| p.address());
@@ -579,7 +639,10 @@ pub(super) fn derive<'s>(
             _ => {
                 if !answered.is_empty() {
                     others(out, &svcs, false);
-                } else if let Some(x) = peers[o].as_ref().and_then(ident::external) {
+                } else if let Some(x) = (ch.named != NONE)
+                    .then(|| peers[ch.named as usize].as_ref().and_then(ident::external))
+                    .flatten()
+                {
                     let id = out.ent(known, &x, os, oe);
                     out.edge(a_id, id, EdgeType::Calls, Some(stats));
                 } else {
@@ -589,10 +652,10 @@ pub(super) fn derive<'s>(
         }
     }
 
-    // A span of one service under a span of another that is neither CLIENT
-    // nor PRODUCER: one call per (parent span, child service), from the
-    // earliest child. A SERVER child of a PRODUCER consumes the destination
-    // instead.
+    // A span of one service under a span of another that is not in a call
+    // chain: one call per (parent span, child service), from the earliest
+    // child. A SERVER child of a PRODUCER consumes the destination instead,
+    // once per child span.
     let mut calls: Vec<(u32, u32, i64, u32)> = Vec::new();
     let mut consumes: Vec<(u32, u32, i64, u32)> = Vec::new();
     for i in 0..n {
@@ -601,23 +664,24 @@ pub(super) fn derive<'s>(
             continue;
         }
         let row = (p, svc[i], sp[i].start_ns, i as u32);
-        match kind[p as usize] {
-            CLIENT => {}
-            PRODUCER => {
-                if kind[i] == SERVER && ident_of[p as usize] == ID_MESSAGING {
-                    consumes.push(row);
-                }
+        if chain_of[p as usize] != NONE {
+            // A chain member's children answer the chain.
+            if kind[p as usize] == PRODUCER
+                && kind[i] == SERVER
+                && ident_of[p as usize] == ID_MESSAGING
+            {
+                consumes.push(row);
             }
-            _ => {
-                if ident_of[i] != ID_MESSAGING {
-                    calls.push(row);
-                }
-            }
+        } else if ident_of[i] != ID_MESSAGING {
+            calls.push(row);
         }
     }
     for (rows, publish) in [(&mut calls, false), (&mut consumes, true)] {
         rows.sort_unstable();
-        rows.dedup_by_key(|r| (r.0, r.1));
+        if !publish {
+            // One call per (parent span, service); one `consumes` per span.
+            rows.dedup_by_key(|r| (r.0, r.1));
+        }
         for &(p, b, _, c) in rows.iter() {
             let (p, c) = (p as usize, c as usize);
             if publish {
@@ -637,14 +701,14 @@ pub(super) fn derive<'s>(
         }
     }
 
-    // Single spans: messaging by PRODUCER and CONSUMER, models of spans that
-    // are not calls.
+    // Single spans: messaging by CONSUMER, models of spans that are not part
+    // of a call chain.
     for i in 0..n {
         if svc[i] == NONE {
             continue;
         }
         match (kind[i], ident_of[i]) {
-            (PRODUCER | CONSUMER, ID_MESSAGING) => {
+            (CONSUMER, ID_MESSAGING) => {
                 if let Some(p) = &peers[i] {
                     let a = svcs[svc[i] as usize].id;
                     messaging(
@@ -659,7 +723,7 @@ pub(super) fn derive<'s>(
                     );
                 }
             }
-            (k, ID_MODEL) if k != CLIENT => {
+            (_, ID_MODEL) if chain_of[i] == NONE => {
                 let spec = ident::model(
                     sp[i].provider,
                     present(sp[i].request_model).unwrap_or_default(),
@@ -685,9 +749,14 @@ pub(super) fn derive<'s>(
     }
 
     // Tool chains: maximal runs of `execute_tool` spans (INTERNAL or CLIENT)
-    // of one service.
+    // of one service. The tool's name is the first one from the outermost
+    // span inward.
+    struct Tool {
+        outer: usize,
+        named: u32,
+    }
     let mut tool_chain = vec![NONE; n];
-    let mut tools: Vec<usize> = Vec::new();
+    let mut tools: Vec<Tool> = Vec::new();
     for &i in &pre {
         let i = i as usize;
         if svc[i] == NONE
@@ -697,27 +766,54 @@ pub(super) fn derive<'s>(
             continue;
         }
         let p = parent[i];
-        tool_chain[i] = if p != NONE && tool_chain[p as usize] != NONE && svc[p as usize] == svc[i]
-        {
+        let c = if p != NONE && tool_chain[p as usize] != NONE && svc[p as usize] == svc[i] {
             tool_chain[p as usize]
         } else {
-            tools.push(i);
+            tools.push(Tool {
+                outer: i,
+                named: NONE,
+            });
             (tools.len() - 1) as u32
         };
+        tool_chain[i] = c;
+        let t = &mut tools[c as usize];
+        if present(sp[i].tool_name).is_some()
+            && (t.named == NONE || order_key(i) < order_key(t.named as usize))
+        {
+            t.named = i as u32;
+        }
     }
-    for &o in &tools {
+    // The in-process agent spans in preorder, and the ones still open at the
+    // tool being looked at, by name: the nearest ancestor agent of a handoff.
+    let mut by_tin = agent_spans.clone();
+    by_tin.sort_unstable_by_key(|&i| tin[i]);
+    let mut next_agent = 0;
+    let mut open: HashMap<&str, Vec<u32>> = HashMap::new();
+    for tool in &tools {
+        let o = tool.outer;
+        // The far side of a tool call: a SERVER `execute_tool` span above.
+        let p = parent[o];
+        if p != NONE
+            && kind[p as usize] == SERVER
+            && sp[p as usize].operation == Some("execute_tool")
+        {
+            continue;
+        }
         let (s, e) = (sp[o].start_ns, sp[o].end_ns);
         let stats = st(o);
-        let g = ctx[o];
         let sv = &svcs[svc[o] as usize];
-        if let Some(name) = present(sp[o].tool_name) {
+        if tool.named == NONE {
+            out.counts.unnamed_calls += 1;
+        } else {
+            let name = present(sp[tool.named as usize].tool_name).unwrap_or_default();
             let id = out.ent(known, &ident::tool(sv.ns, sv.name, name), s, e);
-            if g != NONE {
-                let ag = &agents[g as usize];
+            if ctx_own[o] != NONE {
+                let ag = &agents[ctx_own[o] as usize];
                 touch_agent(out, &svcs, ag, s, e);
                 out.edge(ag.id, id, EdgeType::Uses, Some(stats));
             }
         }
+        let g = ctx[o];
         if g == NONE {
             continue;
         }
@@ -729,19 +825,32 @@ pub(super) fn derive<'s>(
         };
         let ag = &agents[g as usize];
         touch_agent(out, &svcs, ag, s, e);
-        let nm = named.get(target);
-        if caller_of.contains(&(target, g)) {
-            // The ancestry rule has drawn it.
+        // The transfer rule, in order: (1) the caller's own name, (2) drawn
+        // already by ancestry, (3) an ancestor of that name, (4) the agent
+        // span of that name that starts next, (5) unresolved.
+        if ag.name == target || caller_of.contains(&(target, g)) {
             continue;
         }
-        let next = nm.and_then(|nm| {
+        while next_agent < by_tin.len() && tin[by_tin[next_agent]] < tin[o] {
+            let j = by_tin[next_agent];
+            open.entry(present(sp[j].agent_name).unwrap_or_default())
+                .or_default()
+                .push(j as u32);
+            next_agent += 1;
+        }
+        let ancestor = open.get_mut(target).and_then(|v| {
+            while v.last().is_some_and(|&j| tout[j as usize] <= tin[o]) {
+                v.pop();
+            }
+            v.last().map(|&j| inner[j as usize])
+        });
+        let next = named.get(target).and_then(|nm| {
             let k = nm
                 .by_start
                 .partition_point(|&j| sp[j as usize].start_ns < s);
             nm.by_start.get(k).map(|&j| inner[j as usize])
         });
-        let dst = match next {
-            Some(a) if a == g => continue,
+        let dst = match ancestor.or(next) {
             Some(a) => {
                 let t = &agents[a as usize];
                 touch_agent(out, &svcs, t, s, e);

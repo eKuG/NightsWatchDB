@@ -222,6 +222,10 @@ impl<'a> Peer<'a> {
     pub(super) fn named(&self) -> Option<&str> {
         (0..3).find_map(|i| self.v[i].as_deref())
     }
+    /// True when [`external`] can name an entity from these attributes.
+    pub(super) fn has_name(&self) -> bool {
+        self.named().is_some() || self.address().is_some()
+    }
     pub(super) fn address(&self) -> Option<&str> {
         self.first(SERVER_ADDRESS, NET_PEER_NAME)
     }

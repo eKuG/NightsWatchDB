@@ -5,7 +5,8 @@
 //! spans of one trace into entities and edges are in the README of this
 //! crate (section Graph). Nothing here does IO, reads a clock or keeps global
 //! state; the same spans in any order, added in any order of traces, give the
-//! same [`Graph::finish`].
+//! same [`Graph::finish`]. Each trace must be added once, whole: a trace added
+//! twice counts twice.
 
 mod ident;
 mod rules;
@@ -362,6 +363,26 @@ fn offer(ids: &mut Vec<TraceId>, t: TraceId) {
     }
 }
 
+/// A parsed resource and whether its entities and `on` edges are in the graph.
+struct CachedResource {
+    parsed: Arc<ParsedResource>,
+    merged: bool,
+}
+
+/// Work space of one trace, kept between traces so that a small trace does
+/// not pay for allocating it.
+#[derive(Default)]
+struct Scratch {
+    by_slice: HashMap<(usize, usize), u32>,
+    by_hash: HashMap<(u128, usize), u32>,
+    res: Vec<Arc<ParsedResource>>,
+    keys: Vec<(u128, usize)>,
+    times: Vec<(i64, i64)>,
+    merged: Vec<bool>,
+    slot: Vec<u32>,
+    local: Local,
+}
+
 /// Accumulates whole traces; its memory is the entities and edges, capped,
 /// and a cache of parsed resources.
 pub struct Graph {
@@ -372,7 +393,8 @@ pub struct Graph {
     /// Parsed resources by the XXH3-128 and the length of their bytes. Two
     /// different byte strings of one length with one 128-bit hash would
     /// share a parse; the hash is not defended against that.
-    resources: HashMap<(u128, usize), Arc<ParsedResource>>,
+    resources: HashMap<(u128, usize), CachedResource>,
+    scratch: Scratch,
 }
 
 impl Graph {
@@ -384,75 +406,121 @@ impl Graph {
             edges: HashMap::new(),
             counts: GraphCounts::default(),
             resources: HashMap::new(),
+            scratch: Scratch::default(),
         }
     }
 
-    /// Adds one whole trace: one copy of each span, in any order. Past a cap
-    /// it fails with [`Error::InvalidArgument`] telling the caller to narrow
-    /// the range, and the graph must be dropped.
+    /// Adds one whole trace: one copy of each span, in any order. Each trace
+    /// must be added once, whole. Past a cap it fails with
+    /// [`Error::InvalidArgument`] telling the caller to narrow the range. The
+    /// graph is then spent: the sets only grow, so every later `add_trace`
+    /// fails too, and the caller must drop the graph and not call
+    /// [`Graph::finish`] on it (the failing trace has made its entities but
+    /// not its edges).
     ///
     /// The cap is passed exactly when the entities or the edges of all the
-    /// traces added so far exceed it; the sets only grow, so whether it is
-    /// passed does not depend on the order of the traces.
+    /// traces added so far exceed it, so whether it is passed does not depend
+    /// on the order of the traces.
     pub fn add_trace(&mut self, trace: TraceId, spans: &[GraphSpan<'_>]) -> Result<()> {
         let order = rules::canonical(spans);
         let sp: Vec<&GraphSpan<'_>> = order.iter().map(|&i| &spans[i]).collect();
-        let mut local = Local::default();
+        let mut sc = std::mem::take(&mut self.scratch);
+        sc.by_slice.clear();
+        sc.by_hash.clear();
+        sc.res.clear();
+        sc.keys.clear();
+        sc.times.clear();
+        sc.merged.clear();
+        sc.slot.clear();
+        sc.slot.resize(sp.len(), NONE);
 
         // Resources: the same slice of a batch is found without hashing; any
         // other is found by the hash of its bytes. One parse, one slot and
         // one count of unreadable bytes per distinct bytes in the trace.
-        let mut by_slice: HashMap<(usize, usize), u32> = HashMap::new();
-        let mut by_hash: HashMap<(u128, usize), u32> = HashMap::new();
-        let mut res: Vec<Arc<ParsedResource>> = Vec::new();
-        let mut times: Vec<(i64, i64)> = Vec::new();
-        let mut slot = vec![NONE; sp.len()];
         for (i, s) in sp.iter().enumerate() {
             let Some(bytes) = s.resource else { continue };
             let at = (bytes.as_ptr() as usize, bytes.len());
-            let k = match by_slice.get(&at) {
+            let k = match sc.by_slice.get(&at) {
                 Some(&k) => k,
                 None => {
                     let key = (XxHash3_128::oneshot(bytes), bytes.len());
-                    let k = *by_hash.entry(key).or_insert_with(|| {
-                        if self.resources.len() >= RESOURCE_CACHE_MAX {
-                            self.resources.clear();
+                    let k = match sc.by_hash.get(&key) {
+                        Some(&k) => k,
+                        None => {
+                            if self.resources.len() >= RESOURCE_CACHE_MAX {
+                                self.resources.clear();
+                            }
+                            let parsed = self
+                                .resources
+                                .entry(key)
+                                .or_insert_with(|| CachedResource {
+                                    parsed: Arc::new(ParsedResource::parse(bytes)),
+                                    merged: false,
+                                })
+                                .parsed
+                                .clone();
+                            sc.local.counts.unreadable_attrs += u64::from(parsed.unreadable);
+                            sc.res.push(parsed);
+                            sc.keys.push(key);
+                            sc.times.push((i64::MAX, i64::MIN));
+                            let k = (sc.res.len() - 1) as u32;
+                            sc.by_hash.insert(key, k);
+                            k
                         }
-                        let parsed = self
-                            .resources
-                            .entry(key)
-                            .or_insert_with(|| Arc::new(ParsedResource::parse(bytes)))
-                            .clone();
-                        local.counts.unreadable_attrs += u64::from(parsed.unreadable);
-                        res.push(parsed);
-                        times.push((i64::MAX, i64::MIN));
-                        (res.len() - 1) as u32
-                    });
-                    by_slice.insert(at, k);
+                    };
+                    sc.by_slice.insert(at, k);
                     k
                 }
             };
-            slot[i] = k;
-            let t = &mut times[k as usize];
+            sc.slot[i] = k;
+            let t = &mut sc.times[k as usize];
             t.0 = t.0.min(s.start_ns);
             t.1 = t.1.max(s.end_ns);
         }
 
-        rules::derive(&sp, &slot, &res, &self.entities, &mut local);
-        rules::resource_entities(&res, &times, &self.entities, &mut local);
-        self.commit(trace, local)
+        rules::derive(&sp, &sc.slot, &sc.res, &self.entities, &mut sc.local);
+        // A resource merged before only has its times widened; a new one
+        // makes its entities and `on` edges.
+        for key in &sc.keys {
+            let done = self.resources.get(key).is_some_and(|c| c.merged);
+            sc.merged.push(done);
+        }
+        rules::resource_entities(&sc.res, &sc.times, &sc.merged, &mut sc.local);
+        for (k, _) in sc.merged.iter().enumerate().filter(|(_, m)| **m) {
+            let (start, end) = sc.times[k];
+            for e in &sc.res[k].entities {
+                if let Some(x) = self.entities.get_mut(&e.id) {
+                    x.first_ns = x.first_ns.min(start);
+                    x.last_ns = x.last_ns.max(end);
+                }
+            }
+        }
+        for key in &sc.keys {
+            if let Some(c) = self.resources.get_mut(key) {
+                c.merged = true;
+            }
+        }
+        let r = self.commit(trace, &mut sc.local);
+        self.scratch = sc;
+        r
     }
 
-    fn commit(&mut self, trace: TraceId, local: Local) -> Result<()> {
+    fn commit(&mut self, trace: TraceId, local: &mut Local) -> Result<()> {
         self.counts.parent_missing += local.counts.parent_missing;
         self.counts.unnamed_calls += local.counts.unnamed_calls;
         self.counts.unreadable_attrs += local.counts.unreadable_attrs;
-        for (id, le) in local.ents {
+        local.counts = GraphCounts::default();
+        for (id, le) in local.ents.drain() {
             match self.entities.entry(id) {
                 std::collections::hash_map::Entry::Occupied(mut o) => {
                     let e = o.get_mut();
                     e.first_ns = e.first_ns.min(le.first);
                     e.last_ns = e.last_ns.max(le.last);
+                    if let Some(d) = le.desc
+                        && d.name < e.name
+                    {
+                        e.name = d.name;
+                    }
                 }
                 std::collections::hash_map::Entry::Vacant(v) => {
                     if let Some(mut e) = le.desc {
@@ -464,13 +532,14 @@ impl Graph {
             }
         }
         if self.entities.len() > self.limits.max_entities {
+            local.edges.clear();
             return Err(narrow("entities", self.limits.max_entities));
         }
-        for (key, acc) in local.edges {
+        for (key, acc) in local.edges.drain() {
             let s = self.edges.entry(key).or_default();
-            s.acc.calls += acc.calls;
-            s.acc.errors += acc.errors;
-            s.acc.sum += acc.sum;
+            s.acc.calls = s.acc.calls.saturating_add(acc.calls);
+            s.acc.errors = s.acc.errors.saturating_add(acc.errors);
+            s.acc.sum = s.acc.sum.saturating_add(acc.sum);
             s.acc.max = s.acc.max.max(acc.max);
             if key.2 != EdgeType::On {
                 if acc.errors > 0 {
@@ -497,7 +566,7 @@ impl Graph {
             .map(|((src, dst, kind), s)| {
                 let mut examples = s.failed;
                 for t in s.ok {
-                    if examples.len() < EXAMPLES {
+                    if examples.len() < EXAMPLES && !examples.contains(&t) {
                         examples.push(t);
                     }
                 }
