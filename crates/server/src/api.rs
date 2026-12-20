@@ -59,9 +59,11 @@ const LIST_BATCH: usize = 100;
 
 mod annotate;
 mod body;
+mod graph;
 #[path = "api_metrics.rs"]
 mod metrics;
 pub(crate) use body::BodyLimits;
+pub(crate) use graph::GraphSettings;
 
 use annotate::write_annotations;
 
@@ -72,6 +74,8 @@ struct Api {
     body: BodyLimits,
     /// What the OpenTelemetry Arrow streams of the door did.
     arrow: Arc<crate::door::arrow::Counts>,
+    /// The gate, limits and counters of the graph routes.
+    graph: Arc<graph::GraphState>,
 }
 
 /// Which `Host` headers the API answers to. A web page can make a browser send
@@ -227,6 +231,7 @@ pub(crate) fn router(
     hosts: HostCheck,
     body: BodyLimits,
     arrow: Arc<crate::door::arrow::Counts>,
+    graph: GraphSettings,
 ) -> Router {
     let guard_state = Arc::new(Guard {
         hosts,
@@ -238,6 +243,8 @@ pub(crate) fn router(
         .route("/api/v1/traces", get(list_traces))
         .route("/api/v1/traces/{trace_id}", get(get_trace))
         .route("/api/v1/tokens", get(tokens))
+        .route("/api/v1/graph", get(graph::graph))
+        .route("/api/v1/entities", get(graph::entities))
         .route("/api/v1/search", get(search))
         .route("/api/v1/logs", get(list_logs))
         .route("/api/v1/metrics", get(metrics::list))
@@ -255,6 +262,7 @@ pub(crate) fn router(
             fatal,
             body,
             arrow,
+            graph: Arc::new(graph::GraphState::new(graph)),
         })
         .layer(from_fn_with_state(guard_state, guard))
 }
@@ -615,6 +623,9 @@ async fn stats(State(api): State<Api>) -> Response {
         });
     }
     for (name, n) in api.arrow.fields() {
+        body[name] = n.into();
+    }
+    for (name, n) in api.graph.fields() {
         body[name] = n.into();
     }
     json_response(StatusCode::OK, &body)
@@ -1481,6 +1492,11 @@ mod tests {
                 max: 0,
                 timeout: Duration::ZERO,
             },
+            graph: Arc::new(graph::GraphState::new(GraphSettings {
+                max_spans: 1,
+                deadline: Duration::from_secs(30),
+                pause: Default::default(),
+            })),
         };
         let slots = Arc::new(Semaphore::new(1));
         let slot: Slot = Arc::new(slots.clone().acquire_owned().await.unwrap());

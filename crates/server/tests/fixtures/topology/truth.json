@@ -1,0 +1,1547 @@
+{
+  "agents": {
+    "agent_calls": [
+      {
+        "caller": {
+          "service": {
+            "namespace": "ai",
+            "name": "agent"
+          },
+          "agent": "planner"
+        },
+        "callee": {
+          "service": {
+            "namespace": "ai",
+            "name": "agent"
+          },
+          "agent": "critic"
+        },
+        "how": "nested",
+        "calls": 53
+      },
+      {
+        "caller": {
+          "service": {
+            "namespace": "ai",
+            "name": "agent"
+          },
+          "agent": "planner"
+        },
+        "callee": {
+          "service": {
+            "namespace": "ai",
+            "name": "agent"
+          },
+          "agent": "researcher"
+        },
+        "how": "handoff",
+        "calls": 72
+      },
+      {
+        "caller": {
+          "service": {
+            "namespace": "ai",
+            "name": "agent"
+          },
+          "agent": "planner"
+        },
+        "callee": {
+          "service": {
+            "namespace": "ai",
+            "name": "summarizer"
+          },
+          "agent": "summarizer"
+        },
+        "how": "remote",
+        "calls": 70
+      }
+    ],
+    "chat_calls": [
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5",
+        "calls": 6
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "calls": 12
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "calls": 4
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-flash",
+        "calls": 3
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-pro",
+        "calls": 5
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "mistral",
+        "model": "mistral-large-latest",
+        "calls": 3
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "calls": 15
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "calls": 5
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5",
+        "calls": 15
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "calls": 63
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-flash",
+        "calls": 8
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-pro",
+        "calls": 35
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "mistral",
+        "model": "mistral-large-latest",
+        "calls": 10
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "calls": 20
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "calls": 27
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5",
+        "calls": 18
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "calls": 14
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "calls": 6
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-flash",
+        "calls": 10
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-pro",
+        "calls": 26
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "mistral",
+        "model": "mistral-large-latest",
+        "calls": 8
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "calls": 28
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "calls": 34
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "anthropic",
+        "model": "claude-haiku-4-5",
+        "calls": 6
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "calls": 8
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "calls": 3
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-flash",
+        "calls": 7
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "gcp.gemini",
+        "model": "gemini-2.5-pro",
+        "calls": 6
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "mistral",
+        "model": "mistral-large-latest",
+        "calls": 4
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "openai",
+        "model": "gpt-4o",
+        "calls": 19
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "calls": 17
+      }
+    ],
+    "invocations": [
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "critic",
+        "invocations": 53
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "invocations": 27
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "invocations": 72
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        },
+        "agent": "summarizer",
+        "invocations": 70
+      }
+    ],
+    "mcp_calls": [
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "get_price",
+        "mcp_server": {
+          "namespace": "ai",
+          "name": "mcp-tools"
+        },
+        "calls": 27
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "lookup_inventory",
+        "mcp_server": {
+          "namespace": "ai",
+          "name": "mcp-tools"
+        },
+        "calls": 45
+      }
+    ],
+    "tool_calls": [
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "calculator",
+        "calls": 29
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "fetch_url",
+        "calls": 33
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "get_price",
+        "calls": 27
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "get_weather",
+        "calls": 24
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "lookup_inventory",
+        "calls": 45
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "sql_query",
+        "calls": 21
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "transfer_to_researcher",
+        "calls": 72
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "planner",
+        "tool": "web_search",
+        "calls": 26
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "tool": "calculator",
+        "calls": 16
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "tool": "fetch_url",
+        "calls": 9
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "tool": "get_weather",
+        "calls": 16
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "tool": "sql_query",
+        "calls": 20
+      },
+      {
+        "service": {
+          "namespace": "ai",
+          "name": "agent"
+        },
+        "agent": "researcher",
+        "tool": "web_search",
+        "calls": 11
+      }
+    ]
+  },
+  "calls": [
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "anthropic",
+          "request_model": "claude-haiku-4-5"
+        }
+      },
+      "calls": 39,
+      "errors": 0,
+      "duration_sum_ns": 257157000000,
+      "duration_max_ns": 11719000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "anthropic",
+          "request_model": "claude-sonnet-4-5"
+        }
+      },
+      "calls": 89,
+      "errors": 0,
+      "duration_sum_ns": 612157000000,
+      "duration_max_ns": 11902000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "deepseek",
+          "request_model": "deepseek-chat"
+        }
+      },
+      "calls": 10,
+      "errors": 0,
+      "duration_sum_ns": 70629000000,
+      "duration_max_ns": 9860000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "gcp.gemini",
+          "request_model": "gemini-2.5-flash"
+        }
+      },
+      "calls": 21,
+      "errors": 0,
+      "duration_sum_ns": 170959000000,
+      "duration_max_ns": 11847000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "gcp.gemini",
+          "request_model": "gemini-2.5-pro"
+        }
+      },
+      "calls": 66,
+      "errors": 0,
+      "duration_sum_ns": 476076000000,
+      "duration_max_ns": 11999000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "mistral",
+          "request_model": "mistral-large-latest"
+        }
+      },
+      "calls": 21,
+      "errors": 0,
+      "duration_sum_ns": 150998000000,
+      "duration_max_ns": 11327000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "openai",
+          "request_model": "gpt-4o"
+        }
+      },
+      "calls": 63,
+      "errors": 0,
+      "duration_sum_ns": 394199000000,
+      "duration_max_ns": 11836000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "model": {
+          "provider": "openai",
+          "request_model": "gpt-4o-mini"
+        }
+      },
+      "calls": 66,
+      "errors": 0,
+      "duration_sum_ns": 456832000000,
+      "duration_max_ns": 11991000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "service": {
+          "namespace": "ai",
+          "name": "mcp-tools"
+        }
+      },
+      "calls": 72,
+      "errors": 1,
+      "duration_sum_ns": 320706000000,
+      "duration_max_ns": 7951000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "agent"
+      },
+      "callee": {
+        "service": {
+          "namespace": "ai",
+          "name": "summarizer"
+        }
+      },
+      "calls": 70,
+      "errors": 0,
+      "duration_sum_ns": 768526000000,
+      "duration_max_ns": 19697000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "mcp-tools"
+      },
+      "callee": {
+        "database": {
+          "system": "mysql",
+          "address": "tools-db.ai.svc.cluster.local",
+          "port": 3306,
+          "namespace": "tools"
+        }
+      },
+      "calls": 72,
+      "errors": 0,
+      "duration_sum_ns": 192246000000,
+      "duration_max_ns": 4769400000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "anthropic",
+          "request_model": "claude-haiku-4-5"
+        }
+      },
+      "calls": 6,
+      "errors": 0,
+      "duration_sum_ns": 50339100000,
+      "duration_max_ns": 12811400000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "anthropic",
+          "request_model": "claude-sonnet-4-5"
+        }
+      },
+      "calls": 8,
+      "errors": 0,
+      "duration_sum_ns": 67030600000,
+      "duration_max_ns": 13782300000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "deepseek",
+          "request_model": "deepseek-chat"
+        }
+      },
+      "calls": 3,
+      "errors": 0,
+      "duration_sum_ns": 28231700000,
+      "duration_max_ns": 13094200000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "gcp.gemini",
+          "request_model": "gemini-2.5-flash"
+        }
+      },
+      "calls": 7,
+      "errors": 0,
+      "duration_sum_ns": 57957900000,
+      "duration_max_ns": 12214300000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "gcp.gemini",
+          "request_model": "gemini-2.5-pro"
+        }
+      },
+      "calls": 6,
+      "errors": 0,
+      "duration_sum_ns": 30312100000,
+      "duration_max_ns": 11279800000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "mistral",
+          "request_model": "mistral-large-latest"
+        }
+      },
+      "calls": 4,
+      "errors": 0,
+      "duration_sum_ns": 20237700000,
+      "duration_max_ns": 11149600000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "openai",
+          "request_model": "gpt-4o"
+        }
+      },
+      "calls": 19,
+      "errors": 0,
+      "duration_sum_ns": 151527600000,
+      "duration_max_ns": 13545000000
+    },
+    {
+      "caller": {
+        "namespace": "ai",
+        "name": "summarizer"
+      },
+      "callee": {
+        "model": {
+          "provider": "openai",
+          "request_model": "gpt-4o-mini"
+        }
+      },
+      "calls": 17,
+      "errors": 0,
+      "duration_sum_ns": 131933900000,
+      "duration_max_ns": 13469400000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "billing"
+      },
+      "callee": {
+        "external": {
+          "net.peer.name": "api.payments.example",
+          "net.peer.port": "443"
+        }
+      },
+      "calls": 1,
+      "errors": 0,
+      "duration_sum_ns": 126400000,
+      "duration_max_ns": 126400000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "billing"
+      },
+      "callee": {
+        "external": {
+          "peer.service": "payments-api"
+        }
+      },
+      "calls": 8,
+      "errors": 0,
+      "duration_sum_ns": 1820800000,
+      "duration_max_ns": 374400000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "billing"
+      },
+      "callee": {
+        "external": {
+          "server.address": "api.payments.example",
+          "server.port": "443",
+          "server.service.name": "payments-api"
+        }
+      },
+      "calls": 4,
+      "errors": 0,
+      "duration_sum_ns": 1049600000,
+      "duration_max_ns": 320000000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "billing"
+      },
+      "callee": {
+        "external": {
+          "server.address": "api.payments.example",
+          "server.port": "443"
+        }
+      },
+      "calls": 7,
+      "errors": 0,
+      "duration_sum_ns": 1936000000,
+      "duration_max_ns": 399200000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "gateway"
+      },
+      "callee": {
+        "service": {
+          "namespace": "shop",
+          "name": "inventory"
+        }
+      },
+      "calls": 15,
+      "errors": 0,
+      "duration_sum_ns": 3209400000,
+      "duration_max_ns": 351900000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "gateway"
+      },
+      "callee": {
+        "service": {
+          "namespace": "shop",
+          "name": "orders"
+        }
+      },
+      "calls": 39,
+      "errors": 1,
+      "duration_sum_ns": 8298000000,
+      "duration_max_ns": 356400000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "inventory"
+      },
+      "callee": {
+        "service": {
+          "namespace": "shop",
+          "name": "inventory"
+        }
+      },
+      "self": true,
+      "calls": 15,
+      "errors": 0,
+      "duration_sum_ns": 1888440000,
+      "duration_max_ns": 207540000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "orders"
+      },
+      "callee": {
+        "database": {
+          "system": "postgresql",
+          "address": "orders-db.shop.svc.cluster.local",
+          "port": 5432,
+          "namespace": "orders"
+        }
+      },
+      "calls": 39,
+      "errors": 0,
+      "duration_sum_ns": 1628400000,
+      "duration_max_ns": 70080000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "orders"
+      },
+      "callee": {
+        "database": {
+          "system": "redis",
+          "address": "redis.shop.svc.cluster.local",
+          "port": 6379,
+          "namespace": ""
+        }
+      },
+      "calls": 39,
+      "errors": 0,
+      "duration_sum_ns": 651359994,
+      "duration_max_ns": 28031999
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "orders"
+      },
+      "callee": {
+        "messaging": {
+          "system": "kafka",
+          "destination": "orders.created",
+          "direction": "publish"
+        }
+      },
+      "calls": 9,
+      "errors": 0,
+      "duration_sum_ns": 325999999,
+      "duration_max_ns": 57600000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "orders"
+      },
+      "callee": {
+        "service": {
+          "namespace": "shop",
+          "name": "inventory"
+        }
+      },
+      "calls": 39,
+      "errors": 1,
+      "duration_sum_ns": 4071000000,
+      "duration_max_ns": 175200000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "worker"
+      },
+      "callee": {
+        "database": {
+          "system": "postgresql",
+          "address": "pg-fulfilment.internal",
+          "port": 5432,
+          "namespace": "fulfilment"
+        }
+      },
+      "calls": 9,
+      "errors": 0,
+      "duration_sum_ns": 598200000,
+      "duration_max_ns": 110400000
+    },
+    {
+      "caller": {
+        "namespace": "shop",
+        "name": "worker"
+      },
+      "callee": {
+        "messaging": {
+          "system": "kafka",
+          "destination": "orders.created",
+          "direction": "consume"
+        }
+      },
+      "calls": 9,
+      "errors": 0,
+      "duration_sum_ns": 997000000,
+      "duration_max_ns": 184000000
+    }
+  ],
+  "flags": {
+    "duration_ns": 0,
+    "paced": false,
+    "start_unix_nano": 1796083200000000000,
+    "trace_rate": 10,
+    "traces": 110
+  },
+  "oddities": {
+    "by_shape": {
+      "agent": {
+        "traces": 27,
+        "spans": 1581
+      },
+      "external": {
+        "traces": 20,
+        "spans": 40
+      },
+      "messaging": {
+        "traces": 9,
+        "spans": 36
+      },
+      "self_call": {
+        "traces": 15,
+        "spans": 75
+      },
+      "web": {
+        "traces": 39,
+        "spans": 312
+      }
+    },
+    "duplicate_sends": 2,
+    "error_traces": 3,
+    "missing_parent_spans": 1,
+    "nested_http_under_chat": 209,
+    "nested_http_under_database": 15,
+    "sidecar_pairs": 12,
+    "span_sends": 2046,
+    "spans": 2044,
+    "traces": 110
+  },
+  "resources": [
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "gateway",
+        "k8s.deployment.uid": "ff5a2dd8-2a59-195c-9b5d-cd50aea75376",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "gateway-392cb-bab60",
+        "k8s.pod.uid": "9154a675-b090-f396-a9c2-596e996cc3bd",
+        "service.name": "gateway",
+        "service.namespace": "shop",
+        "service.version": "2.4.1"
+      },
+      "spans": 34,
+      "first_span_start_unix_nano": 1796083200600000000,
+      "last_span_start_unix_nano": 1796083210906150000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "gateway",
+        "k8s.deployment.uid": "ff5a2dd8-2a59-195c-9b5d-cd50aea75376",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "gateway-9944e-5073a",
+        "k8s.pod.uid": "445ff4c2-7c2f-9b8b-f570-4572bfcf0803",
+        "service.name": "gateway",
+        "service.namespace": "shop",
+        "service.version": "2.4.1"
+      },
+      "spans": 52,
+      "first_span_start_unix_nano": 1796083200700000000,
+      "last_span_start_unix_nano": 1796083210618600000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "gateway",
+        "k8s.deployment.uid": "ff5a2dd8-2a59-195c-9b5d-cd50aea75376",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "gateway-b8d22-39099",
+        "k8s.pod.uid": "c6f12c25-b758-9fe9-05e7-172487769ebb",
+        "service.name": "gateway",
+        "service.namespace": "shop",
+        "service.version": "2.4.1"
+      },
+      "spans": 34,
+      "first_span_start_unix_nano": 1796083200400000000,
+      "last_span_start_unix_nano": 1796083210419800000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "orders",
+        "k8s.deployment.uid": "adaf8a89-ac4f-bbe1-a696-0ebccf29005f",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "orders-0f97f-0126b",
+        "k8s.pod.uid": "1eaa0256-fcf9-c640-c9bc-8477a00d7783",
+        "service.name": "orders",
+        "service.namespace": "shop",
+        "service.version": "1.9.0"
+      },
+      "spans": 68,
+      "first_span_start_unix_nano": 1796083200800000000,
+      "last_span_start_unix_nano": 1796083210622370000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "orders",
+        "k8s.deployment.uid": "adaf8a89-ac4f-bbe1-a696-0ebccf29005f",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "orders-4d407-f6cd6",
+        "k8s.pod.uid": "37f074ef-0574-17ea-8262-c295acc70fc8",
+        "service.name": "orders",
+        "service.namespace": "shop",
+        "service.version": "1.9.0"
+      },
+      "spans": 61,
+      "first_span_start_unix_nano": 1796083200500000000,
+      "last_span_start_unix_nano": 1796083210752920000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "orders",
+        "k8s.deployment.uid": "adaf8a89-ac4f-bbe1-a696-0ebccf29005f",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "orders-84eec-56368",
+        "k8s.pod.uid": "c2915baf-8278-bd8b-ec45-3d718c547284",
+        "service.name": "orders",
+        "service.namespace": "shop",
+        "service.version": "1.9.0"
+      },
+      "spans": 27,
+      "first_span_start_unix_nano": 1796083205919500000,
+      "last_span_start_unix_nano": 1796083210870000000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "orders",
+        "k8s.deployment.uid": "adaf8a89-ac4f-bbe1-a696-0ebccf29005f",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "orders-a9a33-11fb7",
+        "k8s.pod.uid": "a2a0a810-4708-a9f2-ef63-0c38739a8009",
+        "service.name": "orders",
+        "service.namespace": "shop",
+        "service.version": "1.9.0"
+      },
+      "spans": 45,
+      "first_span_start_unix_nano": 1796083201009950000,
+      "last_span_start_unix_nano": 1796083205135900000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "inventory",
+        "k8s.deployment.uid": "e39d4621-bf28-5523-3443-74e1c2157dc4",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "inventory-5e706-6c077",
+        "k8s.pod.uid": "332ecc7d-142b-040a-4aad-5088e064c927",
+        "service.name": "inventory",
+        "service.namespace": "shop",
+        "service.version": "1.3.2"
+      },
+      "spans": 38,
+      "first_span_start_unix_nano": 1796083200431720000,
+      "last_span_start_unix_nano": 1796083210929490000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "inventory",
+        "k8s.deployment.uid": "e39d4621-bf28-5523-3443-74e1c2157dc4",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "inventory-6f20d-a4eea",
+        "k8s.pod.uid": "f77f2a73-3749-7e19-93be-507092242665",
+        "service.name": "inventory",
+        "service.namespace": "shop",
+        "service.version": "1.3.2"
+      },
+      "spans": 46,
+      "first_span_start_unix_nano": 1796083200408200000,
+      "last_span_start_unix_nano": 1796083210930490000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "billing",
+        "k8s.deployment.uid": "075a8ffb-5c05-7aeb-e549-6e67b0e5edcd",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "billing-75425-23442",
+        "k8s.pod.uid": "0e5299a3-f207-6153-1334-1172fe9d9b48",
+        "service.name": "billing",
+        "service.namespace": "shop",
+        "service.version": "3.0.1"
+      },
+      "spans": 22,
+      "first_span_start_unix_nano": 1796083200000000000,
+      "last_span_start_unix_nano": 1796083210115800000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "billing",
+        "k8s.deployment.uid": "075a8ffb-5c05-7aeb-e549-6e67b0e5edcd",
+        "k8s.namespace.name": "shop",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "billing-84333-4727a",
+        "k8s.pod.uid": "77958b02-8758-15ac-389f-e627260aabdd",
+        "service.name": "billing",
+        "service.namespace": "shop",
+        "service.version": "3.0.1"
+      },
+      "spans": 19,
+      "first_span_start_unix_nano": 1796083200200000000,
+      "last_span_start_unix_nano": 1796083210320300000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "cde7300f6e38f8b392f304516072ddfe",
+        "host.name": "worker-vm-1",
+        "service.name": "worker",
+        "service.namespace": "shop",
+        "service.version": "1.2.0"
+      },
+      "spans": 4,
+      "first_span_start_unix_nano": 1796083207782700000,
+      "last_span_start_unix_nano": 1796083212696600000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "91d24dcbedddfdedc0ad12c9216c3f68",
+        "host.name": "worker-vm-2",
+        "service.name": "worker",
+        "service.namespace": "shop",
+        "service.version": "1.2.0"
+      },
+      "spans": 14,
+      "first_span_start_unix_nano": 1796083202233200000,
+      "last_span_start_unix_nano": 1796083210366200000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "agent",
+        "k8s.deployment.uid": "f9ad288d-543e-e335-9d93-a89c465bdd25",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "agent-75c14-98b9d",
+        "k8s.pod.uid": "3e6b69ec-b691-9351-4675-62082fa20a0b",
+        "service.name": "agent",
+        "service.namespace": "ai",
+        "service.version": "0.8.0"
+      },
+      "spans": 499,
+      "first_span_start_unix_nano": 1796083200100000000,
+      "last_span_start_unix_nano": 1796083468017000000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "agent",
+        "k8s.deployment.uid": "f9ad288d-543e-e335-9d93-a89c465bdd25",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "agent-c8bc6-965c4",
+        "k8s.pod.uid": "7a0f4a25-8c9f-31e0-88bb-04c263368a73",
+        "service.name": "agent",
+        "service.namespace": "ai",
+        "service.version": "0.8.0"
+      },
+      "spans": 255,
+      "first_span_start_unix_nano": 1796083200300000000,
+      "last_span_start_unix_nano": 1796083459755000000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "agent",
+        "k8s.deployment.uid": "f9ad288d-543e-e335-9d93-a89c465bdd25",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "agent-f6637-608d5",
+        "k8s.pod.uid": "446c5e57-4c8e-37f0-1dae-014a266df6cd",
+        "service.name": "agent",
+        "service.namespace": "ai",
+        "service.version": "0.8.0"
+      },
+      "spans": 440,
+      "first_span_start_unix_nano": 1796083201900000000,
+      "last_span_start_unix_nano": 1796083464610000000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "mcp-tools",
+        "k8s.deployment.uid": "e66045c6-10ad-2df7-e726-207f93842eda",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "mcp-tools-66a50-949d0",
+        "k8s.pod.uid": "6a526832-7c3c-29ea-6cef-14b6ca3649bc",
+        "service.name": "mcp-tools",
+        "service.namespace": "ai",
+        "service.version": "0.4.5"
+      },
+      "spans": 80,
+      "first_span_start_unix_nano": 1796083203332000000,
+      "last_span_start_unix_nano": 1796083445321800000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "ef79f52861049c384c03dd27d28aa517",
+        "host.name": "node-a",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "mcp-tools",
+        "k8s.deployment.uid": "e66045c6-10ad-2df7-e726-207f93842eda",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-a",
+        "k8s.node.uid": "8cdd9c57-a8ef-b1b9-7c66-8f3a9ff53ea2",
+        "k8s.pod.name": "mcp-tools-b7dfb-be6de",
+        "k8s.pod.uid": "5536e7fa-135a-aeac-84b7-b7f3ff1d046f",
+        "service.name": "mcp-tools",
+        "service.namespace": "ai",
+        "service.version": "0.4.5"
+      },
+      "spans": 64,
+      "first_span_start_unix_nano": 1796083204533000000,
+      "last_span_start_unix_nano": 1796083416600800000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "336602e4e2bf353fbcced2f8f9f7a7be",
+        "host.name": "node-b",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "summarizer",
+        "k8s.deployment.uid": "486d0863-c2f6-bdd5-570b-36c92582ee63",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-b",
+        "k8s.node.uid": "0a27bc55-6707-d3e8-2cad-05b2c7fe3e08",
+        "k8s.pod.name": "summarizer-b670d-0fe59",
+        "k8s.pod.uid": "33fa4491-755e-6f76-6c4d-ccec4a24568d",
+        "service.name": "summarizer",
+        "service.namespace": "ai",
+        "service.version": "0.2.0"
+      },
+      "spans": 120,
+      "first_span_start_unix_nano": 1796083200361000000,
+      "last_span_start_unix_nano": 1796083432409200000
+    },
+    {
+      "attributes": {
+        "deployment.environment.name": "production",
+        "host.id": "2648fdc07eb1b0c265bbc17b3aa17f0b",
+        "host.name": "node-c",
+        "k8s.cluster.name": "prod-eu",
+        "k8s.cluster.uid": "ba2eec15-61da-38ab-7e64-99b4957f6ddb",
+        "k8s.deployment.name": "summarizer",
+        "k8s.deployment.uid": "486d0863-c2f6-bdd5-570b-36c92582ee63",
+        "k8s.namespace.name": "ai",
+        "k8s.node.name": "node-c",
+        "k8s.node.uid": "56304c15-f56a-750f-da53-4d916b3f3f4d",
+        "k8s.pod.name": "summarizer-ba8c5-a6046",
+        "k8s.pod.uid": "6051e9e5-055a-9667-8e96-ae28942c9405",
+        "service.name": "summarizer",
+        "service.namespace": "ai",
+        "service.version": "0.2.0"
+      },
+      "spans": 124,
+      "first_span_start_unix_nano": 1796083206159000000,
+      "last_span_start_unix_nano": 1796083421776400000
+    }
+  ],
+  "seed": 7,
+  "time_range": {
+    "first_span_start_unix_nano": 1796083200000000000,
+    "last_span_end_unix_nano": 1796083477284000000
+  }
+}

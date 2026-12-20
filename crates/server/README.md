@@ -139,6 +139,7 @@ Both `--flag value` and `--flag=value` work.
 | `--object-store` | `NWDB_OBJECT_STORE` | unset: local mode, the files in the data directory are the database; otherwise a bucket URL (see Bucket mode) |
 | `--local-bytes` | `NWDB_LOCAL_BYTES` | `21474836480` (20 GiB); a whole number of bytes; bucket mode only |
 | `--store-cache-bytes` | `NWDB_STORE_CACHE_BYTES` | `268435456` (256 MiB); a whole number of bytes; bucket mode only |
+| `--graph-max-spans` | `NWDB_GRAPH_MAX_SPANS` | `20000000`; a whole number; the most spans one graph or entities query walks (see Entity graph) |
 | `--take-over` | `NWDB_TAKE_OVER` | off; a switch like `--accept-lost-log`; bucket mode only |
 | `--discard-local-log` | none | off; a switch; bucket mode only; the command line only |
 | `--help` | | print the options |
@@ -781,7 +782,9 @@ counters `merges_done`, `parts_merged_away`, `duplicate_spans_dropped`,
 `merge_input_bytes`, `merge_output_bytes`, `windows_with_many_parts` (windows
 that now have more than one part of a kind, span, annotation, log and metric
 parts counted apart; `0` means everything is settled), `merging` (a merge is running),
-`last_compaction_error`, and for annotations `annotations_buffered` (in the
+`last_compaction_error`, and what the graph routes did since the start
+(`graph_queries`, `graph_refused_busy`, `graph_cut_by_cap`,
+`graph_stopped_by_deadline`, `graph_spans_walked`: see "Entity graph"), and for annotations `annotations_buffered` (in the
 memory buffers, not yet in parts), `annotation_parts` and `annotation_bytes`
 (the annotation parts on disk and their size), `annotations_written` (records
 written into parts since the start), `annotations_dropped` (annotations
@@ -1182,6 +1185,99 @@ common word: concurrent searches of common words add up. `tests/
 regressions_logs_snapshot.rs` shows that a client that has read nothing but
 the headers does not keep the snapshot: the memory of the buffered rows is
 freed by a flush while it waits.
+
+### Entity graph
+
+**`GET /api/v1/graph?from=&to=&root=&depth=&direction=&limit=`** and
+**`GET /api/v1/entities?from=&to=&type=&q=&limit=`** derive the entity graph of
+the traces that start in a range, on every request; nothing is stored for them.
+What an entity, an edge and a rule are is in the README of `nwdb-otlp`, section
+"Graph". `from` and `to` are as for `/api/v1/traces` (Unix nanoseconds, the last
+hour by default; `from` must be before `to`). A parameter the route does not
+take is a 400, as everywhere.
+
+**The range.** A trace is in the answer when its earliest span start, over every
+part and buffer that holds it, is in `[from, to)`. It is then taken whole,
+whatever the times of its other spans, with one copy of each span (a span sent
+twice is counted once). So a long trace counts in the range it started in, and
+an entity's `first_ns` and `last_ns` can lie after `to`. The graph drops copies
+of a span, which the trace list and the token sums count, so their counts can
+differ.
+
+**Parameters.** `root` is an entity id (32 hexadecimal characters). With it the
+answer is what a breadth-first walk over the answer's edges reaches from the
+root in at most `depth` steps (1 to 4, default 2) going `out` (along the edges),
+`in` (against them) or `both` (default). `depth` and `direction` need `root`. A
+`root` that is not an entity of the answer is a 404. `limit` is 1 to 10000
+(default 1000): `/graph` cuts the edges, by `calls` descending then source,
+destination and type; `/entities` cuts the list, sorted by type, name and id.
+`type` is an entity type (exact: `service`, `host`, `k8s.cluster`,
+`k8s.namespace`, `k8s.node`, `k8s.workload`, `k8s.pod`, `database`,
+`messaging.destination`, `external`, `model`, `agent`, `tool`) and `q` a
+case-blind substring of the name.
+
+```sh
+curl 'http://127.0.0.1:4320/api/v1/graph?from=1766224800000000000&to=1766228400000000000'
+# {"from_ns":1766224800000000000,"to_ns":1766228400000000000,
+#  "covered_from_ns":1766224800000000000,"complete":true,"truncated":false,
+#  "entities":[{"id":"5f0c...e1","type":"service","name":"checkout",
+#    "key":{"service.name":"checkout"},"strong":true,
+#    "first_ns":1766224801000000000,"last_ns":1766228399000000000}, ...],
+#  "edges":[{"src":"5f0c...e1","dst":"a91b...07","type":"calls","calls":1200,
+#    "errors":3,"duration_sum_ns":2400000000,"duration_max_ns":90000000,
+#    "examples":["4bf92f3577b34da6a3ce929d0e0e4736"]}, ...],
+#  "counts":{"traces":5400,"spans":61000,"split_traces":310,"split_reads":330,
+#    "evicted_reads":0,"duplicates_dropped":4,"parent_missing":12,
+#    "unnamed_calls":0,"unreadable_attrs":0,"traces_over_cap":0,
+#    "spans_in_traces_over_cap":0}}
+```
+
+**The reply.** `from_ns` and `to_ns` are the range asked. `covered_from_ns` is
+`from_ns`, or later (a minute boundary) when the span cap shortened the range:
+only the traces that start at or after it are in the answer, the newest ones.
+`complete` is false when a trace was skipped because it has more than 100,000
+spans (`counts.traces_over_cap` and `counts.spans_in_traces_over_cap` say how
+many and how large). `truncated` is true when `limit` cut the answer. An entity
+has `id` (32 lower-case hexadecimal characters), `type`, `name` (cut to 256
+bytes), `key` (the identity attributes, an object of text), `strong` (false for
+an identity that can merge distinct things: a name that repeats, an IP address),
+`first_ns` (the earliest start of a span that showed it) and `last_ns` (the
+latest end). An edge has `src`, `dst`, `type` (`calls`, `publishes`,
+`consumes`, `runs`, `uses`, `invokes` or `on`) and, except for `on`, `calls`,
+`errors`, `duration_sum_ns`, `duration_max_ns` and `examples` (at most three
+trace ids, traces with an error on the edge first, then the smallest). `on`
+edges carry only `src`, `dst` and `type`. `/graph` returns every entity of the
+answer when nothing was cut and no `root` was given; with a `root` the entities
+it reaches; when `limit` cut the edges, the entities the returned edges name
+(and the root). `counts` holds what the walk did (`traces`, `spans`,
+`split_traces`: traces put together from more than one part or the buffer,
+`split_reads`, `evicted_reads`, `duplicates_dropped`) and the counters of the
+rules (`parent_missing`, `unnamed_calls`, `unreadable_attrs`).
+
+**Limits.** One graph or entities query runs at a time, both routes together: a
+second gets a 503 with `Retry-After: 1` at once and does not wait. A query that
+runs 30 s is stopped and gets a 503 that says to narrow the range. The walk runs
+on one thread, takes no more than `--graph-max-spans` spans (20,000,000), and
+checks its other caps from memory before it reads: 20,000 reads of a trace from
+a part other than the one that emits it, 1,000 of those from parts that are off
+the disk, 100,000 spans in one trace (a larger trace is skipped and counted).
+When a cap would be passed, the walk starts later, at a minute boundary, and
+says so in `covered_from_ns`; when the newest minute alone is over a cap, the
+request is a 400 with the engine's message. An answer with more than 100,000
+entities or 200,000 edges is a 400 ("narrow the range"), whatever the order the
+traces were read in; only the output is cut by `limit`. Status codes: 400 for a
+bad parameter or a cap, 404 for an unknown `root`, 503 for a busy server, the
+deadline, or an engine that is fatal or a bucket that cannot be read.
+
+**Counters** in `/api/v1/stats`, since the start: `graph_queries` (queries that
+took the gate), `graph_refused_busy`, `graph_cut_by_cap` (queries that a cap
+shortened or failed), `graph_stopped_by_deadline` and `graph_spans_walked`.
+
+Left out: a `step` that splits the answer by time, a filter by edge type, a
+parallel scan, folding a host seen by name and by id into one, `gen_ai.main_agent.id`,
+queue hops by span links, percentiles, SQL tables and entities from logs and
+metrics. `parent_missing` cannot tell a parent that expired from one that was
+never sent.
 
 ## Metrics API
 

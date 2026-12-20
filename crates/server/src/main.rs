@@ -152,6 +152,9 @@ async fn run(config: Config) -> ExitCode {
         }
     };
     options.api_allowed_hosts = config.api_allowed_hosts;
+    if let Some(n) = config.graph_max_spans {
+        options.graph_max_spans = n;
+    }
     options.engine.accept_lost_log = config.accept_lost_log;
     options.engine.retention = config.retention;
     options.engine.compaction.enabled = !config.no_compaction;

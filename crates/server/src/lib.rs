@@ -103,6 +103,16 @@ pub struct ServerOptions {
     /// The most bytes of OTLP requests one Arrow batch is stored as; a larger
     /// batch is refused before any of it is stored. Default 256 MiB.
     pub arrow_batch_bytes: usize,
+    /// The most spans one graph or entities query walks. Default 20,000,000.
+    pub graph_max_spans: u64,
+    /// How long one graph or entities query may run before it is stopped.
+    /// Default 30 s. Not a flag; tests shorten it.
+    pub graph_deadline: Duration,
+    /// Tests only: while set, a graph query that holds the gate waits before
+    /// it walks, until the flag is cleared or its deadline passes. Default
+    /// clear.
+    #[doc(hidden)]
+    pub graph_pause: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ServerOptions {
@@ -134,6 +144,9 @@ impl ServerOptions {
             arrow_max_age: Duration::from_secs(600),
             arrow_request_bytes: 4 * 1024 * 1024,
             arrow_batch_bytes: 256 * 1024 * 1024,
+            graph_max_spans: 20_000_000,
+            graph_deadline: Duration::from_secs(30),
+            graph_pause: Arc::default(),
         }
     }
 }
@@ -254,6 +267,11 @@ impl Server {
                 timeout: options.api_body_timeout,
             },
             arrow_counts,
+            api::GraphSettings {
+                max_spans: options.graph_max_spans,
+                deadline: options.graph_deadline,
+                pause: options.graph_pause.clone(),
+            },
         ));
         let h1 = serve::h1_builder();
         let write_timeout = options.api_write_timeout;

@@ -51,6 +51,9 @@ pub struct Config {
     /// Bytes of memory for blocks read from the bucket; `None` is the
     /// engine's default.
     pub store_cache_bytes: Option<u64>,
+    /// Most spans one graph query may walk; `None` is 20,000,000 (see the
+    /// README).
+    pub graph_max_spans: Option<u64>,
     /// Let a node with an empty disk take a bucket another writer owns.
     pub take_over: bool,
     /// Delete the local log and parts of a node that was replaced. Only ever
@@ -102,6 +105,10 @@ Options (each also reads an environment variable; a flag wins):
   --store-cache-bytes N    NWDB_STORE_CACHE_BYTES [268435456]
                            bucket mode: bytes of memory for blocks read from
                            the bucket
+  --graph-max-spans N      NWDB_GRAPH_MAX_SPANS  [20000000]
+                           the most spans one /api/v1/graph or /api/v1/entities
+                           query walks; a larger range is shortened from its
+                           start, and the answer says so
   --take-over              NWDB_TAKE_OVER        [off]
                            bucket mode: set it for a deployment whose disk is
                            disposable. A node with an empty disk may then take
@@ -142,6 +149,7 @@ pub fn parse(
     let mut object_store = None;
     let mut local_bytes = None;
     let mut cache_bytes = None;
+    let mut graph_spans = None;
     let mut args = args.into_iter().map(|a| {
         a.into_string()
             .map_err(|a| format!("argument {a:?} is not valid UTF-8"))
@@ -180,6 +188,7 @@ pub fn parse(
             "--object-store" => &mut object_store,
             "--local-bytes" => &mut local_bytes,
             "--store-cache-bytes" => &mut cache_bytes,
+            "--graph-max-spans" => &mut graph_spans,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = match inline {
@@ -259,7 +268,7 @@ pub fn parse(
             },
         };
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{what} `{text}` is not a whole number of bytes"));
+            return Err(format!("{what} `{text}` is not a whole number"));
         }
         text.parse()
             .map(Some)
@@ -267,6 +276,7 @@ pub fn parse(
     };
     let local_bytes = bytes(local_bytes, "NWDB_LOCAL_BYTES", "local bytes")?;
     let store_cache_bytes = bytes(cache_bytes, "NWDB_STORE_CACHE_BYTES", "store cache bytes")?;
+    let graph_max_spans = bytes(graph_spans, "NWDB_GRAPH_MAX_SPANS", "graph max spans")?;
     let take_over = switch(take_over_flag, "NWDB_TAKE_OVER")?;
     let object_store = match object_store {
         Some(v) if v.is_empty() => return Err("`--object-store` needs a URL".to_owned()),
@@ -292,6 +302,7 @@ pub fn parse(
         object_store,
         local_bytes,
         store_cache_bytes,
+        graph_max_spans,
         take_over,
         discard_local_log,
         data_dir: pick(data_dir, "NWDB_DATA_DIR", "./data")?.into(),
@@ -600,6 +611,23 @@ mod tests {
         assert!(get(&["--object-store"], &[]).is_err());
         assert!(get(&["--object-store="], &[]).is_err());
         assert!(get(&["--take-over=1", "--object-store=memory://"], &[]).is_err());
+    }
+
+    #[test]
+    fn graph_max_spans_flag_and_variable() {
+        let get = |args: &[&str], env: &[(&str, &str)]| match run(args, env) {
+            Ok(Command::Run(c)) => Ok(c.graph_max_spans),
+            Ok(_) => panic!(),
+            Err(e) => Err(e),
+        };
+        assert_eq!(get(&[], &[]), Ok(None));
+        assert_eq!(get(&[], &[("NWDB_GRAPH_MAX_SPANS", "7")]), Ok(Some(7)));
+        assert_eq!(
+            get(&["--graph-max-spans=9"], &[("NWDB_GRAPH_MAX_SPANS", "7")]),
+            Ok(Some(9))
+        );
+        assert!(get(&["--graph-max-spans", "-1"], &[]).is_err());
+        assert!(get(&[], &[("NWDB_GRAPH_MAX_SPANS", "1k")]).is_err());
     }
 
     #[test]
