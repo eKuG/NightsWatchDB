@@ -622,6 +622,136 @@ one core in the unoptimised test build inside the test container
 (`decode_speed_of_a_number_heavy_request` prints it). This is rough: it is one
 run, debug build, and the machine was shared; a release build is faster.
 
+## Graph
+
+`nwdb_otlp::graph` derives the entity graph of a set of traces from span rows.
+It does no IO and keeps no global state. `Graph::add_trace` takes one whole
+trace (one copy of each span, in any order); `Graph::finish` returns the
+entities sorted by id, the edges sorted by (source, destination, type) and
+three counters. The same spans in any order, added in any order of traces,
+give the same result. This section is the rules of one trace. Which traces
+belong to a range, and the limits of a request, are not decided here.
+
+`graph_spans` builds the `GraphSpan` rows the rules read from batches that
+hold `GRAPH_COLUMNS` by name (a missing or mistyped column is `Corrupt`).
+
+### Words
+
+- Kind 0 is read as INTERNAL. The service of a span is the
+  (`service.namespace`, `service.name`) of its resource, else the
+  `service_name` column. A span with no service name takes no part in any
+  edge or entity of the rules below, except that its resource still makes
+  its entities.
+- A value is identity only as text: a string as it is, an integer in decimal.
+  Any other type is absent, and so is an empty string. When a key occurs more
+  than once, its last occurrence is its value. DNS names (`server.address`,
+  `net.peer.name`, `host.name`) are lower-cased; service, agent and tool names
+  are not. Names and keys shown are cut to 256 bytes with `...`; the id covers
+  the whole value. An address that parses as an IP address (after removing
+  `[ ]` and a `%zone`) makes a weak entity.
+- Peer attributes are read from the span's `attrs` with this list of names and
+  no other: `server.service.name`, `service.peer.name`, `peer.service`,
+  `server.address`, `net.peer.name`, `server.port`, `net.peer.port`,
+  `db.system.name`, `db.system`, `db.namespace`, `db.name`,
+  `messaging.system.name`, `messaging.system`, `messaging.destination.name`,
+  `messaging.destination`, `messaging.operation.type`, `messaging.operation`,
+  `gen_ai.transfer.target.name`. `net.host.*` is never read. `attrs` is
+  parsed only for CLIENT, PRODUCER and CONSUMER spans and for the outermost
+  span of a tool chain that has an agent context; no other span has its
+  attributes touched.
+- The identity of a span is the first that applies: messaging (a messaging
+  system), database (a database system), model (a request model, on a span
+  that is not `invoke_agent` or `execute_tool`), remote agent (kind CLIENT,
+  operation `invoke_agent`, an agent name), else none.
+- A call chain is a maximal set of spans of one service, linked parent to
+  child, that are all CLIENT. It is one call. Its identity is that of its first
+  span with one, from the outermost inward (shallowest, then earliest start,
+  then span id). It is answered by the services of the children of its spans
+  that are SERVER, or belong to another service whatever their kind. Its error
+  and duration are those of its outermost span.
+- A tool chain is the same for spans with operation `execute_tool` that are
+  INTERNAL or CLIENT. A SERVER `execute_tool` span (the far side of an MCP
+  call) is in no tool chain.
+- The agent context of a span is the nearest span, itself or an ancestor, that
+  is an in-process agent span: operation `invoke_agent`, kind not CLIENT, with
+  an agent name. Without one, a span with its own agent name has that agent,
+  except a CLIENT `invoke_agent` span, whose name is its callee's. An agent is
+  (service, agent name).
+- Duration is `end - start`, and 0 when that is negative. An error is status
+  code ERROR.
+
+### Entities
+
+The id is XXH3-128 over the type and each identity attribute (name and text).
+
+| Type | Identity | Strong | From |
+|---|---|---|---|
+| `service` | `service.namespace` (if any) + `service.name` | yes | resource |
+| `host` | `host.id`, else `host.name` | by id | resource |
+| `k8s.cluster` | `k8s.cluster.uid`, else `k8s.cluster.name` | by uid | resource |
+| `k8s.namespace` | cluster identity (if any) + `k8s.namespace.name` | with a strong cluster | resource |
+| `k8s.node` | `k8s.node.uid`, else cluster identity (if any) + `k8s.node.name` | by uid | resource |
+| `k8s.workload` | the first of the deployment, statefulset, daemonset, job and cronjob uids; else namespace + that kind + its name | by uid | resource |
+| `k8s.pod` | `k8s.pod.uid`, else `k8s.namespace.name` + `k8s.pod.name` (none without the namespace) | by uid | resource |
+| `database` | system, address, port, namespace (each if any) | with a DNS address | call chain with database identity |
+| `messaging.destination` | system + destination name | yes | span or chain with messaging identity and a destination name |
+| `external` | the first of `server.service.name`, `service.peer.name`, `peer.service`; else address (+ port) | by name, by DNS address | unanswered call chain with no identity |
+| `model` | provider (if any) + request model | yes | span with model identity |
+| `agent` | in process: service + name. Remote: `remote`, address or provider, name. Unresolved handoff target: `unresolved` + name | in process only | the rules below |
+| `tool` | service of the tool chain + tool name | yes | tool chain |
+
+`first_ns` and `last_ns` are the earliest start and the latest end of the
+spans that showed the entity. A resource is parsed once per distinct bytes in a
+`Graph`; its entities and `on` edges are made when a span of the trace carries
+it.
+
+### Edges
+
+An edge has `calls`, `errors`, `duration_sum_ns`, `duration_max_ns` and at
+most three example trace ids (traces with an error on the edge first, then the
+smallest ids). `on` edges carry none of these.
+
+For every call chain, of service A:
+
+| Identity | Answered by | Edges |
+|---|---|---|
+| none | services B1..Bn | `calls` A to each distinct Bi (A to A is a self loop) |
+| none | nobody | `calls` A to `external` by the outermost span's peer name; with no name, count `unnamed_calls` |
+| database | any | `calls` A to the database, and A to each answering service other than A |
+| model | any | `uses` agent to model when the chain has an agent context, else `calls` A to model; and `calls` A to each answering service other than A |
+| remote agent | nobody, or no in-process agent span of that name below the chain | the remote agent; `invokes` from the agent context, else `calls` from A; and `calls` A to each answering service other than A |
+| remote agent | an in-process agent span of that name below the chain | `calls` A to each answering service; no remote agent |
+| messaging | any | the messaging rule once, and nothing else |
+
+| Edge | Rule |
+|---|---|
+| `calls` | a span of service B whose parent belongs to another service A and is neither CLIENT nor PRODUCER, unless the span has messaging identity: one call per (parent span, B), from the child with the earliest start (ties by span id) |
+| `publishes` | service to destination: a span or chain with messaging identity and a destination name whose operation type (`messaging.operation.type`, else `messaging.operation`) is `create`, `send` or `publish`; with no type, kind PRODUCER |
+| `consumes` | destination to service: the same with `receive`, `process` or `deliver`; with no type, kind CONSUMER. A SERVER span of another service under a PRODUCER also consumes the producer's destination |
+| (none) | type `settle`: nothing. A destination with no name, or kind CLIENT with no type: count `unnamed_calls` |
+| `runs` | service to agent: one per in-process agent span |
+| `invokes` | agent to agent: an in-process agent span whose caller agent (the agent context of its parent) is another agent |
+| `invokes` | a tool chain whose outermost span has `gen_ai.transfer.target.name` T and an agent context G: nothing when an in-process agent span named T has G as caller agent; else G to the in-process agent span named T with the earliest start at or after the tool span; else G to the unresolved agent T |
+| `uses` | agent to tool, once per tool chain with an agent context, from the outermost span; a chain with no agent context makes the tool entity only |
+| `on` | service to pod (else host), pod to node, pod to workload, workload to namespace, namespace to cluster, from the entities of one resource; only when both ends exist |
+
+### Counters, robustness, limits
+
+- `parent_missing`: a parent id that is not in the trace; the span is a root.
+- `unnamed_calls`: a call or message with no usable identity.
+- `unreadable_attrs`: `attrs` of a span, or resource bytes (once per distinct
+  bytes in a trace), that did not parse; they are skipped and never panic.
+- A cycle of parent links is broken by making its span with the smallest span
+  id a root; a span that is its own parent is a root. Two spans with one id:
+  the first in a total order of all their fields is kept.
+- Parsed resources are cached by the XXH3-128 and the length of their bytes
+  (two different strings of one length and one 128-bit hash would share a
+  parse); the cache holds at most 4096 of them and is emptied past that.
+- `Graph` keeps entities and edges only, under `GraphLimits`. Past a cap
+  `add_trace` fails with `InvalidArgument` saying to narrow the range; the sets
+  only grow, so whether a cap is passed does not depend on the order of
+  traces.
+
 ## Not handled
 
 - The bodies of `events` and `links`, and attribute values that are not

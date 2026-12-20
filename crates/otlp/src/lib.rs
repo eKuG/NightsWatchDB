@@ -75,6 +75,7 @@
 
 mod decode;
 mod encode;
+pub mod graph;
 mod metrics;
 mod repair;
 mod splitter;
