@@ -300,42 +300,63 @@ async fn prepared_statements_hold_a_bounded_multiple_of_their_text() {
     limited(300, async {
         let _turn = memory_turn().await;
         let srv = start().await;
-        let mut c = Client::connect(srv.addr).await;
         let sql = format!("select 1 as v where 1 in ({})", ones(64 * 1024));
-        let k = 4;
+        // A connection keeps at most 1 MiB of statement text, so seven statements per connection;
+        // several connections give the text enough weight.
+        let k = 7;
+        let conns = 4;
+        let mut cs = Vec::new();
+        for _ in 0..conns {
+            cs.push(Client::connect(srv.addr).await);
+        }
         // The count of live bytes is the whole process's, and the other tests of this binary
         // allocate and free while this one runs: what they free between the two readings is
-        // added to what the statements seem to hold, and what they allocate is taken off it. One
-        // round can be off either way, so the middle of three rounds is judged.
+        // added to what the statements seem to hold, and what they allocate is taken off it. That
+        // disturbance does not grow with the statements (it has been as much as 14 MB), so the
+        // text is made large (about 3.7 MB, which puts the bound near 59 MB), and the middle of
+        // three rounds is judged. Quiet, the statements hold about one times their text.
         let mut rounds = Vec::new();
         for _ in 0..3 {
-            let mut msgs: Vec<Vec<u8>> =
-                (0..k).map(|i| parse(&format!("s{i}"), &sql, &[])).collect();
-            msgs.push(sync());
-            c.send_all(&msgs).await;
-            let r = c.until_ready().await;
-            assert!(r.errors().is_empty(), "{:?}", r.errors());
-            assert_eq!(r.tags(), format!("{}Z", "1".repeat(k)));
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            for c in cs.iter_mut() {
+                let mut msgs: Vec<Vec<u8>> =
+                    (0..k).map(|i| parse(&format!("s{i}"), &sql, &[])).collect();
+                msgs.push(sync());
+                c.send_all(&msgs).await;
+                let r = c.until_ready().await;
+                assert!(r.errors().is_empty(), "{:?}", r.errors());
+                assert_eq!(r.tags(), format!("{}Z", "1".repeat(k)));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
             let with = alloc::live();
-            let mut msgs: Vec<Vec<u8>> =
-                (0..k).map(|i| close(b'S', &format!("s{i}"))).collect();
-            msgs.push(sync());
-            c.send_all(&msgs).await;
-            c.until_ready().await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            for c in cs.iter_mut() {
+                let mut msgs: Vec<Vec<u8>> =
+                    (0..k).map(|i| close(b'S', &format!("s{i}"))).collect();
+                msgs.push(sync());
+                c.send_all(&msgs).await;
+                c.until_ready().await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
             rounds.push(with.saturating_sub(alloc::live()));
         }
+        let text = conns * k * sql.len();
+        eprintln!(
+            "rounds, in times the text of {text} bytes: {:?}",
+            rounds.iter().map(|r| format!("{:.1}", *r as f64 / text as f64)).collect::<Vec<_>>()
+        );
         rounds.sort_unstable();
         let held = rounds[1];
-        let text = k * sql.len();
         let times = held as f64 / text as f64;
-        eprintln!("{k} statements of {} bytes hold {held} bytes ({times:.0}x)", sql.len());
+        eprintln!(
+            "{} statements of {} bytes hold {held} bytes ({times:.0}x)",
+            conns * k,
+            sql.len()
+        );
         assert!(
             held <= 16 * text,
-            "{k} prepared statements of {} bytes of text each held {held} bytes until they were \
+            "{} prepared statements of {} bytes of text each held {held} bytes until they were \
              closed ({times:.0} times their text); a connection may keep 256 named statements, each \
              up to the statement limit",
+            conns * k,
             sql.len()
         );
     })
@@ -688,15 +709,31 @@ async fn a_fast_stream_does_not_starve_a_small_statement() {
             }
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut b = Client::connect(srv.addr).await;
-        let t = Instant::now();
-        assert_eq!(b.col("select 1").await, ["1"]);
-        let took = t.elapsed();
+        // A statement that is starved waits for as long as the stream runs, so every attempt is slow.
+        // A loaded machine only slows some attempts (one took 1.08 s in a run beside 300 other tests), so
+        // the least of a few fresh attempts is judged; the loop stops at the first quiet one. An attempt
+        // gives up after five seconds, which is slow enough to count as starved.
+        let mut took = Duration::MAX;
+        for _ in 0..8 {
+            let t = Instant::now();
+            let attempt = async {
+                let mut b = Client::connect(srv.addr).await;
+                b.col("select 1").await
+            };
+            if let Ok(col) = tokio::time::timeout(Duration::from_secs(5), attempt).await {
+                assert_eq!(col, ["1"]);
+            }
+            took = took.min(t.elapsed());
+            eprintln!("small statement under a fast stream: {:?}", t.elapsed());
+            if took < Duration::from_secs(1) {
+                break;
+            }
+        }
         reader.abort();
         assert!(
             took < Duration::from_secs(1),
-            "on a server with one thread, a statement took {took:?} while another connection read \
-             an endless fast result"
+            "on a server with one thread, the quickest of eight attempts took {took:?} while another \
+             connection read an endless fast result"
         );
     })
     .await;
