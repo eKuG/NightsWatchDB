@@ -60,6 +60,11 @@ jobs:
         working-directory: bench/querybench
       - run: go test ./...
         working-directory: bench/querybench
+      # The comparison program has its own module (with a go.sum).
+      - run: go vet ./...
+        working-directory: bench/compare
+      - run: go test ./...
+        working-directory: bench/compare
 
   # Builds the container image, loads generated traces over OTLP and checks
   # the data after a kill -9 and after a clean stop.
@@ -89,3 +94,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/bucket-check.sh
+
+  # Builds the container image and sends a paced topology run to a local
+  # server and to one in bucket mode, and checks the entity graph against the
+  # generator's truth file: with spans in the buffer, after a merge, after a
+  # kill -9, with parts evicted; and the query limits.
+  graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/graph-check.sh

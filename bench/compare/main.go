@@ -1,6 +1,12 @@
-// compare reads the spans, logs and metrics of two servers through their SQL
-// port and checks that the same data reads back equal. See scripts/README.md
-// (compare-doors.sh) for the definition of equal.
+// compare has two modes.
+//
+// With --a and --b it reads the spans, logs and metrics of two servers through
+// their SQL port and checks that the same data reads back equal. See
+// scripts/README.md (compare-doors.sh) for the definition of equal.
+//
+// With --graph-api and --truth it reads /api/v1/graph and /api/v1/entities of
+// one server and checks them against the truth file of the load generator's
+// topology profile (graph.go; scripts/graph-check.sh).
 package main
 
 import (
@@ -561,7 +567,27 @@ func main() {
 	offFlag := flag.String("off", "", "comma separated normalisations to switch off: "+strings.Join(allSteps, ","))
 	flag.IntVar(&maxDiff, "max-diff", 20, "differing rows shown per table")
 	doorB := flag.String("door-b", "otelarrow", "how B was fed: otlp or otelarrow; for otlp nothing is lost upstream, so the upstream-loss steps are off")
+	graphAPI := flag.String("graph-api", "", "graph mode: HTTP address of one server, host:port; needs --truth")
+	truthFile := flag.String("truth", "", "graph mode: the truth file of the topology profile")
+	graphFrom := flag.Int64("from", 0, "graph mode: start of the range, Unix nanoseconds (default: one second before the first span of the truth)")
+	graphTo := flag.Int64("to", 0, "graph mode: end of the range, Unix nanoseconds (default: one second after the last span end of the truth)")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: compare --a HOST:PORT --b HOST:PORT [--off STEPS] [--door-b otlp|otelarrow] [--max-diff N]")
+		fmt.Fprintln(os.Stderr, "       compare --graph-api HOST:PORT --truth FILE [--from NS] [--to NS]")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	if *graphAPI != "" {
+		if *truthFile == "" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		os.Exit(graphMain(*graphAPI, *truthFile, *graphFrom, *graphTo))
+	}
+	if *a == "" || *b == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
 	if *doorB == "otlp" {
 		for _, s := range []string{nDropEmptyA, nDropMetadataA, lZeroStat, lResourceMerge} {
 			off[s] = true

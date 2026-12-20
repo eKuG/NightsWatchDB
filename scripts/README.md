@@ -252,6 +252,78 @@ with `OK: N checks`.
 scripts/bucket-check.sh
 ```
 
+## graph-check.sh
+
+Checks the entity graph routes (`GET /api/v1/graph` and `GET /api/v1/entities`)
+against what the load generator's topology profile says it sent. It builds the
+server image (`nightswatchdb:e2e`), the generator (`nwdb-tracegen:e2e`) and the
+comparison program (`nwdb-cmp-compare:cmp`, from `bench/compare`) as the other
+scripts do, and needs Docker and `python3` (standard library only; the helper
+`bucket-check.py` creates the storage container).
+
+The comparison program in graph mode (`compare --graph-api HOST:PORT --truth
+FILE [--from NS] [--to NS]`) asks both routes with `limit=10000` for the range of
+the truth file (from one second before its first span to one second after its
+last span end, unless `--from` and `--to` are given) and maps the truth file to
+the graph the way the server's test `graph_matches_the_truth_file_of_the_topology_profile`
+does. It checks every expected edge with its calls, errors, duration sum and
+maximum (for `runs`, `uses` and `invokes` the calls); that no other edge is
+there; the entities of the resources and the `on` edges; the model calls, which
+the truth counts by service and the graph by agent; that the four external
+callee variants fold into two nodes; that the entities route lists the same
+entities; `parent_missing` against the truth's `missing_parent_spans`; `traces`
+and `spans`; `unnamed_calls`, `unreadable_attrs` and `traces_over_cap` zero;
+`complete` true; and `covered_from_ns` equal to `from_ns`. It prints each
+difference with the expected and the got value, one line per group with counts
+and `EQUAL` or `DIFFERS`, and exits 0 when all is equal, 1 when not, 2 when it
+could not compare.
+
+The script:
+
+- starts a local server (compaction off) and a server in bucket mode on the
+  Azurite emulator (`--local-bytes 1`, a 1 MiB block cache), and sends each a
+  paced topology run (3 traces a second for 60 s of trace starts, then until the
+  longest agent run has ended, which is up to five minutes more; the two runs go
+  on together);
+- compares the local server's graph with its truth file (1) at once, with spans
+  still in the memory buffer, (2) after `kill -9` and a restart on the same
+  volume, still without compaction, over many parts and a replayed log, and (3)
+  after a clean stop and a restart with compaction on (`--compaction-quiet
+  10s`), once every window is one part and a merge was made. All three must be
+  equal. In (1) and (2) the answer must report at least 20 split traces
+  (`GRAPH_SPLIT_MIN` changes the threshold), so the comparison really reads
+  traces spread over several parts and the buffer; in (3) the number is printed,
+  and it must be 0 when one part is left;
+- compares the bucket-mode server's graph, after the parts have left the local
+  disk: equal, and the answer must report evicted reads; it prints the bucket
+  requests (`gets`, `range_gets`, `multi_gets`, `ranges`, `bytes_down`) before
+  and after one graph query;
+- negative checks: the truth file of another seed (with the range of the real
+  run), truth files with one calls number, one duration or `missing_parent_spans`
+  changed, and a range after the data must each fail with exit code 1; a missing
+  truth file exits 2; a range before the data gives an empty, complete graph;
+- limits: a server with `--graph-max-spans` at half the spans of a second data
+  set (600 traces over five minutes of trace starts, sent unpaced) answers with
+  `covered_from_ns` later than `from_ns`, at a minute boundary, and
+  `graph_cut_by_cap` goes up; 24 queries at once are each answered 200 or 503
+  and every 503 has `Retry-After: 1` (the script prints how many of each, and
+  does not require a 503, which depends on timing); an unknown parameter is 400,
+  an unknown root 404 and `limit=0` 400.
+
+The server has no flag for the flush interval (30 s) or the window (15
+minutes), so the script prints how many windows the range touches; a run
+crosses a window boundary only when the clock does. `GRAPH_RATE` and
+`GRAPH_SECONDS` change the rate and the length of the paced runs. The run takes
+about 6 to 9 minutes after the images are built. The emulator's development
+key is read at run time from the Azurite image and kept in a shell variable;
+no key is stored in the repository. Output, exit code and clean-up are as for
+`bucket-check.sh`: containers (with their volumes), the network and the volumes
+are removed on exit, the images stay, and it ends with `OK: N checks`.
+
+```sh
+scripts/graph-check.sh
+```
+
 ## bench.sh
 
 Benchmarks the server image: one dataset on one resource profile.
