@@ -48,6 +48,7 @@ type config struct {
 	metricsExp             bool
 	hostMetrics            int
 	metricSinks            []sink
+	topo                   *topoConfig
 }
 
 type sizeFlag int64
@@ -386,8 +387,9 @@ type summary struct {
 	crossRep, crossAll [2]uint64 // system instruction and tool definition bytes repeated from earlier traces, and total
 	overall            profStats
 	per                []profStats
-	logs               *logStats    // nil unless logs were generated
-	metrics            *metricStats // nil unless metrics were generated
+	logs               *logStats      // nil unless logs were generated
+	metrics            *metricStats   // nil unless metrics were generated
+	topoDoc            map[string]any // set by the topology profile
 }
 
 func run(c *config) (*summary, error) {
@@ -518,6 +520,10 @@ func run(c *config) (*summary, error) {
 }
 
 func (s *summary) json() []byte {
+	if s.topoDoc != nil {
+		out, _ := json.MarshalIndent(s.topoDoc, "", "  ")
+		return out
+	}
 	per := map[string]any{}
 	for i := range profiles {
 		per[profiles[i].name] = s.per[i].summary()
@@ -588,13 +594,32 @@ func realMain() error {
 	flag.BoolVar(&c.metricsExp, "metrics-exp-hist", false, "send gen_ai.client.operation.duration as an exponential histogram")
 	flag.IntVar(&c.hostMetrics, "host-metrics", 0, "number of hosts, each with 50 host-style series")
 	flag.StringVar(&metricsOut, "metrics-out-file", "", "write length-prefixed OTLP metric requests to PATH")
+	var topology bool
+	var traceRate float64
+	var topoDuration time.Duration
+	var paced bool
+	var truthFile string
+	flag.BoolVar(&topology, "topology", false, "topology profile: a fixed multi-service world, see README")
+	flag.BoolVar(&paced, "paced", false, "topology: send spans when they end on the real clock")
+	flag.Float64Var(&traceRate, "trace-rate", 10, "topology: traces started per second")
+	flag.DurationVar(&topoDuration, "duration", 0, "topology: run length, trace count is trace-rate times duration (instead of --traces)")
+	flag.StringVar(&truthFile, "truth-file", "", "topology: write the JSON truth file to PATH")
 	flag.StringVar(&compression, "compression", "none", "compression of OTLP gRPC requests: none or gzip")
 	flag.Parse()
 
-	if n := b2i(traces > 0) + b2i(byteLimit > 0) + b2i(c.spans > 0); n != 1 {
+	if topology {
+		if b2i(traces > 0)+b2i(topoDuration > 0) != 1 || byteLimit > 0 || c.spans > 0 || traceRate <= 0 {
+			return errors.New("--topology needs exactly one of --traces and --duration, a positive --trace-rate, and no --bytes or --spans")
+		}
+		if c.logsPerSpan > 0 || c.serviceLogs > 0 || c.metrics {
+			return errors.New("--topology does not combine with logs or metrics flags")
+		}
+		c.topo = &topoConfig{rate: traceRate, duration: topoDuration, paced: paced, truth: truthFile,
+			now: time.Now, sleep: time.Sleep}
+	} else if n := b2i(traces > 0) + b2i(byteLimit > 0) + b2i(c.spans > 0); n != 1 {
 		return errors.New("exactly one of --traces, --bytes and --spans is required")
 	}
-	if c.corpusDir == "" {
+	if c.corpusDir == "" && !topology {
 		return errors.New("--corpus is required")
 	}
 	if outFile == "" && endpoint == "" {
@@ -675,7 +700,12 @@ func realMain() error {
 			c.metricSinks = append(c.metricSinks, mgs)
 		}
 	}
-	sum, err := run(c)
+	var sum *summary
+	if topology {
+		sum, err = runTopology(c)
+	} else {
+		sum, err = run(c)
+	}
 	for _, s := range append(append(c.sinks, c.logSinks...), c.metricSinks...) {
 		if cerr := s.close(); err == nil {
 			err = cerr

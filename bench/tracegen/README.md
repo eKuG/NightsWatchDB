@@ -288,3 +288,95 @@ Present with `--metrics`:
 | `exemplars` | Exemplars sent |
 | `rejected` | Points the server rejected (gRPC only) |
 | `requests`, `wire_bytes` | Requests made; protobuf bytes of all requests without the 4-byte framing |
+
+## Topology profile
+
+`--topology` replaces the random agent profiles with a fixed, seeded world and sends traces that cross it, so
+the calls, agents and resources a store should derive are known. It needs no corpus. `--out-file`,
+`--otlp-endpoint`, `--compression`, `--batch-spans`, `--batch-bytes`, `--seed` and `--start` work as before;
+`--bytes`, `--spans`, `--mix`, logs and metrics flags do not apply.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--topology` | off | Select the profile |
+| `--traces N` / `--duration D` | none | Exactly one is required: N traces, or `--trace-rate` times D traces |
+| `--trace-rate` | 10 | Traces started per second. Trace k starts at `k / rate` after the run start |
+| `--paced` | off | Real-clock mode, see below. Without it the run is as fast as possible |
+| `--truth-file PATH` | | Write the truth file |
+
+### World
+
+Eight services in two namespaces, two or three pods each on three nodes (`node-a`, `node-b`, `node-c`) of cluster
+`prod-eu`: `shop` has `gateway` (3 pods), `orders` (3), `inventory` (2), `billing` (2) and `worker` (2); `ai` has
+`agent` (3), `mcp-tools` (2) and `summarizer` (2). `worker` is a plain host: its two resources carry only
+`service.name`, `service.namespace`, `service.version`, `deployment.environment.name`, `host.name` and `host.id`.
+Every other pod is one OTLP resource with those and `k8s.cluster.name`, `k8s.cluster.uid`, `k8s.namespace.name`,
+`k8s.node.name`, `k8s.node.uid`, `k8s.deployment.name`, `k8s.deployment.uid`, `k8s.pod.name`, `k8s.pod.uid`
+(`host.name` is the node name). From trace N/2 on, one `orders` pod is replaced: new pod name and uid, same
+deployment. Names and uids come from the seed. A request holds the spans of one service, grouped by pod resource.
+
+### Shapes
+
+Drawn per trace by seeded weight. Server spans start a little after and end a little before their client.
+
+| Shape (weight) | Spans |
+|---|---|
+| web (0.35) | `gateway` SERVER root, CLIENT to `orders` SERVER, which makes a PostgreSQL CLIENT (`db.system.name`, `db.namespace`, `server.address`, `server.port`), a Redis CLIENT, and a CLIENT to an `inventory` SERVER |
+| messaging (0.15) | `orders` SERVER root and a Kafka PRODUCER (`orders.created`); a CONSUMER in `worker` in the same trace as child of the producer, starting after it ended, which makes a PostgreSQL CLIENT |
+| external (0.15) | `billing` SERVER root and a CLIENT to an uninstrumented API, in four variants: `server.address`+`server.port`; the same plus `server.service.name`; only `net.peer.name`+`net.peer.port`; only `peer.service` |
+| self_call (0.10) | `gateway` SERVER root, CLIENT to `inventory`, whose SERVER makes a CLIENT to `inventory` again, answered on a different pod |
+| agent (0.25) | 20 s to 5 min of span time, see below |
+
+Agent run: INTERNAL `invoke_agent` (agent `planner`, in `agent`, with `session.id` and `user.id`) with `chat`
+CLIENT spans (provider, request and response model, token usage, provider `server.address`) and INTERNAL
+`execute_tool` spans. Every run has, in random order, a chat, a plain tool, an MCP tool (`execute_tool` with a CLIENT
+child with `mcp.method.name`, answered by a SERVER in `mcp-tools` that makes a MySQL CLIENT), a handoff
+(`execute_tool` with `gen_ai.transfer.target.name=researcher`, then a nested `invoke_agent` for `researcher`) and a
+remote sub-agent (CLIENT `invoke_agent` for `summarizer`, answered by a SERVER in `summarizer` whose child is an INTERNAL
+`invoke_agent` with a chat). More chats, tools, MCP tools, handoffs, remote calls and `critic` sub-agents (nested
+`invoke_agent` with no handoff) follow until the target length is reached.
+
+Oddities, each drawn per trace: 2% of traces get status ERROR (and `error.type`, status code 500) on one CLIENT and
+its SERVER child (only shapes that have such a pair); 1.5% have a leaf database or external CLIENT span whose
+parent id is never sent; 1.5% send one span twice, the second copy in a later request.
+
+### Export order
+
+Spans are sent when they end. Each service has its own batch interval (`gateway` and `inventory` 1 s, `orders` and
+`mcp-tools` 2 s, `worker` and `summarizer` 3 s, `agent` 4 s, `billing` 5 s) with its own phase, and flushes the spans
+that ended, in end-time order. A span is held back, and everything after it in that service, until its children that
+ended before it were sent or are in the same request, so a parent never arrives before its child. A consumer ends
+after its producer and is not waited for.
+
+`--paced` ties the run to the clock: span times are real wall-clock times from the start of the run, and a request is
+sent when its flush is due, so an agent run spreads over many requests and minutes. Without it the same requests are
+built on a virtual clock that starts at `--start`, without waiting. The two modes send the same spans in the same
+requests for a seed and count; only the times differ.
+
+### Truth file
+
+All numbers are integers; durations and times are nanoseconds. A service is `{namespace, name}`.
+
+| Field | Meaning |
+|---|---|
+| `seed`, `flags` | The seed; `traces`, `trace_rate`, `paced`, `start_unix_nano`, `duration_ns` |
+| `time_range` | `first_span_start_unix_nano`, `last_span_end_unix_nano` over all spans sent |
+| `resources` | One entry per distinct resource that sent spans: `attributes`, `spans` (sends, duplicates included), `first_span_start_unix_nano`, `last_span_start_unix_nano` |
+| `calls` | One entry per (caller service, callee): `caller`, `callee`, `self` (true for a call to the caller's own service), `calls`, `errors`, `duration_sum_ns`, `duration_max_ns` of the CLIENT, PRODUCER or CONSUMER spans. `callee` holds one of `service`; `database` (`system`, `address`, `port`, `namespace`); `messaging` (`system`, `destination`, `direction` publish or consume); `external` (the peer attributes present among `server.address`, `server.port`, `server.service.name`, `net.peer.name`, `net.peer.port`, `peer.service`, as strings); `model` (`provider`, `request_model`). A CLIENT answered by a SERVER span is a `service` call to that span's service |
+| `agents.invocations` | `service`, `agent`, `invocations`: INTERNAL `invoke_agent` spans |
+| `agents.tool_calls` | `service`, `agent`, `tool`, `calls`: INTERNAL `execute_tool` spans, attributed to the enclosing agent (handoff spans are tool calls too) |
+| `agents.chat_calls` | `service`, `agent`, `provider`, `model`, `calls` |
+| `agents.agent_calls` | `caller` and `callee` (`service`, `agent`), `how` (`nested`, `handoff`, `remote`), `calls` |
+| `agents.mcp_calls` | `service`, `agent`, `tool`, `mcp_server` (service), `calls` |
+| `oddities` | `traces`, `spans` (distinct), `span_sends` (with duplicates), `missing_parent_spans`, `duplicate_sends`, `error_traces`, `by_shape` (`traces`, `spans` per shape) |
+
+Calls, agents and the span counts count each span once; a duplicate adds only to `span_sends`, `duplicate_sends` and
+the resource `spans`. All lists are sorted, so for a seed and count the file is the same apart from times.
+
+Fast, with a truth file (about 335 bytes a span, 14 spans a trace on average):
+
+    ./tracegen --topology --traces 100000 --trace-rate 50 --out-file /tmp/topo.bin --truth-file /tmp/truth.json
+
+Paced, 20 traces a second for 10 minutes, to a server:
+
+    ./tracegen --topology --paced --duration 10m --trace-rate 20 --otlp-endpoint HOST:4317 --truth-file /tmp/truth.json
