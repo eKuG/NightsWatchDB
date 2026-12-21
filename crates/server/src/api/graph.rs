@@ -32,7 +32,8 @@ const MAX_SPLIT_READS: u64 = 20_000;
 const MAX_EVICTED_READS: u64 = 1_000;
 /// A trace with more spans is skipped and counted.
 const MAX_TRACE_SPANS: u32 = 100_000;
-/// State the walk may hold for the buffers and the trace in hand.
+/// State the walk may hold in all: 32 bytes for each buffered row, the plan,
+/// and the trace in hand with the bytes of its rows.
 const STATE_BYTES: usize = 256 << 20;
 
 /// What the server gives the graph routes.
@@ -93,6 +94,9 @@ impl GraphState {
 pub(super) enum Fail {
     Api(ApiError),
     Busy,
+    /// An error that goes away when the request is made again: a 503 that
+    /// says when.
+    Retry(ApiError),
 }
 
 impl From<ApiError> for Fail {
@@ -105,12 +109,13 @@ impl IntoResponse for Fail {
     fn into_response(self) -> Response {
         match self {
             Fail::Api(e) => e.into_response(),
-            Fail::Busy => {
-                let mut r = ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "another graph or entities query is running; try again in a moment",
-                )
-                .into_response();
+            Fail::Busy => Fail::Retry(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "another graph or entities query is running; try again in a moment",
+            ))
+            .into_response(),
+            Fail::Retry(e) => {
+                let mut r = e.into_response();
                 r.headers_mut().insert(RETRY_AFTER, "1".parse().unwrap());
                 r
             }
@@ -136,7 +141,29 @@ enum Outcome {
     /// Stopped because the client left or the server shut down: nobody waits
     /// for the answer.
     Gone,
+    /// Parts left the disk while the walk ran and its reads from the bucket
+    /// would have passed the cap.
+    PartsLeft(Error),
     Failed(Error),
+}
+
+/// Adds its count to the counter when it is dropped, so a walk that panics
+/// still counts the spans it walked.
+struct Tally<'a> {
+    total: &'a AtomicU64,
+    spans: u64,
+}
+
+impl Drop for Tally<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_add(self.spans, Ordering::Relaxed);
+    }
+}
+
+/// Whether `e` is the engine's error for parts that left the disk during the
+/// walk.
+fn parts_left(e: &Error) -> bool {
+    matches!(e, Error::Unavailable(m) if m.starts_with(nwdb_engine::PARTS_LEFT))
 }
 
 /// Why a walk was told to stop, the first reason that came.
@@ -251,9 +278,11 @@ async fn query(
         .run(slot, move |engine| {
             let (_permit, _over) = (permit, over);
             let counts = &st.counts;
-            let mut walked = 0;
-            let result = walk(&engine, &st, from_ns, to_ns, &stop, &mut walked);
-            counts.spans_walked.fetch_add(walked, Ordering::Relaxed);
+            let mut tally = Tally {
+                total: &counts.spans_walked,
+                spans: 0,
+            };
+            let result = walk(&engine, &st, from_ns, to_ns, &stop, &mut tally.spans);
             Ok(match result {
                 Ok(w) => {
                     if w.stats.covered_from_ns > from_ns || w.stats.traces_over_cap > 0 {
@@ -264,17 +293,20 @@ async fn query(
                         Err(e) => Outcome::Refused(e),
                     }
                 }
+                Err(e) if parts_left(&e) => {
+                    counts.cut_by_cap.fetch_add(1, Ordering::Relaxed);
+                    Outcome::PartsLeft(e)
+                }
                 Err(Error::Unavailable(_)) if stop.load(Ordering::SeqCst) => {
                     match why.load(Ordering::SeqCst) {
                         DEADLINE => {
                             counts.stopped_by_deadline.fetch_add(1, Ordering::Relaxed);
                             Outcome::Deadline
                         }
-                        CLIENT_GONE => {
+                        _ => {
                             counts.stopped_client_gone.fetch_add(1, Ordering::Relaxed);
                             Outcome::Gone
                         }
-                        _ => Outcome::Gone,
                     }
                 }
                 Err(e) => {
@@ -302,6 +334,7 @@ async fn query(
             "the query was stopped because its client left or the server is shutting down",
         )
         .into()),
+        Outcome::PartsLeft(e) => Err(Fail::Retry(api.error(&e))),
         Outcome::Failed(e) => Err(api.error(&e).into()),
     }
 }
@@ -569,4 +602,35 @@ pub(super) async fn entities(
         Ok(Value::Object(body).to_string().into_bytes())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's error for parts that left the disk is recognised, and a
+    /// 503 that says to try again carries `Retry-After`, as a busy gate does.
+    #[test]
+    fn parts_that_left_the_disk_are_a_503_with_retry_after() {
+        let e = Error::unavailable(format!(
+            "{}: more than 1000 reads from parts that are off the disk; try again",
+            nwdb_engine::PARTS_LEFT
+        ));
+        assert!(parts_left(&e));
+        assert!(!parts_left(&Error::unavailable("the scan was stopped")));
+        assert!(!parts_left(&Error::invalid_argument(
+            nwdb_engine::PARTS_LEFT
+        )));
+        let r = Fail::Retry(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            e.to_string(),
+        ))
+        .into_response();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers().get(RETRY_AFTER).unwrap(), "1");
+        let plain = Fail::Api(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "x")).into_response();
+        assert!(plain.headers().get(RETRY_AFTER).is_none());
+        let busy = Fail::Busy.into_response();
+        assert_eq!(busy.headers().get(RETRY_AFTER).unwrap(), "1");
+    }
 }

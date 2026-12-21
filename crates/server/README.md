@@ -1235,13 +1235,18 @@ curl 'http://127.0.0.1:4320/api/v1/graph?from=1766224800000000000&to=17662284000
 ```
 
 **The reply.** `from_ns` and `to_ns` are the range asked. `covered_from_ns` is
-`from_ns`, or later (a minute boundary) when the span cap shortened the range:
-only the traces that start at or after it are in the answer, the newest ones.
+`from_ns`, or later (a minute boundary) when a cap shortened the range (the span
+cap, the split-read cap or the evicted-read cap): only the traces that start at
+or after it are in the answer, the newest ones.
 `complete` is false when a trace was skipped because it has more than 100,000
 spans (`counts.traces_over_cap` and `counts.spans_in_traces_over_cap` say how
 many and how large; a trace is over the cap when it has more than 100,000 spans
-or when the bytes of its rows pass the walk's state limit, 256 MiB with what
-the walk holds besides). `truncated` is true when `limit` cut the answer: an
+or when the bytes of its rows pass the walk's state limit, 256 MiB, which is
+shared by everything the walk holds at that moment: 32 bytes for each buffered
+row, the plan and the trace in hand. A buffer full to the engine's limit of 512
+MiB (about 2.3 million rows) needs about 75 MiB of it, whatever the number of
+spans of a trace; and a piece of a trace that the part's metadata says cannot
+fit is dropped without being read). `truncated` is true when `limit` cut the answer: an
 edge or an entity was left out. An entity
 has `id` (32 lower-case hexadecimal characters), `type`, `name` (cut to 256
 bytes), `key` (the identity attributes, an object of text), `strong` (false for
@@ -1255,8 +1260,9 @@ edges carry only `src`, `dst` and `type`. `/graph` returns at most `limit`
 edges and at most 3 x `limit` entities: the entities the returned edges name,
 the root when there is one, and, when there is no `root`, entities that have no
 edge at all, up to `limit` of them (sorted by type, name and id); with a `root`
-the entities its walk reaches, within `depth`. An entity that has edges, all of
-which were cut, is left out, and `truncated` says so. `counts` holds what the walk did (`traces`, `spans`,
+the edges are those its walk reaches, within `depth`, cut by `limit`, so the
+entities are the root and those the returned edges name. An entity that has
+edges, all of which were cut, is left out, and `truncated` says so. `counts` holds what the walk did (`traces`, `spans`,
 `split_traces`: traces put together from more than one part or the buffer,
 `split_reads`, `evicted_reads`, `duplicates_dropped`) and the counters of the
 rules (`parent_missing`, `unnamed_calls`, `unreadable_attrs`).
@@ -1268,19 +1274,31 @@ stops on its own flag, which is set by the deadline, by the client leaving
 (its request is dropped) and by the server shutting down, so none of the three
 depends on the request being alive; the gate is free as soon as the walk has
 stopped, and shutdown waits for that before it closes the engine. A walk ends
-at its next stop check: one is made for every trace and every row group read,
-so it runs past a stop request by at most one slow read (a row group, or the
-read of one trace from one part, 2 ranged requests on a part off the disk)
-plus one trace handed to the graph (up to 100,000 spans); the building of the
+at its next stop check: one is made for every trace, every row group read and
+every slice of the read of one trace from one part, so it runs past a stop
+request by at most one slow read plus one trace handed to the graph (up to
+100,000 spans). In bucket mode a slow read is a store call, and the store
+gives up a call after 90 s (a request is limited to 30 s and its retries to 20
+s more); a row group of the part being scanned is one call, and a slice of
+another part's rows is one call for each row group it touches, one after the
+other. So in the worst case a walk outlives a stop request by 90 s for each
+call it is in the middle of, and the gate (a client that left and came back
+gets `503 busy` until the walk has stopped) and the shutdown wait that long at
+most; a second signal to the server still exits at once. The building of the
 reply is not checked, but it is the work of at most 100,000 entities and
-200,000 edges. The walk runs on one thread, takes no more than
+200,000 edges, and it is written to the client after the gate is free: a reply
+is at most about 25 MB of JSON, so the slow clients hold at most that much
+each, and a write that stalls times out. The walk runs on one thread, takes no more than
 `--graph-max-spans` spans (at least 1; 20,000,000), and checks its other caps
 from memory before it reads: 20,000 reads of a trace from a part other than the
 one that emits it, 1,000 of those from parts that are off the disk, 100,000
 spans in one trace (a larger trace is skipped and counted). The reads from
 parts off the disk are also counted as they are made: parts can leave the disk
 after the check, and when the count passes 1,000 the walk fails with a 503
-("parts left the disk during the walk", try again). When a cap would be
+("parts left the disk during the walk") with `Retry-After: 1`, counted in
+`graph_cut_by_cap`. When it repeats, a larger `--local-bytes` keeps more parts
+on the disk, and a narrower range, or one that ends a few minutes earlier,
+needs fewer reads from the bucket. When a cap would be
 passed before the walk starts, it starts later, at a minute boundary, and
 says so in `covered_from_ns` (the span cap, the split-read cap or the
 evicted-read cap can each move it); when the newest minute alone is over a
@@ -1288,7 +1306,9 @@ cap, the request is a 400 with the engine's message. An answer with more than 10
 entities or 200,000 edges is a 400 ("narrow the range"), whatever the order the
 traces were read in; only the output is cut by `limit`. Status codes: 400 for a
 bad parameter or a cap, 404 for an unknown `root`, 503 for a busy server, the
-deadline, parts that left the disk during the walk, or an engine that is fatal.
+deadline, parts that left the disk during the walk, or an engine that is fatal;
+an unknown `type` on `/entities` is a 200 with an empty list. The 503 for a
+busy server and for parts that left the disk carry `Retry-After: 1`.
 A bucket read that fails gives what it gives on every other route: the engine
 reports it as an I/O error, which the API maps to 500 (only the engine's
 "unavailable" and "fatal" errors map to 503), with the error text. Numbers are
@@ -1298,8 +1318,8 @@ JavaScript number holds exactly, as on the other routes.
 **Counters** in `/api/v1/stats`, since the start: `graph_queries` (queries that
 took the gate), `graph_refused_busy`, `graph_cut_by_cap` (queries that a cap
 shortened or failed), `graph_stopped_by_deadline` (the deadline alone), `graph_stopped_client_gone`
-(the client left) and `graph_spans_walked` (spans of every walk, finished or
-stopped).
+(the client left or the server shut down) and `graph_spans_walked` (spans of
+every walk, finished, stopped or panicked).
 
 Left out: a `step` that splits the answer by time, a filter by edge type, a
 parallel scan, folding a host seen by name and by id into one, `gen_ai.main_agent.id`,

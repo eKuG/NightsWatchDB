@@ -5,18 +5,20 @@
 //! nothing about what the spans mean: it takes column names and hands out
 //! batches and `(batch, row)` pairs.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
 
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, FixedSizeBinaryArray, Int64Array, RecordBatch, UInt64Array};
-use nwdb_core::{Error, Result, SpanColumns, SpanId, TraceId, col, span_schema};
+use nwdb_core::{Error, Result, SpanId, TraceId, col, span_schema};
 use nwdb_segment::{ScanOptions, TraceEntry};
 
 use crate::ScanLimits;
 use crate::engine::LivePart;
 use crate::query::{Snapshot, column};
 use crate::rivals::{ENTRY_BYTES, TRACE_BYTES};
-use crate::rows::{Entry, Grouped, group_traces_where, grouping_bytes_of, sort_checked};
+use crate::rows::Entry;
 use crate::scan::column_positions;
 use crate::split::{SplitMap, gallop};
 
@@ -35,6 +37,17 @@ const MINUTE_BYTES: usize = 64;
 /// Entries between two looks at the stop flag while the plan is made.
 const CHECK_EVERY: usize = 8_192;
 
+/// Bytes of a piece of a trace read in one call (a slice), as the metadata
+/// estimates them; at least one row.
+const SLICE_BYTES: usize = 8 << 20;
+
+/// Rows of a piece read in one call, at most.
+const SLICE_ROWS: usize = 8_192;
+
+/// The message of the error of a walk that was cut because parts left the
+/// disk during it.
+pub const PARTS_LEFT: &str = "parts left the disk during the walk";
+
 /// The columns the walk reads itself to tell the copies of a span apart and to
 /// find the end of a trace in a part.
 const IDENTITY: [&str; 3] = [col::TRACE_ID, col::SPAN_ID, col::ARRIVAL];
@@ -44,9 +57,10 @@ const IDENTITY: [&str; 3] = [col::TRACE_ID, col::SPAN_ID, col::ARRIVAL];
 /// read cap is checked again as the reads are made.
 #[derive(Clone, Debug)]
 pub struct WholeLimits {
-    /// The stop flag, and the bytes of state the walk may hold for the
-    /// grouping of the buffers and for the trace in hand, the bytes of its
-    /// rows included.
+    /// The stop flag, and the bytes of state the walk may hold, all of it
+    /// together: 32 bytes for each buffered row, 16 for each part, 64 for each
+    /// minute of the plan and, for the trace in hand, 64 for each of its
+    /// spans, 160 and the bytes of its rows.
     pub scan: ScanLimits,
     /// Spans of the traces walked.
     pub max_spans: u64,
@@ -158,17 +172,23 @@ impl Snapshot {
             limits,
             names,
             kept: (0..columns.len()).collect(),
+            held: 0,
+            plan_bytes: Cell::new(0),
             to_ns,
             stats: &mut stats,
             each,
         };
         walk.parts_bytes()?;
-        let buffer = Buffer::build(&parts, &split, &limits.scan, to_ns, buffers, &internal)?;
-        let ids: Vec<TraceId> = buffer.traces.iter().map(|t| t.id).collect();
-        let plan = walk.plan(&buffer, &ids, from_ns)?;
+        let buffer = Buffer::build(&limits.scan, walk.base(), buffers, &internal)?;
+        walk.held = buffer.recs.len() * REC_BYTES;
+        let plan = walk.plan(&buffer, from_ns)?;
         let covered = choose(&plan, from_ns, limits)?;
+        drop(plan);
+        walk.plan_bytes.set(0);
         walk.stats.covered_from_ns = covered;
-        walk.buffer_phase(buffer, covered)?;
+        walk.buffer_phase(&buffer, covered)?;
+        let ids = buffer.into_ids();
+        walk.held = ids.len() * REC_BYTES;
         walk.part_phase(&ids, covered)?;
         drop(walk);
         Ok(stats)
@@ -261,96 +281,176 @@ struct Emit {
     others: Vec<u32>,
 }
 
-/// A trace of the buffers.
+/// One buffered row as the walk keeps it: the trace, the start and where the
+/// row is. The derived order is the one the buffer is sorted in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rec {
+    trace: [u8; 16],
+    start: i64,
+    batch: u32,
+    row: u32,
+}
+
+/// What the walk holds for each buffered row, for the whole walk: one [`Rec`],
+/// 32 bytes, in one vector. A trace is a run of equal ids in it and has no
+/// object of its own; after the buffers are handed out the vector keeps one
+/// record for each distinct trace.
+const REC_BYTES: usize = size_of::<Rec>();
+
+/// What the winning copies of the spans of one trace of the buffers hold while
+/// they are chosen, for each buffered row of the trace: a 32-byte copy record
+/// and a 48-byte entry.
+const SCRATCH_BYTES: usize = 32 + size_of::<Entry>();
+
+/// A buffered row of one trace, with what tells its copies apart.
+#[derive(Clone, Copy)]
+struct Cand {
+    span: [u8; 8],
+    arrival: u64,
+    start: i64,
+    batch: u32,
+    row: u32,
+}
+
+/// A trace of the buffers, put together from its run of records.
 struct BufTrace {
     id: TraceId,
-    /// Its rows are `entries[from..to]` of the grouping.
-    from: usize,
-    to: usize,
     /// The smallest start of the trace over the buffers and its parts.
     start: i64,
-    /// Spans by the buffers and the indexes of the parts.
+    /// Spans by the buffers (copies dropped) and the indexes of the parts.
     rows: u64,
     /// Rows of the trace in the buffers before copies were dropped.
     raw: u64,
     holders: Vec<u32>,
+    /// The winning buffered row of each span, by `(start, span id, batch,
+    /// row)`.
+    entries: Vec<Entry>,
 }
 
-/// The grouped buffers: only the traces that can start before the range ends.
+/// The buffered rows, as records sorted by `(trace, start, batch, row)`.
 struct Buffer {
     /// The buffered batches cut to the walk's columns.
     batches: Vec<RecordBatch>,
-    grouped: Grouped,
-    /// Sorted by trace id.
-    traces: Vec<BufTrace>,
-    /// Copies dropped inside the buffers, for the traces that lost some.
-    dropped: HashMap<TraceId, u64>,
+    /// The span id and arrival columns of each batch.
+    spans: Vec<(FixedSizeBinaryArray, UInt64Array)>,
+    recs: Vec<Rec>,
 }
 
 impl Buffer {
-    /// Two passes. The first holds a (trace id, start) pair for each buffered
-    /// row, and then, for each distinct trace, its earliest start and its row
-    /// count. A trace whose earliest start over the buffers and its parts is
-    /// not before `to_ns` is not in the range, whatever dropping copies does
-    /// to its start, so only the rows of the other traces are grouped.
+    /// Lists one record for each buffered row and sorts them in place, the
+    /// one allocation of `REC_BYTES` a row, charged before it is made. The
+    /// sort is not interrupted by the stop flag; it is one in-memory sort of
+    /// the records, which the engine's buffer limits keep to a few million.
     fn build(
+        limits: &ScanLimits,
+        base: usize,
+        buffers: Vec<Arc<RecordBatch>>,
+        internal: &[usize],
+    ) -> Result<Self> {
+        let total: usize = buffers.iter().map(|b| b.num_rows()).sum();
+        limits.check_state(base.saturating_add(total.saturating_mul(REC_BYTES)))?;
+        let mut recs: Vec<Rec> = Vec::with_capacity(total);
+        for (b, batch) in buffers.iter().enumerate() {
+            limits.check_stop()?;
+            let ids: &FixedSizeBinaryArray = column(batch, col::TRACE_ID)?;
+            let starts: &Int64Array = column(batch, col::START_NS)?;
+            for row in 0..ids.len() {
+                recs.push(Rec {
+                    trace: TraceId::from_slice(ids.value(row))?.0,
+                    start: starts.value(row),
+                    batch: b as u32,
+                    row: row as u32,
+                });
+            }
+        }
+        limits.check_stop()?;
+        recs.sort_unstable();
+        limits.check_stop()?;
+        let batches = buffers
+            .iter()
+            .map(|b| b.project(internal).map_err(Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        let mut spans = Vec::with_capacity(batches.len());
+        for b in &batches {
+            let ids: &FixedSizeBinaryArray = column(b, col::SPAN_ID)?;
+            let arrivals: &UInt64Array = column(b, col::ARRIVAL)?;
+            spans.push((ids.clone(), arrivals.clone()));
+        }
+        Ok(Self {
+            batches,
+            spans,
+            recs,
+        })
+    }
+
+    /// The traces left after the buffers are handed out, as one record each,
+    /// sorted by id; the batches are let go.
+    fn into_ids(self) -> Vec<Rec> {
+        let mut recs = self.recs;
+        recs.dedup_by_key(|r| r.trace);
+        recs.shrink_to_fit();
+        recs
+    }
+
+    /// One copy of each span of a trace's run: the occurrence with the
+    /// smallest `arrival`, and among equal ones the first in batch order (the
+    /// rule of the grouping the flush uses). Ordered by `(start, span id,
+    /// batch, row)`; not empty for a run that is not.
+    fn winners(&self, id: TraceId, run: &[Rec]) -> Result<Vec<Entry>> {
+        let mut c: Vec<Cand> = Vec::with_capacity(run.len());
+        for r in run {
+            let (spans, arrivals) = &self.spans[r.batch as usize];
+            c.push(Cand {
+                span: SpanId::from_slice(spans.value(r.row as usize))?.0,
+                arrival: arrivals.value(r.row as usize),
+                start: r.start,
+                batch: r.batch,
+                row: r.row,
+            });
+        }
+        c.sort_unstable_by_key(|x| (x.span, x.arrival, x.batch, x.row));
+        c.dedup_by(|later, kept| later.span == kept.span);
+        c.sort_unstable_by_key(|x| (x.start, x.span, x.batch, x.row));
+        Ok(c.into_iter()
+            .map(|x| Entry {
+                trace: id.0,
+                span: x.span,
+                start_ns: x.start,
+                arrival: x.arrival,
+                batch: x.batch,
+                row: x.row,
+            })
+            .collect())
+    }
+
+    /// Calls `each` for every trace of the buffers that can start before
+    /// `to_ns` (its earliest start over the buffers and its parts is below
+    /// it), in id order, with the parts that hold it. `held` is what the walk
+    /// holds at the moment, which the copies of one trace are charged on top
+    /// of before they are chosen. A trace that starts later than `to_ns` only
+    /// because copies were dropped is given too; the caller looks at `start`.
+    fn each_trace(
+        &self,
         parts: &[Arc<LivePart>],
         split: &SplitMap,
         limits: &ScanLimits,
         to_ns: i64,
-        buffers: Vec<Arc<RecordBatch>>,
-        internal: &[usize],
-    ) -> Result<Self> {
-        let base = parts.len() * PART_BYTES;
-        let cols = buffers
-            .iter()
-            .map(|b| SpanColumns::try_new(b))
-            .collect::<Result<Vec<_>>>()?;
-        // The first pass: one (trace id, start) pair for each buffered row,
-        // sorted, then one pair and one row count for each distinct trace.
-        // That is 24 bytes a row, twice while the sort merges.
-        let total: usize = buffers.iter().map(|b| b.num_rows()).sum();
-        let pair = size_of::<(TraceId, i64)>();
-        let merging = if total > CHECK_EVERY { 2 } else { 1 };
-        limits.check_state(base.saturating_add(total.saturating_mul(merging * pair)))?;
-        let mut firsts: Vec<(TraceId, i64)> = Vec::with_capacity(total);
-        for b in &buffers {
-            limits.check_stop()?;
-            let ids: &FixedSizeBinaryArray = column(b, col::TRACE_ID)?;
-            let starts: &Int64Array = column(b, col::START_NS)?;
-            for r in 0..ids.len() {
-                firsts.push((TraceId::from_slice(ids.value(r))?, starts.value(r)));
-            }
-        }
-        let mut check = || limits.check_stop();
-        sort_checked(&mut firsts, |a, b| a.cmp(b), &mut Some(&mut check))?;
-        let mut counts: Vec<u64> = Vec::new();
-        let mut distinct = 0usize;
-        for i in 0..firsts.len() {
-            if distinct > 0 && firsts[distinct - 1].0 == firsts[i].0 {
-                counts[distinct - 1] += 1;
-            } else {
-                firsts[distinct] = firsts[i];
-                counts.push(1);
-                distinct += 1;
-            }
-        }
-        firsts.truncate(distinct);
-
-        // The traces that can be in range, in id order, each with the parts
-        // that hold it: the split map's, or the one part whose index has it,
-        // found by a walk forward over the sorted indexes.
+        held: impl Fn() -> usize,
+        mut each: impl FnMut(BufTrace) -> Result<()>,
+    ) -> Result<()> {
         let mut cursors = vec![0usize; parts.len()];
-        let mut traces: Vec<BufTrace> = Vec::new();
-        for (n, &(id, first)) in firsts.iter().enumerate() {
-            if n.is_multiple_of(CHECK_EVERY) {
-                limits.check_stop()?;
-                limits.check_state(
-                    base + distinct * (pair + size_of::<u64>())
-                        + traces.len() * (size_of::<BufTrace>() + 16 + 56),
-                )?;
+        let mut i = 0;
+        while i < self.recs.len() {
+            limits.check_stop()?;
+            let at = i;
+            let key = self.recs[at].trace;
+            while i < self.recs.len() && self.recs[i].trace == key {
+                i += 1;
             }
-            let raw = counts[n];
+            let run = &self.recs[at..i];
+            let id = TraceId(key);
+            // The parts that hold it: the split map's, or the one part whose
+            // index has it, found by a walk forward over the sorted indexes.
             let holders: Vec<u32> = match split.holders(&id) {
                 Some(h) => h.to_vec(),
                 None => {
@@ -367,70 +467,28 @@ impl Buffer {
                 }
             };
             let mut start = i64::MAX;
-            let mut spans = 0u64;
+            let mut rows = 0u64;
             for &h in &holders {
                 let e = entry_of(parts, h as usize, id)?;
                 start = start.min(e.start_ns);
-                spans += u64::from(e.row_count);
+                rows += u64::from(e.row_count);
             }
-            if start.min(first) < to_ns {
-                traces.push(BufTrace {
-                    id,
-                    from: 0,
-                    to: 0,
-                    start,
-                    rows: spans,
-                    raw,
-                    holders,
-                });
+            // Not in the range, whatever dropping copies does to its start.
+            if start.min(run[0].start) >= to_ns {
+                continue;
             }
+            limits.check_state(held().saturating_add(run.len().saturating_mul(SCRATCH_BYTES)))?;
+            let entries = self.winners(id, run)?;
+            each(BufTrace {
+                id,
+                start: start.min(entries[0].start_ns),
+                rows: rows + entries.len() as u64,
+                raw: run.len() as u64,
+                holders,
+                entries,
+            })?;
         }
-        drop((firsts, counts));
-
-        let raw_rows: u64 = traces.iter().map(|t| t.raw).sum();
-        let kept = usize::try_from(raw_rows).unwrap_or(usize::MAX);
-        limits.check_state(
-            base.saturating_add(traces.len().saturating_mul(size_of::<BufTrace>() + 16 + 56))
-                .saturating_add(grouping_bytes_of(kept, traces.len())),
-        )?;
-        let mut check = || limits.check_stop();
-        let grouped = group_traces_where(
-            &cols,
-            Some(&mut check),
-            |t| traces.binary_search_by_key(t, |b| b.id.0).is_ok(),
-            kept,
-        )?;
-        drop(cols);
-        let batches = buffers
-            .iter()
-            .map(|b| b.project(internal).map_err(Error::from))
-            .collect::<Result<Vec<_>>>()?;
-
-        // A copy dropped by the grouping is counted for the trace that lost
-        // it.
-        let mut dropped = HashMap::new();
-        for r in &grouped.traces {
-            let Ok(i) = traces.binary_search_by_key(&r.trace_id, |b| b.id) else {
-                return Err(Error::corrupt("the grouping made a trace nobody asked for"));
-            };
-            let t = &mut traces[i];
-            let kept = (r.to - r.from) as u64;
-            t.from = r.from;
-            t.to = r.to;
-            t.start = t.start.min(r.start_ns);
-            t.rows += kept;
-            if t.raw > kept {
-                dropped.insert(t.id, t.raw - kept);
-            }
-        }
-        // Every trace asked for has a row; one that has none (a start in the
-        // parts only is impossible here) would hold an empty range.
-        Ok(Self {
-            batches,
-            grouped,
-            traces,
-            dropped,
-        })
+        Ok(())
     }
 }
 
@@ -442,6 +500,10 @@ struct Walk<'a, F> {
     names: Vec<String>,
     /// The positions of the asked columns in `names`.
     kept: Vec<usize>,
+    /// Bytes the walk holds for the records of the buffers.
+    held: usize,
+    /// Bytes the walk holds for the minutes of the plan.
+    plan_bytes: Cell<usize>,
     to_ns: i64,
     stats: &'a mut WholeStats,
     each: F,
@@ -459,9 +521,53 @@ struct Cur {
     over: bool,
 }
 
-/// The bytes a piece of `len` rows of `batch` stands for.
-fn piece_bytes(batch: &RecordBatch, len: usize) -> usize {
-    (batch.get_array_memory_size() as u128 * len as u128 / batch.num_rows().max(1) as u128) as usize
+/// The bytes rows `at..at + len` of `batch` hold by their own values, not by
+/// their share of the batch: for a string or binary column the bytes between
+/// the offsets of the rows and 4 or 8 for each offset, for a fixed-width
+/// column the width times the rows, one bit a row of validity where the column
+/// has nulls. A dictionary column counts its keys and, for its values, the
+/// share of the rows (the values are shared by every row of the batch).
+fn rows_bytes(batch: &RecordBatch, at: usize, len: usize) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|c| array_bytes(c.as_ref(), at, len))
+        .fold(0, usize::saturating_add)
+}
+
+fn offsets_bytes<O: Copy + Into<i64>>(offsets: &[O], at: usize, len: usize, width: usize) -> usize {
+    let (lo, hi): (i64, i64) = (offsets[at].into(), offsets[at + len].into());
+    usize::try_from(hi - lo)
+        .unwrap_or(0)
+        .saturating_add(len * width)
+}
+
+fn array_bytes(a: &dyn Array, at: usize, len: usize) -> usize {
+    let share = |bytes: usize| (bytes as u128 * len as u128 / a.len().max(1) as u128) as usize;
+    let validity = if a.null_count() > 0 {
+        len.div_ceil(8)
+    } else {
+        0
+    };
+    let own = if let Some(s) = a.as_string_opt::<i32>() {
+        offsets_bytes(s.value_offsets(), at, len, 4)
+    } else if let Some(s) = a.as_string_opt::<i64>() {
+        offsets_bytes(s.value_offsets(), at, len, 8)
+    } else if let Some(b) = a.as_binary_opt::<i32>() {
+        offsets_bytes(b.value_offsets(), at, len, 4)
+    } else if let Some(b) = a.as_binary_opt::<i64>() {
+        offsets_bytes(b.value_offsets(), at, len, 8)
+    } else if let Some(f) = a.as_fixed_size_binary_opt() {
+        f.value_length() as usize * len
+    } else if let Some(d) = a.as_any_dictionary_opt() {
+        let key = d.keys().data_type().primitive_width().unwrap_or(4);
+        key * len + share(d.values().get_array_memory_size())
+    } else if let Some(w) = a.data_type().primitive_width() {
+        w * len
+    } else {
+        share(a.get_array_memory_size())
+    };
+    own.saturating_add(validity)
 }
 
 fn batches_bytes(b: &[RecordBatch]) -> usize {
@@ -476,18 +582,29 @@ fn entry_of(parts: &[Arc<LivePart>], p: usize, id: TraceId) -> Result<TraceEntry
 }
 
 impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
+    /// Everything the walk holds besides the trace in hand: 16 bytes for each
+    /// part, the records of the buffers and the minutes of the plan. Every
+    /// check of a trace in hand starts from it, so the walk is held to its
+    /// state limit as a whole.
+    fn base(&self) -> usize {
+        self.parts.len() * PART_BYTES + self.held + self.plan_bytes.get()
+    }
+
     fn parts_bytes(&self) -> Result<()> {
-        self.limits.scan.check_state(self.parts.len() * PART_BYTES)
+        self.limits.scan.check_state(self.base())
     }
 
     /// Decides, from memory, whether part `p` emits the trace of `e`, with the
-    /// range `[lo, to)`.
-    fn classify(&self, buffered: &[TraceId], p: usize, e: &TraceEntry, lo: i64) -> Result<Verdict> {
+    /// range `[lo, to)`. `buffered` is sorted by trace id.
+    fn classify(&self, buffered: &[Rec], p: usize, e: &TraceEntry, lo: i64) -> Result<Verdict> {
         if e.start_ns < lo || e.start_ns >= self.to_ns {
             return Ok(Verdict::Skip);
         }
         // A buffered trace is emitted from the buffer.
-        if buffered.binary_search(&e.trace_id).is_ok() {
+        if buffered
+            .binary_search_by_key(&e.trace_id.0, |r| r.trace)
+            .is_ok()
+        {
             return Ok(Verdict::Skip);
         }
         let mut rows = u64::from(e.row_count);
@@ -526,9 +643,8 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
     /// allocated.
     fn bump(&self, plan: &mut BTreeMap<i64, Totals>, minute: i64, t: Totals) -> Result<()> {
         if !plan.contains_key(&minute) {
-            self.limits
-                .scan
-                .check_state(self.parts.len() * PART_BYTES + (plan.len() + 1) * MINUTE_BYTES)?;
+            self.plan_bytes.set((plan.len() + 1) * MINUTE_BYTES);
+            self.limits.scan.check_state(self.base())?;
         }
         plan.entry(minute).or_default().add(t);
         Ok(())
@@ -536,31 +652,33 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
 
     /// The spans, split reads and evicted reads of each minute of trace
     /// start, in memory only.
-    fn plan(
-        &self,
-        buffer: &Buffer,
-        ids: &[TraceId],
-        from_ns: i64,
-    ) -> Result<BTreeMap<i64, Totals>> {
+    fn plan(&self, buffer: &Buffer, from_ns: i64) -> Result<BTreeMap<i64, Totals>> {
         let stop = &self.limits.scan;
         let mut plan: BTreeMap<i64, Totals> = BTreeMap::new();
-        for t in &buffer.traces {
-            if t.start < from_ns
-                || t.start >= self.to_ns
-                || t.rows > u64::from(self.limits.max_trace_spans)
-            {
-                continue;
-            }
-            self.bump(
-                &mut plan,
-                minute_of(t.start),
-                Totals {
-                    spans: t.rows,
-                    split: t.holders.len() as u64,
-                    evicted: self.evicted(&t.holders),
-                },
-            )?;
-        }
+        buffer.each_trace(
+            self.parts,
+            self.split,
+            stop,
+            self.to_ns,
+            || self.base(),
+            |t| {
+                if t.start < from_ns
+                    || t.start >= self.to_ns
+                    || t.rows > u64::from(self.limits.max_trace_spans)
+                {
+                    return Ok(());
+                }
+                self.bump(
+                    &mut plan,
+                    minute_of(t.start),
+                    Totals {
+                        spans: t.rows,
+                        split: t.holders.len() as u64,
+                        evicted: self.evicted(&t.holders),
+                    },
+                )
+            },
+        )?;
         let mut seen = 0usize;
         for (p, part) in self.parts.iter().enumerate() {
             if part.meta.min_start_ns >= self.to_ns || part.reader.max_start_ns()? < from_ns {
@@ -571,7 +689,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                 if seen.is_multiple_of(CHECK_EVERY) {
                     stop.check_stop()?;
                 }
-                if let Verdict::Emit(em) = self.classify(ids, p, e, from_ns)? {
+                if let Verdict::Emit(em) = self.classify(&buffer.recs, p, e, from_ns)? {
                     self.bump(
                         &mut plan,
                         minute_of(e.start_ns),
@@ -584,49 +702,50 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                 }
             }
         }
-        stop.check_state(self.parts.len() * PART_BYTES + plan.len() * MINUTE_BYTES)?;
+        self.plan_bytes.set(plan.len() * MINUTE_BYTES);
+        stop.check_state(self.base())?;
         Ok(plan)
     }
 
     /// The traces of the buffers, each put together with its parts' rows.
-    /// Consumes the buffer: nothing of it is held afterwards.
-    fn buffer_phase(&mut self, buffer: Buffer, covered: i64) -> Result<()> {
-        let base = self.parts.len() * PART_BYTES;
-        for t in &buffer.traces {
-            if t.start < covered || t.start >= self.to_ns {
-                continue;
-            }
-            self.limits.scan.check_stop()?;
-            if t.rows > u64::from(self.limits.max_trace_spans) {
-                self.stats.traces_over_cap += 1;
-                self.stats.spans_in_traces_over_cap += t.rows;
-                continue;
-            }
-            self.charge(base, t.rows)?;
-            let mut sources = Vec::with_capacity(t.holders.len());
-            let mut held = 0usize;
-            for &h in &t.holders {
-                let got = self.read_holder(h as usize, t.id)?;
-                held = held.saturating_add(batches_bytes(&got));
-                sources.push((h as usize, got));
-                if self.bytes_over(base, t.rows, held) {
-                    break;
+    fn buffer_phase(&mut self, buffer: &Buffer, covered: i64) -> Result<()> {
+        let base = self.base();
+        let (parts, split, limits, to_ns) = (self.parts, self.split, self.limits, self.to_ns);
+        buffer.each_trace(
+            parts,
+            split,
+            &limits.scan,
+            to_ns,
+            || base,
+            |t| {
+                if t.start < covered || t.start >= to_ns {
+                    return Ok(());
                 }
-            }
-            if self.bytes_over(base, t.rows, held) {
-                self.stats.traces_over_cap += 1;
-                self.stats.spans_in_traces_over_cap += t.rows;
-                continue;
-            }
-            self.stats.duplicates_dropped += buffer.dropped.get(&t.id).copied().unwrap_or(0);
-            let rows = &buffer.grouped.entries[t.from..t.to];
-            self.assemble(t.id, sources, Some((&buffer.batches, rows)))?;
-        }
-        Ok(())
+                if t.rows > u64::from(limits.max_trace_spans) {
+                    self.stats.traces_over_cap += 1;
+                    self.stats.spans_in_traces_over_cap += t.rows;
+                    return Ok(());
+                }
+                self.charge(base, t.rows)?;
+                let mut sources = Vec::with_capacity(t.holders.len());
+                let mut held = 0usize;
+                for &h in &t.holders {
+                    let Some(got) = self.read_piece(base, h as usize, t.id, t.rows, held)? else {
+                        self.stats.traces_over_cap += 1;
+                        self.stats.spans_in_traces_over_cap += t.rows;
+                        return Ok(());
+                    };
+                    held = held.saturating_add(batches_bytes(&got));
+                    sources.push((h as usize, got));
+                }
+                self.stats.duplicates_dropped += t.raw - t.entries.len() as u64;
+                self.assemble(t.id, sources, Some((&buffer.batches, &t.entries)))
+            },
+        )
     }
 
     /// The parts, in list order; a trace is emitted by its earliest holder.
-    fn part_phase(&mut self, buffered: &[TraceId], covered: i64) -> Result<()> {
+    fn part_phase(&mut self, buffered: &[Rec], covered: i64) -> Result<()> {
         let parts = self.parts;
         for (p, part) in parts.iter().enumerate() {
             if part.meta.min_start_ns >= self.to_ns || part.reader.max_start_ns()? < covered {
@@ -640,7 +759,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                 start_ns_min: Some(covered),
                 start_ns_max: None,
             })?;
-            let base = parts.len() * PART_BYTES + scan.row_groups_read() * GROUP_BYTES;
+            let base = self.base() + scan.row_groups_read() * GROUP_BYTES;
             self.limits.scan.check_state(base)?;
             let mut cur: Option<Cur> = None;
             let mut skipping: Option<TraceId> = None;
@@ -712,10 +831,13 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
             if over {
                 break;
             }
-            let got = self.read_holder(h as usize, c.id)?;
-            held = held.saturating_add(batches_bytes(&got));
-            over = self.bytes_over(base, rows, held);
-            sources.push((h as usize, got));
+            match self.read_piece(base, h as usize, c.id, rows, held)? {
+                Some(got) => {
+                    held = held.saturating_add(batches_bytes(&got));
+                    sources.push((h as usize, got));
+                }
+                None => over = true,
+            }
         }
         if over {
             self.stats.traces_over_cap += 1;
@@ -732,7 +854,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         if c.over {
             return;
         }
-        c.bytes = c.bytes.saturating_add(piece_bytes(batch, len));
+        c.bytes = c.bytes.saturating_add(rows_bytes(batch, at, len));
         if self.bytes_over(base, c.emit.rows, c.bytes) {
             c.over = true;
             c.pieces = Vec::new();
@@ -763,26 +885,68 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         )
     }
 
-    /// Reads a trace from a part other than its emitter.
-    fn read_holder(&mut self, h: usize, id: TraceId) -> Result<Vec<RecordBatch>> {
+    /// Reads the rows of trace `id` from part `h`, a part other than its
+    /// emitter, for a trace of `rows` spans of which `held` bytes are in hand.
+    /// `None` when the piece cannot fit in what is left of the state limit:
+    /// first by the estimate of the part's metadata (the stored bytes of the
+    /// row groups it touches, pro rata by rows), in which case nothing is
+    /// read; then by the real bytes, after each slice of the read (a slice is
+    /// the rows the estimate puts at 8 MiB, at least 1 and at most 8,192), so
+    /// that what is held passes the limit by at most one slice.
+    fn read_piece(
+        &mut self,
+        base: usize,
+        h: usize,
+        id: TraceId,
+        rows: u64,
+        held: usize,
+    ) -> Result<Option<Vec<RecordBatch>>> {
         self.limits.scan.check_stop()?;
-        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
         let part = &self.parts[h];
+        let entry = entry_of(self.parts, h, id)?;
         // The plan counted these from memory; a part can leave the disk after
-        // that, so the cap holds at read time too.
+        // that, so the cap holds at read time too (the estimate below makes
+        // store calls on a part that is off the disk).
         if part.is_evicted() {
             if self.stats.evicted_reads >= self.limits.max_evicted_reads {
                 return Err(Error::unavailable(format!(
-                    "parts left the disk during the walk: more than {} reads from parts that \
-                     are off the disk; try again",
+                    "{PARTS_LEFT}: more than {} reads from parts that are off the disk; try \
+                     again",
                     self.limits.max_evicted_reads
                 )));
             }
             self.stats.evicted_reads += 1;
         }
-        let got = part.reader.read_trace(id, Some(&names))?;
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        let estimate = part
+            .reader
+            .estimated_trace_bytes(id, Some(&names))?
+            .ok_or_else(|| Error::corrupt("a part's index has a trace its reader does not"))?;
+        let estimate = usize::try_from(estimate).unwrap_or(usize::MAX);
+        if self.bytes_over(base, rows, held.saturating_add(estimate)) {
+            return Ok(None);
+        }
         self.stats.split_reads += 1;
-        got.ok_or_else(|| Error::corrupt("a part's index has a trace its reader does not"))
+        let total = u64::from(entry.row_count);
+        let per_row = (estimate / entry.row_count.max(1) as usize).max(1);
+        let slice = (SLICE_BYTES / per_row).clamp(1, SLICE_ROWS) as u64;
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        let mut at = 0u64;
+        while at < total {
+            self.limits.scan.check_stop()?;
+            let take = slice.min(total - at);
+            let got = part
+                .reader
+                .read_rows(entry.first_row + at, take, Some(&names))?;
+            bytes = bytes.saturating_add(batches_bytes(&got));
+            out.extend(got);
+            if self.bytes_over(base, rows, held.saturating_add(bytes)) {
+                return Ok(None);
+            }
+            at += take;
+        }
+        Ok(Some(out))
     }
 
     /// Picks the winning copy of each span of a trace from its sources (parts
@@ -860,5 +1024,46 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
             batches: &out,
             rows: &rows,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
+
+    /// A batch of one row of 1 MiB and 4,000 rows of 2 bytes: the huge row is
+    /// charged about its own size, a small neighbour about its own, whatever
+    /// the share of the batch is.
+    #[test]
+    fn rows_are_charged_by_their_own_bytes_not_by_their_share_of_the_batch() {
+        let mut texts: Vec<String> = vec!["x".repeat(1 << 20)];
+        texts.extend((0..4_000).map(|_| "ab".to_owned()));
+        let n = texts.len();
+        let blobs: Vec<Option<&[u8]>> = (0..n)
+            .map(|i| if i % 2 == 0 { Some(&b"abcd"[..]) } else { None })
+            .collect();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("text", Arc::new(StringArray::from(texts)) as ArrayRef),
+            (
+                "n",
+                Arc::new(Int64Array::from_iter_values(0..n as i64)) as ArrayRef,
+            ),
+            ("blob", Arc::new(LargeBinaryArray::from(blobs)) as ArrayRef),
+        ])
+        .unwrap();
+        let share = batch.get_array_memory_size() / n;
+        let huge = rows_bytes(&batch, 0, 1);
+        let small = rows_bytes(&batch, 1, 1);
+        assert!((1 << 20..(1 << 20) + 64).contains(&huge), "huge: {huge}");
+        assert!(small < 64, "small: {small}");
+        assert!(share > small * 4, "the share would be {share}");
+        // 3 columns: the text and its 4-byte offset, 8 bytes of integer, the
+        // 4 bytes of a blob and its 8-byte offset (row 2), and a validity
+        // bit a row.
+        assert_eq!(rows_bytes(&batch, 2, 1), 2 + 4 + 8 + 4 + 8 + 1);
+        assert_eq!(rows_bytes(&batch, 1, 1), 2 + 4 + 8 + 8 + 1);
+        let all = rows_bytes(&batch, 0, n);
+        assert!(all >= huge + small * 3_000, "all: {all}");
     }
 }

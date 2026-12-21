@@ -552,9 +552,10 @@ fn a_trace_in_hand_is_bounded_in_bytes() {
     }
 }
 
-/// The buffers are grouped whole whatever the range: rows that start far
-/// outside it are charged to the state limit, so a busy buffer refuses a walk
-/// of a range that holds no buffered trace at all.
+/// Every buffered row is listed whatever the range (32 bytes a row), but the
+/// copies of the traces outside the range are not chosen, so 20,000 rows that
+/// start far outside it do not refuse a walk of a range that holds none of
+/// them under a limit of 1 MiB.
 #[test]
 fn buffered_rows_outside_the_range_do_not_refuse_a_walk() {
     let dir = tempfile::tempdir().unwrap();
@@ -652,27 +653,29 @@ fn a_trace_over_the_byte_limit_is_dropped_and_the_walk_goes_on() {
 /// default buffers hold up to 512 MiB (two flush thresholds of 256 MiB); here
 /// both are divided by 256: 1 MiB of state, 2 MiB of buffer, and the flush
 /// threshold is above the limit so that nothing flushes. The buffer is filled
-/// with traces of 20 small spans until the engine refuses more, and the whole
-/// range is walked.
-#[test]
-fn a_full_buffer_is_walkable_under_the_scaled_state_limit() {
+/// with traces of `spans` small spans until the engine refuses more, and the
+/// whole range is walked. The walk holds 32 bytes for each buffered row, and
+/// nothing for a trace of its own, so the shape of the traces does not change
+/// what it needs.
+fn full_buffer_is_walkable(spans: u64) {
     let dir = tempfile::tempdir().unwrap();
     let mut o = opts(dir.path());
     o.max_buffered_bytes = 2 << 20;
     o.buffer_bytes = 4 << 20;
     let e = open(o);
     let mut traces = 0u128;
-    // 25 traces in each request: a request has a fixed cost of its own.
+    // About 500 spans in each request: a request has a fixed cost of its own.
+    let per_request = (500 / spans) as u128;
     loop {
-        let spans: Vec<TSpan> = (traces + 1..=traces + 25)
+        let batch: Vec<TSpan> = (traces + 1..=traces + per_request)
             .flat_map(|t| {
-                (0..20u64).map(move |k| TSpan::new(t, k + 1, 100 + (t * 20) as i64 + k as i64))
+                (0..spans).map(move |k| TSpan::new(t, k + 1, 100 + (t as u64 * spans + k) as i64))
             })
             .collect();
-        if ingest(&e, &spans).is_err() {
+        if ingest(&e, &batch).is_err() {
             break;
         }
-        traces += 25;
+        traces += per_request;
     }
     let buffered = e.stats().buffered_bytes;
     assert!(
@@ -681,7 +684,7 @@ fn a_full_buffer_is_walkable_under_the_scaled_state_limit() {
     );
     assert_eq!(e.stats().parts, 0, "nothing flushed");
     let snap = e.snapshot();
-    let rows = traces as u64 * 20;
+    let rows = traces as u64 * spans;
     let least = |to: i64| {
         let (mut lo, mut hi) = (1usize, 1usize << 30);
         while lo < hi {
@@ -698,11 +701,16 @@ fn a_full_buffer_is_walkable_under_the_scaled_state_limit() {
     };
     let all = least(i64::MAX);
     eprintln!(
-        "{rows} buffered rows ({buffered} bytes, {} a row): the walk needs {all} bytes of state, \
-         {} a row; with a range that holds none of them {} bytes",
+        "{spans}-span traces: {rows} buffered rows ({buffered} bytes, {} a row): the walk needs \
+         {all} bytes of state, {} a row; with a range that holds none of them {} bytes",
         buffered as u64 / rows,
         all as u64 / rows,
         least(1)
+    );
+    let rows_bytes = rows as usize * 32;
+    assert!(
+        (rows_bytes..rows_bytes + 4_096).contains(&all),
+        "{all} bytes for {rows} rows of 32 bytes"
     );
     let mut l = limits();
     l.scan.state_bytes = 1 << 20;
@@ -710,6 +718,16 @@ fn a_full_buffer_is_walkable_under_the_scaled_state_limit() {
         .unwrap_or_else(|err| panic!("a full buffer under a state limit of 1 MiB: {err}"));
     assert_eq!((st.traces, st.spans), (traces as u64, rows));
     assert_eq!(got.len() as u128, traces);
+}
+
+#[test]
+fn a_full_buffer_is_walkable_under_the_scaled_state_limit() {
+    full_buffer_is_walkable(20);
+}
+
+#[test]
+fn a_full_buffer_of_one_span_traces_is_walkable_under_the_scaled_state_limit() {
+    full_buffer_is_walkable(1);
 }
 
 /// A stop and an error of the callback in each phase, and a damaged part:

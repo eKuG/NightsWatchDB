@@ -64,7 +64,7 @@ pub use query::{
 };
 pub use scan::ScanLimits;
 pub use search::{SearchHit, SearchQuery, SearchResults, SearchStats};
-pub use whole::{WholeLimits, WholeStats, WholeTrace};
+pub use whole::{PARTS_LEFT, WholeLimits, WholeStats, WholeTrace};
 
 /// Limits of a search. `max_confirm_bytes` is one budget for all the parts of
 /// one engine search.
