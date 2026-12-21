@@ -632,9 +632,11 @@ three counters. The same spans in any order, added in any order of traces,
 give the same result. Each trace must be added once, whole: a trace added
 twice counts twice. After `add_trace` has returned an error the graph is spent:
 every later `add_trace` returns an error, and the caller must drop the graph
-and not call `finish` on it (the trace that failed has made its entities but
-not its edges). `finish` keeps its signature and cannot tell. This section is the rules of one trace. Which traces
-belong to a range, and the limits of a request, are not decided here.
+and not call `finish` on it (past the entity cap the trace that failed has
+made its entities but not its edges; past the edge cap it has made both).
+`finish` keeps its signature and cannot tell. This section is the rules of one
+trace. Which traces belong to a range, and the limits of a request, are not
+decided here.
 
 `graph_spans` builds the `GraphSpan` rows the rules read from batches that
 hold `GRAPH_COLUMNS` by name (a missing or mistyped column is `Corrupt`).
@@ -661,8 +663,9 @@ hold `GRAPH_COLUMNS` by name (a missing or mistyped column is `Corrupt`).
   `messaging.destination`, `messaging.operation.type`, `messaging.operation`,
   `gen_ai.transfer.target.name`. `net.host.*` is never read. `attrs` is
   parsed only for CLIENT, PRODUCER and CONSUMER spans and for the outermost
-  span of a tool chain that has an agent context; no other span has its
-  attributes touched. So the peer, database and messaging attributes count
+  span of a tool chain that has a caller agent (an in-process agent span among
+  its ancestors, in any service) and is not the far side of a tool call; no
+  other span has its attributes touched. So the peer, database and messaging attributes count
   only on CLIENT, PRODUCER and CONSUMER spans: an INTERNAL or SERVER span that
   carries messaging attributes gives nothing. Model identity comes from
   columns and has no such limit.
@@ -677,30 +680,43 @@ hold `GRAPH_COLUMNS` by name (a missing or mistyped column is `Corrupt`).
   PRODUCER with its HTTP client child is one publish, and neither draws an
   `external`. A CONSUMER is never a member. Known limit: an INTERNAL span
   without model identity between two client spans splits a chain, so the two
-  halves are two calls. The identity of a chain is that of its first span with
+  halves are two calls. Known limit: the HTTP client child of a CONSUMER span
+  is a call of its own and draws an `external`, because the span kinds do not
+  say whether a consumer's client child is a call made while it processes a
+  message or the transport of its poll. The identity of a chain is that of its first span with
   one, from the outermost inward (shallowest, then earliest start, then span
   id); for a chain with messaging identity the operation type and the kind are
-  those of the span that gave the identity. The peer name (for `external`) is
+  those of the span that gave the identity, and a chain with database identity
+  gives the database call and nothing from messaging. The peer name (for `external`) is
   taken the same way: from the first span, in that order, that has one. A chain
   is answered by the services of the children of its spans that are SERVER, or
   belong to another service whatever their kind. Its error and duration are
   those of its outermost span.
 - A tool chain is the same for spans with operation `execute_tool` that are
   INTERNAL or CLIENT. Its tool name is the first one from the outermost span
-  inward; with none, the chain is counted in `unnamed_calls` and draws no
-  edge. A tool chain whose outermost span is the child of a SERVER
-  `execute_tool` span (the far side of an MCP call, already counted by the
-  caller) gives nothing: no edge, no tool entity. A SERVER `execute_tool` span
+  inward; with none, the chain is counted in `unnamed_calls` and makes no tool
+  entity and no `uses` edge (its transfer target, if any, still draws a
+  handoff). A tool chain whose outermost span has a SERVER `execute_tool` span
+  among its ancestors, as far up as the spans stay in its own service (the far
+  side of an MCP call, already counted by the caller), gives nothing: no edge,
+  no tool entity. A SERVER `execute_tool` span
   is in no tool chain.
 - An in-process agent span has operation `invoke_agent`, a kind other than
   CLIENT and an agent name. The caller agent of an in-process agent span and
   of a tool chain (for a handoff) is the nearest in-process agent span among
   all ancestors, whatever their service; without one, a span with its own agent
   name has that agent, except a CLIENT `invoke_agent` span, whose name is its
-  callee's. The agent context of a model call or a tool (for `uses`) is found
-  the same way but stops at a service boundary: only the span itself and the
-  ancestors of its own service count, so a plain service called by an agent
-  keeps its own `calls` edge to its model. An agent is (service, agent name).
+  callee's. The agent context of a model call or a tool (for `uses`) is the
+  nearest in-process agent span among the span itself and its ancestors, going
+  up only while the spans belong to the span's own service: the search stops at
+  the first span of another service and at a span with no service, and does not
+  resume above it. A span's own agent name stands for an agent only when no
+  in-process agent span is above it in any service. So a plain service called
+  by an agent keeps its own `calls` edge to its model, even when its spans
+  carry the agent's name. Known limit: a handoff never draws an
+  agent invoking itself, so a same-name agent of a called service that is not
+  below the tool span is not reached by a handoff from under the caller agent
+  of that name. An agent is (service, agent name).
 - Duration is `end - start`, and 0 when that is negative. An error is status
   code ERROR.
 
@@ -726,7 +742,7 @@ The id is XXH3-128 over the type and each identity attribute (name and text).
 
 `first_ns` and `last_ns` are the earliest start and the latest end of the
 spans that showed the entity. A resource is parsed once per distinct bytes in a
-`Graph`; its entities and `on` edges are made when a span of the trace carries
+`Graph` while the resource cache holds it (see below); its entities and `on` edges are made when a span of the trace carries
 it.
 
 ### Edges
@@ -740,7 +756,7 @@ For every call chain, of service A:
 | Identity | Answered by | Edges |
 |---|---|---|
 | none | services B1..Bn | `calls` A to each distinct Bi (A to A is a self loop) |
-| none | nobody | `calls` A to `external` by the outermost span's peer name; with no name, count `unnamed_calls` |
+| none | nobody | `calls` A to `external` by the peer name of the first span that has one, from the outermost inward; with no name, count `unnamed_calls` |
 | database | any | `calls` A to the database, and A to each answering service other than A |
 | model | any | `uses` agent to model when the chain has an agent context in its own service, else `calls` A to model; and `calls` A to each answering service other than A |
 | remote agent | no in-process agent span of that name below the chain, in any service | the remote agent; `invokes` from the caller agent, else `calls` from A; and `calls` A to each answering service other than A |
@@ -755,7 +771,7 @@ For every call chain, of service A:
 | (none) | type `settle`: nothing. A destination with no name, or kind CLIENT with no type: count `unnamed_calls` |
 | `runs` | service to agent: one per in-process agent span |
 | `invokes` | agent to agent: an in-process agent span whose caller agent (the agent context of its parent, across services) is another agent |
-| `invokes` | a tool chain whose outermost span has `gen_ai.transfer.target.name` T and a caller agent G, in five ordered steps: (1) T is G's own name: nothing; (2) an in-process agent span named T has G as caller agent: nothing, ancestry drew it; (3) an ancestor of the tool span is an in-process agent span named T (a handoff back): G to that agent, the nearest one; (4) the in-process agent span named T with the earliest start at or after the tool span's start (ties by span id): G to it; (5) G to the unresolved agent T |
+| `invokes` | a tool chain whose outermost span has `gen_ai.transfer.target.name` T and a caller agent G, in five ordered steps: (1) T is G's own name: nothing; (2) an in-process agent span named T has G as caller agent: nothing, ancestry drew it; (3) an ancestor of the tool span is an in-process agent span named T (a handoff back): G to that agent, the nearest one, and nothing when that agent is G; (4) the in-process agent span named T with the earliest start at or after the tool span's start (ties by span id): G to it, and nothing when it is G; (5) G to the unresolved agent T |
 | `uses` | agent to tool, once per tool chain with an agent context in its own service, from the outermost span; a chain with no such agent context makes the tool entity only |
 | `on` | service to pod (else host), pod to node, pod to workload, workload to namespace, namespace to cluster, from the entities of one resource; only when both ends exist |
 

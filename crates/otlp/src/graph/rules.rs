@@ -441,6 +441,9 @@ pub(super) fn derive<'s>(
     let mut inner_own = vec![NONE; n];
     let mut ctx = vec![NONE; n];
     let mut ctx_own = vec![NONE; n];
+    // Whether a SERVER `execute_tool` span is above, through spans of the
+    // span's own service: the far side of a tool call.
+    let mut far_side = vec![false; n];
     for &i in &pre {
         let i = i as usize;
         let p = parent[i];
@@ -471,11 +474,19 @@ pub(super) fn derive<'s>(
         } else {
             inner[i]
         };
-        ctx_own[i] = if inner_own[i] == NONE {
+        // The span's own name stands in for an agent span only when no
+        // in-process agent is above it in any service: a name that a called
+        // service carries (propagated context) is not an agent of that service.
+        ctx_own[i] = if inner_own[i] != NONE {
+            inner_own[i]
+        } else if inner[i] == NONE {
             named_own.unwrap_or(NONE)
         } else {
-            inner_own[i]
+            NONE
         };
+        far_side[i] = p != NONE
+            && ((kind[p as usize] == SERVER && sp[p as usize].operation == Some("execute_tool"))
+                || (svc[p as usize] == svc[i] && far_side[p as usize]));
     }
     let mut named: HashMap<&str, Named> = HashMap::new();
     let mut caller_of: HashSet<(&str, u32)> = HashSet::new();
@@ -666,9 +677,12 @@ pub(super) fn derive<'s>(
         let row = (p, svc[i], sp[i].start_ns, i as u32);
         if chain_of[p as usize] != NONE {
             // A chain member's children answer the chain.
+            let best = chains[chain_of[p as usize] as usize].best;
             if kind[p as usize] == PRODUCER
                 && kind[i] == SERVER
                 && ident_of[p as usize] == ID_MESSAGING
+                && best != NONE
+                && ident_of[best as usize] == ID_MESSAGING
             {
                 consumes.push(row);
             }
@@ -791,12 +805,7 @@ pub(super) fn derive<'s>(
     let mut open: HashMap<&str, Vec<u32>> = HashMap::new();
     for tool in &tools {
         let o = tool.outer;
-        // The far side of a tool call: a SERVER `execute_tool` span above.
-        let p = parent[o];
-        if p != NONE
-            && kind[p as usize] == SERVER
-            && sp[p as usize].operation == Some("execute_tool")
-        {
+        if far_side[o] {
             continue;
         }
         let (s, e) = (sp[o].start_ns, sp[o].end_ns);
@@ -850,7 +859,12 @@ pub(super) fn derive<'s>(
                 .partition_point(|&j| sp[j as usize].start_ns < s);
             nm.by_start.get(k).map(|&j| inner[j as usize])
         });
-        let dst = match ancestor.or(next) {
+        // A handoff never draws an agent invoking itself.
+        let found = ancestor.or(next);
+        if found == Some(g) {
+            continue;
+        }
+        let dst = match found {
             Some(a) => {
                 let t = &agents[a as usize];
                 touch_agent(out, &svcs, t, s, e);

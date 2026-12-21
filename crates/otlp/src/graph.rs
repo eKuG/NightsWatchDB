@@ -415,8 +415,8 @@ impl Graph {
     /// [`Error::InvalidArgument`] telling the caller to narrow the range. The
     /// graph is then spent: the sets only grow, so every later `add_trace`
     /// fails too, and the caller must drop the graph and not call
-    /// [`Graph::finish`] on it (the failing trace has made its entities but
-    /// not its edges).
+    /// [`Graph::finish`] on it (past the entity cap the failing trace has made
+    /// its entities but not its edges; past the edge cap it has made both).
     ///
     /// The cap is passed exactly when the entities or the edges of all the
     /// traces added so far exceed it, so whether it is passed does not depend
