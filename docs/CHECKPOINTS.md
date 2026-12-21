@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [█████████████░░░]  13 of 16 checkpoints
+Progress  [██████████████░░]  14 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |
@@ -24,7 +24,7 @@ Progress  [█████████████░░░]  13 of 16 checkpoin
 | 11 | OTel-Arrow door | done |
 | 12 | Semantic-convention mapping | done |
 | 13 | Object-store backend | done |
-| 14 | Entity graph | |
+| 14 | Entity graph | done |
 | 15 | Profiles | |
 
 Benchmarks against the baseline are re-run when a checkpoint changes the
@@ -3236,3 +3236,421 @@ At start one line names the bucket (scheme, container and prefix only; a query
 string or user info in the URL is never printed) and the two bounds. To see
 the disk become small, add `--local-bytes 1`: the parts leave the disk, the
 answers do not change, and `bucket_requests` shows ranged reads.
+
+## Checkpoint 14: entity graph
+
+A trace shows one request from the inside. This checkpoint answers a question
+across traces: which services, hosts, databases, queues, models, agents and
+tools exist in a time range, and who calls whom. Two read routes,
+`GET /api/v1/graph` and `GET /api/v1/entities`, return the entities seen in a
+range and the edges between them. An edge has a count, the errors, the sum and
+the greatest of the durations, and up to three example trace ids. With `root`,
+`depth` and `direction` the graph route walks outward from one entity.
+
+Nothing is stored for it. The part format did not change, so every existing
+data directory and bucket is read as before, and no data needs converting. The
+answer is derived at read time from the spans already stored.
+
+The pass mark was set before the work: the answer for a recorded run of the
+load generator's topology profile must equal the generator's own account of
+what it sent (every caller and callee with count, errors, duration sum and
+greatest; agent, tool and model use; resources; nothing beside them), with the
+data in parts and in the buffer, after flushes, and after a merge. Result:
+met (see "Checked against the truth file").
+
+What was built:
+
+- **Whole traces in the engine.** `Snapshot::whole_traces` hands out every
+  whole trace of a range, with one copy of each span, as Arrow rows. It knows
+  nothing about OTLP.
+- **The graph in the OTLP crate.** `nwdb_otlp::graph` is a pure function: one
+  whole trace goes in, entities and edges go into an accumulator.
+- **The server joins them.** The two routes, one flag (`--graph-max-spans`,
+  default 20,000,000) and six counters in `/api/v1/stats`. No new dependency
+  between crates.
+- **The load generator.** `tracegen --topology` is a fixed, seeded world of
+  eight services, five trace shapes and three kinds of nested client spans,
+  with a paced mode and a truth file of what was sent.
+- **A check script.** `scripts/graph-check.sh` sends a paced run of the
+  topology profile to two real servers and compares both routes with the
+  generator's truth file, through a new graph mode of `bench/compare`. It runs
+  in CI as the job `graph`.
+
+The reference for the routes is the "Entity graph" section of the server
+README; the rules are in the "Graph" section of the README of `nwdb-otlp`, and
+the walk is in the "Whole traces" section of the README of `nwdb-engine`.
+
+### How it works
+
+**What a range holds.** A trace is in a range when its earliest span start,
+over every part and buffer that holds it, is in the range. This is the rule of
+the trace list. The trace is then taken whole, with one copy of each span. So a
+long run counts in the range it started in, and the last time of an entity can
+lie after the end of the range.
+
+**Why it is derived at read.** A flush places a trace by its earliest span in
+that flush, and merges never cross a window, so a trace can stay spread over
+two windows for ever. A table written per part would lose edges for good. A new
+file or column would also make every older data directory unreadable, and there
+is no migration before a release. At read time the engine can put a trace
+together from every part and buffer that holds it. A stored table would be a
+cache of the same function, and it would be built only if a measurement of long
+ranges asked for it. The measurement did not ask for it (see "Measurements").
+
+**One call is a chain.** Instrumentation nests client spans: an HTTP span under
+a chat span, under a database client, an outbound proxy span. Drawn span by
+span, that is several calls. A call is a chain of client spans of one service,
+however deep they nest. The members of a chain are CLIENT spans, PRODUCER spans
+and INTERNAL spans that carry a model. One tool use is a chain of tool spans in
+the same way. The chain is answered by the services of its children, or it is a
+call to a database, a queue, a model, an agent or an `external` peer.
+
+**Where names come from.** An entity's identity is the value as text, so a port
+sent as a number and as a string is one entity. Peer names are read from the
+span's own attributes by a fixed list of names. The general table of older
+attribute names is not used for them, because it maps the host a client runs
+on to the server address. Entity types are open strings, because the upstream
+entity types are still changing. The id is XXH3-128 over the type and the
+identity attribute names and values. An in-process agent is one node per
+service. A span's agent, for model and tool use, is looked for only inside its
+own service. A span's own agent name stands for an agent only when no
+in-process agent span is above the span in any service; below an agent of
+another service a span has no agent, and its model call is drawn from its
+service. An agent that invokes an agent in another service is still drawn
+across the boundary, but a handoff never draws an agent invoking itself.
+
+**What bounds a query.** The work of a graph query is bounded before it reads:
+spans, reads of a trace's other pieces and reads from parts off the disk are
+counted from memory per minute of trace start. When a cap would be passed, the
+start of the covered range moves later to a minute boundary, and the answer
+states it in `covered_from_ns`. One graph query runs at a time, on both routes
+together; a second is refused with 503. A query is stopped after 30 s, when its
+client goes away, and at shutdown. The stop belongs to the walk, not to the
+request, so a client that leaves does not leave a walk running.
+
+Memory is bounded in the same way. The buffers cost one 32-byte record for each
+buffered row in one vector, plus 1 KiB for each buffered batch, and a trace is
+a run of equal ids, so a full buffer of one-span traces can be walked under the
+limit. One running total counts everything the walk holds at one moment against
+the state limit (256 MiB in the server). A trace is charged by its own bytes. A
+piece of a trace that lies in another part or buffer is read in slices of rows:
+64 rows first, then as many rows as the bytes per row seen so far put at 8 MiB,
+at most 8,192 and at most four times the rows read so far. The real bytes are
+charged after each slice, and the trace is dropped as soon as the total passes
+the limit. So what is held can pass the limit by at most one slice, and a piece
+that does not fit costs the reads up to the limit. If parts leave the disk
+during a walk, the query is refused with 503 and `Retry-After: 1` and counted in
+`graph_cut_by_cap`. A stop (deadline, client gone, shutdown) is noticed between
+slices and traces. In bucket mode a walk can outlive a stop by one store call
+for each row group a slice touches, one after the other, each at most 90 s (the
+store's own deadline); the gate and the shutdown wait that long at most. A stop
+at shutdown is counted in `graph_stopped_client_gone`.
+
+**Where the code lives.** The engine knows nothing about OTLP or graphs. The
+OTLP crate derives. The binary joins them, as it does for SQL. The graph is a
+module of `nwdb-otlp` and a walk in `nwdb-engine`; nothing is added to the
+manifest crate and no crate is added.
+
+### The independent checks
+
+Six independent checks were made, two before any code and four of the built
+code. What each found, including what was our fault:
+
+1. **The first design**, which kept two derived tables in every span part. It
+   found 4 faults that would have lost or misstated data and 11 serious ones.
+   A trace can stay spread over two windows for ever, so "exact after a merge"
+   was false. The part writer holds no whole trace. A new file means every
+   older part is unreadable. The old-name table would name databases after the
+   calling host. Its main point was taken: what the tables held is a function
+   of stored spans, and running it at read is more exact and needs no format
+   change. The design was changed to the one above.
+2. **The second design.** It found that the design never said what a range
+   holds, and that nested client spans drew one call twice: 2 faults of the
+   first kind and 7 serious ones. Both were taken into the design (decisions
+   60 and 61 in the design document).
+3. **The built rules.** This check worked out every shape of the load
+   generator by hand before it read the module's tests, and got the same
+   answer as the module. It found two faults in the code: the answer depended
+   on the order of traces for an entity known by an id and shown by a name, and
+   duration sums could overflow. It found six places where the rules themselves
+   drew the wrong thing: an agent's context crossing into a called service; a
+   chat span emitted as INTERNAL; a PRODUCER's HTTP span; the far side of a tool
+   call; a handoff back to an earlier agent; and a wrapper client span hiding
+   the peer name. The tests caught 6 of 12 one-line breaks of the rules. After
+   the fixes each of the 12, and a break of every changed rule, fails a test.
+4. **The walk and the routes.** The data was right in every case this check
+   built, also with a flush, a merge and retention started from inside a
+   running walk, and in 500 random cases against a model. The bounds were
+   wrong:
+   - a client that left took the deadline with it, and the walk ran on holding
+     the one place for graph queries;
+   - at shutdown the walk outlived the server;
+   - the buffers were charged in full whatever the range, so with about a
+     million rows buffered every query was refused;
+   - the cap on reads from parts off the disk was only checked in the plan;
+   - a trace was bounded by spans, not by bytes;
+   - `/api/v1/graph` returned every entity whatever `limit` was.
+
+   The comparison with the truth file let 3 of 6 one-line breaks through; all 6
+   fail a test now.
+
+5. **The two rounds of fixes**, read without running anything. It found no
+   case of two walks at once, no gate left taken after a panic, a client that
+   left or a shutdown, and that a trace over the byte cap is dropped whole. It
+   found five faults in the fixes themselves:
+   - a span's own agent name was still used when no agent of its own service
+     was above it, so a called service whose spans carry the caller's agent
+     name (propagated context copies it) was drawn as that agent: the fix of
+     the third check had missed this path;
+   - the buffers cost 96 + 232/k bytes a buffered row for traces of k spans:
+     328 bytes for one-span traces, more than before the fix, so a full buffer
+     of small traces could not be walked under the 256 MiB limit. The test of
+     the fix round had used the 20-span shape that fits;
+   - the buffer records and the trace in hand were each checked against the
+     whole limit, so the walk could hold twice the limit;
+   - a piece of a trace in another part was read whole and only then checked;
+   - a trace was charged its share of the batch it lies in, not its own bytes
+     (an 8 MiB trace among small ones was charged about 132 KB).
+6. **The rewrite that fixed those**, read, and then measured. The data was
+   right in every case tried by hand: no wrong trace, none handed out twice,
+   none lost across a flush. It found that the size step added before each read
+   of a piece counted a shared value (a service name, a resource) once for every
+   row, so large traces that fit were dropped, and that for values stored in
+   line it read the whole piece to size it. The measurement then showed what
+   the tests could not: with that step every piece was decoded twice, and a
+   query over data with many split traces took 8.9 s against 5.6 s (+61 %), one
+   with rows still in the buffer 3.55 s against 2.16 s (+64 %), with
+   byte-identical answers. The size step was deleted.
+
+The faults of the third to sixth checks were faults in our own code, rules and
+fixes, found by checks of the built work.
+
+### Checked against the truth file
+
+The test `graph_matches_the_truth_file_of_the_topology_profile` replays a
+recorded run of the topology profile through the OTLP door: 110 traces, 2,044
+spans and 230 requests, with every shape, every nest, an error, a span whose
+parent is never sent and a span sent twice, and four flushes in the middle. The
+answer, 71 entities and 130 edges, equals the generator's account exactly:
+every caller and callee with count, errors, duration sum and greatest; agent,
+tool and model use; resources; and nothing beside them. This holds in three
+states: with spans in parts and in the buffer (38 traces are put together from
+several places), after every flush, and after a merge.
+
+**Against a real server.** `scripts/graph-check.sh` builds the server image and
+sends a paced run of the topology profile (180 traces, 2,972 spans) to two
+servers at once. It compares `/api/v1/graph` and `/api/v1/entities` with the
+generator's truth file, using the graph mode of `bench/compare`.
+
+- Local server, compaction off, so traces stay spread over many parts (10 or
+  11): equal at once with spans still in the buffer (50 of 180 traces put
+  together from several parts); equal after `kill -9` and a restart on the same
+  volume (again 50; the buffered bytes are the same before and after, so the log
+  was replayed); equal after a restart with compaction on, once the window has
+  merged. The first two comparisons fail if fewer than 20 traces are split.
+- Bucket mode (the Azurite emulator, `--local-bytes 1`, every part off the
+  disk): equal, with 3,296 spans, 62 split traces and 243 to 246 reads from
+  parts off the disk.
+- Limits: a span cap of half the spans moves `covered_from_ns` to a minute
+  boundary and `graph_cut_by_cap` goes up. With 24 queries at once each is
+  answered (200) or refused (503 with `Retry-After: 1`), nothing else. An
+  unknown parameter and `limit=0` give 400, an unknown `root` gives 404.
+- Negative checks: it reports a difference for the truth file of another seed,
+  for a truth file with one count changed, and for a range beside the data.
+
+It ends with `OK: N checks`, where N is 42 or 43 (one assertion applies only
+when one part is left after the merge). A run takes 6 to 9 minutes with the
+images cached. A job `graph` runs it in CI, and the Go tests of `bench/compare`
+run in the existing Go job.
+
+It does not cover a trace across a 15-minute window boundary: there is no server
+flag for the flush interval or the window, and the engine tests cover that case.
+
+### Measurements
+
+Machine: an Apple M4 Pro with a Docker VM of 14 CPUs and 15.6 GiB. The small
+profile limits the server to 2 CPUs and 4 GB, the standard one to 8 CPUs and 12
+GB. The data is the topology profile: 1,600,000 traces, 26.4 million spans in 17
+parts after merges, 40.3 bytes a span on disk. Five runs each, nothing
+discarded, spread under 2 %. These were measured before the last two rounds of
+fixes; the final build was measured again on the same data (below).
+
+`GET /api/v1/graph`, small profile:
+
+| spans walked | time | ns a span |
+|---|---|---|
+| 100,478 | 0.09 s | 853 |
+| 1,003,963 | 0.75 s | 751 |
+| 5,029,540 | 3.77 s | 749 |
+| 10,060,914 | 7.56 s | 751 |
+| 19,924,556 (the default cap) | 15.24 s | 765 |
+
+- The whole range (26.4 million spans) answers 200 in 15.4 s: the cap keeps the
+  newest 19,942,375 spans and `covered_from_ns` is 3,540 s after `from`. No
+  query ended in 503. So the default cap of 20,000,000 spans fits the 30 s
+  deadline with about half to spare. The largest range under 10 s is about 13.1
+  million spans.
+- Memory: a fresh server holds 134 MB, and a graph query adds about 4.3 MB
+  whether it walks 1 million or 20 million spans. It reads about 33 bytes of
+  file data per span walked.
+- Standard profile: 14.4 s for 20 million spans (5 % less), because one thread
+  walks.
+- `/api/v1/entities` is the same walk: 0.74 s for 1 million spans, 7.56 s for 10
+  million.
+- While the generator loads at its full speed (about 25,000 spans a second) a 10
+  million span query takes 7.9 s instead of 7.5 s, and the ingest rate does not
+  change.
+- The d2 dataset of the bench (10,000,039 spans, an LLM-agent shape, 545,063
+  traces): 6.8 s, 685 ns a span, 428 entities, 4,464 edges, a 1.39 MB reply and
+  +18.6 MB of memory.
+- Data that is not merged costs more. With `--no-compaction`, 3.05 million spans
+  in several parts and 19,806 traces in more than one part, the walk costs about
+  2,300 ns a span: reading a trace's piece from another part costs about 0.2 ms.
+
+Bucket mode (Azurite), small profile, cold (a fresh process), merged data:
+
+| spans walked | ranged requests | downloaded | time |
+|---|---|---|---|
+| 100,387 | 7 | 4.2 MB | 0.11 s |
+| 1,016,071 | 63 | 36.4 MB | 0.90 s |
+| 3,055,400 | 187 | 108 MB | 2.6 s |
+
+The same query again sends no request (the block cache) and takes 0.73 s for 1
+million spans.
+
+The measurement found a limit. Parts that are off the disk are never merged.
+With a `--local-bytes` so small that parts leave the disk before their window
+merges (9 parts for 3 million spans), the caps on reads of a trace's other
+pieces cut a range of 1 million spans to 20,042 spans (313 reads from parts off
+the disk) and a range of 3 million to 195,089; `covered_from_ns` says so. A
+`--local-bytes` large enough to hold a window until it merges avoids it.
+
+The final build against the build measured above:
+
+The last two rounds of fixes changed how the walk bounds its memory, so the
+final build was measured against the build above on the same data, the two
+alternating, two rounds each. The replies were compared byte for byte and are
+identical in every case.
+
+| case | build above | final build |
+|---|---|---|
+| merged data, 10 million spans | 7.59 / 7.67 s | 7.64 / 7.74 s |
+| 19,806 split traces, not merged (2.4 million spans walked) | 5.15 / 5.23 s | 5.50 / 5.53 s |
+| 54 MB of rows still in the buffer (987,301 spans, one round) | 2.08 s | 2.26 s |
+
+On merged data the difference is inside the spread between two rounds of one
+build. A walk over many split traces is 6 % slower and a walk over buffered
+rows 9 % slower. The bounds are the likely cause: a piece of a trace is read in
+slices with a check after each, and the copies of a buffered trace are worked
+out twice, once for the plan and once for the walk.
+
+Nothing else got slower. `scripts/bench.sh --dataset d2 --profile small`,
+checkpoint 13 against this checkpoint, two runs each, alternating:
+
+| | checkpoint 13 | checkpoint 14 |
+|---|---|---|
+| spans a second (ingest) | 41,208 / 41,247 | 41,279 / 41,342 |
+| server CPU s per million spans | 4.93 / 4.90 | 4.78 / 4.88 |
+| bytes per span | 43.10 | 43.10 |
+| total bytes on the volume | 431,488,469 | 431,488,469 |
+| peak memory during load, MiB | 1,136 / 1,144 | 1,139 / 1,156 |
+| clean restart, ms | 141 / 133 | 140 / 134 |
+
+Of 35 compared rows (the query medians included) 33 are inside the spread
+between two runs of the same build; the other two differ by 0.2 % (ingest,
+faster) and 1.4 % (one query median, 0.008 ms). No file on the ingest or flush
+path differs from checkpoint 13.
+
+The whole workspace on the final tree, `scripts/test.sh`: 2,380 tests passed, 0
+failed and 12 were ignored, in 275 test binaries, with the formatter and the
+lints clean. New test targets of this checkpoint: `graph_rules` (84),
+`graph_probe` (75) and `graph_rules_more` (13) in `nwdb-otlp`; `whole_traces`,
+`whole_edges`, `whole_bounds`, `whole_slices` and `bucket_whole` in
+`nwdb-engine`; `graph_api` (13) and `graph_limits` in the server;
+`topology_test.go` in `bench/tracegen` and `graph_test.go` in `bench/compare`.
+
+**What the measurement decided.** Deriving at read is enough: no stored table,
+no cache and no change of the part format. Decision 59 said a stored table would
+be built only if a measurement of long ranges asked for it. It did not.
+
+### What was cut, and why
+
+- **A stored table for the graph.** It would be a cache of the function that
+  runs at read (decision 59). It was to be built only if a measurement of long
+  ranges asked for it. The measurement did not ask for it (see "Measurements").
+- **OpenTelemetry entity events and `entity_refs`.** They have Development
+  status upstream, one emitter was found, and types are still being removed.
+- **Resources of logs and metrics.** A host that sends only metrics is not an
+  entity yet.
+- **A `step` answer, SQL tables for entities and edges, latency percentiles
+  and edges by span links.** See the limits below.
+
+### Known limits at this checkpoint
+
+- A graph over a long range at a high rate is slow or cut by the cap: the work
+  grows with the spans of the range (about 0.75 s for 1 million spans, 15 s for
+  20 million, on 2 CPUs).
+- The walk is one thread: more CPUs do not make one query faster.
+- Data that is not merged costs about three times as much per span.
+- In bucket mode, parts that left the disk before their window merged are never
+  merged, and a walk over them is cut early by the caps on reads. Use a
+  `--local-bytes` that holds a window until it merges.
+- A piece of a trace that does not fit is read up to the limit before the trace
+  is dropped.
+- The part scan decodes whole batches, so a walk can hold two batches beyond
+  what it charges.
+- A CONSUMER `receive` span with an HTTP client child draws an `external` peer:
+  the span kinds cannot tell polling from a real call.
+- An INTERNAL span without a model between two client spans of one call splits
+  it into two calls.
+- Service to service through a queue is not one edge: the two services meet at
+  the destination node. Span links are not read.
+- There are no latency percentiles: an edge has a sum, a count and the greatest.
+- Peer, database and messaging attributes are read only on CLIENT, PRODUCER and
+  CONSUMER spans.
+- An agent is known by its name within a service. `gen_ai.main_agent.id` is
+  not read. A handoff to an agent of the caller's own name draws nothing, and
+  a handoff from under a called service to an agent of the calling agent's name
+  does not reach a same-name agent of the called service.
+- A host seen by `host.id` from one sender and only by `host.name` from another
+  is two hosts.
+- The graph drops copies of a span; the trace list and the token sums count
+  them, so their counts can differ.
+- `parent_missing` cannot tell a parent that expired from one never sent.
+- Errors and durations are as the caller saw them, else as the callee saw them.
+- Two copies of one span with different start times: which range the trace
+  belongs to follows the part index and can change after a merge.
+- An unknown `type` on `/api/v1/entities` gives an empty list.
+- Large integers (nanosecond times, duration sums) are JSON numbers, as on every
+  route.
+- There is no `step` (per time bucket) answer, and there are no SQL tables for
+  entities and edges.
+- OpenTelemetry entity events and `entity_refs` are not read, and neither are
+  the resources of logs and metrics.
+- Not proven: a real paced run across a 15-minute window boundary against a
+  server (engine tests cover the case), traces from real instrumentation
+  libraries, and a real cloud bucket. The checks ran against the load generator
+  and hand-made traces.
+
+### How to run it
+
+```sh
+scripts/test.sh                  # format, lints and every test, in a Linux container
+scripts/graph-check.sh           # the graph routes against the generator's truth file
+```
+
+By hand, with a server that holds traces:
+
+```sh
+curl 'http://127.0.0.1:4320/api/v1/graph?from=<ns>&to=<ns>'
+curl 'http://127.0.0.1:4320/api/v1/graph?from=<ns>&to=<ns>&root=<entity id>&depth=2&direction=out'
+curl 'http://127.0.0.1:4320/api/v1/entities?type=database&q=orders'
+```
+
+The load generator's topology profile, with a truth file to compare with:
+
+```sh
+./tracegen --topology --traces 100000 --trace-rate 50 --out-file /tmp/topo.bin --truth-file /tmp/truth.json
+```
+
+The flags of the profile are in the README of `bench/tracegen`.

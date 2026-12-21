@@ -91,6 +91,11 @@ engine to clients. The SQL layer is read-only and never in the write path. If
 it changes or is removed, the product queries are unaffected: the server builds
 without it.
 
+**Entity graph.** Two HTTP routes answer which entities were seen in a range
+and who calls whom. Nothing is stored for them. The engine hands out every whole
+trace of a range from one snapshot, the OTLP crate derives entities and edges
+from one whole trace, and the binary joins the two (decisions 59 to 66).
+
 ## On-disk layout
 
 ```
@@ -185,6 +190,14 @@ windows.
 | 56 | The cloud clients (Azure, S3, GCS) are a cargo feature, `object-store`, on by default | A build without them still opens `file://` and `memory://` and says which feature is missing. Cost of the clients, in a cold release build: +7.0 MB in the binary (122,253,960 to 129,284,272 bytes), +12% build time and 35 crates. The build without the feature was built and tested once by hand; no CI job runs it. |
 | 57 | A manifest commit that uploads nothing (retention's replacement, the raise of the reserved part ids) is preceded by a read of the newest manifest version back from the bucket. If the read fails, the pass or the attempt fails with an ordinary error and nothing is committed | A flush fails harmlessly in an outage, because its upload fails first. A commit with nothing to upload went straight to the create, and a create whose outcome cannot be learned is fatal, so an outage could stop the writer (a failing test proved it). Cost: one small get before such a commit, and a window between that read and the create in which the process still ends with exit code 1. No acknowledged record is lost, they are in the log. |
 | 58 | Only the store's own "not found" answer means that an object is missing, and an answer of the wrong length is damage. Every other error from the store is a failure to reach it, an I/O error for that query | A connection cut off in the middle of an answer has the same I/O kind as a file that ends early, and reading it as damage would have refused the start of a healthy bucket (a failing test proved it). Cost: a store that answers an unusual error for a lost object is read as an outage, not as damage. |
+| 59 | The entity graph is derived at read from stored spans; nothing is stored for it | A table kept beside the parts would be a cache of this function, and is built only if a measurement of long ranges asks for it. A flush places a trace by its earliest span in that flush and merges never cross a window, so a trace can stay spread over two windows for ever, and a table written per part would lose edges for good. A new file or column would also make every older data directory unreadable (there is no migration before a release). At read the engine can put a trace together from every part and buffer that holds it. The measurement confirmed it: 15 s for 20 million spans on 2 CPUs and a few MB of memory, so no stored table was built. Cost: the work grows with the spans of the range. |
+| 60 | A range holds a trace when the trace's earliest span start, over every part and buffer that holds it, is in the range (the trace list's rule). The trace is taken whole, with one copy of each span | The second design did not say what a range holds, and the answer must not depend on which part or buffer a span is in. Cost: a long run counts in the range it started in, and the last time of an entity can lie after the end of the range. |
+| 61 | One call is a chain of client spans of one service, however deep instrumentation nests them. Members of a chain: CLIENT spans, PRODUCER spans, and INTERNAL spans that carry a model. One tool use is a chain of tool spans in the same way | Instrumentation nests an HTTP span under a chat span, under a database client, under an outbound proxy span, and drawn span by span that is several calls (the second design drew one call twice). Cost: an INTERNAL span without a model between two client spans of one call splits it into two calls. |
+| 62 | Identity is the value as text, so a port sent as a number and as a string is one entity. Peer names are read from the span's own attributes by a fixed list of names, not through the table of older attribute names. Entity types are open strings. The id is XXH3-128 over the type and the identity attribute names and values | The general table maps the host a client runs on to the server address, so databases would be named after the calling host. The upstream entity types are still changing. Cost: peer, database and messaging attributes are read only on CLIENT, PRODUCER and CONSUMER spans, and a host seen by `host.id` from one sender and only by `host.name` from another is two hosts. |
+| 63 | An in-process agent is one node per service. A span's agent, for model and tool use, is looked for only inside its own service. A span's own agent name stands for an agent only when no agent span is above it in any service. An agent that invokes an agent in another service is still drawn across the boundary, but a handoff never draws an agent invoking itself | An agent's context that crossed into a called service was one of the wrong drawings found in the built rules, and a called service whose spans carry the caller's agent name was drawn as that agent until the fifth check. Cost: an agent is known by its name within a service, a handoff to an agent of the caller's own name draws nothing, and a handoff from under a called service to an agent of the calling agent's name does not reach a same-name agent of the called service. |
+| 64 | The engine knows nothing about OTLP or graphs: it hands out whole traces as Arrow rows. The OTLP crate derives. The binary joins them, as it does for SQL | Each piece has one job and no crate depends on a new one. Cost: the binary holds the join. |
+| 65 | A graph query's work is bounded before it reads: spans, reads of a trace's other pieces and reads from parts off the disk are counted from memory per minute of trace start, and a cap moves the start of the covered range later to a minute boundary, which the answer states. One graph query runs at a time; a second is refused with 503. A query is stopped after 30 s, when its client goes away, and at shutdown; the stop belongs to the walk, not to the request. Memory is bounded by one running total of everything the walk holds, against the state limit (256 MiB in the server); a piece of a trace in another part is read in slices of rows and charged after each, so the total passes the limit by at most one slice | A walk costs in proportion to the spans of the range, and a client that leaves must not leave a walk running that holds the one place for graph queries (the check of the built walk found that it did). Cost: a long range at a high rate is cut by the cap, and a second query is refused, not queued. |
+| 66 | Not read: OpenTelemetry entity events and `entity_refs`, and the resources of logs and metrics | The events are Development status upstream, one emitter was found and types are still being removed. Cost: a host that sends only metrics is not an entity yet. |
 
 ## Crate layers
 
@@ -196,7 +209,7 @@ A crate may depend only on crates in lower layers.
 | 5 | `nwdb-sql` (the only crate that uses the SQL library; holds the wire front end; optional) |
 | 4 | `nwdb-engine` |
 | 3 | `nwdb-store` (the bucket; the cloud clients are behind a feature), `nwdb-otlp`, `nwdb-otap` |
-| 2 | `nwdb-manifest`, later: summaries, entity graph |
+| 2 | `nwdb-manifest` |
 | 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex` |
 | 0 | `nwdb-core`, `nwdb-semconv` |
 
@@ -215,6 +228,9 @@ It depends on `nwdb-core` and `nwdb-manifest`, so it is in layer 3, and
 `nwdb-engine`, which uses it, moved to layer 4 and the layers above it by one.
 The readers in `nwdb-segment`, `nwdb-payload` and `nwdb-textindex` read through
 the `ReadAt` trait in `nwdb-core` and do not know about it.
+The entity graph added no crate: the rules are a module of `nwdb-otlp` and the
+walk that hands out whole traces is in `nwdb-engine`. Nothing is in
+`nwdb-manifest`, and nothing is stored for the graph (decisions 59 to 66).
 
 ## Open items
 
@@ -283,3 +299,18 @@ the `ReadAt` trait in `nwdb-core` and do not know about it.
   known, renames that hold only for some metrics, and values are not followed
   (decisions 41 to 46). A rename to a wider name that has one earlier name and
   no line in the overrides file is followed both ways.
+- The entity graph (decisions 59 to 66) is derived at every request, so a graph
+  over a long range at a high rate is slow or cut by the cap (15 s for 20
+  million spans on 2 CPUs). The measurement did not ask for a stored table, so
+  none is built. In bucket mode, parts that left the disk before their window
+  merged are never merged, and a walk over them is cut early by the caps on
+  reads. It has no latency percentiles, no `step` answer, no SQL tables, and
+  does not read span links, so service to service through a queue is not one
+  edge. An INTERNAL span without a model between two client spans of one call
+  splits it into two calls. An agent is known by its name within a service. A
+  host seen by `host.id` from one sender and only by `host.name` from another is
+  two hosts. Entity events, `entity_refs` and the resources of logs and metrics
+  are not read. Not yet proven: a paced run across a 15-minute window boundary
+  against a real server (engine tests cover it), traces from real
+  instrumentation libraries, and a real cloud bucket. The other
+  limits are in the checkpoint 14 section of the checkpoints document.

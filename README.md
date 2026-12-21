@@ -19,7 +19,10 @@ store.
 > query time (SQL `attr()` and the metric routes), one way where the new name is
 > wider; stored data and values are not changed (see checkpoint 12). With
 > `--object-store` the manifest and the parts live in a bucket (checkpoint 13;
-> only the Azure emulator has been run). It is not ready for production: there is no
+> only the Azure emulator has been run). Two read routes answer which services,
+> hosts, databases, queues, models, agents and tools were seen in a time range
+> and who calls whom; they are derived from the stored spans on each request
+> (checkpoint 14). It is not ready for production: there is no
 > authentication or TLS on any listener, and no PromQL (metrics are queried
 > through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
@@ -82,7 +85,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 |---|---|
 | `crates/` | The database: storage crates, the engine, OTLP decoding, SQL, the server |
 | `scripts/` | Test, end-to-end and benchmark scripts |
-| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them |
+| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them; a topology profile with a truth file of what it sent |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
@@ -258,6 +261,8 @@ curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=system.cpu.time&fn=rate&by
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=gen_ai.client.operation.duration&fn=quantile&q=0.99'
 curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operation.duration'
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last'
+curl 'http://127.0.0.1:4320/api/v1/graph'
+curl 'http://127.0.0.1:4320/api/v1/entities?type=database'
 ```
 
 ### Keeping the data in a bucket
@@ -341,6 +346,49 @@ and the image 279.1 MiB; `cargo build --release --no-default-features -p
 nightswatchdb` builds a server without it, 14.6 MiB. A clean release build takes
 234 s with SQL and 47 s without, on 4 CPUs.
 
+### Who calls whom
+
+Two read routes answer from the traces that start in a time range: which
+entities were seen (service, host, Kubernetes objects, database, messaging
+destination, external peer, model, agent, tool) and the edges between them
+(`calls`, `publishes`, `consumes`, `runs`, `uses`, `invokes`, `on`).
+`/api/v1/graph` returns both, and with `root`, `depth` and `direction` it walks
+outward from one entity. `/api/v1/entities` returns the entities, with a `type`
+and a `q` filter. An edge has a count, the errors, the sum and the greatest of
+the durations, and up to three example trace ids.
+
+```sh
+curl 'http://127.0.0.1:4320/api/v1/graph?from=1766224800000000000&to=1766228400000000000'
+# {"from_ns":1766224800000000000,"to_ns":1766228400000000000,
+#  "covered_from_ns":1766224800000000000,"complete":true,"truncated":false,
+#  "entities":[{"id":"5f0c...e1","type":"service","name":"checkout", ...}, ...],
+#  "edges":[{"src":"5f0c...e1","dst":"a91b...07","type":"calls","calls":1200,
+#    "errors":3,"duration_sum_ns":2400000000,"duration_max_ns":90000000,
+#    "examples":["4bf92f3577b34da6a3ce929d0e0e4736"]}, ...],
+#  "counts":{"traces":5400,"spans":61000, ...}}
+```
+
+Nothing is stored for it, and no data needs converting: the answer is derived
+from the spans already stored, so an existing data directory or bucket works as
+it is. Measured on 2 CPUs, a range of 1 million spans takes 0.75 s and one of 20
+million takes 15 s. The limits:
+
+- The work grows with the spans of the range. A query is cut by a span cap
+  (`--graph-max-spans`), and then `covered_from_ns` says where the covered range
+  starts. One graph query runs at a time; a second gets a 503. A query stops
+  after 30 s.
+- A trace counts in the range where it started, and is taken whole.
+- There are no latency percentiles and no `step` answer, and no SQL tables for
+  entities and edges. Span links are not read, so a call through a queue is two
+  edges that meet at the destination.
+- Entity events and the resources of logs and metrics are not read. The checks
+  ran against the load generator and hand-made traces, not against traces from
+  real instrumentation libraries.
+
+The full reference is the "Entity graph" section of the
+[server README](crates/server/README.md); the rules are in
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 14.
+
 ## SQL
 
 The server listens for PostgreSQL clients on `127.0.0.1:4322` (`--pg-addr`;
@@ -397,6 +445,7 @@ deployment. See [scripts](scripts/README.md):
 scripts/test.sh    # format check, lints, every test, in a Linux container
 scripts/e2e.sh     # build the image, load traces, kill -9, check the data
 scripts/bench.sh   # measure a dataset on a fixed resource profile
+scripts/graph-check.sh   # check the graph routes against the generator's truth file
 ```
 
 ## Licence
