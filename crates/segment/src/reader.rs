@@ -1597,27 +1597,6 @@ impl PartReader {
             .map(|i| self.entries[i])
     }
 
-    /// How many bytes the rows of one trace take once read, or `None` if the
-    /// part does not hold the trace, for the columns in `projection` (`None`
-    /// for all): the value bytes of each row as they will be rebuilt (see
-    /// `Table::value_bytes`), summed. It reads the stored rows of the trace
-    /// (ropes, small) and no piece.
-    pub fn estimated_trace_bytes(
-        &self,
-        trace_id: TraceId,
-        projection: Option<&[&str]>,
-    ) -> Result<Option<u64>> {
-        let Some(e) = self.find_trace(trace_id) else {
-            return Ok(None);
-        };
-        let projection = self.spans.projection(projection)?;
-        let rows: Vec<u32> = (e.first_row..e.first_row + u64::from(e.row_count))
-            .map(|r| r as u32)
-            .collect();
-        let sizes = self.spans.value_bytes(&rows, projection.as_ref())?;
-        Ok(Some(sizes.iter().fold(0u64, |a, &b| a.saturating_add(b))))
-    }
-
     /// Reads the spans of one trace, in the order they were written, or
     /// `None` if the part does not hold the trace.
     ///

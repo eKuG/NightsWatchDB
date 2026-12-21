@@ -17,7 +17,7 @@ use nwdb_segment::{ScanOptions, TraceEntry};
 use crate::ScanLimits;
 use crate::engine::LivePart;
 use crate::query::{Snapshot, column};
-use crate::rivals::{ENTRY_BYTES, TRACE_BYTES};
+use crate::rivals::TRACE_BYTES;
 use crate::rows::Entry;
 use crate::scan::column_positions;
 use crate::split::{SplitMap, gallop};
@@ -37,12 +37,29 @@ const MINUTE_BYTES: usize = 64;
 /// Entries between two looks at the stop flag while the plan is made.
 const CHECK_EVERY: usize = 8_192;
 
-/// Bytes of a piece of a trace read in one call (a slice), as the metadata
-/// estimates them; at least one row.
+/// Bytes of a piece of a trace read in one call (a slice), by the bytes per
+/// row of the rows of the piece already read; at least one row.
 const SLICE_BYTES: usize = 8 << 20;
 
 /// Rows of a piece read in one call, at most.
 const SLICE_ROWS: usize = 8_192;
+
+/// Rows of the first slice of a piece.
+const FIRST_SLICE_ROWS: usize = 64;
+
+/// What the walk holds for each buffered batch (the projected batch and the
+/// arrays of its span ids and arrivals), in bytes.
+const BATCH_BYTES: usize = 1024;
+
+/// What the walk holds for each span of the trace in hand while its copies
+/// are put together, in the worst case. The map of winners has an entry of 32
+/// bytes (8 of span id, 24 of arrival, rank, batch and row) and 1 byte of
+/// control for each bucket; the table is at most 7/8 full and just after it
+/// doubles about 7/16, so 16/7 buckets for each span; while it doubles the old
+/// table (half as many buckets) is alive too. That is 33 x 1.5 x 16 / 7 = 113
+/// bytes a span. The list of rows is 8 more, and the winning entries of a
+/// buffered trace 48 more: 169.
+const SPAN_BYTES: usize = 169;
 
 /// The message of the error of a walk that was cut because parts left the
 /// disk during it.
@@ -58,9 +75,10 @@ const IDENTITY: [&str; 3] = [col::TRACE_ID, col::SPAN_ID, col::ARRIVAL];
 #[derive(Clone, Debug)]
 pub struct WholeLimits {
     /// The stop flag, and the bytes of state the walk may hold, all of it
-    /// together: 32 bytes for each buffered row, 16 for each part, 64 for each
-    /// minute of the plan and, for the trace in hand, 64 for each of its
-    /// spans, 160 and the bytes of its rows.
+    /// together: 32 bytes for each buffered row and 1,024 for each buffered
+    /// batch, 16 for each part, 64 for each minute of the plan and, for the
+    /// trace in hand, 169 for each of its spans, 160 and the bytes of its
+    /// rows.
     pub scan: ScanLimits,
     /// Spans of the traces walked.
     pub max_spans: u64,
@@ -180,7 +198,7 @@ impl Snapshot {
         };
         walk.parts_bytes()?;
         let buffer = Buffer::build(&limits.scan, walk.base(), buffers, &internal)?;
-        walk.held = buffer.recs.len() * REC_BYTES;
+        walk.held = buffer.bytes();
         let plan = walk.plan(&buffer, from_ns)?;
         let covered = choose(&plan, from_ns, limits)?;
         drop(plan);
@@ -338,7 +356,8 @@ struct Buffer {
 
 impl Buffer {
     /// Lists one record for each buffered row and sorts them in place, the
-    /// one allocation of `REC_BYTES` a row, charged before it is made. The
+    /// one allocation of `REC_BYTES` a row, charged before it is made with
+    /// `BATCH_BYTES` for each batch. The
     /// sort is not interrupted by the stop flag; it is one in-memory sort of
     /// the records, which the engine's buffer limits keep to a few million.
     fn build(
@@ -348,7 +367,10 @@ impl Buffer {
         internal: &[usize],
     ) -> Result<Self> {
         let total: usize = buffers.iter().map(|b| b.num_rows()).sum();
-        limits.check_state(base.saturating_add(total.saturating_mul(REC_BYTES)))?;
+        limits.check_state(
+            base.saturating_add(total.saturating_mul(REC_BYTES))
+                .saturating_add(buffers.len().saturating_mul(BATCH_BYTES)),
+        )?;
         let mut recs: Vec<Rec> = Vec::with_capacity(total);
         for (b, batch) in buffers.iter().enumerate() {
             limits.check_stop()?;
@@ -381,6 +403,11 @@ impl Buffer {
             spans,
             recs,
         })
+    }
+
+    /// What the walk holds for the buffers: the records and the batches.
+    fn bytes(&self) -> usize {
+        self.recs.len() * REC_BYTES + self.batches.len() * BATCH_BYTES
     }
 
     /// The traces left after the buffers are handed out, as one record each,
@@ -433,7 +460,7 @@ impl Buffer {
         &self,
         parts: &[Arc<LivePart>],
         split: &SplitMap,
-        limits: &ScanLimits,
+        limits: &WholeLimits,
         to_ns: i64,
         held: impl Fn() -> usize,
         mut each: impl FnMut(BufTrace) -> Result<()>,
@@ -441,7 +468,7 @@ impl Buffer {
         let mut cursors = vec![0usize; parts.len()];
         let mut i = 0;
         while i < self.recs.len() {
-            limits.check_stop()?;
+            limits.scan.check_stop()?;
             let at = i;
             let key = self.recs[at].trace;
             while i < self.recs.len() && self.recs[i].trace == key {
@@ -477,7 +504,22 @@ impl Buffer {
             if start.min(run[0].start) >= to_ns {
                 continue;
             }
-            limits.check_state(held().saturating_add(run.len().saturating_mul(SCRATCH_BYTES)))?;
+            // A run of more than twice the cap is over it whatever its copies
+            // are: it is given with no entries, its copies not chosen.
+            if run.len() as u64 > 2 * u64::from(limits.max_trace_spans) {
+                each(BufTrace {
+                    id,
+                    start: start.min(run[0].start),
+                    rows: rows + run.len() as u64,
+                    raw: run.len() as u64,
+                    holders,
+                    entries: Vec::new(),
+                })?;
+                continue;
+            }
+            limits
+                .scan
+                .check_state(held().saturating_add(run.len().saturating_mul(SCRATCH_BYTES)))?;
             let entries = self.winners(id, run)?;
             each(BufTrace {
                 id,
@@ -521,6 +563,106 @@ struct Cur {
     over: bool,
 }
 
+/// Rows of the next slice of a piece when `rows_read` rows of `bytes_read`
+/// bytes are read: 64 for the first; then the rows that the bytes per row seen
+/// put at 8 MiB, at least 1, at most 8,192 and at most four times the rows
+/// read so far.
+fn next_slice_rows(rows_read: usize, bytes_read: usize) -> usize {
+    if rows_read == 0 {
+        return FIRST_SLICE_ROWS;
+    }
+    let per_row = bytes_read.div_ceil(rows_read).max(1);
+    (SLICE_BYTES / per_row)
+        .clamp(1, SLICE_ROWS)
+        .min(rows_read.saturating_mul(4))
+}
+
+/// How one column of a batch is measured, found once for the batch.
+enum Kind<'a> {
+    /// A string or binary column: the bytes between the offsets of the rows,
+    /// and for each row the width of an offset (4 or 8).
+    Off32(&'a [i32]),
+    Off64(&'a [i64]),
+    /// A column of one fixed width: the width times the rows.
+    Fixed(usize),
+    /// A dictionary column: the key width times the rows, and the share of
+    /// the rows in the values (`bytes` is the size of the values, `rows` the
+    /// rows of the column, as the values are shared by all of them).
+    Dict {
+        key: usize,
+        bytes: usize,
+        rows: usize,
+    },
+    /// Anything else: the share of the rows in the size of the array.
+    Share {
+        bytes: usize,
+        rows: usize,
+    },
+}
+
+/// The columns of one batch, measured once, so that the bytes of the rows of
+/// one trace are a few additions with no test of the types.
+struct Columns<'a>(Vec<(Kind<'a>, bool)>);
+
+impl<'a> Columns<'a> {
+    fn new(batch: &'a RecordBatch) -> Self {
+        Self(
+            batch
+                .columns()
+                .iter()
+                .map(|c| {
+                    let a: &dyn Array = c.as_ref();
+                    let kind = if let Some(s) = a.as_string_opt::<i32>() {
+                        Kind::Off32(s.value_offsets())
+                    } else if let Some(s) = a.as_string_opt::<i64>() {
+                        Kind::Off64(s.value_offsets())
+                    } else if let Some(b) = a.as_binary_opt::<i32>() {
+                        Kind::Off32(b.value_offsets())
+                    } else if let Some(b) = a.as_binary_opt::<i64>() {
+                        Kind::Off64(b.value_offsets())
+                    } else if let Some(f) = a.as_fixed_size_binary_opt() {
+                        Kind::Fixed(f.value_length() as usize)
+                    } else if let Some(d) = a.as_any_dictionary_opt() {
+                        Kind::Dict {
+                            key: d.keys().data_type().primitive_width().unwrap_or(4),
+                            bytes: d.values().get_array_memory_size(),
+                            rows: a.len(),
+                        }
+                    } else if let Some(w) = a.data_type().primitive_width() {
+                        Kind::Fixed(w)
+                    } else {
+                        Kind::Share {
+                            bytes: a.get_array_memory_size(),
+                            rows: a.len(),
+                        }
+                    };
+                    (kind, a.null_count() > 0)
+                })
+                .collect(),
+        )
+    }
+
+    /// The bytes rows `at..at + len` hold.
+    fn bytes(&self, at: usize, len: usize) -> usize {
+        let share = |bytes: usize, rows: usize| {
+            (bytes as u128 * len as u128 / rows.max(1) as u128) as usize
+        };
+        self.0
+            .iter()
+            .map(|(kind, nulls)| {
+                let own = match kind {
+                    Kind::Off32(o) => offsets_bytes(o, at, len, 4),
+                    Kind::Off64(o) => offsets_bytes(o, at, len, 8),
+                    Kind::Fixed(w) => w * len,
+                    Kind::Dict { key, bytes, rows } => key * len + share(*bytes, *rows),
+                    Kind::Share { bytes, rows } => share(*bytes, *rows),
+                };
+                own.saturating_add(if *nulls { len.div_ceil(8) } else { 0 })
+            })
+            .fold(0, usize::saturating_add)
+    }
+}
+
 /// The bytes rows `at..at + len` of `batch` hold by their own values, not by
 /// their share of the batch: for a string or binary column the bytes between
 /// the offsets of the rows and 4 or 8 for each offset, for a fixed-width
@@ -528,11 +670,7 @@ struct Cur {
 /// has nulls. A dictionary column counts its keys and, for its values, the
 /// share of the rows (the values are shared by every row of the batch).
 fn rows_bytes(batch: &RecordBatch, at: usize, len: usize) -> usize {
-    batch
-        .columns()
-        .iter()
-        .map(|c| array_bytes(c.as_ref(), at, len))
-        .fold(0, usize::saturating_add)
+    Columns::new(batch).bytes(at, len)
 }
 
 fn offsets_bytes<O: Copy + Into<i64>>(offsets: &[O], at: usize, len: usize, width: usize) -> usize {
@@ -540,38 +678,6 @@ fn offsets_bytes<O: Copy + Into<i64>>(offsets: &[O], at: usize, len: usize, widt
     usize::try_from(hi - lo)
         .unwrap_or(0)
         .saturating_add(len * width)
-}
-
-fn array_bytes(a: &dyn Array, at: usize, len: usize) -> usize {
-    let share = |bytes: usize| (bytes as u128 * len as u128 / a.len().max(1) as u128) as usize;
-    let validity = if a.null_count() > 0 {
-        len.div_ceil(8)
-    } else {
-        0
-    };
-    let own = if let Some(s) = a.as_string_opt::<i32>() {
-        offsets_bytes(s.value_offsets(), at, len, 4)
-    } else if let Some(s) = a.as_string_opt::<i64>() {
-        offsets_bytes(s.value_offsets(), at, len, 8)
-    } else if let Some(b) = a.as_binary_opt::<i32>() {
-        offsets_bytes(b.value_offsets(), at, len, 4)
-    } else if let Some(b) = a.as_binary_opt::<i64>() {
-        offsets_bytes(b.value_offsets(), at, len, 8)
-    } else if let Some(f) = a.as_fixed_size_binary_opt() {
-        f.value_length() as usize * len
-    } else if let Some(d) = a.as_any_dictionary_opt() {
-        let key = d.keys().data_type().primitive_width().unwrap_or(4);
-        key * len + share(d.values().get_array_memory_size())
-    } else if let Some(w) = a.data_type().primitive_width() {
-        w * len
-    } else {
-        share(a.get_array_memory_size())
-    };
-    own.saturating_add(validity)
-}
-
-fn batches_bytes(b: &[RecordBatch]) -> usize {
-    b.iter().map(RecordBatch::get_array_memory_size).sum()
 }
 
 /// The index entry of `id` in part `p`, which must hold it.
@@ -658,7 +764,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         buffer.each_trace(
             self.parts,
             self.split,
-            stop,
+            self.limits,
             self.to_ns,
             || self.base(),
             |t| {
@@ -714,7 +820,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         buffer.each_trace(
             parts,
             split,
-            &limits.scan,
+            limits,
             to_ns,
             || base,
             |t| {
@@ -730,12 +836,14 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                 let mut sources = Vec::with_capacity(t.holders.len());
                 let mut held = 0usize;
                 for &h in &t.holders {
-                    let Some(got) = self.read_piece(base, h as usize, t.id, t.rows, held)? else {
+                    let Some((got, bytes)) =
+                        self.read_piece(base, h as usize, t.id, t.rows, held)?
+                    else {
                         self.stats.traces_over_cap += 1;
                         self.stats.spans_in_traces_over_cap += t.rows;
                         return Ok(());
                     };
-                    held = held.saturating_add(batches_bytes(&got));
+                    held = held.saturating_add(bytes);
                     sources.push((h as usize, got));
                 }
                 self.stats.duplicates_dropped += t.raw - t.entries.len() as u64;
@@ -766,6 +874,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
             'part: for batch in scan {
                 let batch = batch?;
                 self.limits.scan.check_stop()?;
+                let cols = Columns::new(&batch);
                 let ids: &FixedSizeBinaryArray = column(&batch, col::TRACE_ID)?;
                 let n = batch.num_rows();
                 let mut r = 0;
@@ -777,7 +886,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                     }
                     if cur.as_ref().is_some_and(|c| c.id == id) {
                         if let Some(c) = &mut cur {
-                            self.hold(base, c, &batch, r, end - r);
+                            self.hold(base, c, &cols, &batch, r, end - r);
                         }
                     } else if skipping != Some(id) {
                         if let Some(c) = cur.take() {
@@ -805,7 +914,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                                     bytes: 0,
                                     over: false,
                                 };
-                                self.hold(base, &mut c, &batch, r, end - r);
+                                self.hold(base, &mut c, &cols, &batch, r, end - r);
                                 cur = Some(c);
                             }
                         }
@@ -832,8 +941,8 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
                 break;
             }
             match self.read_piece(base, h as usize, c.id, rows, held)? {
-                Some(got) => {
-                    held = held.saturating_add(batches_bytes(&got));
+                Some((got, bytes)) => {
+                    held = held.saturating_add(bytes);
                     sources.push((h as usize, got));
                 }
                 None => over = true,
@@ -850,11 +959,19 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
 
     /// Adds `len` rows of `batch` from `at` to the trace in hand, or drops
     /// what it holds when its bytes pass the limit.
-    fn hold(&self, base: usize, c: &mut Cur, batch: &RecordBatch, at: usize, len: usize) {
+    fn hold(
+        &self,
+        base: usize,
+        c: &mut Cur,
+        cols: &Columns<'_>,
+        batch: &RecordBatch,
+        at: usize,
+        len: usize,
+    ) {
         if c.over {
             return;
         }
-        c.bytes = c.bytes.saturating_add(rows_bytes(batch, at, len));
+        c.bytes = c.bytes.saturating_add(cols.bytes(at, len));
         if self.bytes_over(base, c.emit.rows, c.bytes) {
             c.over = true;
             c.pieces = Vec::new();
@@ -870,7 +987,7 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         self.limits
             .scan
             .check_state(
-                base.saturating_add(rows.saturating_mul(ENTRY_BYTES))
+                base.saturating_add(rows.saturating_mul(SPAN_BYTES))
                     .saturating_add(TRACE_BYTES)
                     .saturating_add(bytes),
             )
@@ -880,19 +997,18 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
     fn charge(&self, base: usize, rows: u64) -> Result<()> {
         let rows = usize::try_from(rows).unwrap_or(usize::MAX);
         self.limits.scan.check_state(
-            base.saturating_add(rows.saturating_mul(ENTRY_BYTES))
+            base.saturating_add(rows.saturating_mul(SPAN_BYTES))
                 .saturating_add(TRACE_BYTES),
         )
     }
 
     /// Reads the rows of trace `id` from part `h`, a part other than its
-    /// emitter, for a trace of `rows` spans of which `held` bytes are in hand.
-    /// `None` when the piece cannot fit in what is left of the state limit:
-    /// first by the estimate of the part's metadata (the stored bytes of the
-    /// row groups it touches, pro rata by rows), in which case nothing is
-    /// read; then by the real bytes, after each slice of the read (a slice is
-    /// the rows the estimate puts at 8 MiB, at least 1 and at most 8,192), so
-    /// that what is held passes the limit by at most one slice.
+    /// emitter, for a trace of `rows` spans of which `held` bytes are in hand,
+    /// and the bytes of what was read. The read is in slices of rows (see
+    /// `next_slice_rows`) and the bytes of the rows are charged after each
+    /// one: `None`, with what was read let go, when what the walk holds passes
+    /// the state limit. So a piece is bounded while it is read, not before,
+    /// and what is held passes the limit by at most one slice.
     fn read_piece(
         &mut self,
         base: usize,
@@ -900,53 +1016,45 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
         id: TraceId,
         rows: u64,
         held: usize,
-    ) -> Result<Option<Vec<RecordBatch>>> {
+    ) -> Result<Option<(Vec<RecordBatch>, usize)>> {
         self.limits.scan.check_stop()?;
         let part = &self.parts[h];
         let entry = entry_of(self.parts, h, id)?;
         // The plan counted these from memory; a part can leave the disk after
-        // that, so the cap holds at read time too (the estimate below makes
-        // store calls on a part that is off the disk).
-        if part.is_evicted() {
-            if self.stats.evicted_reads >= self.limits.max_evicted_reads {
-                return Err(Error::unavailable(format!(
-                    "{PARTS_LEFT}: more than {} reads from parts that are off the disk; try \
-                     again",
-                    self.limits.max_evicted_reads
-                )));
-            }
-            self.stats.evicted_reads += 1;
+        // that, so the cap holds at read time too.
+        let evicted = part.is_evicted();
+        if evicted && self.stats.evicted_reads >= self.limits.max_evicted_reads {
+            return Err(Error::unavailable(format!(
+                "{PARTS_LEFT}: more than {} reads from parts that are off the disk; try again",
+                self.limits.max_evicted_reads
+            )));
         }
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        let estimate = part
-            .reader
-            .estimated_trace_bytes(id, Some(&names))?
-            .ok_or_else(|| Error::corrupt("a part's index has a trace its reader does not"))?;
-        let estimate = usize::try_from(estimate).unwrap_or(usize::MAX);
-        if self.bytes_over(base, rows, held.saturating_add(estimate)) {
-            return Ok(None);
-        }
-        self.stats.split_reads += 1;
         let total = u64::from(entry.row_count);
-        let per_row = (estimate / entry.row_count.max(1) as usize).max(1);
-        let slice = (SLICE_BYTES / per_row).clamp(1, SLICE_ROWS) as u64;
         let mut out = Vec::new();
         let mut bytes = 0usize;
         let mut at = 0u64;
         while at < total {
             self.limits.scan.check_stop()?;
-            let take = slice.min(total - at);
+            let take = (next_slice_rows(at as usize, bytes) as u64).min(total - at);
+            if at == 0 {
+                self.stats.split_reads += 1;
+                self.stats.evicted_reads += u64::from(evicted);
+            }
             let got = part
                 .reader
                 .read_rows(entry.first_row + at, take, Some(&names))?;
-            bytes = bytes.saturating_add(batches_bytes(&got));
+            bytes = got
+                .iter()
+                .map(|b| rows_bytes(b, 0, b.num_rows()))
+                .fold(bytes, usize::saturating_add);
             out.extend(got);
             if self.bytes_over(base, rows, held.saturating_add(bytes)) {
                 return Ok(None);
             }
             at += take;
         }
-        Ok(Some(out))
+        Ok(Some((out, bytes)))
     }
 
     /// Picks the winning copy of each span of a trace from its sources (parts
@@ -1030,7 +1138,10 @@ impl<F: FnMut(&WholeTrace<'_>) -> Result<()>> Walk<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{ArrayRef, LargeBinaryArray, StringArray};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        ArrayRef, DictionaryArray, FixedSizeBinaryArray, LargeBinaryArray, StringArray,
+    };
 
     /// A batch of one row of 1 MiB and 4,000 rows of 2 bytes: the huge row is
     /// charged about its own size, a small neighbour about its own, whatever
@@ -1065,5 +1176,54 @@ mod tests {
         assert_eq!(rows_bytes(&batch, 1, 1), 2 + 4 + 8 + 8 + 1);
         let all = rows_bytes(&batch, 0, n);
         assert!(all >= huge + small * 3_000, "all: {all}");
+    }
+
+    /// A dictionary column of 10 rows with keys of 4 bytes, over 2 values:
+    /// rows 2..7 are 5 keys of 4 bytes, 20 bytes, and half of the size of the
+    /// values, the share of 5 rows of 10.
+    #[test]
+    fn a_dictionary_column_counts_its_keys_and_a_share_of_its_values() {
+        let values = StringArray::from(vec!["alpha", "beta"]);
+        let keys = arrow_array::Int32Array::from_iter_values((0..10).map(|i| i % 2));
+        let dict = DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap();
+        let size = dict.values().get_array_memory_size();
+        let batch = RecordBatch::try_from_iter(vec![("d", Arc::new(dict) as ArrayRef)]).unwrap();
+        assert_eq!(rows_bytes(&batch, 2, 5), 20 + size * 5 / 10);
+        assert_eq!(rows_bytes(&batch, 0, 10), 40 + size);
+    }
+
+    /// A fixed-size binary column of 10 rows of 16 bytes: rows 2..5 are 3 rows
+    /// of 16, 48 bytes; with a null in the column, one more byte of validity
+    /// for the 3 rows (3 bits round up to 1 byte): 49.
+    #[test]
+    fn a_fixed_size_binary_column_counts_its_width_for_each_row() {
+        let plain = FixedSizeBinaryArray::try_from_iter((0..10u8).map(|i| [i; 16])).unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("f", Arc::new(plain) as ArrayRef)]).unwrap();
+        assert_eq!(rows_bytes(&batch, 2, 3), 48);
+        let some = (0..10u8).map(|i| (i != 7).then_some([i; 16]));
+        let with_null = FixedSizeBinaryArray::try_from_sparse_iter_with_size(some, 16).unwrap();
+        let batch =
+            RecordBatch::try_from_iter(vec![("f", Arc::new(with_null) as ArrayRef)]).unwrap();
+        assert_eq!(rows_bytes(&batch, 2, 3), 49);
+    }
+
+    /// The first slice is 64 rows; a slice grows by at most four times the
+    /// rows read, never passes 8,192 rows or 8 MiB by the bytes per row seen,
+    /// and is never 0, whatever the rows weigh.
+    #[test]
+    fn slices_start_small_grow_by_four_and_follow_the_bytes_per_row() {
+        assert_eq!(next_slice_rows(0, 0), 64);
+        // Tiny rows: four times the 64 read, then 1,024, then the cap.
+        assert_eq!(next_slice_rows(64, 64 * 10), 256);
+        assert_eq!(next_slice_rows(256, 256 * 10), 1_024);
+        assert_eq!(next_slice_rows(2_048, 2_048 * 10), 8_192);
+        assert_eq!(next_slice_rows(1 << 20, 1 << 20), 8_192);
+        // Rows of 64 KiB: 8 MiB holds 128 of them.
+        assert_eq!(next_slice_rows(64, 64 * (64 << 10)), 128);
+        // Rows of 10 MiB: one at a time, however many were read.
+        assert_eq!(next_slice_rows(64, 64 * (10 << 20)), 1);
+        assert_eq!(next_slice_rows(1, usize::MAX), 1);
+        // No rows weigh nothing: the growth and the cap still apply.
+        assert_eq!(next_slice_rows(64, 0), 256);
     }
 }

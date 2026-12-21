@@ -2139,9 +2139,10 @@ snapshot and needs no async runtime.
   "over the cap" is spans (`max_trace_spans`) or bytes (`state_bytes`). The
   spans counted by the plan are an upper bound: copies are counted until the
   walk drops them. Split reads are made as planned, except for a trace that is
-  dropped for bytes: the holders after the one that did not fit are not read,
-  and the piece that did not fit is not read either when the estimate below
-  says so. Evicted reads are counted from memory by the plan, and again when
+  dropped for bytes: the holders after the one that did not fit are not read.
+  The piece that did not fit is counted as a split read (and an evicted read
+  if its part is off the disk), once, when its first slice is read: evicted
+  reads never exceed split reads. Evicted reads are counted from memory by the plan, and again when
   they are made: a part can leave the disk after the plan, so the read that
   would pass `max_evicted_reads` is not made and the walk fails with
   `Unavailable` (the message starts with `PARTS_LEFT`, "parts left the disk
@@ -2149,23 +2150,22 @@ snapshot and needs no async runtime.
   when the parts a range needs keep leaving the disk: end the range a few
   minutes earlier, where every part is already off the disk when the plan is
   made, or keep more on the disk (`--local-bytes` in the server).
-- *A piece of a split trace is bounded before it is held.* The rows of a
-  trace in a holder other than the emitting part are read by
-  `read_rows`, in slices. Before the first read the walk asks the part for
-  `estimated_trace_bytes`: the value bytes of each of the trace's rows as they
-  will be rebuilt (strings and binaries by their length, ropes of the payload
-  store by the length of the value they stand for), summed, from the stored
-  rows alone: no piece is read. When what is held for the trace plus that
-  estimate passes `state_bytes` the trace is dropped with no read: it is counted
-  in `traces_over_cap`, no split read is counted, and the other holders are not
-  read. The estimate counts values, not the offsets and padding of the arrays,
-  so the arrays can be a little larger than it; the second check covers that.
-  The read is made in slices of the rows that the estimate puts at 8 MiB
-  (`SLICE_BYTES`; at least one row, at most 8,192), the real bytes of the arrays
-  are charged after each slice, and the trace is dropped when they pass the
-  limit. So what is held for a piece passes the limit by at most one slice: 8
-  MiB by the estimate, or the bytes of one row if that is larger, plus array
-  overhead. A piece that fits is read whole, as before.
+- *A piece of a split trace is bounded while it is read, not before.* The
+  rows of a trace in a holder other than the emitting part are read by
+  `read_rows`, in slices of rows, and the real bytes of the rows read (counted
+  as below) are charged after each slice: as soon as what the walk holds, with
+  the trace in hand, passes `state_bytes`, the piece is let go, the trace is
+  dropped and counted in `traces_over_cap`, and the other holders are not read.
+  The first slice is 64 rows; each later one is as many rows as the bytes per
+  row seen so far in the piece put at 8 MiB (`SLICE_BYTES`), at least 1, at most
+  8,192 (`SLICE_ROWS`) and at most four times the rows read so far. So what is
+  held passes the limit by at most one slice: at most 8,192 rows, sized at 8
+  MiB by the rows already seen, so rows much larger than the ones before them
+  make a slice larger. A piece that does not fit costs the reads up to the
+  limit; there is no estimate before the first read. A piece that fits is read
+  whole. The stop flag is checked before each slice; in bucket mode a slice
+  makes one store call for each row group it touches, so a walk can outlive a
+  stop by one such slice.
 - *What a trace in hand is charged.* The bytes of a trace's rows are the bytes
   of its own rows, not a share of the batch they came in: for a string or
   binary column the bytes between the offsets of its rows and the offsets
@@ -2173,27 +2173,35 @@ snapshot and needs no async runtime.
   a row for validity where the column has nulls, and for a dictionary column
   the keys and the share of the dictionary values (the values are shared by
   the batch). A trace of large rows among small ones in one batch is charged
-  about its own size, and so is a small trace beside large rows.
+  about its own size, and so is a small trace beside large rows. The columns
+  of a batch are classified once for the batch, and the rows of each trace are
+  then a few additions.
 - *Memory.* `ScanLimits.state_bytes` bounds everything the walk holds besides
   the batches read, as one running total: each check adds what the walk holds
   at that moment, and a trace in hand is never checked alone. The parts are 16
   bytes each. The buffers are one record for each buffered row, **32 bytes**
   (trace id 16, start 8, batch 4, row 4) in one vector that is sorted in place
-  and charged before it is made, `32 x rows`, for the whole walk: a trace is a
+  and charged before it is made, `32 x rows + 1024 x batches` (1 KiB for each
+  buffered batch: the projected batch and its two arrays), for the whole walk:
+  a trace is a
   run of equal ids in it and has no object of its own, so one-span traces and
   twenty-span traces cost the same. The copies of a span inside the buffers are
   chosen for one trace at a time, when the trace is needed (for the plan and
   again for the walk): the copy with the smallest `arrival`, among equal ones
   the first in batch order, the rule of the grouping the flush uses; the
   copies of one trace are charged on top of everything else as 80 bytes for
-  each buffered row of that trace. The plan is 64 bytes for each minute
+  each buffered row of that trace, except that a buffered trace with more than
+  twice `max_trace_spans` records is counted over the cap without its copies
+  being chosen, in the plan and in the walk alike. The plan is 64 bytes for each minute
   (charged before the minute is added) and is let go when the range has been
   chosen. When the buffers have been handed out the records are cut to one for
   each distinct trace (32 bytes a trace, to tell the parts' traces from the
   buffered ones) and the batches are let go. Then 8 bytes for each row group of
-  the part being scanned, and for the trace in hand 64 bytes for each of its
-  spans by the indexes, 160, and the bytes of its rows (above). A buffer full
-  to its limit needs `32 x rows` and no more: the walk of 2.3 million rows (the
+  the part being scanned, and for the trace in hand 169 bytes for each of its
+  spans by the indexes (the worst case of the map that picks the copies, with
+  the table's slack and the old table alive while it grows, and the rows), 160,
+  and the bytes of its rows (above). A buffer full to its limit needs
+  `32 x rows + 1024 x batches` and no more: the walk of 2.3 million rows (the
   engine's 512 MiB of buffers with the default limits, at about 230 bytes a
   row) is 75 MiB of state, and the server's 256 MiB state limit holds 8 million
   rows. Records of the whole buffer are listed even for a range that holds
@@ -2205,7 +2213,7 @@ snapshot and needs no async runtime.
   (above).
 - *Stopping.* The stop flag is checked once for every trace, once for every
   batch read (a batch is one row group), before every slice of a read of
-  another holder, every few thousand entries while the plan is made, and
+  another holder (and so in a read of a piece), every few thousand entries while the plan is made, and
   around the sort of the buffer's records; a stopped walk returns
   `Unavailable`. So a walk ends at its next check after the flag is set. In
   bucket mode the worst case is one store call, and the store's deadline for

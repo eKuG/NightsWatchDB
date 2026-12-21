@@ -370,42 +370,6 @@ fn read_trace_returns_exactly_the_traces_rows() {
     assert!(entries.windows(2).all(|w| w[0].trace_id < w[1].trace_id));
 }
 
-/// The estimate of a trace's bytes is the sum of the value bytes of its own
-/// rows, and `None` for a trace the part does not hold.
-#[test]
-fn estimated_trace_bytes_are_the_rebuilt_value_bytes_of_the_trace_rows() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut spans = generate(&Gen {
-        seed: 5,
-        traces: 2,
-        spans_per_trace: 250..=250,
-        big_attrs: 0,
-        trace_start: |i| 1_000_000 + i as i64 * 1_000,
-    });
-    let big = spans[0].trace_id;
-    let mut rng = StdRng::seed_from_u64(9);
-    for s in spans.iter_mut().filter(|s| s.trace_id == big) {
-        s.attrs = bytes(&mut rng, 8 << 10);
-    }
-    let small = spans.iter().find(|s| s.trace_id != big).unwrap().trace_id;
-    write_part(tmp.path(), 1, &spans, 400, small_groups());
-    let reader = PartReader::open(part_dir(tmp.path(), 1)).unwrap();
-    let (a, b) = (
-        reader.estimated_trace_bytes(big, None).unwrap().unwrap(),
-        reader.estimated_trace_bytes(small, None).unwrap().unwrap(),
-    );
-    assert!(a > 1_800_000, "250 rows of 8 KiB: {a}");
-    assert!(b < a / 4, "250 small rows: {b} against {a}");
-    let mut missing = [0u8; 16];
-    missing[7] = 0xee;
-    assert!(
-        reader
-            .estimated_trace_bytes(TraceId(missing), None)
-            .unwrap()
-            .is_none()
-    );
-}
-
 #[test]
 fn projection_returns_requested_columns_in_requested_order() {
     let tmp = tempfile::tempdir().unwrap();

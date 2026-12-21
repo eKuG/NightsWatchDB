@@ -1243,10 +1243,13 @@ spans (`counts.traces_over_cap` and `counts.spans_in_traces_over_cap` say how
 many and how large; a trace is over the cap when it has more than 100,000 spans
 or when the bytes of its rows pass the walk's state limit, 256 MiB, which is
 shared by everything the walk holds at that moment: 32 bytes for each buffered
-row, the plan and the trace in hand. A buffer full to the engine's limit of 512
-MiB (about 2.3 million rows) needs about 75 MiB of it, whatever the number of
-spans of a trace; and a piece of a trace that the part's metadata says cannot
-fit is dropped without being read). `truncated` is true when `limit` cut the answer: an
+row and 1 KiB for each buffered batch, the plan and the trace in hand. A buffer
+full to the engine's limit of 512 MiB (about 2.3 million rows) needs about 75
+MiB of it, whatever the number of spans of a trace; and a piece of a trace in
+another part is bounded while it is read, not before: it is read in slices (at
+most 8,192 rows, sized at 8 MiB by the rows already seen) and dropped as soon
+as what is held passes the limit, so a piece that does not fit costs the
+reads up to the limit). `truncated` is true when `limit` cut the answer: an
 edge or an entity was left out. An entity
 has `id` (32 lower-case hexadecimal characters), `type`, `name` (cut to 256
 bytes), `key` (the identity attributes, an object of text), `strong` (false for

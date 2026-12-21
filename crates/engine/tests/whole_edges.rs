@@ -654,9 +654,10 @@ fn a_trace_over_the_byte_limit_is_dropped_and_the_walk_goes_on() {
 /// both are divided by 256: 1 MiB of state, 2 MiB of buffer, and the flush
 /// threshold is above the limit so that nothing flushes. The buffer is filled
 /// with traces of `spans` small spans until the engine refuses more, and the
-/// whole range is walked. The walk holds 32 bytes for each buffered row, and
-/// nothing for a trace of its own, so the shape of the traces does not change
-/// what it needs.
+/// whole range is walked. The walk holds 32 bytes for each buffered row and
+/// 1 KiB for each buffered batch (one for each request), and nothing for a
+/// trace of its own, so the shape of the traces does not change what it
+/// needs.
 fn full_buffer_is_walkable(spans: u64) {
     let dir = tempfile::tempdir().unwrap();
     let mut o = opts(dir.path());
@@ -707,10 +708,11 @@ fn full_buffer_is_walkable(spans: u64) {
         all as u64 / rows,
         least(1)
     );
-    let rows_bytes = rows as usize * 32;
+    let batches = (traces / per_request) as usize;
+    let rows_bytes = rows as usize * 32 + batches * 1_024;
     assert!(
         (rows_bytes..rows_bytes + 4_096).contains(&all),
-        "{all} bytes for {rows} rows of 32 bytes"
+        "{all} bytes for {rows} rows of 32 bytes and {batches} batches of 1 KiB"
     );
     let mut l = limits();
     l.scan.state_bytes = 1 << 20;

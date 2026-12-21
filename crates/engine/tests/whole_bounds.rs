@@ -1,8 +1,8 @@
 //! `Snapshot::whole_traces` against its state limit in the shapes that cost
 //! it most: a full buffer of traces with few spans, a trace with large rows
 //! among small ones in one batch, a trace in hand while the records of the
-//! buffers are held, and a piece of a split trace that is too large to be
-//! read.
+//! buffers are held, a piece of a split trace that is too large to be held,
+//! and a buffered trace far over the span cap.
 
 mod common;
 
@@ -188,13 +188,14 @@ fn the_records_of_the_buffers_count_toward_the_bytes_of_a_trace() {
     }
 }
 
-/// A piece of a split trace that cannot fit is not read: it is decided from
-/// the metadata of the part, so the walk counts no read for it. Two shapes:
+/// A piece of a split trace that cannot fit is read up to the limit and let
+/// go: the walk counts the read, drops the trace and counts it over the cap.
+/// Two shapes:
 /// the trace is in the buffer with its large piece in a part (the buffer
 /// phase), and it is in two parts, the large piece in the later one (the part
 /// phase). The state limit is 128 KiB and the piece about 512 KiB.
 #[test]
-fn a_piece_too_large_to_fit_is_dropped_without_being_read() {
+fn a_piece_too_large_to_fit_is_read_up_to_the_limit_and_dropped() {
     for in_buffer in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let e = open(opts(dir.path()));
@@ -222,20 +223,18 @@ fn a_piece_too_large_to_fit_is_dropped_without_being_read() {
         assert_eq!(seen, BTreeSet::from([2]), "{st:?}");
         assert_eq!(st.traces_over_cap, 1, "{st:?}");
         assert_eq!(st.spans_in_traces_over_cap, 5, "{st:?}");
-        assert_eq!(st.split_reads, 0, "the large piece was not read: {st:?}");
+        assert_eq!(st.split_reads, 1, "the piece was read, once: {st:?}");
         e.shutdown().unwrap();
     }
 }
 
-/// The estimate and the bytes read differ by a little (the arrays hold their
-/// values with offsets and padding), and the check of the real bytes after the
-/// read is what holds when the estimate is below them. Sweeping the state
-/// limit across that difference for a buffered trace with a piece of 512 KiB in
-/// a part finds a limit at which the piece is dropped by the estimate (no
-/// read), one at which it is read and then dropped by its real bytes (one
-/// read, the trace over the cap), and one at which the trace is handed out.
+/// The piece is read, and what is held is checked against the real bytes of
+/// the rows. Sweeping the state limit for a buffered trace with a piece of
+/// 512 KiB in a part finds a limit below which the piece is read and then
+/// dropped by its real bytes (one read, the trace over the cap) and a limit
+/// from which the trace is handed out.
 #[test]
-fn the_real_bytes_of_a_read_are_checked_when_the_estimate_fits() {
+fn the_real_bytes_of_a_read_decide_whether_the_trace_is_handed_out() {
     let dir = tempfile::tempdir().unwrap();
     let e = open(opts(dir.path()));
     let big: Vec<TSpan> = (1..=4u64).map(|k| fat(1, k + 1, 100 + k as i64)).collect();
@@ -252,29 +251,59 @@ fn the_real_bytes_of_a_read_are_checked_when_the_estimate_fits() {
                 (st.traces, st.traces_over_cap, st.split_reads)
             })
     };
-    // The least limit for which `pred` holds, by halving.
-    let least = |pred: &dyn Fn((u64, u64, u64)) -> bool| {
-        let (mut lo, mut hi) = (1usize, 1usize << 24);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if pred(run(mid)) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
+    // The least limit for which the trace is handed out, by halving.
+    let (mut lo, mut hi) = (1usize, 1usize << 24);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run(mid).0 == 1 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
-        lo
-    };
-    let read = least(&|(_, _, reads)| reads == 1);
-    let handed = least(&|(traces, _, _)| traces == 1);
-    eprintln!("the piece is read from a limit of {read}, handed out from {handed}");
-    assert_eq!(run(read - 1), (0, 1, 0), "below: dropped by the estimate");
-    assert_eq!(
-        run(read),
-        (0, 1, 1),
-        "dropped by the real bytes, after the read"
-    );
+    }
+    let handed = lo;
+    eprintln!("the trace is handed out from a limit of {handed}");
     assert_eq!(run(handed), (1, 0, 1));
-    assert!(read < handed);
+    assert_eq!(
+        run(handed - 1),
+        (0, 1, 1),
+        "read, then dropped by the real bytes"
+    );
+    assert!(handed > 512 << 10, "the piece is 512 KiB: {handed}");
+    e.shutdown().unwrap();
+}
+
+/// A buffered trace with more than twice `max_trace_spans` records is counted
+/// over the cap without its copies being chosen, in the plan and in the walk:
+/// the state it needs stays near 32 bytes a row, where choosing the copies of
+/// its 3,000 rows would take 80 bytes a row more (240 KB) on top.
+#[test]
+fn a_buffered_trace_far_over_the_span_cap_costs_only_its_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(opts(dir.path()));
+    let runaway: Vec<TSpan> = (0..3_000u64)
+        .map(|k| TSpan::new(1, k + 1, 100 + k as i64))
+        .collect();
+    ingest(&e, &runaway).unwrap();
+    let others: Vec<TSpan> = (2..=11u128)
+        .flat_map(|t| (1..=3u64).map(move |k| TSpan::new(t, k, 10_000 + t as i64)))
+        .collect();
+    ingest(&e, &others).unwrap();
+    let rows = 3_000 + 30;
+    // The records, 2 batches of 1 KiB, and room for the trace in hand.
+    let mut l = limits(32 * rows + 2 * 1024 + 16 * 1024);
+    l.max_trace_spans = 100;
+    let mut seen = BTreeSet::new();
+    let st = e
+        .snapshot()
+        .whole_traces(0, i64::MAX, &[col::SPAN_ID], &l, |t| {
+            seen.insert(u128::from_be_bytes(t.trace_id.0));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, (2..=11).collect::<BTreeSet<u128>>(), "{st:?}");
+    assert_eq!(st.traces_over_cap, 1, "{st:?}");
+    assert_eq!(st.spans_in_traces_over_cap, 3_000, "{st:?}");
+    assert_eq!(st.covered_from_ns, 0, "{st:?}");
     e.shutdown().unwrap();
 }
