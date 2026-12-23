@@ -7,6 +7,9 @@ use crate::MAX_DEPTH;
 use crate::wire::{Cur, Wire, put_varint};
 
 pub(super) const TOO_BIG: &str = "an attribute, resource or scope is over 64 KiB";
+/// Moved bytes cost one byte of budget for this many, so that a request can
+/// make the resolver move at most this many times its budget.
+pub(super) const MOVED_PER_BYTE: usize = 16;
 const TOO_DEEP: &str = "an attribute value is nested too deeply";
 
 /// Where the plain bytes go. Writing past `max` is refused before the copy.
@@ -16,6 +19,9 @@ pub(super) struct Out<'b> {
     /// Set when an index was followed, so the plain bytes differ from the
     /// bytes received.
     pub(super) referenced: bool,
+    /// Bytes moved to put lengths before nested bodies: at most the bytes
+    /// written times twice the depth.
+    pub(super) moved: usize,
 }
 
 impl Out<'_> {
@@ -53,6 +59,7 @@ impl Out<'_> {
         if len.len() > self.max.saturating_sub(self.buf.len()) {
             return Err(Stop::Reject(TOO_BIG));
         }
+        self.moved += self.buf.len() - start;
         self.buf.splice(start..start, len);
         Ok(())
     }

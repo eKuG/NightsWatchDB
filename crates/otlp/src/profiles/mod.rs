@@ -19,7 +19,7 @@ use crate::DecodeStats;
 use crate::decode::{instrumentation_scope, optional_str, service_name};
 use crate::wire::{At, Cur, Fault, R, Wire};
 use arrow_array::RecordBatch;
-use dict::{Budget, Dict, ENTRY_COST, FrameRef, MARKER, int32s};
+use dict::{Budget, Dict, FrameRef, MARKER, entry_cost, int32s};
 use nwdb_core::{
     AttrsKey, BatchLimits, Frame, FrameKey, Link, LinkKey, Origin, OriginKeys, ProfileBatchBuilder,
     ProfileKey, ProfileRecord, ProfileRow, RecordDecoder, Result, SpanId, StackKey, TraceId,
@@ -27,10 +27,25 @@ use nwdb_core::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+/// The batch the budget counts by. These are the two numbers of
+/// [`BatchLimits::DEFAULT`], copied because they are part of what replay
+/// accepts: changing that default must not change what is rejected.
+const BATCH_ROWS: usize = 8_192;
+const BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// What a stack stored in a batch is charged beside its frame keys.
+const STACK_COST: usize = 200;
+
+// The factor, the allowance, the costs below, `entry_cost` and the batch
+// numbers above decide which profiles are refused, and replay of the
+// write-ahead log decides it again. Raising the factor or the allowance later
+// is harmless; lowering them, or raising a cost, drops rows that were
+// acknowledged and are still only in the log.
+
 /// The most heap, per byte of request, a decode holds beyond
 /// [`PROFILE_DECODE_FIXED`], the batches it returns included. It is also the
 /// factor of the budget: what a request may make the decoder hold.
-pub const PROFILE_DECODE_FACTOR: usize = 16;
+pub const PROFILE_DECODE_FACTOR: usize = 28;
 
 /// The fixed part of the heap bound: the allowance every request has beside
 /// its factor, and the empty builders and growing columns of one batch.
@@ -38,7 +53,7 @@ pub const PROFILE_DECODE_FIXED: usize = ALLOWANCE + 3 * 1024 * 1024;
 
 /// The fixed part of the budget, so that a small request with a deep stack or
 /// a long attribute is not refused.
-const ALLOWANCE: usize = 1024 * 1024;
+const ALLOWANCE: usize = 8 * 1024 * 1024;
 
 /// Charged for each batch beside what it holds.
 const BATCH_COST: usize = 8 * 1024;
@@ -76,7 +91,8 @@ impl From<Fault> for Stop {
 /// buffer table.
 ///
 /// Like the other decoders it holds only its limits. A batch is closed when
-/// the limits or [`BatchLimits::DEFAULT`] are reached, whichever comes first.
+/// the limits or the default limits (8,192 rows, 32 MiB) are reached,
+/// whichever comes first.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileDecoder {
     limits: BatchLimits,
@@ -84,6 +100,11 @@ pub struct ProfileDecoder {
 
 impl ProfileDecoder {
     /// Creates a decoder that closes a batch when `limits` is reached.
+    ///
+    /// What is rejected does not depend on `limits`. The memory bound of
+    /// [`PROFILE_DECODE_FACTOR`] holds only for [`BatchLimits::DEFAULT`] or
+    /// larger: a smaller batch stores shared values again more often than was
+    /// charged.
     pub fn new(limits: BatchLimits) -> Self {
         Self { limits }
     }
@@ -315,7 +336,9 @@ fn sample(body: &[u8]) -> std::result::Result<Sample, Stop> {
             5 => fixed64s(&mut c, w, |v| {
                 let v = time(v)?;
                 s.timestamps += 1;
-                s.first = s.first.min(v);
+                if v > 0 {
+                    s.first = s.first.min(v);
+                }
                 s.last = s.last.max(v);
                 Ok(())
             })?,
@@ -405,15 +428,14 @@ impl<'a> Walk<'a> {
             buf: &mut buf,
             max,
             referenced: false,
+            moved: 0,
         };
         let written = resolve::message(&mut self.dict, raw, attributes, &mut out);
         let referenced = out.referenced;
-        let written = written.and_then(|()| {
-            if referenced {
-                self.dict.budget.charge(buf.len())?;
-            }
-            Ok(())
-        });
+        // Charged whatever came of it: refused work was still done.
+        let nesting = out.moved / resolve::MOVED_PER_BYTE;
+        let charged = self.dict.budget.charge(buf.len() + nesting);
+        let written = written.and(charged);
         match written {
             Ok(()) if referenced => Ok((Cow::Owned(buf), None)),
             Ok(()) => Ok((Cow::Borrowed(raw), None)),
@@ -639,8 +661,7 @@ impl<'a> Walk<'a> {
             self.dict.budget.charge(cost)?;
             self.batch.rows += 1;
             self.batch.bytes += bytes;
-            let full = BatchLimits::DEFAULT;
-            if self.batch.rows >= full.max_rows || self.batch.bytes >= full.max_bytes {
+            if self.batch.rows >= BATCH_ROWS || self.batch.bytes >= BATCH_BYTES {
                 self.dict.budget.charge(BATCH_COST + 8)?;
                 self.cuts.push(at);
                 self.batch = Batch {
@@ -720,7 +741,9 @@ impl<'a> Walk<'a> {
         let mut len = 0;
         indices(body, 2, |i| self.dict.gather(i, &mut self.list, &mut len))?;
         if !self.sets.contains_key(self.list.as_slice()) {
-            self.dict.budget.charge(ENTRY_COST + 4 * self.list.len())?;
+            self.dict
+                .budget
+                .charge(entry_cost::<Box<[u32]>, Set>() + 4 * self.list.len())?;
             let set = Set {
                 bytes: len,
                 mark: Mark::default(),
@@ -737,7 +760,9 @@ impl<'a> Walk<'a> {
 
         if self.dict.link(s.link)? != [0; 24] {
             if !self.links.contains_key(&s.link) {
-                self.dict.budget.charge(ENTRY_COST)?;
+                self.dict
+                    .budget
+                    .charge(entry_cost::<i32, Mark<LinkKey>>())?;
             }
             let mark = self.links.entry(s.link).or_default();
             if mark.charged != now {
@@ -760,7 +785,9 @@ impl<'a> Walk<'a> {
         bytes: &mut usize,
     ) -> std::result::Result<(), Stop> {
         if !self.stacks.contains_key(&index) {
-            self.dict.budget.charge(ENTRY_COST)?;
+            self.dict
+                .budget
+                .charge(entry_cost::<i32, std::result::Result<Stack, &str>>())?;
             let verdict = match self.dict.stack_frames(index) {
                 Ok((frames, cut)) => {
                     self.dict.budget.charge(12 * frames.len())?;
@@ -786,17 +813,21 @@ impl<'a> Walk<'a> {
         }
         stack.mark.charged = now;
         let n = stack.frames.len();
-        *cost += 12 * n + ENTRY_COST;
+        *cost += 12 * n + STACK_COST;
         *bytes += 16 + 4 * n + 4;
         for &frame in &stack.frames {
             if !self.frames.contains_key(&frame) {
-                self.dict.budget.charge(ENTRY_COST)?;
+                self.dict
+                    .budget
+                    .charge(entry_cost::<FrameRef, Mark<FrameKey>>())?;
             }
             let mark = self.frames.entry(frame).or_default();
             if mark.charged != now {
                 mark.charged = now;
                 let len = frame_len(&frame_of(&self.dict, frame));
-                *cost += 3 * len + VALUE_COST;
+                // Twice, not three times: `finish` hands the frames over
+                // without copying them.
+                *cost += 2 * len + VALUE_COST;
                 *bytes += len + 8;
             }
         }

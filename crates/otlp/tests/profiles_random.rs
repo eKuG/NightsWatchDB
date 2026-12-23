@@ -1,27 +1,18 @@
-//! Random bytes and random damage to valid requests: the decoder returns, does
-//! not panic, and stays within its heap bound. Seeded, so a failure repeats.
-//! One test, because the allocator counts the process.
+//! Random bytes and random damage to valid requests: the decoder returns and
+//! does not panic. Seeded, so a failure repeats. The heap bound is tested in
+//! `profiles_memory.rs`, with requests large enough to reach it.
 
 mod profiles_common;
 
 use nwdb_core::{BatchLimits, ProfileColumns};
-use nwdb_otlp::{PROFILE_DECODE_FACTOR, PROFILE_DECODE_FIXED, ProfileDecoder};
-use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
+use nwdb_otlp::ProfileDecoder;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use profiles_common::*;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
-#[global_allocator]
-static ALLOC: Counting = Counting;
-
 fn check(request: &[u8], case: &str) -> bool {
     let decoder = ProfileDecoder::new(BatchLimits::DEFAULT);
-    let before = live();
-    reset_peak();
     let result = decoder.decode_with_stats(request);
-    let held = (peak() - before) as usize;
-    let bound = PROFILE_DECODE_FACTOR * request.len() + PROFILE_DECODE_FIXED;
-    assert!(held <= bound, "{case}: {held} is over the bound {bound}");
     match result {
         Ok((batches, _)) => {
             for batch in &batches {

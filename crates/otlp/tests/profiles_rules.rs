@@ -2,6 +2,7 @@
 
 mod profiles_common;
 
+use nwdb_otlp::DecodeStats;
 use nwdb_testkit::proto::{ld, varint};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{ArrayValue, InstrumentationScope, KeyValue};
@@ -80,7 +81,8 @@ fn without_a_start_the_timestamps_give_the_time() {
         p.samples[0].timestamps_unix_nano = vec![T0 + 5, T0 + 1, 0, T0 + 3];
     });
     assert_eq!(row.time_ns, (T0 + 5) as i64);
-    assert_eq!(row.record().profile_start_ns, 0);
+    // A timestamp of 0 is no time, so it is not the start.
+    assert_eq!(row.record().profile_start_ns, (T0 + 1) as i64);
     // The order is kept: values are paired with timestamps by position.
     assert_eq!(
         row.timestamps,
@@ -595,4 +597,225 @@ fn a_mapping_with_nothing_set_is_no_mapping() {
     let f = row.frames()[0];
     assert_eq!((f.address, f.address_is_normalised), (77, false));
     assert_eq!((f.mapping_file_name, f.mapping_attrs.len()), ("", 0));
+}
+
+fn vf(field: u32, v: u64) -> Vec<u8> {
+    [varint(u64::from(field) << 3), varint(v)].concat()
+}
+
+#[test]
+fn every_repeated_field_may_be_sent_unpacked() {
+    let mut r = Req::new();
+    let a = r.attr("a", str_val("x"));
+    let l = r.named_location(&["leaf"]);
+    let root = r.named_location(&["root"]);
+    let stack = r.stack_of(vec![l, root]);
+    let mut s = sample(stack, 0);
+    s.values = vec![5, 6];
+    s.timestamps_unix_nano = vec![T0, T0 + 1];
+    s.attribute_indices = vec![a, a];
+    let mut p = r.cpu(vec![s]);
+    p.attribute_indices = vec![a, a];
+    r.profiles.push(p.clone());
+    let packed = r.encode();
+
+    let time = |t: u64| [varint(5 << 3 | 1), t.to_le_bytes().to_vec()].concat();
+    let body = [
+        vf(1, stack as u64),
+        vf(2, a as u64),
+        vf(4, 5),
+        time(T0),
+        vf(2, a as u64),
+        vf(4, 6),
+        time(T0 + 1),
+    ]
+    .concat();
+    p.samples.clear();
+    p.attribute_indices.clear();
+    let mut profile = p.encode_to_vec();
+    profile.extend(ld(2, &body));
+    profile.extend([vf(11, a as u64), vf(11, a as u64)].concat());
+    let mut dict = r.dict.clone();
+    dict.stack_table.pop();
+    let mut dictionary = dict.encode_to_vec();
+    dictionary.extend(ld(7, &[vf(1, l as u64), vf(1, root as u64)].concat()));
+    let unpacked = [ld(1, &ld(2, &ld(2, &profile))), ld(2, &dictionary)].concat();
+
+    let (want, stats) = decode(&packed);
+    assert_eq!(stats.rejected, 0, "{:?}", stats.rejected_reason);
+    assert_eq!(decode(&unpacked).0, want);
+    assert_eq!(want[0].names(), ["leaf", "root"]);
+    assert_eq!(want[0].values, [5, 6]);
+}
+
+#[test]
+fn an_inline_key_wins_over_a_key_index_and_a_string_index_of_zero_is_a_reference() {
+    let mut r = Req::new();
+    let other = r.string("other");
+    // A sender without a zero entry: string 0 is a real string.
+    r.dict.string_table[0] = "zero".into();
+    r.resource = Some(Resource {
+        attributes: vec![KeyValue {
+            key: "inline".into(),
+            key_strindex: other,
+            value: Some(any(Value::StringValueStrindex(0))),
+        }],
+        ..Resource::default()
+    });
+    r.add_cpu(vec![sample(0, 1)]);
+    let (rows, stats) = decode(&r.encode());
+    assert_eq!(stats.rejected, 0, "{:?}", stats.rejected_reason);
+    let plain = Resource {
+        attributes: vec![kv("inline", str_val("zero"))],
+        ..Resource::default()
+    };
+    assert_eq!(rows[0].resource, Some(plain.encode_to_vec()));
+}
+
+#[test]
+fn an_attribute_with_no_key_and_an_empty_value_message_is_none() {
+    let (row, _) = one(|r, p| {
+        // What a protobuf library writes for the zero attribute: `12 00`.
+        r.dict.attribute_table.push(KeyValueAndUnit {
+            value: Some(Default::default()),
+            ..KeyValueAndUnit::default()
+        });
+        p.samples[0].attribute_indices = vec![r.dict.attribute_table.len() as i32 - 1];
+    });
+    assert!(row.attrs.is_empty(), "{:?}", attributes(&row.attrs));
+}
+
+#[test]
+fn every_kind_of_name_over_4_kib_is_cut() {
+    let long = "n".repeat(5000);
+    let (row, stats) = one(|r, p| {
+        let long = r.string(&long);
+        let mapping = r.mapping(Mapping {
+            filename_strindex: long,
+            ..Mapping::default()
+        });
+        r.dict.function_table.push(Function {
+            system_name_strindex: long,
+            filename_strindex: long,
+            ..Function::default()
+        });
+        let function_index = r.dict.function_table.len() as i32 - 1;
+        let l = r.location(Location {
+            mapping_index: mapping,
+            lines: vec![Line {
+                function_index,
+                ..Line::default()
+            }],
+            ..Location::default()
+        });
+        p.samples[0].stack_index = r.stack_of(vec![l]);
+    });
+    let f = row.frames()[0];
+    let lengths = [f.system_name, f.file_name, f.mapping_file_name].map(str::len);
+    assert_eq!(lengths, [4096; 3]);
+    assert!(stats.cut_names >= 3);
+}
+
+#[test]
+fn a_cut_stack_may_end_inside_two_long_inline_chains() {
+    let mut r = Req::new();
+    let function_index = r.function("f");
+    let mut chain = |from: i64| {
+        r.location(Location {
+            lines: (from..from + 800)
+                .map(|line| Line {
+                    function_index,
+                    line,
+                    column: 0,
+                })
+                .collect(),
+            ..Location::default()
+        })
+    };
+    let (leaf, root) = (chain(0), chain(10_000));
+    let stack = r.stack_of(vec![leaf, root]);
+    r.add_cpu(vec![sample(stack, 1)]);
+    let (rows, _) = decode(&r.encode());
+    let lines: Vec<i64> = rows[0].frames().iter().map(|f| f.line).collect();
+    let want: Vec<i64> = (0..511).chain([0]).chain(10_288..10_800).collect();
+    assert_eq!(lines, want);
+}
+
+const OVER: &str = "more than its size allows";
+const LARGE: usize = 2 << 20;
+
+/// Decodes, and fails when the work was not cut short: uncharged, these
+/// requests copy gigabytes.
+fn quickly(bytes: &[u8]) -> (Vec<Row>, DecodeStats) {
+    let started = std::time::Instant::now();
+    let out = decode(bytes);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 10, "took {took:?}");
+    out
+}
+
+/// A string of 60 KiB in the table of a request with one good profile. The
+/// refused work before that profile must use up the budget, so that it is
+/// refused too.
+fn long_string() -> (Req, i32) {
+    let mut r = Req::new();
+    let long = r.string(&"k".repeat(60 * 1024));
+    (r, long)
+}
+
+#[test]
+fn a_refused_resource_is_charged_for_what_it_copied() {
+    let (mut r, long) = long_string();
+    r.add_cpu(vec![sample(0, 1)]);
+    let attribute = ld(1, &vf(3, long as u64));
+    let resource = ld(1, &ld(1, &[attribute.clone(), attribute].concat()));
+    let mut bytes = resource.repeat(LARGE / resource.len());
+    bytes.extend(r.encode());
+    let (rows, stats) = quickly(&bytes);
+    assert!(rows.is_empty());
+    assert!(refusal(&stats).contains(OVER), "{}", refusal(&stats));
+}
+
+#[test]
+fn a_refused_attribute_is_charged_for_what_it_copied() {
+    let (mut r, long) = long_string();
+    let n = LARGE / 40;
+    for i in 0..n {
+        r.dict.attribute_table.push(KeyValueAndUnit {
+            key_strindex: long,
+            value: Some(any(Value::StringValueStrindex(long))),
+            unit_strindex: 0,
+        });
+        let mut s = sample(0, 1);
+        s.attribute_indices = vec![i as i32 + 1];
+        r.add_cpu(vec![s]);
+    }
+    r.add_cpu(vec![sample(0, 1)]);
+    let (rows, stats) = quickly(&r.encode());
+    assert!(rows.is_empty(), "the good profile was stored");
+    assert_eq!(stats.rejected, n as u64 + 1);
+}
+
+#[test]
+fn attributes_that_are_dropped_from_a_location_are_charged_too() {
+    let (mut r, long) = long_string();
+    // A key and no value: copied, then left out of the frame.
+    r.dict.attribute_table.push(KeyValueAndUnit {
+        key_strindex: long,
+        ..KeyValueAndUnit::default()
+    });
+    let n = LARGE / 8;
+    let locations = (0..n)
+        .map(|_| {
+            r.location(Location {
+                attribute_indices: vec![1],
+                ..Location::default()
+            })
+        })
+        .collect();
+    let stack = r.stack_of(locations);
+    r.add_cpu(vec![sample(stack, 1)]);
+    let (rows, stats) = quickly(&r.encode());
+    assert!(rows.is_empty());
+    assert!(refusal(&stats).contains(OVER), "{}", refusal(&stats));
 }

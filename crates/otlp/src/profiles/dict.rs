@@ -19,9 +19,17 @@ const ROOT_FRAMES: usize = 512;
 /// The deepest stack stored whole: what a cut one holds, marker included.
 const MAX_FRAMES: usize = LEAF_FRAMES + 1 + ROOT_FRAMES;
 
-/// What one entry of a cache is charged, beside the bytes it holds: the worst
-/// case of a hash table while it grows.
-pub(super) const ENTRY_COST: usize = 200;
+/// What one entry of a hash table is charged, beside the bytes it holds: the
+/// worst case while the table doubles, when the old and the new one live
+/// together, `3 * 2^k` slots of the entry and one control byte for `7/8 * 2^k`
+/// entries.
+pub(super) const fn entry_cost<K, V>() -> usize {
+    7 * (std::mem::size_of::<(K, V)>() + 1) / 2
+}
+
+/// Start of the keys of a mapping's attributes that are not stored: they
+/// describe one export, not the code.
+const EXPORT_FLAGS: &[u8] = b"pprof.mapping.has_";
 
 const OVER: &str = "the request decodes to more than its size allows";
 const BAD_INDEX: &str = "a dictionary index is out of range";
@@ -76,6 +84,14 @@ const TABLES: usize = 7;
 /// refused.
 type Verdict<T> = Result<T, &'static str>;
 
+/// A resolved attribute entry.
+struct Attribute {
+    /// The plain `KeyValue`; empty for an entry that holds nothing.
+    kv: Box<[u8]>,
+    /// What rewriting it costs beside its length, for the nesting in it.
+    nesting: u32,
+}
+
 pub(super) struct Function<'a> {
     pub(super) name: &'a str,
     pub(super) system_name: &'a str,
@@ -126,7 +142,7 @@ pub(super) const NO_LINE: u32 = u32::MAX;
 struct Cache<'a> {
     /// Long strings only, so that each is checked once.
     strings: HashMap<u32, Option<&'a str>>,
-    attributes: HashMap<u32, Verdict<Box<[u8]>>>,
+    attributes: HashMap<u32, Verdict<Attribute>>,
     functions: HashMap<u32, Verdict<Function<'a>>>,
     mappings: HashMap<u32, Verdict<Option<Mapping<'a>>>>,
     locations: HashMap<u32, Verdict<Location>>,
@@ -193,13 +209,17 @@ fn cut<'a>(s: &'a str, cuts: &mut u64) -> &'a str {
     &s[..end]
 }
 
+fn table_cost<K, V>(_: &HashMap<K, V>) -> usize {
+    entry_cost::<K, V>()
+}
+
 /// Looks an index up in one cache, computing the verdict the first time. A
 /// refusal is a verdict too, unless the budget ran out, which is about the
 /// request and not about the entry.
 macro_rules! cached {
     ($self:ident, $map:ident, $index:ident, $compute:expr) => {{
         if !$self.cache.$map.contains_key(&$index) {
-            $self.budget.charge(ENTRY_COST)?;
+            $self.budget.charge(table_cost(&$self.cache.$map))?;
             let verdict = match $compute {
                 Ok(v) => Ok(v),
                 Err(Stop::Reject(why)) if $self.budget.left() > 0 => Err(why),
@@ -277,7 +297,7 @@ impl<'a> Dict<'a> {
         } else if let Some(&known) = self.cache.strings.get(&(index as u32)) {
             known
         } else {
-            self.budget.charge(ENTRY_COST)?;
+            self.budget.charge(table_cost(&self.cache.strings))?;
             let valid = std::str::from_utf8(bytes).ok();
             self.cache.strings.insert(index as u32, valid);
             valid
@@ -291,11 +311,11 @@ impl<'a> Dict<'a> {
         let Some((i, entry)) = self.entry(Table::Attribute, index)? else {
             return Ok(None);
         };
-        let kv = cached!(self, attributes, i, self.plain_attribute(entry));
-        Ok((!kv.is_empty()).then_some((i, kv)))
+        let a = cached!(self, attributes, i, self.plain_attribute(entry));
+        Ok((!a.kv.is_empty()).then_some((i, &a.kv)))
     }
 
-    fn plain_attribute(&mut self, entry: &[u8]) -> Result<Box<[u8]>, Stop> {
+    fn plain_attribute(&mut self, entry: &[u8]) -> Result<Attribute, Stop> {
         let (mut key, mut value, mut unit) = (0i32, None, 0i32);
         let mut c = Cur::new(entry);
         while let Some((f, w)) = c.next_field()? {
@@ -307,6 +327,11 @@ impl<'a> Dict<'a> {
             }
         }
         let key = self.string(key)?;
+        // A value message without a member says nothing, and with no key the
+        // entry is the zero attribute as a protobuf library writes it.
+        if key.is_empty() && !value.map(has_member).transpose()?.unwrap_or(false) {
+            value = None;
+        }
         // A unit that is left out of the entry is no unit.
         if unit != 0 && self.string_bytes(unit).is_ok_and(|u| !u.is_empty()) {
             self.dropped_units += 1;
@@ -317,6 +342,7 @@ impl<'a> Dict<'a> {
             buf: &mut buf,
             max,
             referenced: false,
+            moved: 0,
         };
         let mut write = || {
             if !key.is_empty() {
@@ -327,14 +353,20 @@ impl<'a> Dict<'a> {
                 None => Ok(()),
             }
         };
-        match write() {
+        let written = write();
+        // Charged whatever came of it: refused work was still done.
+        let nesting = out.moved / resolve::MOVED_PER_BYTE;
+        self.budget.charge(buf.len() + nesting)?;
+        match written {
             Err(Stop::Reject(resolve::TOO_BIG)) if max < MAX_ATTR_BYTES => {
                 return Err(self.budget.spend_all());
             }
             written => written?,
         }
-        self.budget.charge(buf.len())?;
-        Ok(buf.into_boxed_slice())
+        Ok(Attribute {
+            kv: buf.into_boxed_slice(),
+            nesting: u32::try_from(nesting).unwrap_or(u32::MAX),
+        })
     }
 
     /// Adds `index` to an attribute list being gathered, unless it holds
@@ -355,27 +387,35 @@ impl<'a> Dict<'a> {
         Ok(())
     }
 
-    fn gathered<'s>(&'s self, list: &'s [u32]) -> impl Iterator<Item = &'s [u8]> {
+    fn gathered<'s>(&'s self, list: &'s [u32]) -> impl Iterator<Item = &'s Attribute> {
         list.iter()
-            .filter_map(|i| self.cache.attributes.get(i)?.as_deref().ok())
+            .filter_map(|i| self.cache.attributes.get(i)?.as_ref().ok())
     }
 
     /// Appends the attributes of a gathered list, each preceded by its length.
     pub(super) fn write_list(&self, list: &[u32], out: &mut Vec<u8>) {
-        for kv in self.gathered(list) {
-            put_varint(out, kv.len() as u64);
-            out.extend_from_slice(kv);
+        for a in self.gathered(list) {
+            put_varint(out, a.kv.len() as u64);
+            out.extend_from_slice(&a.kv);
         }
     }
 
     /// The attributes of a mapping or location in the form a frame holds
     /// them: canonical, sorted by their bytes, each preceded by its length.
-    fn canonical(&self, list: &[u32]) -> Box<[u8]> {
+    /// `len` is what gathering them counted; it is charged first, since
+    /// attributes that are dropped here are copied too. A mapping leaves out
+    /// its [`EXPORT_FLAGS`].
+    fn canonical(&mut self, list: &[u32], len: usize, mapping: bool) -> Result<Box<[u8]>, Stop> {
+        let nesting: usize = self.gathered(list).map(|a| a.nesting as usize).sum();
+        self.budget.charge(len.saturating_add(nesting))?;
         let mut canon = Vec::new();
         let mut ranges = Vec::new();
-        for kv in self.gathered(list) {
+        for a in self.gathered(list) {
+            if mapping && key_of(&a.kv)?.starts_with(EXPORT_FLAGS) {
+                continue;
+            }
             let start = canon.len();
-            put_canonical_attr(&mut canon, kv);
+            put_canonical_attr(&mut canon, &a.kv);
             if canon.len() > start {
                 ranges.push(start..canon.len());
             }
@@ -386,7 +426,7 @@ impl<'a> Dict<'a> {
             put_varint(&mut out, r.len() as u64);
             out.extend_from_slice(&canon[r]);
         }
-        out.into_boxed_slice()
+        Ok(out.into_boxed_slice())
     }
 
     fn function(&mut self, index: i32) -> Result<(), Stop> {
@@ -446,8 +486,7 @@ impl<'a> Dict<'a> {
         }
         let file = self.string(file)?;
         let file_name = cut(file, &mut self.cut_names);
-        let attrs = self.canonical(&list);
-        self.budget.charge(attrs.len())?;
+        let attrs = self.canonical(&list, len, true)?;
         let none =
             start == 0 && limit == 0 && offset == 0 && file_name.is_empty() && attrs.is_empty();
         Ok((!none).then_some(Mapping {
@@ -499,7 +538,7 @@ impl<'a> Dict<'a> {
             }
         }
         let mapping = self.mapping(mapping)?;
-        let attrs = self.canonical(&list);
+        let attrs = self.canonical(&list, len, false)?;
         let (mut address, mut normalised) = (raw_address, false);
         if let Some(m) = mapping.and_then(|m| self.found_mapping(m)) {
             // An address relative to a mapping says which code it is only
@@ -509,7 +548,7 @@ impl<'a> Dict<'a> {
                 normalise_address(raw_address, m.start, m.limit, m.offset, named);
         }
         let kept: Box<[(u32, u32)]> = head.into_iter().chain(tail).collect();
-        self.budget.charge(attrs.len() + kept.len() * 8)?;
+        self.budget.charge(kept.len() * 8)?;
         let none = mapping.is_none() && raw_address == 0 && lines == 0 && attrs.is_empty();
         Ok(Location {
             mapping,
@@ -636,6 +675,30 @@ fn read_link(entry: &[u8]) -> Result<[u8; 24], Stop> {
         }
     }
     Ok(out)
+}
+
+/// The key of a plain `KeyValue`.
+fn key_of(kv: &[u8]) -> R<&[u8]> {
+    let mut key = &[][..];
+    let mut c = Cur::new(kv);
+    while let Some((f, w)) = c.next_field()? {
+        match f {
+            1 => key = c.expect_len(w)?,
+            _ => c.skip(w)?,
+        }
+    }
+    Ok(key)
+}
+
+/// Whether an `AnyValue` has any member.
+fn has_member(value: &[u8]) -> R<bool> {
+    let mut found = false;
+    let mut c = Cur::new(value);
+    while let Some((f, w)) = c.next_field()? {
+        found |= (1..=8).contains(&f);
+        c.skip(w)?;
+    }
+    Ok(found)
 }
 
 /// Function index, line and column of a `Line`.

@@ -185,9 +185,9 @@ fn the_ids_of_a_stack_of_the_captured_request_are_golden() {
     let row = &rows[0];
     assert_eq!(
         hex(frame_id(&row.frames()[0])),
-        "809b3a0b2256c78d486397dbb3637b3a"
+        "8bab3e017832c60f0fb6521d4d1f0bec"
     );
-    assert_eq!(hex(row.stack_id), "eaa2294ef8be434f103897c5dde9129f");
+    assert_eq!(hex(row.stack_id), "ca7cae7aabf71ec2913770a8e6174ff4");
 }
 
 fn big_request() -> Vec<u8> {
@@ -226,7 +226,35 @@ fn the_same_bytes_give_the_same_batches() {
 
 #[test]
 fn batch_limits_change_neither_the_rows_nor_the_rejections() {
-    let bytes = big_request();
+    // A deep stack: stored again in every small batch, it would pass the
+    // budget many times over, so these rows would be refused if the budget
+    // followed the limits. The last profile is over the budget under any
+    // limits.
+    let mut r = Req::new();
+    let names: Vec<String> = (0..500)
+        .map(|i| format!("a_long_function_name_{i:040}"))
+        .collect();
+    let deep = r.stack(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    r.add_cpu((0..2_000).map(|i| sample(deep, i)).collect());
+    r.add_cpu(vec![sample(99_999, 1)]);
+    r.add_cpu(vec![sample(deep, 1)]);
+    let wide = r.attr("k", str_val(&"x".repeat(60 * 1024)));
+    let mapping = r.mapping(Mapping {
+        attribute_indices: vec![wide],
+        ..Mapping::default()
+    });
+    let locations = (0..1000)
+        .map(|i| {
+            r.location(Location {
+                mapping_index: mapping,
+                address: 1 + i,
+                ..Location::default()
+            })
+        })
+        .collect();
+    let over = r.stack_of(locations);
+    r.add_cpu(vec![sample(over, 1)]);
+    let bytes = r.encode();
     let run = |limits| {
         let (batches, stats) = ProfileDecoder::new(limits)
             .decode_with_stats(&bytes)
@@ -243,7 +271,7 @@ fn batch_limits_change_neither_the_rows_nor_the_rejections() {
     });
     assert_eq!(small, run(BatchLimits::DEFAULT));
     assert_eq!(small, large);
-    assert_eq!((small.0.len(), small.1), (20_001, 1));
+    assert_eq!((small.0.len(), small.1), (2_001, 2));
 }
 
 #[test]
@@ -252,4 +280,84 @@ fn replay_goes_through_the_record_decoder() {
     let decoder: Box<dyn nwdb_core::RecordDecoder> =
         Box::new(ProfileDecoder::new(BatchLimits::DEFAULT));
     assert_eq!(rows(&decoder.decode(CPU).unwrap()), decode(CPU).0);
+}
+
+/// The frame of one location in a mapping with these attributes.
+fn in_mapping(file: &str, offset: u64, attributes: &[(&str, Value)], kind: bool) -> Row {
+    let mut r = Req::new();
+    let attribute_indices = attributes
+        .iter()
+        .map(|(k, v)| r.attr(k, v.clone()))
+        .collect();
+    let location_attribute = r.attr("profile.frame.type", str_val("native"));
+    let filename_strindex = r.string(file);
+    let mapping = r.mapping(Mapping {
+        memory_start: 0x1000,
+        memory_limit: 0x2000,
+        file_offset: offset,
+        filename_strindex,
+        attribute_indices,
+    });
+    let l = r.location(Location {
+        mapping_index: mapping,
+        address: 0x1010,
+        attribute_indices: if kind {
+            vec![location_attribute]
+        } else {
+            vec![]
+        },
+        ..Location::default()
+    });
+    let stack = r.stack_of(vec![l]);
+    r.add_cpu(vec![sample(stack, 1)]);
+    let (mut rows, stats) = decode(&r.encode());
+    assert_eq!(stats.rejected, 0, "{:?}", stats.rejected_reason);
+    rows.remove(0)
+}
+
+#[test]
+fn what_one_export_symbolised_is_not_part_of_the_identity() {
+    let id = |flag: Option<bool>| {
+        let mut attributes = vec![("process.executable.build_id.gnu", str_val("ab12"))];
+        if let Some(flag) = flag {
+            for key in ["functions", "filenames", "line_numbers", "inline_frames"] {
+                let key = format!("pprof.mapping.has_{key}");
+                attributes.push((key.leak(), Value::BoolValue(flag)));
+            }
+        }
+        let row = in_mapping("/bin/app", 0, &attributes, false);
+        frame_id(&row.frames()[0])
+    };
+    assert_eq!(id(None), id(Some(true)));
+    assert_eq!(id(None), id(Some(false)));
+}
+
+#[test]
+fn a_mapping_with_only_export_flags_is_unnamed() {
+    let flags = [("pprof.mapping.has_functions", Value::BoolValue(true))];
+    let row = in_mapping("", 0, &flags, false);
+    let f = row.frames()[0];
+    assert_eq!((f.address, f.address_is_normalised), (0x1010, false));
+    assert!(f.mapping_attrs.is_empty());
+    // Another key that starts the same way is kept.
+    let other = [("pprof.location.is_folded", Value::BoolValue(true))];
+    assert!(
+        !in_mapping("", 0, &other, false).frames()[0]
+            .mapping_attrs
+            .is_empty()
+    );
+}
+
+/// A file offset, two mapping attributes given out of order and a location
+/// attribute, pinned: all of them are part of what is on disk.
+#[test]
+fn the_id_of_a_frame_with_an_offset_and_attributes_is_golden() {
+    let attributes = [
+        ("z", Value::IntValue(3)),
+        ("process.executable.build_id.gnu", str_val("ab12")),
+    ];
+    let row = in_mapping("/bin/app", 0x40, &attributes, true);
+    let f = row.frames()[0];
+    assert_eq!((f.address, f.address_is_normalised), (0x50, true));
+    assert_eq!(hex(frame_id(&f)), "1edd7772162e544981cc58adbbab6f2b");
 }

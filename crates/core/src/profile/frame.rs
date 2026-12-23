@@ -36,6 +36,10 @@
 //! No count goes before the list, unlike the list the metric series ids hash.
 //! The identity hashes these bytes as given, so whoever builds a [`Frame`]
 //! must produce this form.
+//!
+//! `mapping_attrs` holds no attribute whose key starts with
+//! `pprof.mapping.has_`. Those say what one export managed to symbolise, not
+//! what the code is, and change between two exports of the same program.
 
 use crate::{Error, Result, put_varint};
 use twox_hash::XxHash3_128;

@@ -634,9 +634,12 @@ All profiles of a request refer into one dictionary. Tables of a `dictionary`
 field that occurs twice are joined. Every index, 0 included, is resolved by
 what the entry holds, because a sender need not put the zero value first: an
 entry that holds nothing means none (no mapping, no link, an attribute that is
-skipped, an empty stack). Index 0 into an absent or empty table is none; any
+skipped, an empty stack; an attribute with no key whose value message has no
+member). Index 0 into an absent or empty table is none; any
 other index out of range, or negative, refuses the profile that reaches it. A
 bad entry that nothing reaches is no harm.
+
+A singular message field given twice takes the last one.
 
 A `KeyValue` takes its inline `key` when it is not empty, else the string
 `key_strindex` names; `string_value_strindex` is replaced by the string. A
@@ -655,9 +658,14 @@ name is read after references are followed.
 | `value` | the sum of `values`, or the number of timestamps |
 | `values`, `timestamps` | as sent |
 
-With no `time_unix_nano` the start is the smallest timestamp. Mapping and
-location attributes are stored canonical and sorted, as the frame identity
-needs. A stack over 1,024 frames keeps its 512 root-most and 511 leaf-most
+With no `time_unix_nano` the start is the smallest timestamp that is not zero.
+Mapping and location attributes are stored canonical and sorted, as the frame
+identity needs. Mapping attributes whose key starts with `pprof.mapping.has_`
+are not stored: they say what one export managed to symbolise and change
+between exports of one program. A mapping with no file name and only such
+attributes counts as unnamed. Two places in unnamed code under the same generic
+mapping name, or two builds of one file sent without a build id, share a frame
+id. A stack over 1,024 frames keeps its 512 root-most and 511 leaf-most
 frames with `[truncated]` between them.
 
 ### Refused profiles
@@ -670,22 +678,30 @@ different numbers of both; a time, duration or their sum past `i64::MAX`; a sum
 of values past 64 bits; no time at all; a link id of a wrong length; an
 attribute or attribute set over 64 KiB, or a value nested 64 deep; a resource,
 scope or schema URL over 64 KiB; the output bound. Function, system and file
-names over 4 KiB are cut. Damaged protobuf fails the whole request.
+names over 4 KiB are cut. Damaged protobuf fails the whole request, and so does
+invalid UTF-8 in an inline resource key, the scope name or version, or a schema
+URL, as in the other decoders.
 
 `DecodeStats` counts samples in `rows` and profiles in `profiles` and
 `rejected`; `rejected_reason` names the first refused profile by its place
-among the profiles of the request.
+among the profiles of the request. Only the first reason is reported, and what
+a refused profile was charged is not given back.
 
 ### Output bound
 
 Before anything is stored, what it will hold is charged to a budget of
-`PROFILE_DECODE_FACTOR` (16) bytes per byte of request plus 1 MiB. A profile
-that does not fit is refused, and so is every later one that needs anything, so
-both memory and work stay in proportion to the request. The heap a decode
-holds, batches included, is at most `PROFILE_DECODE_FACTOR * length +
-PROFILE_DECODE_FIXED` with the default batch limits
-(`tests/profiles_memory.rs`). A row is charged about 100 bytes, so a request
-made mostly of samples under 7 bytes each is refused once it is large.
+`PROFILE_DECODE_FACTOR` (28) bytes per byte of request plus 8 MiB. Work that is
+refused is charged too. A profile that does not fit is refused, and so is every
+later one that needs anything, so both memory and work stay in proportion to
+the request. The heap a decode holds, batches included, is at most
+`PROFILE_DECODE_FACTOR * length + PROFILE_DECODE_FIXED`
+(`tests/profiles_memory.rs`). This holds for the default batch limits (8,192
+rows, 32 MiB) or larger; a smaller batch stores shared values again more often
+than was charged.
+
+A frame repeats its text in every batch that holds it, so the dearest honest
+request is unsymbolised native code: large requests of it in which each address
+is in only a few stacks are refused.
 
 Rejections depend only on the request bytes and constants, not on the batch
 limits, so replay skips the same profiles.
