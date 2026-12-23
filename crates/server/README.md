@@ -369,7 +369,9 @@ For each call:
    expands to more than that, the output is discarded, the charge is given
    back, the whole decoding pool is taken (so this call runs alone) and the
    frame is expanded again with the limit as the cap; more than the limit is
-   `RESOURCE_EXHAUSTED`. A size above the limit is refused. For a stated size,
+   `RESOURCE_EXHAUSTED`. For metrics and profiles, read "the limit" as the
+   largest request the decoding pool admits: an assumed size is cut to it, and
+   only output that passes it is refused. A size above the limit is refused. For a stated size,
    more output, a different size, bytes after the compressed data, or corrupt
    data is an error.
 7. The request is decoded on a blocking thread. Spans that cannot be stored (a

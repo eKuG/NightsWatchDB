@@ -7,7 +7,7 @@ use common::{connect, http, now_ns, opts};
 use http::Request;
 use http_body_util::{BodyExt, Full};
 use nwdb_otlp::PROFILE_DECODE_FIXED;
-use nwdb_server::{PROFILES_DOOR_FACTOR, Server};
+use nwdb_server::{PROFILES_DOOR_FACTOR, Server, ZSTD_DECODE_FIXED};
 use opentelemetry_proto::tonic::collector::profiles::v1development::{
     ExportProfilesPartialSuccess, ExportProfilesServiceRequest, ExportProfilesServiceResponse,
 };
@@ -164,6 +164,38 @@ fn request_of(len: usize) -> Vec<u8> {
     out
 }
 
+/// `n` bytes that do not compress.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut out = Vec::with_capacity(n + 8);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(n);
+    out
+}
+
+/// A zstd frame as a streaming encoder writes it: without a content size.
+fn unsized_zstd(data: &[u8]) -> Vec<u8> {
+    let frame = zstd::stream::encode_all(data, 3).unwrap();
+    assert!(matches!(
+        zstd::zstd_safe::get_frame_content_size(&frame),
+        Ok(None)
+    ));
+    frame
+}
+
+/// A request of two samples that carries `payload`, which the decoder drops.
+fn with_payload(payload: Vec<u8>) -> Vec<u8> {
+    let mut p = profile(&[Some(1), Some(2)]);
+    p.original_payload_format = "pprof".into();
+    p.original_payload = payload;
+    request(vec![p], 0)
+}
+
 fn buffered(server: &Server) -> usize {
     server
         .engine()
@@ -304,6 +336,61 @@ async fn an_over_pool_profiles_request_is_resource_exhausted_and_stores_nothing(
         assert_eq!(r.code, OK, "{}", r.message);
     }
     assert_eq!(buffered(&server), 4);
+    server.shutdown().await.unwrap();
+}
+
+/// A zstd frame without a content size is assumed to expand 64 times. That
+/// assumption does not refuse it: what it really expands to does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsized_zstd_profiles_frame_is_refused_only_for_what_it_expands_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    // The pool admits 2 MiB of zstd request, above the smallest assumed size.
+    let largest = 2 << 20;
+    let fixed = PROFILE_DECODE_FIXED + ZSTD_DECODE_FIXED;
+    let pool = fixed + PROFILES_DOOR_FACTOR * largest;
+    o.max_inflight_bytes = 2 * pool;
+    let server = Server::start(o).await.unwrap();
+    let addr = server.otlp_grpc_addr();
+    let headers = [(HEADER, "1"), ("grpc-encoding", "zstd")];
+    let send = async |frame: &[u8]| call(addr, PROFILES, &headers, framed(true, frame)).await;
+    let refusal = |size: String, bytes: usize| {
+        format!(
+            "decoding a profiles request of {size} bytes needs {} bytes, more than the decoding \
+             half of max_inflight_bytes ({pool}); the largest request accepted is {largest} \
+             bytes; send smaller requests",
+            PROFILES_DOOR_FACTOR * bytes + fixed
+        )
+    };
+
+    // 400 KiB that do not compress, and 1.5 MiB that compress to almost
+    // nothing.
+    for payload in [noise(400 << 10), vec![0; 3 << 19]] {
+        let r = send(&unsized_zstd(&with_payload(payload))).await;
+        assert_eq!(r.code, OK, "{}", r.message);
+    }
+    assert_eq!(buffered(&server), 4);
+
+    // Really too large: noise, assumed far too large, and zeros, assumed far
+    // too small, so that they are expanded a second time.
+    for payload in [noise(largest), vec![0; largest]] {
+        let r = send(&unsized_zstd(&with_payload(payload))).await;
+        assert_eq!(r.code, RESOURCE_EXHAUSTED, "{}", r.message);
+        let size = format!("at least {}", largest + 1);
+        assert_eq!(r.message, refusal(size, largest + 1));
+    }
+    // A stated size over the admitted one is refused before the frame is
+    // expanded: this one is cut short, which expanding would report.
+    let over = with_payload(vec![0; largest]);
+    let mut frame = zstd::bulk::compress(&over, 3).unwrap();
+    frame.truncate(frame.len() - 4);
+    let r = send(&frame).await;
+    assert_eq!(r.code, RESOURCE_EXHAUSTED, "{}", r.message);
+    assert_eq!(r.message, refusal(over.len().to_string(), over.len()));
+    assert_eq!(server.engine().stats().records_ingested, 2);
+    assert_eq!(buffered(&server), 4);
+    let room = server.door_room();
+    assert!(room.iter().all(|(free, all)| free == all), "{room:?}");
     server.shutdown().await.unwrap();
 }
 

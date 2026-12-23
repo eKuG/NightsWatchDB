@@ -279,10 +279,49 @@ const WIRE_LIMIT: &str = "the bytes-read half of max_inflight_bytes";
 const WORK_LIMIT: &str = "the decoding half of max_inflight_bytes";
 const CALLS_LIMIT: &str = "the call slots (max_calls)";
 
-/// Takes the decoding charge of a request from the work pool. A metrics or
-/// profiles request whose charge is more than the whole pool is refused: it can
-/// cost far more heap than its bytes on the wire, so running such a request
-/// alone, as traces and logs do, could take memory the process does not have.
+/// The name of a signal whose request is refused when its charge is more than
+/// the whole work pool: metrics and profiles can cost far more heap than their
+/// bytes on the wire, so running such a request alone, as traces and logs do,
+/// could take memory the process does not have.
+fn bounded_by_pool(signal: Signal) -> Option<&'static str> {
+    match signal {
+        Signal::Metrics(_) => Some("metrics"),
+        Signal::Profiles(_) => Some("profiles"),
+        Signal::Traces(_) | Signal::Logs(_) => None,
+    }
+}
+
+/// The largest decompressed request of `signal` that is admitted with a work
+/// pool of `cap` bytes: for metrics and profiles the largest whose charge fits
+/// the pool.
+fn admitted(signal: Signal, enc: Encoding, cap: usize) -> usize {
+    if bounded_by_pool(signal).is_none() {
+        return MAX_MESSAGE;
+    }
+    // What is left of the pool after the parts that do not grow with the
+    // request, over the factor.
+    (cap.saturating_sub(decode_charge(signal, enc, 0)) / signal.factor()).min(MAX_MESSAGE)
+}
+
+/// The refusal of a metrics or profiles request of `size` bytes whose charge
+/// the work pool can never grant. `at_least` says that the sender stated no
+/// size and `size` is only how far the message was expanded.
+fn over_pool(signal: Signal, enc: Encoding, cap: usize, size: usize, at_least: &str) -> Fail {
+    let name = bounded_by_pool(signal).unwrap_or_default();
+    let want = decode_charge(signal, enc, size);
+    let largest = admitted(signal, enc, cap);
+    Fail::new(
+        RESOURCE_EXHAUSTED,
+        format!(
+            "decoding a {name} request of {at_least}{size} bytes needs {want} bytes, more than \
+             the decoding half of max_inflight_bytes ({cap}); the largest request accepted is \
+             {largest} bytes; send smaller requests"
+        ),
+    )
+}
+
+/// Takes the decoding charge of a request from the work pool, or refuses a
+/// metrics or profiles request that can never have it.
 async fn take_work(
     shared: &Shared,
     signal: Signal,
@@ -290,28 +329,8 @@ async fn take_work(
     claim: usize,
 ) -> Result<OwnedSemaphorePermit, Fail> {
     let want = decode_charge(signal, enc, claim);
-    let refused = match signal {
-        Signal::Metrics(_) => Some("metrics"),
-        Signal::Profiles(_) => Some("profiles"),
-        Signal::Traces(_) | Signal::Logs(_) => None,
-    };
-    if let Some(name) = refused.filter(|_| want > shared.work_cap) {
-        // What is left of the pool after the parts that do not grow with the
-        // request, over the factor.
-        let largest = (shared
-            .work_cap
-            .saturating_sub(decode_charge(signal, enc, 0))
-            / signal.factor())
-        .min(MAX_MESSAGE);
-        return Err(Fail::new(
-            RESOURCE_EXHAUSTED,
-            format!(
-                "decoding a {name} request of {claim} bytes needs {want} bytes, more than the \
-                 decoding half of max_inflight_bytes ({}); the largest request accepted is \
-                 {largest} bytes; send smaller requests",
-                shared.work_cap
-            ),
-        ));
+    if bounded_by_pool(signal).is_some() && want > shared.work_cap {
+        return Err(over_pool(signal, enc, shared.work_cap, claim, ""));
     }
     charge(
         &shared.work,
@@ -794,6 +813,13 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     } else {
         (data.len(), true)
     };
+    // The most this message is expanded to. An assumed size is no statement of
+    // the sender, so it is cut to that rather than refused: what is charged
+    // still covers all that may be expanded and decoded.
+    let ceiling = admitted(signal, enc, shared.work_cap);
+    if !exact {
+        claim = claim.min(ceiling);
+    }
     let mut work = take_work(shared, signal, enc, claim).await?;
 
     // The permits go into the blocking task and come back with its result:
@@ -824,11 +850,18 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
                     format!("the message expands to more than the limit of {MAX_MESSAGE} bytes"),
                 ));
             }
+            // A metrics or profiles message that passed what the pool admits.
+            Step::Over if claim >= ceiling => {
+                let cap = shared.work_cap;
+                return Err(over_pool(signal, enc, cap, ceiling + 1, "at least "));
+            }
             Step::Over => {
-                // Larger than assumed: give the charge back, take the whole
-                // pool (so this runs alone) and expand again up to the limit.
+                // Larger than assumed: give the charge back and expand again
+                // up to the ceiling. Traces and logs take the whole pool, so
+                // this runs alone. Metrics and profiles take the charge of the
+                // largest request the pool admits, which fits in the pool.
                 drop(work);
-                claim = MAX_MESSAGE;
+                claim = ceiling;
                 exact = false;
                 work = take_work(shared, signal, enc, claim).await?;
             }
@@ -923,6 +956,22 @@ mod tests {
         frame.push(7);
         let (claim, exact) = claimed_size(Encoding::Zstd, &frame).unwrap();
         assert!(!exact);
+        // Traces and logs may expand to the limit; metrics and profiles to
+        // what the pool can charge for, and the next byte is past it.
+        let traces = Signal::Traces(TraceDecoder::new(Default::default()));
+        assert_eq!(admitted(traces, Encoding::Zstd, 1 << 20), MAX_MESSAGE);
+        let zstd = Encoding::Zstd;
+        for signal in [
+            Signal::Metrics(MetricDecoder::new(Default::default())),
+            Signal::Profiles(ProfileDecoder::new(Default::default())),
+        ] {
+            let cap = 64 << 20;
+            let largest = admitted(signal, zstd, cap);
+            assert!(largest < MAX_MESSAGE);
+            assert!(decode_charge(signal, zstd, largest) <= cap);
+            assert!(decode_charge(signal, zstd, largest + 1) > cap);
+            assert_eq!(admitted(signal, zstd, 1), 0);
+        }
         assert_eq!(zstd_window(&frame), Some(1 << 20));
         assert_eq!(claim, UNSIZED_FLOOR);
         // 64 times the frame, once that is above the floor, and never above
@@ -936,7 +985,6 @@ mod tests {
         // once; each takes its own charge, not all of it.
         let cap = 256 << 20;
         let pool = Arc::new(Semaphore::new(cap));
-        let traces = Signal::Traces(TraceDecoder::new(Default::default()));
         let charge = decode_charge(traces, Encoding::Zstd, claim).min(cap) as u32;
         assert!((charge as usize) < cap / 10);
         let held: Vec<_> = (0..10)
