@@ -3,7 +3,7 @@
 The first runnable form of NightsWatchDB. One process opens a data directory
 with the storage engine and offers three doors:
 
-- an **OTLP gRPC door** that accepts trace, log and metric exports,
+- an **OTLP gRPC door** that accepts trace, log, metric and profile exports,
 - a small **HTTP API** that reads traces, logs and metrics back, and
 - a read-only **SQL endpoint** that speaks the PostgreSQL wire protocol (see
   SQL endpoint).
@@ -304,12 +304,13 @@ shutdown and errors. Nothing is logged per request.
 
 The door is a small HTTP/2 server of its own (no TLS, prior knowledge only),
 not a gRPC library: it reads the call itself so that every byte is counted
-before it is held. Three services are served, each with the method `Export`, on
+before it is held. Four services are served, each with the method `Export`, on
 the same port and by the same code:
 
 - `opentelemetry.proto.collector.trace.v1.TraceService`,
-- `opentelemetry.proto.collector.logs.v1.LogsService`, and
-- `opentelemetry.proto.collector.metrics.v1.MetricsService`.
+- `opentelemetry.proto.collector.logs.v1.LogsService`,
+- `opentelemetry.proto.collector.metrics.v1.MetricsService`, and
+- `opentelemetry.proto.collector.profiles.v1development.ProfilesService`.
 
 The path chooses only the decoder and the record's format tag; framing,
 compression, size limits, budget, timeouts, call slots and the rule that the
@@ -444,6 +445,22 @@ below); a zstd-compressed
   the server and sets a small row limit (each batch then costs a few kilobytes
   however small it is) needs a larger charge.
 
+**Profiles.** `/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export`
+takes `PROFILES_DOOR_FACTOR` (29: the decoder's `PROFILE_DECODE_FACTOR` and one
+more for the decompressed request) times the decompressed size plus
+`PROFILE_DECODE_FIXED` (11 MiB), and a zstd frame its further 240 KiB. As for
+metrics, a request whose charge is more than the whole decoding pool is
+`RESOURCE_EXHAUSTED`, nothing is stored, and the message names the largest
+request accepted: with the default pool (256 MiB) that is 8,858,659 bytes,
+about 8.45 MiB. A pool under `PROFILE_DECODE_FIXED` (a `max_inflight_bytes`
+under 22 MiB) accepts no profiles request. The header
+`otlp-profiles-development-version` may be absent; if sent, it must be there
+once with the value `1`, otherwise the call is `INVALID_ARGUMENT` before its
+body is read. Profiles that cannot be stored are skipped whole and counted in
+`partial_success` (`rejected_profiles`, and the first reason as
+`error_message`); a request with nothing left stores nothing. The rules are in
+the README of `nwdb-otlp`. There is no OpenTelemetry Arrow stream for profiles.
+
 **Metrics.** `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export`
 takes `METRICS_DOOR_FACTOR` (43: the decoder's 42 and one more for the
 decompressed request, which a compressed message holds) times the decompressed
@@ -483,7 +500,8 @@ a part of. A request that needs more than a whole pool is charged the whole
 pool: it runs alone instead of never. So the budget is a bound for requests
 that fit it; a single trace or log request can use more (up to about 64 MiB
 uncompressed, more while decoding). A metrics request that needs more than the
-pool is refused (see Metrics above).
+pool is refused (see Metrics above), and so is a profiles request (see Profiles
+above).
 
 The permits are held by the work, not by the call. If the sender resets its
 stream or closes the connection while a message is being expanded and decoded,
@@ -797,7 +815,10 @@ size and their rows), and for metrics `metrics_buffered` (points in the memory
 buffers), `metric_parts`, `metric_bytes` and `metric_points` (the live metric
 parts, their size and their points) and `metric_points_deduplicated` (points
 that flushes dropped because the same series and time came earlier in the same
-flush, and that merges dropped because an earlier input held them), and
+flush, and that merges dropped because an earlier input held them), and for
+profiles `profiles_buffered` (samples in the memory buffers), `profile_parts`,
+`profile_bytes` and `profile_samples` (the live profile parts, their size and
+their samples), and
 what the OpenTelemetry Arrow streams did since the start: the streams that
 got a place (`arrow_streams_opened`) and why each ended
 (`arrow_streams_ended_sender_closed`, `arrow_streams_ended_asked`: asked to

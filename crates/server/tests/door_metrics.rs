@@ -274,7 +274,7 @@ async fn other_service_paths_are_unimplemented() {
     for path in [
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Other",
         "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export/",
-        "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export",
+        "/opentelemetry.proto.collector.profiles.v1.ProfilesService/Export",
     ] {
         let r = call(addr, path, None, m.clone()).await;
         assert_eq!(r.code, UNIMPLEMENTED, "{path}");

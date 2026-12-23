@@ -13,14 +13,14 @@ pub mod store;
 
 pub use door::{
     DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, METRICS_DOOR_FACTOR,
-    ZSTD_DECODE_FIXED,
+    PROFILES_DOOR_FACTOR, ZSTD_DECODE_FIXED,
 };
 
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};
 use nwdb_otlp::{
-    LogDecoder, MetricDecoder, OtlpSplitter, RECORD_TAG_OTLP_LOGS, RECORD_TAG_OTLP_METRICS,
-    RECORD_TAG_OTLP_TRACES, TraceDecoder,
+    LogDecoder, MetricDecoder, OtlpSplitter, ProfileDecoder, RECORD_TAG_OTLP_LOGS,
+    RECORD_TAG_OTLP_METRICS, RECORD_TAG_OTLP_PROFILES, RECORD_TAG_OTLP_TRACES, TraceDecoder,
 };
 use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
@@ -173,6 +173,7 @@ impl Server {
         let traces = TraceDecoder::new(limits);
         let logs = LogDecoder::new(limits);
         let metrics = MetricDecoder::new(limits);
+        let profiles = ProfileDecoder::new(limits);
         let data_dir = options.engine.data_dir.clone();
         let engine = tokio::task::spawn_blocking(move || {
             // Trace content is private: a directory this process creates is
@@ -195,6 +196,10 @@ impl Server {
                     (
                         RECORD_TAG_OTLP_METRICS,
                         Arc::new(metrics) as Arc<dyn RecordDecoder>,
+                    ),
+                    (
+                        RECORD_TAG_OTLP_PROFILES,
+                        Arc::new(profiles) as Arc<dyn RecordDecoder>,
                     ),
                 ],
             )
@@ -220,6 +225,7 @@ impl Server {
             traces,
             logs,
             metrics,
+            profiles,
             wire: Arc::new(Semaphore::new(wire_cap)),
             wire_cap,
             work: Arc::new(Semaphore::new(work_cap)),

@@ -608,6 +608,11 @@ async fn stats(State(api): State<Api>) -> Response {
         "metric_points": s.metric_points,
         "metric_points_deduplicated": s.metric_points_deduplicated,
     });
+    // Set one by one: `json!` above is at its recursion limit.
+    body["profiles_buffered"] = s.profiles_buffered.into();
+    body["profile_parts"] = s.profile_parts.into();
+    body["profile_bytes"] = s.profile_bytes.into();
+    body["profile_samples"] = s.profile_samples.into();
     if let Some(c) = api.engine.request_counts() {
         body["bucket_requests"] = json!({
             "puts": c.puts,

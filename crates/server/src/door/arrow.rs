@@ -19,8 +19,8 @@
 use super::{
     CALLS_LIMIT, Chunks, DEADLINE_EXCEEDED, DECODE_FIXED, Encoding, Fail, INTERNAL,
     INVALID_ARGUMENT, MAX_MESSAGE, RESOURCE_EXHAUSTED, Reply, Shared, Signal, UNAVAILABLE,
-    WIRE_LIMIT, WORK_LIMIT, ZSTD_DECODE_FIXED, charge, claimed_size, decode_charge, decompress,
-    encoding_of, is_grpc, percent_encode, reply, reply_headers, take, varint,
+    UNIMPLEMENTED, WIRE_LIMIT, WORK_LIMIT, ZSTD_DECODE_FIXED, charge, claimed_size, decode_charge,
+    decompress, encoding_of, is_grpc, percent_encode, reply, reply_headers, take, varint,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response};
@@ -146,6 +146,12 @@ async fn run(
         Signal::Traces(_) => nwdb_otap::Signal::Traces,
         Signal::Logs(_) => nwdb_otap::Signal::Logs,
         Signal::Metrics(_) => nwdb_otap::Signal::Metrics,
+        // `route` never names profiles: OpenTelemetry Arrow has no stream of them.
+        Signal::Profiles(_) => {
+            let why = "profiles are not served over OpenTelemetry Arrow";
+            let _ = head.send(reply(Err(Fail::new(UNIMPLEMENTED, why))));
+            return;
+        }
     };
     let mut stop = shared.stop.clone();
     let live = shared.arrow.join();
@@ -868,6 +874,7 @@ fn skipped(signal: Signal, n: u64, first: Option<String>) -> String {
         Signal::Traces(_) => "spans",
         Signal::Logs(_) => "log records",
         Signal::Metrics(_) => "data points",
+        Signal::Profiles(_) => "profiles",
     };
     format!(
         "{n} {rows} of the batch were not stored; the first: {}",
