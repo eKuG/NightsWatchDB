@@ -62,8 +62,10 @@ mod body;
 mod graph;
 #[path = "api_metrics.rs"]
 mod metrics;
+mod profiles;
 pub(crate) use body::BodyLimits;
 pub(crate) use graph::GraphSettings;
+pub(crate) use profiles::{PERMITS as PROFILE_PERMITS, ProfileSettings};
 
 use annotate::write_annotations;
 
@@ -76,6 +78,8 @@ struct Api {
     arrow: Arc<crate::door::arrow::Counts>,
     /// The gate, limits and counters of the graph routes.
     graph: Arc<graph::GraphState>,
+    /// The gate and limits of the profile routes.
+    profiles: Arc<ProfileSettings>,
 }
 
 /// Which `Host` headers the API answers to. A web page can make a browser send
@@ -232,6 +236,7 @@ pub(crate) fn router(
     body: BodyLimits,
     arrow: Arc<crate::door::arrow::Counts>,
     graph: GraphSettings,
+    profiles: ProfileSettings,
 ) -> Router {
     let guard_state = Arc::new(Guard {
         hosts,
@@ -245,6 +250,8 @@ pub(crate) fn router(
         .route("/api/v1/tokens", get(tokens))
         .route("/api/v1/graph", get(graph::graph))
         .route("/api/v1/entities", get(graph::entities))
+        .route("/api/v1/profiles/types", get(profiles::types))
+        .route("/api/v1/profiles/flamegraph", get(profiles::flamegraph))
         .route("/api/v1/search", get(search))
         .route("/api/v1/logs", get(list_logs))
         .route("/api/v1/metrics", get(metrics::list))
@@ -263,6 +270,7 @@ pub(crate) fn router(
             body,
             arrow,
             graph: Arc::new(graph::GraphState::new(graph)),
+            profiles: Arc::new(profiles),
         })
         .layer(from_fn_with_state(guard_state, guard))
 }
@@ -1504,6 +1512,12 @@ mod tests {
                 shutdown: tokio::sync::watch::channel(false).1,
                 gate: Arc::new(Semaphore::new(1)),
             })),
+            profiles: Arc::new(ProfileSettings {
+                deadline: Duration::from_secs(30),
+                hook: None,
+                shutdown: tokio::sync::watch::channel(false).1,
+                gate: Arc::new(Semaphore::new(1)),
+            }),
         };
         let slots = Arc::new(Semaphore::new(1));
         let slot: Slot = Arc::new(slots.clone().acquire_owned().await.unwrap());

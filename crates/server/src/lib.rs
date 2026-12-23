@@ -11,6 +11,11 @@ pub mod limits;
 mod serve;
 pub mod store;
 
+/// Called by a profile query that holds a permit, with its stop flag. For
+/// tests.
+#[doc(hidden)]
+pub type ProfileHook = Arc<dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync>;
+
 pub use door::{
     DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, METRICS_DOOR_FACTOR,
     PROFILES_DOOR_FACTOR, ZSTD_DECODE_FIXED,
@@ -113,6 +118,13 @@ pub struct ServerOptions {
     /// clear.
     #[doc(hidden)]
     pub graph_pause: Arc<std::sync::atomic::AtomicBool>,
+    /// How long one profile query may run before it is stopped. Default 30 s.
+    /// Not a flag; tests shorten it.
+    pub profile_deadline: Duration,
+    /// Tests only: called by a profile query that holds a permit, with its
+    /// stop flag, before it walks. Default none.
+    #[doc(hidden)]
+    pub profile_hook: Option<ProfileHook>,
 }
 
 impl ServerOptions {
@@ -147,6 +159,8 @@ impl ServerOptions {
             graph_max_spans: 20_000_000,
             graph_deadline: Duration::from_secs(30),
             graph_pause: Arc::default(),
+            profile_deadline: Duration::from_secs(30),
+            profile_hook: None,
         }
     }
 }
@@ -163,6 +177,8 @@ pub struct Server {
     api: JoinHandle<()>,
     /// Held by the graph or entities query in flight, if any.
     graph_gate: Arc<Semaphore>,
+    /// Held by the profile queries in flight, one permit each.
+    profile_gate: Arc<Semaphore>,
 }
 
 impl Server {
@@ -264,6 +280,7 @@ impl Server {
         ));
 
         let graph_gate = Arc::new(Semaphore::new(1));
+        let profile_gate = Arc::new(Semaphore::new(api::PROFILE_PERMITS));
         let listener = TcpListener::bind(options.api_addr).await?;
         let api_addr = listener.local_addr()?;
         let hosts = api::HostCheck::new(&options.api_allowed_hosts);
@@ -282,6 +299,12 @@ impl Server {
                 pause: options.graph_pause.clone(),
                 shutdown: stop.subscribe(),
                 gate: graph_gate.clone(),
+            },
+            api::ProfileSettings {
+                deadline: options.profile_deadline,
+                hook: options.profile_hook.clone(),
+                shutdown: stop.subscribe(),
+                gate: profile_gate.clone(),
             },
         ));
         let h1 = serve::h1_builder();
@@ -308,6 +331,7 @@ impl Server {
             grpc,
             api,
             graph_gate,
+            profile_gate,
         })
     }
 
@@ -355,9 +379,9 @@ impl Server {
     /// [`ServerOptions::drain_timeout`] the ones still open are dropped, so
     /// this always returns. A graph or entities walk in flight is stopped, and
     /// the engine is closed only after it has ended, which takes at most one
-    /// stop check of the walk (see the README, "Entity graph"). Then it
-    /// flushes and closes the engine. Returns the
-    /// first error met.
+    /// stop check of the walk (see the README, "Entity graph"). Profile
+    /// queries in flight are stopped and waited for in the same way. Then it
+    /// flushes and closes the engine. Returns the first error met.
     pub async fn shutdown(self) -> Result<()> {
         let _ = self.stop.send(true);
         let mut first = None;
@@ -369,6 +393,10 @@ impl Server {
         // A graph or entities walk is told to stop by the same signal; it
         // ends at its next stop check. The engine is closed after that.
         let _ = self.graph_gate.acquire().await;
+        let _ = self
+            .profile_gate
+            .acquire_many(api::PROFILE_PERMITS as u32)
+            .await;
         let engine = self.engine;
         let closed = tokio::task::spawn_blocking(move || engine.shutdown())
             .await

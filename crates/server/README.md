@@ -1353,6 +1353,69 @@ queue hops by span links, percentiles, SQL tables and entities from logs and
 metrics. `parent_missing` cannot tell a parent that expired from one that was
 never sent.
 
+### Profiles
+
+**`GET /api/v1/profiles/types?from=&to=&service=&trace_id=&span_id=`** lists
+what the profile samples of a range hold.
+**`GET /api/v1/profiles/flamegraph?from=&to=&type=&unit=&period_type=&period_unit=&period=&service=&trace_id=&span_id=&agg=&max_nodes=`**
+builds one flame graph of a sample type. A parameter a route does not take is a
+400, as everywhere.
+
+**The range** is `(from, to]` in Unix nanoseconds, the last hour by default, and
+`from` must be before `to`. A sample's time is the end of the collection of its
+profile. With `trace_id` a sample is selected when the collection of its
+profile overlaps the range and it was taken in that trace (and span);
+`trace_id` then needs both `from` and `to`, and `span_id` needs `trace_id`.
+
+**Types.** `{"from":..,"to":..,"types":[..]}` with one entry per (service, sample
+type, unit, period type, period unit, period): `service`, `type`, `unit`,
+`period_type`, `period_unit`, `period`, `rows`, `first_ns`, `last_ns`,
+`largest_duration_ns`, `additive` and, for an additive type only, `sum`.
+Additive types are `cpu`, `off_cpu` and `wall` in `nanoseconds` or `samples`,
+and `events` in `count`; the values of any other are snapshots.
+
+**Flame graph.** `type` is required. `unit`, `period_type`, `period_unit` and
+`period` narrow the selection; `agg` takes only `sum`; `max_nodes` is 1 to
+65536 (default 8192).
+
+```sh
+curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?from=1766224800000000000&to=1766228400000000000&type=cpu'
+# {"names":["all","main","work","idle"],
+#  "nodes":[[-1,0,90,0],[0,1,90,0],[1,2,70,70],[1,3,20,20]],
+#  "total":90,"unit":"nanoseconds","period_type":"cpu","period_unit":"nanoseconds",
+#  "period":10000000,"rows":2,"observations":2,"profile_times":1,"aggregation":"sum",
+#  "largest_duration_ns":1000000000,"from":1766224800000000000,
+#  "to":1766228400000000000,"negative_rows":0,"negative_total":0}
+```
+
+Each node is `[parent, name, total, self]`: the index of its parent in `nodes`
+(-1 for the root, which comes first and is named `all`), an index into `names`,
+the value of the node with everything under it, and the value of the stacks that
+end at it. Parents come before their children. Past `max_nodes`, the nodes with
+the largest totals stay and the dropped children of each become one `other`
+node. `unit`, `period_type` and `period_unit` are null when nothing is
+selected; `period` is null also when there are several. `aggregation` is
+`snapshot` for a type that is not additive shown at one time, else `sum`.
+`trace_total` is there only with `span_id`: the total of the whole trace under
+the same filters, or null when it cannot be given.
+
+`rows`, `observations`, `profile_times` and `largest_duration_ns` count all
+selected samples, those with a negative value too. The tree and `total` leave
+negative values out; `negative_rows` and `negative_total` report them.
+
+**Errors.** There is never a partial answer. A 400 says what to do: the values
+cannot be added (more than one unit or period type, or several periods of a
+count; the message lists the choices), the type is a snapshot and the range
+holds more than one time (narrow it, or `agg=sum`), a total does not fit 64
+bits, or the query needs more than 256 MiB of state (narrow the range).
+
+**Limits.** Two profile queries run at a time, both routes together: a third
+gets a 503 with `Retry-After: 1` at once and does not wait, as on the graph
+routes. A query that runs 30 s is stopped and gets a 503 that says to narrow the
+range. A client that leaves and a server that shuts down stop it too, and
+shutdown waits until it has stopped. The stop flag and the deadline are looked
+at between chunks of the walk, so a query runs past them by at most one read.
+
 ## Metrics API
 
 The semantics below are what the engine's functions compute (module
