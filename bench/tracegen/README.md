@@ -56,6 +56,7 @@ Memory use is the loaded corpus (up to `--corpus-max-bytes`) plus roughly 100 MB
 | `--metrics-exp-hist` | off | Send `gen_ai.client.operation.duration` as an exponential histogram |
 | `--host-metrics N` | 0 | N hosts with 50 host-style series each |
 | `--metrics-out-file PATH` | | Write framed OTLP metric requests (same framing as `--out-file`, but `ExportMetricsServiceRequest`) |
+| `--profiles` | off | Send profiles instead of traces, see Profiles mode below |
 
 At least one of `--out-file` / `--otlp-endpoint` is required. gRPC sends are synchronous. With `--otlp-endpoint`, logs go to the same address through
 `LogsService/Export`, with the same `--compression` and `--rate` (here counted in log records); a log record the
@@ -390,3 +391,51 @@ Fast, with a truth file (about 318 bytes a span, 16 spans a trace on average):
 Paced, 20 traces a second for 10 minutes, to a server:
 
     ./tracegen --topology --paced --duration 10m --trace-rate 20 --otlp-endpoint HOST:4317 --truth-file /tmp/truth.json
+
+## Profiles mode
+
+    tracegen --profiles --otlp-endpoint 127.0.0.1:4317 --profiles-truth-file truth.json
+
+Sends `ExportProfilesServiceRequest` messages of a small fixed world. It needs no corpus and does not combine with the
+trace, topology, log or metric flags. `--seed`, `--start`, `--compression`, `--out-file` and `--otlp-endpoint` work as
+usual; `--rate` is samples per second here. A rejected count other than the expected one ends the run with an error.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--profiles-requests N` | 10 | Number of requests |
+| `--profiles-per-request N` | 8 | Good profiles per request; they cycle through the eight kinds below |
+| `--profiles-samples N` | 200 | Samples per profile, at least 2 |
+| `--profiles-duration` | 5s | Duration of one profile |
+| `--profiles-span` | 0 | Time covered from `--start`: request end times are `span / requests` apart. 0 means requests times duration |
+| `--profiles-bad` | on | One more profile per request that the server must reject; reasons cycle: stack index out of range, values and timestamps of different lengths, empty sample type name, no time at all, value sum over int64 |
+| `--profiles-truth-file PATH` | | Write the truth file |
+| `--profiles-link-truth PATH` | | Link samples to spans of the `--topology` run that wrote this truth file (its ids are rebuilt from its seed and trace count). Without it the ids are generated |
+| `--profiles-version-header` | `1` | Value of `otlp-profiles-development-version`; `absent` leaves it out, any other text is sent as it is |
+
+Kinds: `cpu`/`nanoseconds` of two processes of `orders` (one binary at two load addresses), `samples`/`count` of
+`inventory` (20 Hz) and `billing` (97 Hz; every second one without a time, timestamps only), `inuse_space`/`bytes` of
+`agent` (time is an hour before `--start`, duration up to now), `wall`/`nanoseconds` with some negative values, and
+`alloc_space` in `bytes` and in `kilobytes`. The `orders` stacks hold recursion, an inline chain, frames with an
+address only, one function name in two files, a system name only, `[cpython]` and `[unknown]` frames, the empty stack
+and one stack of 1,500 frames.
+
+### Profiles truth file
+
+One JSON object, computed from what was sent by the rules the server documents. Ids are lower-case hex; times are
+nanoseconds.
+
+- `seed`, `flags`.
+- `counts`: `requests`, `profiles` (sent, bad ones included), `rejected_profiles`, `rejected_by_reason`, `samples`
+  (to be stored), `distinct_stacks` and `distinct_frames` by content (the empty stack is one stack, the
+  `[truncated]` marker is one frame), `truncated_stacks` (distinct stacks that were cut).
+- `keys`: one per `service`, `sample_type`, `sample_unit`, `period_type`, `period_unit`, `period`, with `additive`,
+  `rows`, `sum` (all rows), `observations` (timestamps of a row, 1 if it has none, added up), `first_time_ns` and
+  `last_time_ns` (end of collection, or the last timestamp of a profile without a time), `min_profile_start_ns`,
+  `largest_duration_ns`, `profile_times` (distinct end times), `negative_rows`, `negative_total`.
+- `keys[].labels`: `label`, `self`, `total` (once per stack that holds the label).
+- `keys[].tree`: `[parent index, label, total, self]`, root first (parent -1, its self is the value of the empty
+  stacks), parents before children. Siblings are one frame key each, so two may show one label. Rows with a negative
+  value are in neither `labels` nor `tree`.
+- A stack over 1,024 frames is its 511 leaf-most frames, `[truncated]`, and its 512 root-most.
+- `traces`: `trace_id`, `key` (index into `keys`), `rows`, `sum`, `start_ns` and `end_ns` (the profiles that carry it).
+- `spans`: the same with `span_id`. Negative rows are never linked.

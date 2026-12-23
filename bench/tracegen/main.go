@@ -49,6 +49,7 @@ type config struct {
 	hostMetrics            int
 	metricSinks            []sink
 	topo                   *topoConfig
+	prof                   *profilesConfig
 }
 
 type sizeFlag int64
@@ -389,7 +390,8 @@ type summary struct {
 	per                []profStats
 	logs               *logStats      // nil unless logs were generated
 	metrics            *metricStats   // nil unless metrics were generated
-	topoDoc            map[string]any // set by the topology profile
+	topoDoc            map[string]any // the whole summary of the topology and profiles modes
+	profiles           *pcounts       // nil unless profiles were generated
 }
 
 func run(c *config) (*summary, error) {
@@ -604,10 +606,37 @@ func realMain() error {
 	flag.Float64Var(&traceRate, "trace-rate", 10, "topology: traces started per second")
 	flag.DurationVar(&topoDuration, "duration", 0, "topology: run length, trace count is trace-rate times duration (instead of --traces)")
 	flag.StringVar(&truthFile, "truth-file", "", "topology: write the JSON truth file to PATH")
+	var profilesMode bool
+	pc := &profilesConfig{}
+	flag.BoolVar(&profilesMode, "profiles", false, "profiles mode: OTLP profiles of a fixed world, see README")
+	flag.IntVar(&pc.requests, "profiles-requests", 10, "profiles: number of requests")
+	flag.IntVar(&pc.perRequest, "profiles-per-request", len(pkinds), "profiles: good profiles in each request")
+	flag.IntVar(&pc.samples, "profiles-samples", 200, "profiles: samples in each profile")
+	flag.DurationVar(&pc.duration, "profiles-duration", 5*time.Second, "profiles: duration of one profile")
+	flag.DurationVar(&pc.span, "profiles-span", 0, "profiles: time covered by the run from --start (0 = requests times duration)")
+	flag.BoolVar(&pc.bad, "profiles-bad", true, "profiles: add one profile to each request that the server must reject")
+	flag.StringVar(&pc.truth, "profiles-truth-file", "", "profiles: write the JSON truth file to PATH")
+	flag.StringVar(&pc.linkTruth, "profiles-link-truth", "", "profiles: link samples to the spans of the topology run that wrote this truth file")
+	flag.StringVar(&pc.header, "profiles-version-header", "1", `profiles: value of the development version header, or "absent"`)
 	flag.StringVar(&compression, "compression", "none", "compression of OTLP gRPC requests: none or gzip")
 	flag.Parse()
 
-	if topology {
+	if !profilesMode {
+		set := false
+		flag.Visit(func(f *flag.Flag) { set = set || strings.HasPrefix(f.Name, "profiles-") })
+		if set {
+			return errors.New("--profiles-* flags need --profiles")
+		}
+	}
+	if profilesMode {
+		if topology || traces > 0 || byteLimit > 0 || c.spans > 0 || c.logsPerSpan > 0 || c.serviceLogs > 0 || c.metrics {
+			return errors.New("--profiles does not combine with traces, topology, logs or metrics flags")
+		}
+		if err := pc.validate(); err != nil {
+			return err
+		}
+		c.prof = pc
+	} else if topology {
 		if b2i(traces > 0)+b2i(topoDuration > 0) != 1 || byteLimit > 0 || c.spans > 0 || traceRate <= 0 {
 			return errors.New("--topology needs exactly one of --traces and --duration, a positive --trace-rate, and no --bytes or --spans")
 		}
@@ -619,7 +648,7 @@ func realMain() error {
 	} else if n := b2i(traces > 0) + b2i(byteLimit > 0) + b2i(c.spans > 0); n != 1 {
 		return errors.New("exactly one of --traces, --bytes and --spans is required")
 	}
-	if c.corpusDir == "" && !topology {
+	if c.corpusDir == "" && !topology && !profilesMode {
 		return errors.New("--corpus is required")
 	}
 	if outFile == "" && endpoint == "" {
@@ -680,11 +709,17 @@ func realMain() error {
 		c.metricSinks = append(c.metricSinks, newBufFileSink(f))
 	}
 	var gs, lgs, mgs *grpcSink
+	var pgs *profilesSink
 	if endpoint != "" {
 		if gs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
 			return err
 		}
-		c.sinks = append(c.sinks, gs)
+		if profilesMode {
+			pgs = &profilesSink{grpcSink: gs, header: pc.header}
+			c.sinks = append(c.sinks, pgs)
+		} else {
+			c.sinks = append(c.sinks, gs)
+		}
 		if c.logsPerSpan > 0 || c.serviceLogs > 0 {
 			if lgs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
 				return err
@@ -701,7 +736,9 @@ func realMain() error {
 		}
 	}
 	var sum *summary
-	if topology {
+	if profilesMode {
+		sum, err = runProfiles(c)
+	} else if topology {
 		sum, err = runTopology(c)
 	} else {
 		sum, err = run(c)
@@ -723,8 +760,19 @@ func realMain() error {
 		fmt.Fprintf(os.Stderr, "server rejected %d of %d metric points\n", mgs.rejected, sum.metrics.total())
 	}
 	sum.elapsed = time.Since(sum.begin)
+	if sum.profiles != nil {
+		sum.topoDoc["elapsed_seconds"] = math.Round(sum.elapsed.Seconds()*1000) / 1000
+		if pgs != nil {
+			sum.topoDoc["rejected_profiles"] = pgs.rejected
+		}
+	}
 	fmt.Println(string(sum.json()))
-	if gs != nil {
+	if pgs != nil {
+		fmt.Fprintf(os.Stderr, "server rejected %d of %d profiles: %s\n", pgs.rejected, sum.profiles.Profiles, pgs.message)
+		if pgs.rejected != uint64(sum.profiles.Rejected) {
+			return fmt.Errorf("expected %d rejected profiles", sum.profiles.Rejected)
+		}
+	} else if gs != nil {
 		fmt.Fprintf(os.Stderr, "server accepted %d of %d spans\n", gs.accepted, sum.spans)
 		if gs.accepted != sum.spans {
 			return errors.New("accepted span count does not match generated span count")
