@@ -10,9 +10,11 @@ use nwdb_core::{Error, Result};
 mod annotations;
 mod logs;
 mod metrics;
+mod profiles;
 mod spans;
 mod traces;
 
+pub use profiles::{ProfileScan, ProfileScanReads, profile_scan_empty};
 #[cfg(test)]
 pub(crate) use spans::SpanScanStats;
 

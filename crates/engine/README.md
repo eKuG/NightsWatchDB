@@ -259,9 +259,40 @@ tag, as for the other signals.
   fails leaves its inputs and backs off like any other.
 - **Stats** in `EngineStats`: `profiles_buffered`, `profile_parts`,
   `profile_bytes` and `profile_samples`.
-- **Reads.** None here yet. A snapshot holds the live profile parts
-  (`Snapshot::profile_parts`) and the buffered batches, frozen before active
-  (`Snapshot::buffered_profile_batches`).
+- **Reads.** `Snapshot::profile_types`, `Snapshot::flamegraph` and
+  `Snapshot::scan_profile_samples`, described below.
+
+#### Profile reads
+
+The types and the flame graph select rows by `time_ns` in `(from, to]`; with a
+trace filter a row matches when `[profile_start_ns, time_ns]` overlaps the
+range, and the ids select.
+
+- **Types.** One entry per (service, sample type, unit, period type, period
+  unit, period). A run of a part that lies wholly in the range is answered from
+  its directory entry, unless there is a trace filter.
+- **Flame graph.** Each part sums its selected values by stack row number, in
+  chunks of 65,536 rows, then reads only the stacks with rows and the frames
+  they name. The tree is merged across parts and buffer by `frame_key`; the
+  label is what `names` shows, and the root's name is `all`. Negative values are
+  left out of the tree and counted apart; `rows`, `observations`,
+  `profile_times` and `largest_duration_ns` are of all selected rows. Distinct
+  times are collected from the rows, because the directory's counts cannot be
+  added. `aggregation` is `snapshot` for a type that is not additive shown at
+  one time, else `sum`. With a span filter, `trace_total` is the trace's total
+  in the span's unit and period type (and period, for a count). After the whole
+  merge the nodes are ranked by (total descending, depth, path by name then
+  key); the first `max_nodes` stay and the dropped children of each become one
+  `other` node.
+- **Bounds.** `ProfileLimits` holds the stop flag, a deadline and the state
+  limit. The stop flag and the deadline are looked at between chunks. A query
+  over a bound is an error (`ProfileError`), never a partial answer.
+- **Scan.** `profile_scan_empty()` gives the columns and their types. The
+  stacks of a part are read only for `stack_id` or a column made from the
+  frames; the frames only for the latter. Stacks and frames already read are
+  kept and charged to `state_bytes`, dropped when they would pass it. A batch
+  ends at the engine's row limit, or with the row that reaches its byte limit,
+  counting what each row shows of shared values.
 
 **Reads.** The engine cannot parse attributes, and core must not, so a query
 takes a function from the server that maps a series to a group number or to

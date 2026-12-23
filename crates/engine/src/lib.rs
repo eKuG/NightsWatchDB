@@ -27,6 +27,7 @@ mod logs;
 mod maintenance;
 pub mod metric_math;
 mod metric_read;
+mod profile_read;
 mod query;
 mod rivals;
 mod rows;
@@ -61,10 +62,14 @@ pub use metric_read::{
     MetricReadStats, SeriesItem, SeriesPage, SeriesQuery, SeriesView, StreamInfo, StreamSel,
 };
 pub use nwdb_segment::{Annotation, StreamEntry};
+pub use profile_read::{
+    FlameGraph, FlameNode, FlameQuery, PROFILE_DEFAULT_NODES, PROFILE_MAX_NODES, ProfileChoice,
+    ProfileError, ProfileLimits, ProfileType, ProfileTypesQuery,
+};
 pub use query::{
     AggQuery, AnnotationFilter, AnnotationStats, ListQuery, ListStats, Snapshot, TokenAgg,
 };
-pub use scan::ScanLimits;
+pub use scan::{ProfileScan, ProfileScanReads, ScanLimits, profile_scan_empty};
 pub use search::{SearchHit, SearchQuery, SearchResults, SearchStats};
 pub use whole::{PARTS_LEFT, WholeLimits, WholeStats, WholeTrace};
 
