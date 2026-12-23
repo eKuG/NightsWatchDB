@@ -13,7 +13,8 @@ use crate::Result;
 ///
 /// A decoder must be deterministic: the same bytes always produce the same
 /// rows in the same order. It must return batches with [`crate::span_schema`],
-/// [`crate::log_schema`] or [`crate::metric_schema`], all of one table, and
+/// [`crate::log_schema`], [`crate::metric_schema`] or
+/// [`crate::profile_schema`], all of one table, and
 /// must not panic on any input; damaged input is [`crate::Error::Corrupt`].
 pub trait RecordDecoder: Send + Sync {
     /// Decodes one logged record into batches.

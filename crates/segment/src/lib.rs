@@ -38,6 +38,7 @@ mod index;
 mod logs;
 mod merge;
 mod metrics;
+mod profiles;
 mod reader;
 mod rows;
 mod search;
@@ -66,6 +67,16 @@ pub use nwdb_payload::{PieceObserver, PieceReader};
 /// The text-index crate: [`textindex::Query`] and [`textindex::parse`] build the
 /// queries [`PartReader::search`] takes.
 pub use nwdb_textindex as textindex;
+pub use profiles::{
+    PROFILE_FORMAT_VERSION, PROFILE_FRAMES_FILE, PROFILE_INDEX_FILE, PROFILE_INDEX_FOOTER_BYTES,
+    PROFILE_LABEL_COLUMNS, PROFILE_SAMPLES_FILE, PROFILE_STACKS_FILE, ProfileEntry,
+    ProfilePartReader, ProfilePartWriter, ProfileRowRef, ProfileSortKey,
+    check_profile_format_version, merge_profile_parts, profile_col, profile_cuts, profile_frame_at,
+    profile_frames_schema, profile_samples_schema, profile_sort_key, profile_stacks_schema,
+    sorted_profile_rows,
+};
+#[doc(hidden)]
+pub use profiles::{merge_profile_parts_capped, profile_cuts_capped};
 pub use reader::{PartReader, Scan, ScanOptions, SummaryScanRev};
 pub use search::{SearchLimits, TextStats};
 pub use text::{DEFAULT_ROW_LIST_BUDGET_BYTES, DEFAULT_TEXT_INDEX_BUDGET_BYTES};

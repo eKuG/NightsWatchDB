@@ -1,0 +1,714 @@
+//! Reading one profile part.
+
+use super::writer::Sample;
+use super::{
+    ENTRY_GOES_ON, ENTRY_SLICE_BYTES, ENTRY_START, FOOTER_BYTES, Footer, MAGIC, MAX_ENTRY_BYTES,
+    PROFILE_FRAMES_FILE, PROFILE_INDEX_FILE, PROFILE_SAMPLES_FILE, PROFILE_STACKS_FILE,
+    ProfileEntry, ProfileSortKey, SLICE_HEADER_BYTES, check_profile_format_version, observations,
+    profile_col, profile_frame_at, profile_frames_schema, profile_samples_schema,
+    profile_stacks_schema,
+};
+use crate::blocks::{Blocks, u32_at};
+use crate::held::Held;
+use crate::reader::Table;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, Int64Type, UInt32Type};
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray,
+    ListArray, RecordBatch, StringArray, UInt32Array,
+};
+use nwdb_core::{
+    DirFiles, Error, MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS,
+    Origin, PartFiles, PartKind, PartMeta, Result, col, frame_id, stack_id,
+};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+fn bad(msg: impl std::fmt::Display) -> Error {
+    Error::corrupt_in(PROFILE_INDEX_FILE, msg)
+}
+
+fn bad_samples(msg: impl std::fmt::Display) -> Error {
+    Error::corrupt_in(PROFILE_SAMPLES_FILE, msg)
+}
+
+fn bad_stacks(msg: impl std::fmt::Display) -> Error {
+    Error::corrupt_in(PROFILE_STACKS_FILE, msg)
+}
+
+fn bad_frames(msg: impl std::fmt::Display) -> Error {
+    Error::corrupt_in(PROFILE_FRAMES_FILE, msg)
+}
+
+/// Rows read at a time when `verify` goes over a table.
+const VERIFY_ROWS: u64 = 8_192;
+
+/// Reads one profile part. The directory is held in memory; a read of a table
+/// goes to the files.
+///
+/// # Cost of a read
+///
+/// Every call of [`samples`](Self::samples), [`stacks`](Self::stacks) and
+/// [`frames`](Self::frames) builds a new Parquet reader for each row group it
+/// touches. For each column asked for it reads, and decodes again, the column's
+/// dictionary page if it has one (at most 1 MiB compressed input, up to the
+/// whole dictionary of the row group in memory) and the data pages that hold a
+/// wanted row (at most 1 MiB and 16,384 samples, 1,024 stacks or 4,096
+/// frames).
+/// Nothing is cached between calls. A source that is remote is told the ranges
+/// first, so they are fetched in one batch.
+pub struct ProfilePartReader {
+    dir: PathBuf,
+    meta: PartMeta,
+    footer: Footer,
+    entries: Vec<ProfileEntry>,
+    samples: Table,
+    stacks: Table,
+    frames: Table,
+}
+
+impl ProfilePartReader {
+    /// Opens the part in `part_dir`, whose metadata is `meta`; see
+    /// [`open_from`](Self::open_from).
+    pub fn open(part_dir: impl AsRef<Path>, meta: &PartMeta) -> Result<Self> {
+        Self::open_from(&DirFiles::new(part_dir.as_ref()), meta)
+    }
+
+    /// Opens the part whose files are `files` and whose metadata is `meta`.
+    /// Checks, each failure being [`Error::Corrupt`] naming the file: the kind
+    /// and format version of `meta`; the magic, format version and checksum of
+    /// the footer of `profiles.idx`; that part id, window, counts and times are
+    /// those of `meta`; the block table and every block of the directory, whose
+    /// entries must be in order, chain from row 0 to the sample count and lie
+    /// in the window; and for each table its length, the checksum of its tail
+    /// (page indexes and Parquet footer), its exact schema and its row count.
+    ///
+    /// Reads the footer, the block table, the directory blocks and the tail of
+    /// each table. No data page of a table is read: damage there is found when
+    /// the page does not decode, or by [`verify`](Self::verify).
+    pub fn open_from(files: &dyn PartFiles, meta: &PartMeta) -> Result<Self> {
+        if meta.kind != PartKind::Profiles {
+            return Err(Error::corrupt(format!(
+                "the part's metadata is of a {:?} part, not a profile part",
+                meta.kind
+            )));
+        }
+        check_profile_format_version(meta.format_version)?;
+        let file = files
+            .open(PROFILE_INDEX_FILE)
+            .map_err(|e| Error::part_file_open(PROFILE_INDEX_FILE, e))?;
+        let len = file.size()?;
+        if len < FOOTER_BYTES as u64 {
+            return Err(bad(format!(
+                "file has {len} bytes, fewer than the {FOOTER_BYTES} of the footer"
+            )));
+        }
+        let mut f = [0u8; FOOTER_BYTES];
+        file.read_once(&mut f, len - FOOTER_BYTES as u64)
+            .map_err(|e| Error::read_failed(PROFILE_INDEX_FILE, e))?;
+        if &f[0..4] != MAGIC {
+            return Err(bad("bad magic: not a profile part"));
+        }
+        if let Err(Error::Corrupt(msg)) = check_profile_format_version(u32_at(&f, 4)) {
+            return Err(bad(msg));
+        }
+        if crc32c::crc32c(&f[..FOOTER_BYTES - 4]) != u32_at(&f, FOOTER_BYTES - 4) {
+            return Err(bad("footer checksum mismatch"));
+        }
+        let footer = Footer::decode(&f);
+        if footer.part_id != meta.part_id
+            || footer.window_start_ns != meta.window_start_ns
+            || footer.window_ns != meta.window_ns
+        {
+            return Err(bad(format!(
+                "the footer is of part {} (window {} + {}), not of part {} (window {} + {})",
+                footer.part_id,
+                footer.window_start_ns,
+                footer.window_ns,
+                meta.part_id,
+                meta.window_start_ns,
+                meta.window_ns
+            )));
+        }
+        if meta.files.get(PROFILE_INDEX_FILE) != Some(&len) {
+            return Err(bad(format!(
+                "file has {len} bytes but the part's metadata says {:?}",
+                meta.files.get(PROFILE_INDEX_FILE)
+            )));
+        }
+        if footer.samples != meta.rows
+            || footer.stacks != meta.traces
+            || footer.min_start_ns != meta.min_start_ns
+            || footer.max_time_ns != meta.max_end_ns
+        {
+            return Err(bad(
+                "the footer's sample count, stack count or times differ from the part's metadata",
+            ));
+        }
+        if footer.samples > MAX_PROFILE_PART_SAMPLES
+            || footer.stacks > MAX_PROFILE_PART_STACKS
+            || footer.frames > MAX_PROFILE_PART_FRAMES
+        {
+            return Err(bad(format!(
+                "{} samples, {} stacks and {} frames are past the caps",
+                footer.samples, footer.stacks, footer.frames
+            )));
+        }
+        if footer.entries == 0 || footer.entries > footer.samples || footer.stacks == 0 {
+            return Err(bad(format!(
+                "the footer has {} entries, {} samples and {} stacks",
+                footer.entries, footer.samples, footer.stacks
+            )));
+        }
+        let blocks = Blocks::open(
+            file,
+            PROFILE_INDEX_FILE,
+            len,
+            FOOTER_BYTES,
+            footer.blocks,
+            footer.table_crc,
+        )?;
+        let entries = read_entries(&blocks, &footer)?;
+
+        let held = Held::new(files);
+        let tables = [
+            (
+                PROFILE_SAMPLES_FILE,
+                profile_samples_schema(),
+                footer.samples,
+            ),
+            (PROFILE_STACKS_FILE, profile_stacks_schema(), footer.stacks),
+            (PROFILE_FRAMES_FILE, profile_frames_schema(), footer.frames),
+        ];
+        for ((name, _, _), sum) in tables.iter().zip(footer.files) {
+            let on_disk = held.open_and_size(name)?;
+            if on_disk != sum.len || meta.files.get(*name) != Some(&on_disk) {
+                return Err(Error::corrupt_in(
+                    *name,
+                    format!(
+                        "file has {on_disk} bytes, {PROFILE_INDEX_FILE} recorded {} and the \
+                         part's metadata says {:?}",
+                        sum.len,
+                        meta.files.get(*name)
+                    ),
+                ));
+            }
+        }
+        let held: &dyn PartFiles = &held;
+        let [samples, stacks, frames] = tables;
+        let open = |(name, schema, rows): (&'static str, _, u64), i: usize| -> Result<Table> {
+            let table = Table::open(
+                held,
+                name,
+                PROFILE_INDEX_FILE,
+                &schema,
+                footer.files[i].len,
+                Some(footer.tails[i]),
+            )?;
+            if table.rows() != rows {
+                return Err(Error::corrupt_in(
+                    name,
+                    format!(
+                        "{} rows but {PROFILE_INDEX_FILE} recorded {rows}",
+                        table.rows()
+                    ),
+                ));
+            }
+            Ok(table)
+        };
+        Ok(Self {
+            dir: held.location(),
+            meta: meta.clone(),
+            samples: open(samples, 0)?,
+            stacks: open(stacks, 1)?,
+            frames: open(frames, 2)?,
+            entries,
+            footer,
+        })
+    }
+
+    /// The directory the part was opened from, to name it in an error.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The metadata the part was opened with.
+    pub fn meta(&self) -> &PartMeta {
+        &self.meta
+    }
+
+    /// The directory: one entry for each run of equal service, types, units
+    /// and period, in the order of the samples. Held in memory.
+    pub fn entries(&self) -> &[ProfileEntry] {
+        &self.entries
+    }
+
+    /// Number of samples.
+    pub fn sample_count(&self) -> u64 {
+        self.footer.samples
+    }
+
+    /// Number of distinct stacks.
+    pub fn stack_count(&self) -> u64 {
+        self.footer.stacks
+    }
+
+    /// Number of distinct frames.
+    pub fn frame_count(&self) -> u64 {
+        self.footer.frames
+    }
+
+    /// Reads `count` samples from row `first`. `projection` names the columns
+    /// of [`profile_samples_schema`] to return, in the order wanted; `None`
+    /// returns all. The batches hold the rows in order. Fails with
+    /// [`Error::InvalidArgument`] if the rows are not inside the part.
+    pub fn samples(
+        &self,
+        first: u64,
+        count: u64,
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        let projection = self.samples.projection(projection)?;
+        self.samples
+            .read_rows(first, count, projection.as_ref(), false)
+    }
+
+    /// [`samples`](Self::samples) over `rows`, at most `chunk_rows` rows at a
+    /// time (at least one), so that the caller can look at a deadline between
+    /// chunks. Each chunk is one call of `samples`, with its costs.
+    pub fn sample_chunks<'a>(
+        &'a self,
+        rows: Range<u64>,
+        chunk_rows: u64,
+        projection: Option<&'a [&'a str]>,
+    ) -> impl Iterator<Item = Result<Vec<RecordBatch>>> + 'a {
+        let step = chunk_rows.max(1);
+        let mut at = rows.start;
+        std::iter::from_fn(move || {
+            (at < rows.end).then(|| {
+                let n = step.min(rows.end - at);
+                let out = self.samples(at, n, projection);
+                at += n;
+                out
+            })
+        })
+    }
+
+    /// Reads the stacks at `rows`, which must be strictly ascending, with a
+    /// projection of [`profile_stacks_schema`]. The batches hold one row for
+    /// each of `rows`, in order. Only the pages that hold them are read.
+    pub fn stacks(&self, rows: &[u32], projection: Option<&[&str]>) -> Result<Vec<RecordBatch>> {
+        let projection = self.stacks.projection(projection)?;
+        self.stacks.read_selected(rows, projection.as_ref(), false)
+    }
+
+    /// Like [`stacks`](Self::stacks), for the frames, with a projection of
+    /// [`profile_frames_schema`]. See [`profile_frame_at`] for turning a row
+    /// into a [`Frame`](nwdb_core::Frame).
+    pub fn frames(&self, rows: &[u32], projection: Option<&[&str]>) -> Result<Vec<RecordBatch>> {
+        let projection = self.frames.projection(projection)?;
+        self.frames.read_selected(rows, projection.as_ref(), false)
+    }
+
+    /// About how many bytes a row of a table takes uncompressed: the average
+    /// of its row group, at least 1. The merge sizes its ranges with it.
+    pub(super) fn estimated_row_bytes(&self, table: usize, row: u64) -> u64 {
+        [&self.samples, &self.stacks, &self.frames][table].estimated_row_bytes(row)
+    }
+
+    /// Checks everything the format promises, reading all of the part: the
+    /// length and CRC-32C of the three tables; that samples are in
+    /// sort order, inside the window, and add up to their directory entries;
+    /// that stacks are used in the order of their numbers and frames likewise,
+    /// with every number inside its table and none unused; that each
+    /// `frame_id` is the hash of its frame and each `stack_id` that of its
+    /// frame ids; and that no id is stored twice. Fails with
+    /// [`Error::Corrupt`] naming the file.
+    ///
+    /// The caps were checked at open. Holds one chunk of rows of each table,
+    /// 20 bytes for each frame and a set of the stack ids.
+    pub fn verify(&self) -> Result<()> {
+        let f = &self.footer;
+        self.samples.verify(f.files[0])?;
+        self.stacks.verify(f.files[1])?;
+        self.frames.verify(f.files[2])?;
+        self.verify_samples()?;
+        let ids = self.verify_frames()?;
+        self.verify_stacks(&ids)
+    }
+
+    fn verify_samples(&self) -> Result<()> {
+        let f = &self.footer;
+        let mut used = 0u64;
+        let (mut min_start, mut max_time) = (i64::MAX, i64::MIN);
+        for e in &self.entries {
+            let mut got = ProfileEntry {
+                min_time_ns: i64::MAX,
+                max_time_ns: i64::MIN,
+                min_start_ns: i64::MAX,
+                max_duration_ns: i64::MIN,
+                sum: 0,
+                observations: 0,
+                times: 0,
+                ..e.clone()
+            };
+            let rows = e.first_row..e.first_row + e.rows;
+            for chunk in self.sample_chunks(rows, VERIFY_ROWS, None) {
+                for batch in chunk? {
+                    let arrays = SampleArrays::new(&batch)?;
+                    for row in 0..batch.num_rows() {
+                        let s = arrays.sample(row)?;
+                        let identity = ProfileSortKey {
+                            time_ns: 0,
+                            ..s.key
+                        };
+                        if identity != e.identity() {
+                            return Err(bad_samples(
+                                "a sample does not have the key of its directory entry",
+                            ));
+                        }
+                        let t = s.key.time_ns;
+                        let inside = t
+                            .checked_sub(f.window_start_ns)
+                            .is_some_and(|d| (0..f.window_ns).contains(&d));
+                        if !inside || (got.times > 0 && t < got.max_time_ns) {
+                            return Err(bad_samples(format!(
+                                "time_ns {t} is outside the window or out of order"
+                            )));
+                        }
+                        got.times += u64::from(got.times == 0 || t != got.max_time_ns);
+                        got.min_time_ns = got.min_time_ns.min(t);
+                        got.max_time_ns = t;
+                        got.min_start_ns = got.min_start_ns.min(s.profile_start_ns);
+                        got.max_duration_ns = got.max_duration_ns.max(s.duration_ns);
+                        got.sum += i128::from(s.value);
+                        got.observations += observations(s.values.len(), s.timestamps.len());
+                        let stack = u64::from(arrays.stack(row));
+                        if stack > used || stack >= f.stacks {
+                            return Err(bad_samples(format!(
+                                "stack {stack} is out of range or used before stack {used}"
+                            )));
+                        }
+                        used += u64::from(stack == used);
+                    }
+                }
+            }
+            if got != *e {
+                return Err(bad(format!(
+                    "the directory entry {e:?} does not add up to its samples: {got:?}"
+                )));
+            }
+            min_start = min_start.min(got.min_start_ns);
+            max_time = max_time.max(got.max_time_ns);
+        }
+        if used != f.stacks {
+            return Err(bad_stacks("a stack that no sample uses"));
+        }
+        if (min_start, max_time) != (f.min_start_ns, f.max_time_ns) {
+            return Err(bad("the times of the footer are not those of the samples"));
+        }
+        Ok(())
+    }
+
+    /// Returns the frame ids in row order.
+    fn verify_frames(&self) -> Result<Vec<[u8; 16]>> {
+        let mut ids: Vec<[u8; 16]> = Vec::new();
+        let total = self.footer.frames;
+        let mut at = 0;
+        while at < total {
+            let n = VERIFY_ROWS.min(total - at);
+            for batch in self.frames.read_rows(at, n, None, false)? {
+                let stored = batch.column(0).as_fixed_size_binary();
+                for row in 0..batch.num_rows() {
+                    let id = frame_id(&profile_frame_at(&batch, row));
+                    if stored.value(row) != id {
+                        return Err(bad_frames("a frame_id is not the hash of its frame"));
+                    }
+                    ids.push(id);
+                }
+            }
+            at += n;
+        }
+        // Row numbers in the order of their ids, so that the ids are held once.
+        let mut order: Vec<u32> = (0..ids.len() as u32).collect();
+        order.sort_unstable_by_key(|&i| ids[i as usize]);
+        if order
+            .windows(2)
+            .any(|w| ids[w[0] as usize] == ids[w[1] as usize])
+        {
+            return Err(bad_frames("a frame is stored twice"));
+        }
+        Ok(ids)
+    }
+
+    fn verify_stacks(&self, frame_ids: &[[u8; 16]]) -> Result<()> {
+        let mut seen = HashSet::new();
+        let mut used = 0usize;
+        let mut members = Vec::new();
+        let total = self.footer.stacks;
+        let mut at = 0;
+        while at < total {
+            let n = VERIFY_ROWS.min(total - at);
+            for batch in self.stacks.read_rows(at, n, None, false)? {
+                let stored = batch.column(0).as_fixed_size_binary();
+                let lists: &ListArray = batch.column(1).as_list();
+                for row in 0..batch.num_rows() {
+                    members.clear();
+                    let frames = lists.value(row);
+                    for &frame in frames.as_primitive::<UInt32Type>().values() {
+                        let frame = frame as usize;
+                        if frame > used || frame >= frame_ids.len() {
+                            return Err(bad_stacks(format!(
+                                "frame {frame} is out of range or used before frame {used}"
+                            )));
+                        }
+                        used += usize::from(frame == used);
+                        members.push(frame_ids[frame]);
+                    }
+                    let id = stack_id(&members);
+                    if stored.value(row) != id {
+                        return Err(bad_stacks("a stack_id is not the hash of its frames"));
+                    }
+                    if !seen.insert(id) {
+                        return Err(bad_stacks("a stack is stored twice"));
+                    }
+                }
+            }
+            at += n;
+        }
+        if used != frame_ids.len() {
+            return Err(bad_frames("a frame that no stack uses"));
+        }
+        Ok(())
+    }
+}
+
+/// Loads the directory block by block and reads its entries, stopping at the
+/// first that is wrong: each record is a marker (an entry starts, or goes on),
+/// a `u16` length and that many bytes, and a slice shorter than
+/// [`ENTRY_SLICE_BYTES`] ends its entry. Checks the order of the entries, that
+/// their rows chain from 0 to the sample count, that their times are in the
+/// window and that there are as many as the footer says.
+fn read_entries(blocks: &Blocks, footer: &Footer) -> Result<Vec<ProfileEntry>> {
+    let (mut comp, mut raw, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+    let mut entries: Vec<ProfileEntry> = Vec::new();
+    let mut rows = 0u64;
+    let mut take = |pending: &mut Vec<u8>, entries: &mut Vec<ProfileEntry>| -> Result<()> {
+        let mut rest = pending.as_slice();
+        let e = ProfileEntry::decode(&mut rest)
+            .filter(|_| rest.is_empty())
+            .ok_or_else(|| bad("an entry is damaged"))?;
+        let in_window = |t: i64| {
+            t.checked_sub(footer.window_start_ns)
+                .is_some_and(|d| (0..footer.window_ns).contains(&d))
+        };
+        let ok = e.first_row == rows
+            && e.rows >= 1
+            && e.rows <= footer.samples - rows
+            && (entries.len() as u64) < footer.entries
+            && entries.last().is_none_or(|l| l.identity() < e.identity())
+            && e.min_time_ns <= e.max_time_ns
+            && in_window(e.min_time_ns)
+            && in_window(e.max_time_ns);
+        if !ok {
+            return Err(bad("an entry is out of order or out of range"));
+        }
+        rows += e.rows;
+        entries.push(e);
+        pending.clear();
+        Ok(())
+    };
+    for i in 0..blocks.len() {
+        blocks.load(i, &mut comp, &mut raw)?;
+        let mut rest = raw.as_slice();
+        while !rest.is_empty() {
+            let cut = || bad("a record is cut short");
+            let (head, after) = rest.split_at_checked(SLICE_HEADER_BYTES).ok_or_else(cut)?;
+            let len = usize::from(u16::from_le_bytes([head[1], head[2]]));
+            let (slice, after) = after.split_at_checked(len).ok_or_else(cut)?;
+            rest = after;
+            match head[0] {
+                ENTRY_START => {
+                    // The one before ended with a full slice.
+                    if !pending.is_empty() {
+                        take(&mut pending, &mut entries)?;
+                    }
+                }
+                ENTRY_GOES_ON => {
+                    if pending.is_empty() {
+                        return Err(bad("a continuation where an entry is expected"));
+                    }
+                }
+                _ => return Err(bad("a record with an unknown marker")),
+            }
+            if len == 0 || len > ENTRY_SLICE_BYTES || pending.len() + len > MAX_ENTRY_BYTES {
+                return Err(bad("a record of a length that no entry has"));
+            }
+            pending.extend_from_slice(slice);
+            if len < ENTRY_SLICE_BYTES {
+                take(&mut pending, &mut entries)?;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        take(&mut pending, &mut entries)?;
+    }
+    if rows != footer.samples || entries.len() as u64 != footer.entries {
+        return Err(bad(format!(
+            "the directory holds {} entries of {rows} samples, the footer says {} and {}",
+            entries.len(),
+            footer.entries,
+            footer.samples
+        )));
+    }
+    Ok(entries)
+}
+
+/// The columns of a batch of all of `samples.parquet`, typed, to read rows as
+/// [`Sample`]s.
+pub(super) struct SampleArrays {
+    text: [DictionaryArray<Int32Type>; 9],
+    blobs: [DictionaryArray<Int32Type>; 4],
+    period: Int64Array,
+    profile_id: FixedSizeBinaryArray,
+    profile_start_ns: Int64Array,
+    duration_ns: Int64Array,
+    dropped: UInt32Array,
+    time_ns: Int64Array,
+    value: Int64Array,
+    values: ListArray,
+    timestamps: ListArray,
+    trace_id: FixedSizeBinaryArray,
+    span_id: FixedSizeBinaryArray,
+    stack: UInt32Array,
+}
+
+const TEXT: [&str; 9] = [
+    col::SERVICE_NAME,
+    col::SCOPE_NAME,
+    col::SCOPE_VERSION,
+    col::RESOURCE_SCHEMA_URL,
+    col::SCOPE_SCHEMA_URL,
+    profile_col::SAMPLE_TYPE,
+    profile_col::SAMPLE_UNIT,
+    profile_col::PERIOD_TYPE,
+    profile_col::PERIOD_UNIT,
+];
+const BLOBS: [&str; 4] = [
+    col::RESOURCE,
+    col::SCOPE,
+    profile_col::PROFILE_ATTRS,
+    col::ATTRS,
+];
+
+fn column<'a>(batch: &'a RecordBatch, name: &str) -> &'a ArrayRef {
+    batch
+        .column_by_name(name)
+        .expect("the schema was checked at open")
+}
+
+/// The value index of `row` of a dictionary, `None` for a null.
+fn key(d: &DictionaryArray<Int32Type>, row: usize) -> Result<Option<usize>> {
+    match d.key(row) {
+        None if d.is_null(row) => Ok(None),
+        Some(k) if k < d.values().len() => Ok(Some(k)),
+        _ => Err(bad_samples("a dictionary key is outside its dictionary")),
+    }
+}
+
+/// A fixed size value of the width the schema gives, `None` for a null.
+fn fixed<const N: usize>(a: &FixedSizeBinaryArray, row: usize) -> Option<[u8; N]> {
+    a.is_valid(row).then(|| a.value(row).try_into().ok())?
+}
+
+impl SampleArrays {
+    /// `batch` has the schema of the samples table, all columns. A null in a
+    /// column that has none is damage: open compares only names and types.
+    pub(super) fn new(batch: &RecordBatch) -> Result<Self> {
+        for field in profile_samples_schema().fields() {
+            if !field.is_nullable() && column(batch, field.name()).null_count() > 0 {
+                return Err(bad_samples(format!("a null in column {}", field.name())));
+            }
+        }
+        let dict = |name| column(batch, name).as_dictionary::<Int32Type>().clone();
+        let int = |name| column(batch, name).as_primitive::<Int64Type>().clone();
+        let fixed = |name| column(batch, name).as_fixed_size_binary().clone();
+        let list = |name| column(batch, name).as_list::<i32>().clone();
+        let word = |name| column(batch, name).as_primitive::<UInt32Type>().clone();
+        Ok(Self {
+            text: TEXT.map(dict),
+            blobs: BLOBS.map(dict),
+            period: int(profile_col::PERIOD),
+            profile_id: fixed(profile_col::PROFILE_ID),
+            profile_start_ns: int(profile_col::PROFILE_START_NS),
+            duration_ns: int(profile_col::DURATION_NS),
+            dropped: word(col::DROPPED_ATTRIBUTES_COUNT),
+            time_ns: int(col::TIME_NS),
+            value: int(col::VALUE),
+            values: list(col::VALUES),
+            timestamps: list(col::TIMESTAMPS),
+            trace_id: fixed(col::TRACE_ID),
+            span_id: fixed(col::SPAN_ID),
+            stack: word(col::STACK),
+        })
+    }
+
+    pub(super) fn stack(&self, row: usize) -> u32 {
+        self.stack.value(row)
+    }
+
+    fn str(&self, i: usize, row: usize) -> Result<Option<&str>> {
+        let d = &self.text[i];
+        let values: &StringArray = d.values().as_string();
+        Ok(key(d, row)?.map(|k| values.value(k)))
+    }
+
+    fn bin(&self, i: usize, row: usize) -> Result<Option<&[u8]>> {
+        let d = &self.blobs[i];
+        let values: &LargeBinaryArray = d.values().as_binary();
+        Ok(key(d, row)?.map(|k| values.value(k)))
+    }
+
+    fn ints(list: &ListArray, row: usize) -> &[i64] {
+        let offsets = list.value_offsets();
+        let values = list.values().as_primitive::<Int64Type>().values();
+        &values[offsets[row] as usize..offsets[row + 1] as usize]
+    }
+
+    pub(super) fn sample(&self, row: usize) -> Result<Sample<'_>> {
+        let need = |v: Option<_>| v.ok_or_else(|| bad_samples("a null in a column that has none"));
+        let service_name = self.str(0, row)?;
+        Ok(Sample {
+            origin: Origin {
+                service_name,
+                scope_name: self.str(1, row)?,
+                scope_version: self.str(2, row)?,
+                resource_schema_url: self.str(3, row)?,
+                scope_schema_url: self.str(4, row)?,
+                resource: self.bin(0, row)?,
+                scope: self.bin(1, row)?,
+            },
+            key: ProfileSortKey {
+                service_name,
+                sample_type: need(self.str(5, row)?)?,
+                sample_unit: need(self.str(6, row)?)?,
+                period_type: need(self.str(7, row)?)?,
+                period_unit: need(self.str(8, row)?)?,
+                period: self.period.value(row),
+                time_ns: self.time_ns.value(row),
+            },
+            profile_id: fixed(&self.profile_id, row),
+            profile_start_ns: self.profile_start_ns.value(row),
+            duration_ns: self.duration_ns.value(row),
+            profile_attrs: self.bin(2, row)?.unwrap_or_default(),
+            dropped_attributes_count: self.dropped.value(row),
+            value: self.value.value(row),
+            values: Self::ints(&self.values, row),
+            timestamps: Self::ints(&self.timestamps, row),
+            attrs: self.bin(3, row)?.unwrap_or_default(),
+            trace_id: fixed(&self.trace_id, row),
+            span_id: fixed(&self.span_id, row),
+        })
+    }
+}

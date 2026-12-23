@@ -12,7 +12,7 @@ use crate::writer::{
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use nwdb_core::{Error, PayloadSplitter, PayloadTotals, RawColumn, Result, col, part_dir_name};
 use nwdb_payload::{MAX_PIECE_BYTES, PieceObserver, PieceWriter, PieceWriterOptions, rope};
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
@@ -255,6 +255,115 @@ pub(crate) fn metric_parquet_props(table: MetricTable, schema: &Schema) -> Write
         if name == col::ATTRS {
             b = b.set_column_compression(path, level(ATTRS_ZSTD_LEVEL));
         }
+    }
+    b.build()
+}
+
+/// Rows a data page of `samples.parquet` is closed at.
+const PROFILE_SAMPLE_PAGE_ROWS: usize = 16_384;
+/// Rows a data page of `stacks.parquet` is closed at. It is read by row
+/// number, and its rows are long lists, so small pages mean little is read for
+/// a row.
+const PROFILE_STACK_PAGE_ROWS: usize = 1_024;
+/// The same for `frames.parquet`, whose rows are short.
+const PROFILE_FRAME_PAGE_ROWS: usize = 4_096;
+
+/// The three Parquet tables of a profile part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileTable {
+    Samples,
+    Stacks,
+    Frames,
+}
+
+/// Writer settings of the tables of a profile part. Columns are matched by the
+/// name of their top-level field, so the elements of a list column are covered
+/// too. Every page is compressed with zstd.
+///
+/// - Columns that the schema declares as dictionaries, the values a profile
+///   repeats on every row (period, profile id, start, duration, dropped
+///   count), the ids of a linked span, which many samples of the span share,
+///   and the strings, attributes and mapping ranges of frames, which many
+///   frames share, use a dictionary.
+/// - `time_ns` is sorted within a run of the directory, and `timestamps` rise
+///   within a sample: delta encoding leaves small numbers.
+/// - Sample values, stack and frame row numbers and addresses are small or
+///   near integers whose high bytes repeat: byte-stream-split lines those up
+///   for the compression.
+/// - Ids that are hashes and the booleans stay PLAIN.
+///
+/// # Panics
+///
+/// Panics on a column of `schema` that has no decided encoding.
+pub(crate) fn profile_parquet_props(table: ProfileTable, schema: &Schema) -> WriterProperties {
+    use crate::profiles::profile_col as p;
+    let page_rows = match table {
+        ProfileTable::Samples => PROFILE_SAMPLE_PAGE_ROWS,
+        ProfileTable::Stacks => PROFILE_STACK_PAGE_ROWS,
+        ProfileTable::Frames => PROFILE_FRAME_PAGE_ROWS,
+    };
+    let mut b = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(ZSTD_LEVEL).expect("level is within zstd's range"),
+        ))
+        // No dictionary unless a column asks for it below.
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(false)
+        .set_bloom_filter_enabled(false)
+        .set_max_row_group_row_count(Some(METRIC_ROW_GROUP_ROWS))
+        .set_data_page_row_count_limit(page_rows)
+        .set_data_page_size_limit(DATA_PAGE_BYTES)
+        .set_dictionary_page_size_limit(DATA_PAGE_BYTES)
+        .set_write_batch_size(METRIC_WRITE_BATCH_VALUES);
+    let parquet_schema = ArrowSchemaConverter::new()
+        .convert(schema)
+        .expect("a profile schema converts");
+    if table == ProfileTable::Samples {
+        // Times rise within a run of the directory: page statistics let a
+        // short range find its rows without reading the column.
+        b = b
+            .set_column_statistics_enabled(ColumnPath::from(col::TIME_NS), EnabledStatistics::Page);
+    }
+    for column in parquet_schema.columns() {
+        let path: ColumnPath = column.path().clone();
+        let name = path.parts()[0].as_str();
+        let dictionary_type = schema
+            .field_with_name(name)
+            .is_ok_and(|f| matches!(f.data_type(), DataType::Dictionary(_, _)));
+        b = match name {
+            _ if dictionary_type => b.set_column_dictionary_enabled(path, true),
+            p::PERIOD
+            | p::PROFILE_ID
+            | p::PROFILE_START_NS
+            | p::DURATION_NS
+            | col::DROPPED_ATTRIBUTES_COUNT
+            | col::TRACE_ID
+            | col::SPAN_ID
+            | p::FUNCTION_NAME
+            | p::SYSTEM_NAME
+            | p::FILE_NAME
+            | p::MAPPING_FILE_NAME
+            | p::MAPPING_ATTRS
+            | p::LOCATION_ATTRS
+            | p::MEMORY_START
+            | p::MEMORY_LIMIT
+            | p::FILE_OFFSET => b.set_column_dictionary_enabled(path, true),
+            col::TIME_NS | col::TIMESTAMPS => {
+                b.set_column_encoding(path, Encoding::DELTA_BINARY_PACKED)
+            }
+            col::VALUE
+            | col::VALUES
+            | col::STACK
+            | p::FRAMES
+            | p::START_LINE
+            | p::LINE
+            | p::COLUMN
+            | p::ADDRESS
+            | p::RAW_ADDRESS => b.set_column_encoding(path, Encoding::BYTE_STREAM_SPLIT),
+            p::STACK_ID | p::FRAME_ID | p::INLINED | p::ADDRESS_IS_NORMALISED => b,
+            _ => panic!("no decided encoding for the profile column {name}"),
+        };
     }
     b.build()
 }

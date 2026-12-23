@@ -20,6 +20,10 @@ pub const MAX_PROFILE_PART_SAMPLES: u64 = 10_000_000;
 /// several parts.
 pub const MAX_PROFILE_PART_STACKS: u64 = 4_000_000;
 
+/// The most distinct frames one profile part holds; a window with more is cut
+/// into several parts.
+pub const MAX_PROFILE_PART_FRAMES: u64 = 4_000_000;
+
 /// Returns the start of the window of width `window_ns` that contains
 /// `ts_ns`. Windows are aligned to the Unix epoch and the division rounds
 /// toward negative infinity, so timestamps before 1970 land in the window

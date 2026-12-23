@@ -1,9 +1,11 @@
-//! Pins the bytes of every file of a span part (flushed and merged) and of an
-//! annotation part (written and merged) for fixed inputs, so a change of the
+//! Pins the bytes of every file of a span part (flushed and merged), of an
+//! annotation part (written and merged), of a metric part and of a profile
+//! part for fixed inputs, so a change of the
 //! code that shares work between kinds of part cannot change a file unseen.
 //! Only `PartMeta::created_unix_ms` (the clock) is left out.
 
 mod metric_support;
+mod profile_support;
 mod support;
 
 use arrow_array::RecordBatch;
@@ -304,6 +306,34 @@ fn metric_parts_are_byte_for_byte_as_pinned() {
             "points.parquet 27405 6b941821",
             "series.parquet 5804 1853f709",
             r#"PartMeta { part_id: 1, level: 0, window_start_ns: 1700000000000000000, window_ns: 7200000000000, rows: 248, traces: 27, min_start_ns: 1700000000000000000, max_end_ns: 1700007080000000000, files: {"metrics.idx": 452, "points.parquet": 27405, "series.parquet": 5804}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Metrics }"#,
+        ],
+    );
+}
+
+#[test]
+fn profile_parts_are_byte_for_byte_as_pinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parts = tmp.path();
+    let pool = profile_support::pool(21, 30, 25, 6);
+    let meta = profile_support::write_part(
+        parts,
+        1,
+        &profile_support::rows(22, 600, &pool),
+        100,
+        WriterOptions {
+            row_group_bytes: 8_000,
+            ..WriterOptions::default()
+        },
+    );
+    check(
+        "profile part",
+        fingerprint(parts, meta),
+        &[
+            "frames.parquet 5747 e5e75733",
+            "profiles.idx 533 21936d01",
+            "samples.parquet 73277 5e8077d7",
+            "stacks.parquet 1261 c6fe9961",
+            r#"PartMeta { part_id: 1, level: 0, window_start_ns: 1699999200000000000, window_ns: 7200000000000, rows: 600, traces: 25, min_start_ns: 1699999192272325170, max_end_ns: 1700003100000000000, files: {"frames.parquet": 5747, "profiles.idx": 533, "samples.parquet": 73277, "stacks.parquet": 1261}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Profiles }"#,
         ],
     );
 }

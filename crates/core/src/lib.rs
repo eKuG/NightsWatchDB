@@ -99,6 +99,6 @@ pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};
 pub use window::{
-    DEFAULT_WINDOW_NS, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS, METRIC_WINDOW_NS,
-    PROFILE_WINDOW_NS, window_start,
+    DEFAULT_WINDOW_NS, MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS,
+    METRIC_WINDOW_NS, PROFILE_WINDOW_NS, window_start,
 };

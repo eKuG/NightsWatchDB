@@ -7,7 +7,7 @@ contiguous read.
 - `PartWriter` builds a part in `<parts dir>/<id>.tmp` and renames it to
   `<parts dir>/<id>` once every file is synced.
 - `PartReader` opens a finished part and keeps its files open. Every reader
-  (the span, log, metric and annotation parts) reads through `nwdb_core::ReadAt`
+  (the span, log, metric, profile and annotation parts) reads through `nwdb_core::ReadAt`
   and opens its files through `nwdb_core::PartFiles`: `open(dir)` wraps a local
   directory and `open_from(files)` takes any other source. Reads are positioned
   reads that never use a shared file offset, so one reader can be shared by many
@@ -37,6 +37,9 @@ contiguous read.
 - `MetricPartWriter` and `MetricPartReader` do the same for metric points, in
   a part of three files, and `merge_metric_parts` merges them (see
   [Metrics: the part](#metrics-the-part)).
+- `ProfilePartWriter` and `ProfilePartReader` do the same for profile samples,
+  in a part of four files, and `merge_profile_parts` merges them (see
+  [Profiles: the part](#profiles-the-part)).
 
 ## Files of a part
 
@@ -1502,3 +1505,112 @@ fewer or more than the rows list, and times that do not increase are still
 `METRIC_FORMAT_VERSION` is 1. It must be raised on any change to the columns of
 the two tables, their types, order or encodings, or the layout of `metrics.idx`.
 There is no migration.
+
+## Profiles: the part
+
+The writer, the reader and the merge are in `src/profiles/`. A profile part
+holds the samples of one profile window (`PROFILE_WINDOW_NS`, 2 hours, by
+`time_ns`, the end of the profile's collection) in four files:
+
+| File | One row per | Order |
+|---|---|---|
+| `samples.parquet` | sample | `(service_name, sample type, sample unit, period type, period unit, period, time_ns)`; a sample without a service name first |
+| `stacks.parquet` | distinct stack of the part | first use by the sorted samples |
+| `frames.parquet` | distinct frame of the part | first use by the stacks |
+| `profiles.idx` | run of equal key (all but `time_ns`) in the samples | that of the samples |
+
+A sample names its stack by row number, a stack its frames by row number.
+Because both are numbered in the order of first use, a merge reads each
+input's stacks and frames once, front to back.
+
+### Columns and encodings
+
+Every page is zstd level 3. Data pages close at 1 MiB, or at 16,384 samples,
+1,024 stacks or 4,096 frames; dictionary pages at 1 MiB. Chunk statistics,
+page statistics for `time_ns` of the samples alone, and offset indexes for
+reads by row number. A row group closes by the bytes counted for its rows,
+a dictionary value counted when a batch first stores it.
+
+`samples.parquet`:
+
+| Column | Type | Encoding |
+|---|---|---|
+| `service_name`, `scope_name`, `scope_version`, `resource_schema_url`, `scope_schema_url` | dictionary of text, nullable | dictionary |
+| `resource`, `scope` | dictionary of binary, nullable | dictionary |
+| `sample_type`, `sample_unit`, `period_type`, `period_unit` | dictionary of text | dictionary |
+| `period`, `profile_start_ns`, `duration_ns` | int64 | dictionary |
+| `profile_id` | 16 bytes, nullable | dictionary |
+| `profile_attrs`, `attrs` | dictionary of binary | dictionary |
+| `dropped_attributes_count` | uint32 | dictionary |
+| `time_ns`, `timestamps` | int64, list of int64 | delta |
+| `value`, `values` | int64, list of int64 | byte-stream-split |
+| `trace_id`, `span_id` | 16 and 8 bytes, nullable | dictionary |
+| `stack` | uint32 | byte-stream-split |
+
+`stacks.parquet`: `stack_id` (16 bytes, plain) and `frames` (list of uint32,
+leaf first, byte-stream-split). Row groups close at about 16 MiB.
+
+`frames.parquet`: `frame_id` (16 bytes, plain) and one column for each field
+of `nwdb_core::Frame`: the names, `mapping_attrs`, `location_attrs`,
+`memory_start`, `memory_limit` and `file_offset` use a dictionary,
+`start_line`, `line`, `column`, `address` and `raw_address` byte-stream-split,
+the two booleans are plain.
+
+### `profiles.idx`
+
+Blocks of the block layer (as `metrics.idx`), the block table, a footer. The
+records are slices of at most 8 KiB of the directory entries, so that a long
+service name cannot pass the block bound. A record is a marker byte (0: an
+entry starts here; 1: it continues the entry of the record before), a `u16`
+length and the slice. A slice shorter than 8 KiB ends its entry. A reader
+refuses a continuation where an entry is expected, the first record included.
+It reads every block at open. No entry is over 1 MiB, so the writer refuses
+names that together pass half of that. An entry is: a byte that says
+whether there is a service name; the name, sample type, sample unit, period
+type and period unit, each a `u32` length and bytes; then `period i64`,
+`first_row u64`, `rows u64`, `sum i128`, `observations u64`, `min_time_ns`,
+`max_time_ns`, `min_start_ns`, `max_duration_ns` (all `i64`) and `times u64`
+(distinct `time_ns`). The key of a record is the first 16 bytes of the service
+name.
+
+The footer is 168 bytes, little-endian:
+
+| At | Field |
+|---|---|
+| 0 | magic `NWPF`, format version `u32` |
+| 8 | part id, window start, window width |
+| 32 | samples, stacks, frames, directory entries, blocks (`u64` each) |
+| 72 | smallest profile start, largest `time_ns` |
+| 88 | length `u64` and CRC-32C `u32` of samples, stacks, frames |
+| 124 | CRC-32C of the block table |
+| 128 | start `u64` and CRC-32C `u32` of the tail (page indexes and Parquet footer) of samples, stacks, frames |
+| 164 | CRC-32C of the footer |
+
+In the `PartMeta` of a profile part `rows` is samples, `traces` is stacks,
+`min_start_ns` the smallest profile start and `max_end_ns` the largest
+`time_ns`.
+
+### Use
+
+- A flush orders its buffered rows with `sorted_profile_rows`, cuts them with
+  `profile_cuts` (one window each, at most 10,000,000 samples, 4,000,000
+  stacks and 4,000,000 frames) and writes each cut with `ProfilePartWriter::write`, then `finish`.
+- `ProfilePartReader` holds the directory (`entries`). `samples` and
+  `sample_chunks` read row ranges, `stacks` and `frames` read rows by number;
+  all take a projection. `profile_frame_at` turns a frame row into a `Frame`;
+  `PROFILE_LABEL_COLUMNS` is the projection for `frame_key` and `frame_label`.
+  Nothing is cached: each call decodes the dictionary pages and the data pages
+  it needs again.
+- `open` checks the footer, the directory and the tail of each table.
+  A damaged data page is found when it does not decode, or by `verify`, which
+  checks the checksum of each table and every rule above.
+- `merge_profile_parts` keeps every sample (there is no de-duplication), joins
+  stacks and frames by id and refuses an output past a cap. It holds one range
+  of rows of each table for each input, 4 bytes for each input stack and
+  frame, and what the writer holds.
+
+### Format version
+
+`PROFILE_FORMAT_VERSION` is 1. A change of the files, their columns, types,
+order or encodings, of `profiles.idx` or of the frame and stack identity is a
+new version; a build reads only its own, and there is no migration.
