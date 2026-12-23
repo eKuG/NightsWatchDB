@@ -699,9 +699,9 @@ the request. The heap a decode holds, batches included, is at most
 rows, 32 MiB) or larger; a smaller batch stores shared values again more often
 than was charged.
 
-A frame repeats its text in every batch that holds it, so the dearest honest
-request is unsymbolised native code: large requests of it in which each address
-is in only a few stacks are refused.
+A batch holds the text of each mapping, function and set of location
+attributes once, so a frame is charged by its small entry, plus one byte for
+each 16 of its whole text, the work of making it.
 
 Rejections depend only on the request bytes and constants, not on the batch
 limits, so replay skips the same profiles.

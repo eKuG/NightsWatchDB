@@ -2,10 +2,10 @@
 //! one rule that resolves an index, the verdict on each entry reached, and the
 //! budget of the request.
 
-use super::{Stop, resolve};
+use super::{Mark, Stop, resolve};
 use crate::metrics::put_canonical_attr;
 use crate::wire::{At, Cur, Fault, R, Wire, put_varint};
-use nwdb_core::normalise_address;
+use nwdb_core::{FrameKey, normalise_address};
 use std::collections::{HashMap, VecDeque};
 
 /// Longest function, system or file name stored.
@@ -121,6 +121,9 @@ pub(super) struct Location {
     kept: Box<[(u32, u32)]>,
     /// True if nothing at all is set.
     none: bool,
+    /// For the frame of a location without lines, which needs no entry in the
+    /// table of frames.
+    pub(super) mark: Mark<FrameKey>,
 }
 
 /// One frame of a stack: a location and one of its lines.
@@ -145,7 +148,8 @@ struct Cache<'a> {
     attributes: HashMap<u32, Verdict<Attribute>>,
     functions: HashMap<u32, Verdict<Function<'a>>>,
     mappings: HashMap<u32, Verdict<Option<Mapping<'a>>>>,
-    locations: HashMap<u32, Verdict<Location>>,
+    /// Boxed, so that the slots of the table stay small.
+    locations: HashMap<u32, Verdict<Box<Location>>>,
     links: HashMap<u32, Verdict<[u8; 24]>>,
 }
 
@@ -507,7 +511,7 @@ impl<'a> Dict<'a> {
         Ok((!none).then_some(i))
     }
 
-    fn read_location(&mut self, entry: &[u8]) -> Result<Location, Stop> {
+    fn read_location(&mut self, entry: &[u8]) -> Result<Box<Location>, Stop> {
         let (mut mapping, mut raw_address) = (0i32, 0);
         let (mut list, mut len) = (Vec::new(), 0);
         let mut lines = 0;
@@ -548,9 +552,10 @@ impl<'a> Dict<'a> {
                 normalise_address(raw_address, m.start, m.limit, m.offset, named);
         }
         let kept: Box<[(u32, u32)]> = head.into_iter().chain(tail).collect();
-        self.budget.charge(kept.len() * 8)?;
+        self.budget
+            .charge(kept.len() * 8 + std::mem::size_of::<Location>())?;
         let none = mapping.is_none() && raw_address == 0 && lines == 0 && attrs.is_empty();
-        Ok(Location {
+        Ok(Box::new(Location {
             mapping,
             raw_address,
             address,
@@ -559,7 +564,8 @@ impl<'a> Dict<'a> {
             lines,
             kept,
             none,
-        })
+            mark: Mark::default(),
+        }))
     }
 
     /// The frames of a stack, leaf first, cut in the middle when there are
@@ -626,12 +632,22 @@ impl<'a> Dict<'a> {
         }
     }
 
+    /// The mark of the frame of a good location without lines.
+    pub(super) fn mark(&mut self, index: u32) -> &mut Mark<FrameKey> {
+        match self.cache.locations.get_mut(&index) {
+            Some(Ok(l)) => &mut l.mark,
+            _ => unreachable!("only good locations are handed out"),
+        }
+    }
+
     pub(super) fn found_mapping(&self, index: u32) -> Option<&Mapping<'a>> {
         self.cache.mappings.get(&index)?.as_ref().ok()?.as_ref()
     }
 
-    /// The function, line number and column of a frame of a good location.
-    pub(super) fn line(&self, frame: FrameRef) -> Option<(Option<&Function<'a>>, i64, i64)> {
+    /// The function (by index, too), line number and column of a frame of a
+    /// good location.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn line(&self, frame: FrameRef) -> Option<(Option<(u32, &Function<'a>)>, i64, i64)> {
         let location = self.range(Table::Location, frame.location as usize)?;
         let &(at, len) = self.found(frame.location).kept.get(frame.line as usize)?;
         let line = &location[at as usize..(at + len) as usize];
@@ -639,7 +655,7 @@ impl<'a> Dict<'a> {
         let (function, number, column) = line_fields(line).ok()?;
         let function = u32::try_from(function)
             .ok()
-            .and_then(|i| self.cache.functions.get(&i)?.as_ref().ok());
+            .and_then(|i| Some((i, self.cache.functions.get(&i)?.as_ref().ok()?)));
         Some((function, number, column))
     }
 

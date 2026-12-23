@@ -466,19 +466,19 @@ fn ordinary_requests_of_any_size_are_stored_whole() {
             ));
         }
     }
-    // Native code is the dearest: each address is a frame of some 230 bytes
-    // made from about 17 bytes of request. These are stored; with fewer stacks
-    // to an address a large request is refused.
-    for (name, bytes, shared) in [
-        ("250 KiB", 250 << 10, 4),
-        ("250 KiB", 250 << 10, 16),
-        ("1 MiB", 1 << 20, 16),
-        ("4 MiB", 4 << 20, 16),
+    // Native code is the dearest: each new address is a frame made from
+    // about 17 bytes of request. With `shared` N one stack in N brings new ones.
+    for (name, bytes) in [
+        ("250 KiB", 250 << 10),
+        ("1 MiB", 1 << 20),
+        ("4 MiB", 4 << 20),
     ] {
-        shapes.push((
-            format!("native {name} shared {shared}"),
-            native_of(bytes, shared),
-        ));
+        for shared in [1, 4, 16] {
+            shapes.push((
+                format!("native {name} shared {shared}"),
+                native_of(bytes, shared),
+            ));
+        }
     }
     shapes.push(("5 and 7 byte samples 4 MiB".into(), small_samples(4 << 20)));
     for (name, request) in &shapes {
@@ -547,7 +547,7 @@ const HOSTILE: &[Shape] = &[
     ("many profiles", many_profiles, false),
     ("many referring resources", many_referring_resources, true),
     ("very deep", very_deep, false),
-    ("many locations", many_locations, true),
+    ("many locations", many_locations, false),
 ];
 
 fn hostile(bytes: usize) {

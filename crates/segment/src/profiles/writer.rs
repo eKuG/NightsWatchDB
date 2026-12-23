@@ -647,7 +647,7 @@ impl ProfilePartWriter {
     /// [`profile_cuts`](super::profile_cuts).
     ///
     /// A row that is out of order or outside the window, a row number outside
-    /// its batch, a frame that does not decode, or rows that would take the
+    /// its batch, or rows that would take the
     /// part past its caps are refused with [`Error::InvalidArgument`] before
     /// any of the call is written, and the writer stays usable.
     pub fn write(&mut self, cols: &[ProfileColumns<'_>], rows: &[ProfileRowRef]) -> Result<()> {
@@ -711,7 +711,7 @@ impl ProfilePartWriter {
                         let frame = ids.get(c, b, f)?;
                         let n = match self.frame_rows.get(&frame) {
                             Some(&n) => n,
-                            None => self.intern_frame(frame, &Frame::decode(c.frame(f))?)?,
+                            None => self.intern_frame(frame, &c.frame(f))?,
                         };
                         members.push(n);
                     }

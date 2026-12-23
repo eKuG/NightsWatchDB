@@ -191,10 +191,7 @@ pub fn buffered(s: &Snapshot) -> Vec<Sample> {
                 stack: c
                     .stack_frames(c.stack_key(row))
                     .iter()
-                    .map(|&f| {
-                        let f = Frame::decode(c.frame(f as usize)).expect("a frame");
-                        f.function_name.to_string()
-                    })
+                    .map(|&f| c.frame(f as usize).function_name.to_string())
                     .collect(),
             });
         }

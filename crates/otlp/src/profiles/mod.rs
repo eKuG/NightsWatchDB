@@ -19,10 +19,11 @@ use crate::DecodeStats;
 use crate::decode::{instrumentation_scope, optional_str, service_name};
 use crate::wire::{At, Cur, Fault, R, Wire};
 use arrow_array::RecordBatch;
-use dict::{Budget, Dict, FrameRef, MARKER, entry_cost, int32s};
+use dict::{Budget, Dict, FrameRef, MARKER, NO_LINE, entry_cost, int32s};
 use nwdb_core::{
-    AttrsKey, BatchLimits, Frame, FrameKey, Link, LinkKey, Origin, OriginKeys, ProfileBatchBuilder,
-    ProfileKey, ProfileRecord, ProfileRow, RecordDecoder, Result, SpanId, StackKey, TraceId,
+    AttrsKey, BatchLimits, FRAME_ENTRY_BYTES, Frame, FrameKey, Link, LinkKey, Origin, OriginKeys,
+    ProfileBatchBuilder, ProfileKey, ProfileRecord, ProfileRow, RecordDecoder, Result, SpanId,
+    StackKey, TraceId,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -66,6 +67,16 @@ const VALUE_COST: usize = 96;
 const MAX_ORIGIN_BYTES: usize = 64 * 1024;
 /// Longest sample type, period type or unit.
 const MAX_TYPE_BYTES: usize = 1024;
+/// What a frame stored in a batch is charged: its entry and its offset in
+/// buffers that double, its place in the table of ids, and its id.
+const FRAME_COST: usize = 2 * FRAME_ENTRY_BYTES + 3 * 8 + entry_cost::<[u8; 16], u32>() + 3 * 16;
+/// Bytes of the texts a frame refers to beside their strings and attributes:
+/// of a mapping, a function and a set of location attributes.
+const TEXT_FIXED_BYTES: [usize; 3] = [33, 21, 5];
+/// The function of the marker frame and of a frame without one, as the key of
+/// a text. No table of a request has so many entries.
+const NO_INDEX: u32 = u32::MAX;
+const MARKER_FUNCTION: u32 = u32::MAX - 1;
 /// Bytes of an encoded frame beside its strings and attributes.
 const FRAME_FIXED_BYTES: usize = 91;
 /// Bytes of an encoded profile record beside its strings and attributes.
@@ -138,6 +149,8 @@ impl ProfileDecoder {
             cuts: Vec::new(),
             stacks: HashMap::new(),
             frames: HashMap::new(),
+            texts: HashMap::new(),
+            attr_texts: HashMap::new(),
             sets: HashMap::new(),
             links: HashMap::new(),
             list: Vec::new(),
@@ -222,6 +235,11 @@ struct Walk<'a> {
     cuts: Vec<usize>,
     stacks: HashMap<i32, std::result::Result<Stack, &'static str>>,
     frames: HashMap<FrameRef, Mark<FrameKey>>,
+    /// The batch each mapping (`false`) and function (`true`) text was last
+    /// charged in.
+    texts: HashMap<(bool, u32), u64>,
+    /// The same for the sets of location attributes, which have no index.
+    attr_texts: HashMap<Box<[u8]>, u64>,
     sets: HashMap<Box<[u32]>, Set>,
     links: HashMap<i32, Mark<LinkKey>>,
     /// The attribute list being gathered.
@@ -816,19 +834,16 @@ impl<'a> Walk<'a> {
         *cost += 12 * n + STACK_COST;
         *bytes += 16 + 4 * n + 4;
         for &frame in &stack.frames {
-            if !self.frames.contains_key(&frame) {
+            if !bare(frame) && !self.frames.contains_key(&frame) {
                 self.dict
                     .budget
                     .charge(entry_cost::<FrameRef, Mark<FrameKey>>())?;
             }
-            let mark = self.frames.entry(frame).or_default();
+            let mark = mark_of(&mut self.frames, &mut self.dict, frame);
             if mark.charged != now {
                 mark.charged = now;
-                let len = frame_len(&frame_of(&self.dict, frame));
-                // Twice, not three times: `finish` hands the frames over
-                // without copying them.
-                *cost += 2 * len + VALUE_COST;
-                *bytes += len + 8;
+                let texts = (&mut self.texts, &mut self.attr_texts);
+                frame_cost(&mut self.dict, texts, now, frame, cost, bytes)?;
             }
         }
         Ok(())
@@ -946,16 +961,14 @@ impl<'a> Walk<'a> {
             _ => {
                 scratch.frames.clear();
                 for &frame in &stack.frames {
-                    let Some(mark) = self.frames.get_mut(&frame) else {
-                        unreachable!("every frame was seen by check");
-                    };
-                    let key = match mark.key {
+                    let key = match mark_of(&mut self.frames, &mut self.dict, frame).key {
                         Some(k) if builder.is_current_frame(k) => k,
                         _ => {
                             scratch.bytes.clear();
                             frame_of(&self.dict, frame).encode(&mut scratch.bytes);
                             let (k, _) = builder.intern_frame(&scratch.bytes).map_err(refused)?;
-                            *mark.key.insert(k)
+                            mark_of(&mut self.frames, &mut self.dict, frame).key = Some(k);
+                            k
                         }
                     };
                     scratch.frames.push(key);
@@ -996,6 +1009,99 @@ impl<'a> Walk<'a> {
         });
         Ok(())
     }
+}
+
+/// True for the frame of a location without lines.
+fn bare(frame: FrameRef) -> bool {
+    frame.line == NO_LINE && frame.location != MARKER
+}
+
+/// Where the batch and key of a frame are kept: with the location for one
+/// without lines, else in the table of frames.
+fn mark_of<'s>(
+    frames: &'s mut HashMap<FrameRef, Mark<FrameKey>>,
+    dict: &'s mut Dict<'_>,
+    frame: FrameRef,
+) -> &'s mut Mark<FrameKey> {
+    if bare(frame) {
+        dict.mark(frame.location)
+    } else {
+        frames.entry(frame).or_default()
+    }
+}
+
+/// The batch each text was last charged in: of mappings (`false`) and
+/// functions (`true`) by index, and of sets of location attributes, which have
+/// none, by content.
+type Texts<'a> = (
+    &'a mut HashMap<(bool, u32), u64>,
+    &'a mut HashMap<Box<[u8]>, u64>,
+);
+
+/// One frame stored in a batch: its entry, the texts no frame of the batch had
+/// before, and the work of making it, which is done on the whole of it.
+fn frame_cost(
+    dict: &mut Dict<'_>,
+    (texts, attr_texts): Texts<'_>,
+    now: u64,
+    at: FrameRef,
+    cost: &mut usize,
+    bytes: &mut usize,
+) -> std::result::Result<(), Stop> {
+    let (mapping, function) = if at.location == MARKER {
+        (NO_INDEX, MARKER_FUNCTION)
+    } else {
+        let function = dict.line(at).and_then(|(f, ..)| Some(f?.0));
+        let mapping = dict.found(at.location).mapping;
+        (mapping.unwrap_or(NO_INDEX), function.unwrap_or(NO_INDEX))
+    };
+    let f = frame_of(dict, at);
+    let len = frame_len(&f);
+    let mapping_len = f.mapping_file_name.len() + f.mapping_attrs.len();
+    let function_len = f.function_name.len() + f.system_name.len() + f.file_name.len();
+    let [mapping_fixed, function_fixed, attrs_fixed] = TEXT_FIXED_BYTES;
+    let attrs_len = attrs_fixed + f.location_attrs.len();
+    let attrs = f.location_attrs;
+    // Of the text to store: kept while the batch grows, then copied behind the
+    // frames.
+    let mut text = |len: usize| {
+        *cost += 4 * len + VALUE_COST;
+        *bytes += len + 8;
+    };
+    let new_attrs = match attr_texts.get_mut(attrs) {
+        Some(charged) => {
+            if *charged != now {
+                *charged = now;
+                text(attrs_len);
+            }
+            None
+        }
+        None => {
+            text(attrs_len);
+            Some(Box::<[u8]>::from(attrs))
+        }
+    };
+    if let Some(attrs) = new_attrs {
+        dict.budget
+            .charge(entry_cost::<Box<[u8]>, u64>() + attrs.len())?;
+        attr_texts.insert(attrs, now);
+    }
+    for (key, len) in [
+        ((false, mapping), mapping_fixed + mapping_len),
+        ((true, function), function_fixed + function_len),
+    ] {
+        if !texts.contains_key(&key) {
+            dict.budget.charge(entry_cost::<(bool, u32), u64>())?;
+        }
+        let charged = texts.entry(key).or_default();
+        if *charged != now {
+            *charged = now;
+            text(len);
+        }
+    }
+    *cost += FRAME_COST + len / resolve::MOVED_PER_BYTE;
+    *bytes += FRAME_ENTRY_BYTES + 8;
+    Ok(())
 }
 
 /// The origin values of a resource or scope, if this batch has not been
@@ -1067,7 +1173,7 @@ fn frame_of<'s>(dict: &'s Dict<'_>, at: FrameRef) -> Frame<'s> {
     if let Some((function, line, column)) = dict.line(at) {
         frame.line = line;
         frame.column = column;
-        if let Some(f) = function {
+        if let Some((_, f)) = function {
             frame.function_name = f.name;
             frame.system_name = f.system_name;
             frame.file_name = f.file_name;

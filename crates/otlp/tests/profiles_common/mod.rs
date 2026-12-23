@@ -252,7 +252,11 @@ pub fn rows(batches: &[RecordBatch]) -> Vec<Row> {
                 frames: c
                     .stack_frames(stack)
                     .iter()
-                    .map(|&k| c.frame(k as usize).to_vec())
+                    .map(|&k| {
+                        let mut bytes = Vec::new();
+                        c.frame(k as usize).encode(&mut bytes);
+                        bytes
+                    })
                     .collect(),
                 time_ns: c.time_ns(i),
                 value: c.value(i),

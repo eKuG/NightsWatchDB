@@ -477,7 +477,7 @@ impl FrameIds {
         if let Some(id) = ids[key] {
             return Ok(id);
         }
-        let id = frame_id(&Frame::decode(cols.frame(key))?);
+        let id = frame_id(&cols.frame(key));
         ids[key] = Some(id);
         Ok(id)
     }

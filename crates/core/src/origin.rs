@@ -136,7 +136,7 @@ impl Interner {
         &self.data[start..self.ends[key]]
     }
 
-    fn intern(&mut self, hasher: &RandomState, value: &[u8]) -> u32 {
+    pub(crate) fn intern(&mut self, hasher: &RandomState, value: &[u8]) -> u32 {
         let hash = hasher.hash_one(value);
         let mut candidate = self.newest.get(&hash).copied();
         while let Some(key) = candidate {
@@ -156,7 +156,7 @@ impl Interner {
     }
 
     /// Hands out the values in key order and starts over.
-    fn take(&mut self) -> (Vec<u8>, Vec<usize>) {
+    pub(crate) fn take(&mut self) -> (Vec<u8>, Vec<usize>) {
         self.newest.clear();
         self.older.clear();
         (

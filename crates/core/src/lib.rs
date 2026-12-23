@@ -88,9 +88,9 @@ pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
 pub use profile::{
-    AttrsKey, Frame, FrameKey, Link, LinkKey, ProfileBatchBuilder, ProfileColumns, ProfileKey,
-    ProfileRecord, ProfileRow, StackKey, build_id, frame_id, frame_key, frame_label,
-    normalise_address, profile_schema, stack_id, value_is_additive,
+    AttrsKey, FRAME_ENTRY_BYTES, Frame, FrameKey, Link, LinkKey, ProfileBatchBuilder,
+    ProfileColumns, ProfileKey, ProfileRecord, ProfileRow, StackKey, build_id, frame_id, frame_key,
+    frame_label, normalise_address, profile_schema, stack_id, value_is_additive,
 };
 pub use record::SpanRecord;
 pub use schema::{Table, annotation_schema, col, log_schema, span_schema, table_of};

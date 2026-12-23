@@ -85,7 +85,7 @@ fn rows_read_back_and_shared_values_are_stored_once() {
     let names: Vec<_> = c
         .stack_frames(c.stack_key(0))
         .iter()
-        .map(|&k| Frame::decode(c.frame(k as usize)).unwrap().function_name)
+        .map(|&k| c.frame(k as usize).function_name)
         .collect();
     assert_eq!(names, ["leaf", "root"]);
     let ids = ["leaf", "root"].map(|n| frame_id(&Frame::decode(&named(n)).unwrap()));
@@ -117,7 +117,7 @@ fn a_frame_is_one_by_its_identity_and_the_first_bytes_are_kept() {
     let batch = b.finish();
     let c = ProfileColumns::try_new(&batch).unwrap();
     assert_eq!(c.frame_count(), 1);
-    assert_eq!(Frame::decode(c.frame(0)).unwrap().raw_address, 1);
+    assert_eq!(c.frame(0).raw_address, 1);
 }
 
 #[test]
@@ -173,6 +173,125 @@ fn profile_records_round_trip_and_bad_bytes_are_errors() {
         bytes.push(0);
         assert!(ProfileRecord::decode(&bytes).is_err());
     }
+}
+
+fn every_field() -> Frame<'static> {
+    Frame {
+        function_name: "f",
+        system_name: "_Zf",
+        file_name: "f.c",
+        start_line: 3,
+        line: 4,
+        column: 5,
+        inlined: true,
+        mapping_file_name: "/bin/app",
+        mapping_attrs: b"m",
+        address_is_normalised: true,
+        address: 6,
+        location_attrs: b"l",
+        raw_address: 7,
+        memory_start: 8,
+        memory_limit: 9,
+        file_offset: 10,
+    }
+}
+
+#[test]
+fn a_frame_comes_back_whole_and_shared_text_is_stored_once() {
+    let mut b = ProfileBatchBuilder::new(BatchLimits::DEFAULT);
+    let long = "/usr/lib/".repeat(100);
+    let at = |address| Frame {
+        mapping_file_name: &long,
+        address,
+        ..every_field()
+    };
+    let (first, _) = b.intern_frame(&encoded(&at(1))).unwrap();
+    let one = b.value_bytes();
+    assert!(one > long.len());
+    let keys: Vec<FrameKey> = (2..=1000)
+        .map(|n| b.intern_frame(&encoded(&at(n))).unwrap().0)
+        .chain([first])
+        .collect();
+    assert_eq!(
+        b.value_bytes() - one,
+        999 * (FRAME_ENTRY_BYTES + OFFSET_BYTES)
+    );
+    b.intern_stack(&keys);
+    let batch = b.finish();
+    let c = ProfileColumns::try_new(&batch).unwrap();
+    assert_eq!(c.frame_count(), 1000);
+    assert_eq!(c.frame(0), at(1));
+    assert_eq!(c.frame(999), at(1000));
+}
+
+/// The batch with its frame entries and stack members replaced.
+fn with_frames(batch: &RecordBatch, entries: &[Vec<u8>], members: Vec<i32>) -> RecordBatch {
+    let entries = entries.iter().map(|e| Some(e.as_slice()));
+    let frames: ArrayRef = Arc::new(entries.collect::<LargeBinaryArray>());
+    let lengths = [members.len()];
+    let members = DictionaryArray::new(Int32Array::from(members), frames);
+    let item = Arc::new(Field::new("item", members.data_type().clone(), false));
+    let list = ListArray::new(
+        item,
+        OffsetBuffer::from_lengths(lengths),
+        Arc::new(members),
+        None,
+    );
+    let ids = FixedSizeBinaryArray::try_new(16, vec![0u8; 16].into(), None).unwrap();
+    let stacks = StructArray::new(stack_fields(), vec![Arc::new(ids), Arc::new(list)], None);
+    let mut columns = batch.columns().to_vec();
+    columns[10] = Arc::new(DictionaryArray::new(
+        Int32Array::from(vec![0]),
+        Arc::new(stacks),
+    ));
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+#[test]
+fn entries_that_do_not_fit_together_are_refused() {
+    let mut b = ProfileBatchBuilder::new(BatchLimits::DEFAULT);
+    let (key, _) = b.intern_frame(&encoded(&every_field())).unwrap();
+    push(&mut b, &[], 1, Link::default());
+    let batch = b.finish();
+    assert_eq!(key.key, 0);
+    // One frame, then its mapping, function and attribute texts.
+    let stacks: &DictionaryArray<Int32Type> = batch.column(10).as_any().downcast_ref().unwrap();
+    let values: &StructArray = stacks.values().as_any().downcast_ref().unwrap();
+    let lists: &ListArray = values.column(1).as_any().downcast_ref().unwrap();
+    let members: &DictionaryArray<Int32Type> = lists.values().as_any().downcast_ref().unwrap();
+    let frames: &LargeBinaryArray = members.values().as_any().downcast_ref().unwrap();
+    let good: Vec<Vec<u8>> = frames.iter().map(|e| e.unwrap().to_vec()).collect();
+    assert_eq!(good.len(), 4);
+    let refused = |entries: &[Vec<u8>], members: Vec<i32>| {
+        let batch = with_frames(&batch, entries, members);
+        ProfileColumns::try_new(&batch).is_err()
+    };
+    assert!(!refused(&good, vec![0]));
+    // A stack naming a text.
+    assert!(refused(&good, vec![1]));
+    assert!(refused(&good, vec![3]));
+    // A key past the values cannot be made: Arrow refuses it first.
+    // A reference outside the texts, or to a text of another kind.
+    for (at, number) in [(2, 3u32), (2, u32::MAX), (2, 1), (6, 0), (10, 0)] {
+        let mut bad = good.clone();
+        bad[0][at..at + 4].copy_from_slice(&number.to_le_bytes());
+        assert!(refused(&bad, vec![0]), "{at} {number}");
+    }
+    // Every entry cut short, or with a byte more.
+    for i in 0..good.len() {
+        for end in 0..good[i].len() {
+            let mut bad = good.clone();
+            bad[i].truncate(end);
+            assert!(refused(&bad, vec![0]), "entry {i} cut to {end}");
+        }
+        let mut bad = good.clone();
+        bad[i].push(0);
+        assert!(refused(&bad, vec![0]), "entry {i}");
+    }
+    // A frame after the texts.
+    let mut bad = good.clone();
+    bad.push(good[0].clone());
+    assert!(refused(&bad, vec![0]));
 }
 
 /// Pins name, type and nullability of every column, in order.

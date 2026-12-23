@@ -243,17 +243,22 @@ fn batch_limits_change_neither_the_rows_nor_the_rejections() {
         attribute_indices: vec![wide],
         ..Mapping::default()
     });
-    let locations = (0..1000)
-        .map(|i| {
-            r.location(Location {
-                mapping_index: mapping,
-                address: 1 + i,
-                ..Location::default()
-            })
+    // Four stacks of frames of their own, each frame over 60 KiB to make.
+    let stacks: Vec<_> = (0..4)
+        .map(|q| {
+            let locations = (0..1000)
+                .map(|i| {
+                    r.location(Location {
+                        mapping_index: mapping,
+                        address: 1 + q * 1000 + i,
+                        ..Location::default()
+                    })
+                })
+                .collect();
+            r.stack_of(locations)
         })
         .collect();
-    let over = r.stack_of(locations);
-    r.add_cpu(vec![sample(over, 1)]);
+    r.add_cpu(stacks.into_iter().map(|s| sample(s, 1)).collect());
     let bytes = r.encode();
     let run = |limits| {
         let (batches, stats) = ProfileDecoder::new(limits)

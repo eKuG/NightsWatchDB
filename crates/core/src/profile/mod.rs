@@ -17,7 +17,8 @@
 //! | `timestamps` | `List(Int64)` | as sent |
 //!
 //! The `stack` column has two levels, so that each distinct stack of a batch
-//! is stored once and each distinct frame once:
+//! is stored once, each distinct frame once, and the text frames share (of a
+//! mapping, a function, a location's attributes) once:
 //!
 //! ```text
 //! stack: keys (one per row)
@@ -27,18 +28,21 @@
 //!                 frames: List<keys>              leaf first
 //!        }                        |
 //!                                 v
-//!                               LargeBinary       one encoded Frame per
-//!                                                 distinct frame id
+//!                               LargeBinary       one small entry per
+//!                                                 distinct frame id, then
+//!                                                 the texts they refer to
 //! ```
 //!
 //! A frame is distinct by its [`frame_id`], so of two frames that differ only
-//! outside their identity the first one's bytes are kept.
+//! outside their identity the first one's are kept. [`ProfileColumns::frame`]
+//! puts a frame together again; the entries are described in `entry.rs`.
 //!
 //! Like the metric buffer, the table has no `arrival` or `seq` column and is
 //! never written to disk. Every distinct value lives in the batch itself:
 //! dictionaries start over with each batch, and a key means something only
 //! with the arrays of its own batch.
 
+mod entry;
 mod frame;
 
 pub use frame::{
@@ -48,7 +52,7 @@ pub use frame::{
 
 use crate::builder::{PRESIZED_ROWS, STRING_COLUMN_LIMIT};
 use crate::columns::{Dict, dict, get};
-use crate::origin::{KEY_BYTES, ORIGIN_COLUMNS, OriginBuilder, OriginColumn, slot};
+use crate::origin::{Interner, KEY_BYTES, ORIGIN_COLUMNS, OriginBuilder, OriginColumn, slot};
 use crate::schema::check_batch;
 use crate::{BatchLimits, Error, Origin, OriginKeys, Result, SpanId, TraceId, col};
 use arrow_array::builder::{Int64Builder, LargeBinaryBuilder, ListBuilder};
@@ -63,6 +67,9 @@ use frame::{Reader, put_bytes};
 use std::collections::HashMap;
 use std::hash::RandomState;
 use std::sync::{Arc, OnceLock};
+
+/// What a frame takes in a batch beside the texts it shares and its offset.
+pub const FRAME_ENTRY_BYTES: usize = entry::FRAME_ENTRY_BYTES;
 
 const RECORD_VERSION: u8 = 1;
 /// Bytes of the offset of one value of a binary or string dictionary.
@@ -273,7 +280,12 @@ fn int_list() -> ListBuilder<Int64Builder> {
 struct Stacks {
     frame_keys: HashMap<[u8; 16], u32>,
     frame_ids: Vec<[u8; 16]>,
+    /// The frame entries.
     frames: LargeBinaryBuilder,
+    /// The distinct texts of the frames, numbered in the order interned.
+    texts: Interner,
+    /// A text while it is being made.
+    scratch: Vec<u8>,
     stack_keys: HashMap<[u8; 16], u32>,
     stack_ids: Vec<[u8; 16]>,
     /// Frame keys of all stacks, back to back.
@@ -290,8 +302,15 @@ impl Stacks {
             members,
             lengths,
             mut frames,
+            mut texts,
             ..
         } = std::mem::take(self);
+        let (data, ends) = texts.take();
+        let mut start = 0;
+        for end in ends {
+            frames.append_value(&data[start..end]);
+            start = end;
+        }
         let frames = DictionaryArray::<Int32Type>::try_new(
             Int32Array::from(members),
             Arc::new(frames.finish()),
@@ -385,15 +404,23 @@ impl ProfileBatchBuilder {
     /// [`frame_id`], and returns its key and id. Bytes that do not decode are
     /// an error.
     pub fn intern_frame(&mut self, encoded: &[u8]) -> Result<(FrameKey, [u8; 16])> {
-        let (_, identity) = Frame::decode_split(encoded)?;
+        let (frame, identity) = Frame::decode_split(encoded)?;
         let id = frame::hash(identity);
         let s = &mut self.stacks;
         let next = s.frame_ids.len() as u32;
         let key = *s.frame_keys.entry(id).or_insert(next);
         if key == next {
             s.frame_ids.push(id);
-            s.frames.append_value(encoded);
-            self.bytes += encoded.len() + OFFSET_BYTES;
+            let (hasher, bytes) = (&self.hasher, &mut self.bytes);
+            let texts = &mut s.texts;
+            let numbers = entry::intern_texts(&frame, &mut s.scratch, |text| {
+                let (before, entries) = (texts.data.len(), texts.ends.len());
+                let number = texts.intern(hasher, text);
+                *bytes += texts.data.len() - before + OFFSET_BYTES * (texts.ends.len() - entries);
+                number
+            });
+            s.frames.append_value(entry::frame_entry(&frame, numbers));
+            *bytes += FRAME_ENTRY_BYTES + OFFSET_BYTES;
         }
         let batch = self.batch;
         Ok((FrameKey { batch, key }, id))
@@ -679,7 +706,9 @@ pub struct ProfileColumns<'a> {
     stack_ids: &'a FixedSizeBinaryArray,
     stack_offsets: &'a [i32],
     stack_members: &'a [i32],
+    /// The frame entries, then the texts.
     frames: &'a LargeBinaryArray,
+    frame_count: usize,
     time_ns: &'a [i64],
     value: &'a [i64],
     values: Ints<'a>,
@@ -695,8 +724,9 @@ fn part<T: 'static>(array: &ArrayRef) -> Result<&T> {
 
 impl<'a> ProfileColumns<'a> {
     /// Checks that `batch` has the profile schema, that every key is inside
-    /// its dictionary and that every profile record and link decodes, and
-    /// wraps it. Frames are not decoded here: see [`Frame::decode`].
+    /// its dictionary, that every profile record and link decodes, that every
+    /// stack names frames and that every frame and the texts it names are
+    /// whole, and wraps it.
     pub fn try_new(batch: &'a RecordBatch) -> Result<Self> {
         check_batch("profile", &profile_schema(), batch)?;
         const W: &str = "profile";
@@ -706,14 +736,31 @@ impl<'a> ProfileColumns<'a> {
         let lists: &ListArray = part(stack.values.column(1))?;
         let members: &DictionaryArray<Int32Type> = part(lists.values())?;
         let frames: &LargeBinaryArray = part(members.values())?;
+        if frames.null_count() > 0 {
+            return Err(bad("a null attribute set, frame or stack"));
+        }
+        let frame_count = frames
+            .iter()
+            .take_while(|e| e.is_some_and(entry::is_frame))
+            .count();
+        let text = |n: usize| {
+            let at = frame_count.checked_add(n)?;
+            (at < frames.len()).then(|| frames.value(at))
+        };
+        for at in frame_count..frames.len() {
+            entry::check_text(frames.value(at))?;
+        }
+        for at in 0..frame_count {
+            entry::assemble(frames.value(at), text)?;
+        }
         let keys = members.keys();
         if keys.null_count() > 0
             || keys
                 .values()
                 .iter()
-                .any(|&k| usize::try_from(k).map_or(true, |k| k >= frames.len()))
+                .any(|&k| usize::try_from(k).map_or(true, |k| k >= frame_count))
         {
-            return Err(bad("a frame key is outside its dictionary"));
+            return Err(bad("a frame key that names no frame"));
         }
         let columns = Self {
             service_name: dict(W, batch, col::SERVICE_NAME)?,
@@ -731,15 +778,13 @@ impl<'a> ProfileColumns<'a> {
             stack_offsets: lists.value_offsets(),
             stack_members: keys.values(),
             frames,
+            frame_count,
             time_ns: get::<Int64Array>(W, batch, col::TIME_NS)?.values(),
             value: get::<Int64Array>(W, batch, col::VALUE)?.values(),
             values: Ints::new(batch, col::VALUES)?,
             timestamps: Ints::new(batch, col::TIMESTAMPS)?,
         };
-        if columns.attrs.values.null_count() > 0
-            || columns.frames.null_count() > 0
-            || columns.stack.values.null_count() > 0
-        {
+        if columns.attrs.values.null_count() > 0 || columns.stack.values.null_count() > 0 {
             return Err(bad("a null attribute set, frame or stack"));
         }
         for record in columns.profile.values.iter() {
@@ -853,12 +898,17 @@ impl<'a> ProfileColumns<'a> {
 
     /// Number of distinct frames.
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        self.frame_count
     }
 
-    /// An encoded frame by key. Panics if `key >= self.frame_count()`.
-    pub fn frame(&self, key: usize) -> &'a [u8] {
-        self.frames.value(key)
+    /// A frame by key. Panics if `key >= self.frame_count()`.
+    pub fn frame(&self, key: usize) -> Frame<'a> {
+        assert!(key < self.frame_count, "no frame has key {key}");
+        let frames = self.frames;
+        entry::assemble(frames.value(key), |n| {
+            Some(frames.value(self.frame_count + n))
+        })
+        .expect("`try_new` assembled it")
     }
 
     /// The dictionary key of each origin column at `row`, in [`Origin`] field
