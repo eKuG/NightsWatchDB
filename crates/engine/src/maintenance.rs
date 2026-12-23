@@ -157,16 +157,15 @@ fn name_damaged_input(inputs: &[&Arc<LiveAnnotationPart>], stop: &AtomicBool, e:
 
 impl Inner {
     /// Replaces the live parts `remove`, of any kind, by the parts `add`
-    /// (span, annotation, log and metric parts), which are already written to
+    /// (span, annotation, log, metric and profile parts), which are already written to
     /// `parts/` (each with its metadata and an open reader, ids reserved from
     /// the manifest). Every id in `remove` is live in exactly one of the
-    /// four lists. In this order:
+    /// five lists. In this order:
     ///
     /// 1. one manifest commit that removes and adds them;
     /// 2. the new span list, a split map that matches it, the new annotation
-    ///    list and its window index, and the new log and metric lists are
-    ///    published in one step under the core
-    ///    lock, so a snapshot never sees a list and a map that disagree, nor a
+    ///    list and its window index, and the new log, metric and profile lists
+    ///    are published in one step under the core lock, so a snapshot never sees a list and a map that disagree, nor a
     ///    removed part and its replacement both present or both absent, nor
     ///    one kind changed without the other. The span list and the map are
     ///    built before the gate is taken, from the list seen then; under the

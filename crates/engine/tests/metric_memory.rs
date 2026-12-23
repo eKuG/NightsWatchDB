@@ -158,6 +158,22 @@ fn batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold() {
             || to_profile_batches(&profiles),
             |e| ingest_profiles(e, &profiles).unwrap(),
         ));
+        // Many distinct frames and stacks, with long names.
+        let deep: Vec<Sample> = (0..n)
+            .map(|k| {
+                let names: Vec<String> = (0..40)
+                    .map(|f| format!("{}::function_{k}_{f}", "namespace".repeat(20)))
+                    .collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                sample("api", k + 1, k, &names)
+            })
+            .collect();
+        short.extend(counted_against_held(
+            &e,
+            &format!("profiles with deep stacks, {n} rows"),
+            || to_profile_batches(&deep),
+            |e| ingest_profiles(e, &deep).unwrap(),
+        ));
     }
     e.shutdown().unwrap();
     assert!(short.is_empty(), "{}", short.join("\n"));

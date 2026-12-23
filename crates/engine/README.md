@@ -17,9 +17,9 @@ engine.shutdown()?;
 
 1. A door calls `ingest(tag, record, batches, on_durable)`: the bytes in its
    own wire format, a one-byte tag naming the format, and the already-decoded
-   batches, of the span table, the log table or the metric table. The engine
-   checks the tag has a decoder, the batches have the schema of one of the
-   three tables, and
+   batches, of the span, log, metric or profile table. The engine
+   checks the tag has a decoder, the batches have the schema of one of these
+   tables, and
    that the buffer and the log have room (`Unavailable`
    otherwise, nothing changed), then appends `[tag] + record` to the log.
 2. The log's thread syncs a group of records and runs each record's callback in
@@ -878,7 +878,7 @@ for queries or for a flush's writing of parts.
    remove does not move the epoch. Under the gate, then, the windows are the
    ones decided from the list the commit extends. Then one manifest commit adds all the
    parts, span, annotation, log, metric and profile parts, and sets `wal_flushed_lsn`
-   to the frozen position. A log or metric part needs no epoch check: its
+   to the frozen position. A log, metric or profile part needs no epoch check: its
    window depends only on its own rows. The gate is taken only now, after the long work of step 3.
    A flush that carries only annotations commits too, even when every
    annotation was dropped (the commit then only moves `wal_flushed_lsn`), and
@@ -886,10 +886,10 @@ for queries or for a flush's writing of parts.
 5. **Publish.** Build the new part list and split map (outside the core lock,
    in memory, from the list the last replacement left; see Replacing parts),
    then under the core lock replace the part list and the
-   split map, the annotation part list and its window index, the log part
-   list and the metric part list, and clear all five frozen buffers in one
-   step, so a snapshot sees the data, annotations, log rows and metric points
-   included, exactly once and its map matches its parts. Then release the
+   split map, the annotation part list and its window index, the log, metric
+   and profile part lists, and clear all five frozen buffers in one
+   step, so a snapshot sees the data, annotations, log rows, metric points and
+   profile samples included, exactly once and its map matches its parts. Then release the
    publish gate.
 6. **Rotate and trim.** `Wal::rotate` starts a new log file at the current
    write position (nothing happens if the newest file holds no records), then
@@ -962,21 +962,21 @@ metrics, profiles }`, zero or more new parts of each kind, each already written 
 `AnnotationReader`, `LogPartReader`, `MetricPartReader` or `ProfilePartReader`; ids reserved with
 `manifest.reserve_part_ids`, one id space for all kinds). It is "replace these
 by those". Every id in `remove` must be live in exactly one of the five lists
-(span parts, annotation parts, log parts, metric parts), otherwise the call is
-refused as below. There are four lists but one edit, one commit and one
+(span parts, annotation parts, log parts, metric parts, profile parts),
+otherwise the call is refused as below. There are five lists but one edit, one commit and one
 publish:
 
 1. **Commit.** One manifest commit that removes and adds them, parts of all
    kinds in the same edit.
 2. **Publish.** The new span list, a split map that matches it, the new
-   annotation list and its window index, and the new log and metric lists
+   annotation list and its window index, and the new log, metric and profile lists
    replace the old ones in one step under the core lock. A snapshot sees the
    state from before or the state from after, each with its own map; never a
    removed part and its replacement both present or both absent, and never one
    kind changed without the others (a window's spans without its annotations,
    logs or metric points after all were removed together, or a merged part
    missing). The span list and the map are built before the gate is taken (see
-   below); the annotation, log and metric lists are small and are rebuilt under
+   below); the annotation, log, metric and profile lists are small and are rebuilt under
    the gate from the lists as they are then, so parts of those kinds that a
    flush published in the meantime stay.
 3. **Delete.** The directories of the removed parts are deleted, one at a
@@ -1086,15 +1086,15 @@ metric part's window is `METRIC_WINDOW_NS`, two hours, whatever `window_ns`
 is). A maintenance pass removes all expired parts of all kinds with one
 replacement, in one manifest version, so retention is atomic for queries: a
 snapshot sees the expired parts or not, never some of them, and never a
-window's spans without its annotations, logs or metric points or the other way
+window's spans without its annotations, logs, metric points or profiles or the other way
 round (tests read the manifest versions: the span parts, the annotation parts,
-the log parts and the metric parts of the expired time go in one). The expired
+the log, metric and profile parts of the expired time go in one). The expired
 set is decided in one place, by the replacement and from the cut-off alone (the
-pass only checks that something is expired, in any of the four lists, and
+pass only checks that something is expired, in any of the five lists, and
 hands the cut-off over): every live part of any kind whose window ends at or
 before it, taken from the span list the replacement is built on and, under the
 publish gate, from the parts a flush published since and from the annotation,
-log and metric lists as they are then. A flush
+log, metric and profile lists as they are then. A flush
 that publishes at any time before the gate closes, even between the pass's
 check and the replacement's first look at the list, so has its parts in an
 expired window removed with the rest, and the window goes whole.
@@ -1328,7 +1328,7 @@ stop (retention and the retry of deletions run again before a merge once
    copies of a span, or records of an identity, with the same `arrival`, and
    for metric parts which copy of a point is kept), the
    window of the inputs and a level one above the highest input level; the
-   span, log and metric merges also get the writer options a flush uses (`splitter`,
+   span, log, metric and profile merges also get the writer options a flush uses (`splitter`,
    `dedup_window_bytes`, `max_pieces`); all get the stop flag;
 3. a reader is opened on the result (`PartReader::open`,
    `AnnotationReader::open`, `LogPartReader::open` or `MetricPartReader::open`)
@@ -1475,9 +1475,9 @@ copies of a metric point that metric merges drop are counted with those
 flushes drop, in `metric_points_deduplicated` (see Metrics);
 `retention_parts_removed` counts parts of all kinds;
 `windows_with_many_parts` (pairs of a window and a kind of part with more than
-one live part, so `0` means every window is settled, for span, annotation, log
+one live part, so `0` means every window is settled, for span, annotation, log,
 metric and profile parts alike: a script that waits for it waits for all five; a window
-of log or metric parts for which the policy finds no merge, because of the row
+of log, metric or profile parts for which the policy finds no merge, because of the row
 cap, the piece ceiling or the byte cap, is not counted, see Compaction); `merging` (a merge is being written or
 replaced); `last_compaction_error`. `Engine::run_maintenance()` runs a pass,
 merges included. `CompactionOptions::background` false (a test facility) keeps
@@ -2459,7 +2459,7 @@ lists of the parts a flush writes have the budgets
   holds one window of its rows (16,384) however many the trace has, but its
   time is linear in the rows of the trace when the filters reject them
   (about 33 ns a row).
-- Memory accounting of span, log and metric batches uses Arrow's own memory
+- Memory accounting of span, log, metric and profile batches uses Arrow's own memory
   estimate, including spare capacity of the builders, plus 216 bytes per column
   of each batch, which the estimate leaves out (the array structs, their `Arc`s
   and buffer headers, the allocator's rounding). Measured with the counting
@@ -2471,7 +2471,9 @@ lists of the parts a flush writes have the budgets
   whatever the number of rows; without the addition the count was 15 to 20%
   below the heap held, and `max_buffered_bytes` was not a bound, and at 190 a
   column metric batches were counted about 1% below it. One value serves the
-  three tables: the largest, 209, with a few bytes to spare. There is no
+  tables: the largest, 209, with a few bytes to spare. The `stack` column of a
+  profile batch holds further arrays inside its dictionary, counted as more
+  columns. There is no
   per-batch constant: the fit of one comes out negative. The same function
   counts a request in admission, in the buffer, in `buffered_bytes`, in the
   flush trigger and after a replay. A test for logs and one for spans pin that

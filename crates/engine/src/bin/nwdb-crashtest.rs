@@ -18,6 +18,8 @@
 //!   it;
 //! - `M <id>` for each metric record of `NWDB_METRICS`, after the engine
 //!   acknowledged it;
+//! - `P <id>` for each profile record of `NWDB_PROFILES`, after the engine
+//!   acknowledged it;
 //! - `F 1` / `F 0` when a flush starts (the buffer is frozen) and when it ends
 //!   (the log is trimmed), from the engine's stage hook, so the interval
 //!   covers the whole flush.
@@ -52,6 +54,9 @@
 //!   valued `<id>`, in one of three metric windows by the id, so that a flush
 //!   writes several metric parts and later flushes add late points to
 //!   windows already flushed) and prints `M <id>` once it is acknowledged.
+//! - `NWDB_PROFILES=with` also ingests a profile record for each record id (two
+//!   samples valued `<id>`, in one of three profile windows by the id) and
+//!   prints `P <id>` once it is acknowledged.
 //! - `NWDB_ANNOTATE=with` also annotates the trace of each acknowledged record
 //!   (name `q`, source `c`, value the record's id) and prints `N <id> <value>`
 //!   once the annotation is acknowledged. `NWDB_ANNOTATE=existing:<lo>:<hi>`
@@ -61,6 +66,8 @@
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+#[path = "../../tests/profile_support/mod.rs"]
+mod profile_support;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -68,12 +75,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::{
-    LOG_TAG, METRIC_FULL_TAG, TAG, TLog, TMetric, TSpan, decoders, encode, encode_logs,
-    encode_metrics, metric_time, opts, to_batches, to_full_metric_batches, to_log_batches,
+    LOG_TAG, METRIC_FULL_TAG, TAG, TLog, TMetric, TSpan, encode, encode_logs, encode_metrics,
+    metric_time, opts, to_batches, to_full_metric_batches, to_log_batches,
 };
 use nwdb_core::{Error, TraceId};
 use nwdb_engine::{Annotation, Engine, Stage};
 use nwdb_wal::{SyncMode, WalOptions};
+use profile_support::{
+    PROFILE_TAG, crash_samples, encode_samples, open_profiles, to_profile_batches,
+};
 
 /// How many records may wait for their acknowledgement at once.
 const IN_FLIGHT: u64 = 32;
@@ -169,12 +179,13 @@ fn main() {
         }
         Ok(())
     }));
-    let engine = Engine::open(o, decoders()).expect("open");
+    let engine = open_profiles(o);
 
     say("READY");
     let mode = std::env::var("NWDB_ANNOTATE").unwrap_or_default();
     let with_logs = std::env::var("NWDB_LOGS").is_ok_and(|v| v == "with");
     let with_metrics = std::env::var("NWDB_METRICS").is_ok_and(|v| v == "with");
+    let with_profiles = std::env::var("NWDB_PROFILES").is_ok_and(|v| v == "with");
     let annotated_in_flight = Arc::new(AtomicU64::new(0));
     let annotate = |engine: &Engine, id: u64, value: u64| -> bool {
         let counter = annotated_in_flight.clone();
@@ -304,6 +315,19 @@ fn main() {
                         move |r| {
                             if r.is_ok() {
                                 say(&format!("M {id}"));
+                            }
+                        },
+                    );
+                }
+                if with_profiles {
+                    let rows = crash_samples(id);
+                    let _ = engine.ingest(
+                        PROFILE_TAG,
+                        encode_samples(&rows),
+                        to_profile_batches(&rows),
+                        move |r| {
+                            if r.is_ok() {
+                                say(&format!("P {id}"));
                             }
                         },
                     );

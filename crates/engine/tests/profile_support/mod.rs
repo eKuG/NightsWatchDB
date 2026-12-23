@@ -26,18 +26,26 @@ pub const PROFILE_TAG: u8 = 7;
 /// The width of a profile window.
 pub const PW: i64 = PROFILE_WINDOW_NS;
 
-/// One sample: its service, time, value and the function names of its stack,
-/// leaf first.
+/// One sample: its service, time, value, the function names of its stack,
+/// leaf first, and the start of its profile.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Sample {
     pub service: String,
     pub time_ns: i64,
     pub value: i64,
     pub stack: Vec<String>,
+    pub start_ns: i64,
 }
 
+const HOUR: i64 = 3_600_000_000_000;
+
+/// A sample whose profile started well before it: hours, a day or weeks, by
+/// its value, so that no window or expiry can be taken from the start by
+/// mistake and pass.
 pub fn sample(service: &str, time_ns: i64, value: i64, stack: &[&str]) -> Sample {
+    let lead = [3 * HOUR, 30 * HOUR, 3 * 7 * 24 * HOUR][value.rem_euclid(3) as usize];
     Sample {
+        start_ns: time_ns - lead,
         service: service.to_string(),
         time_ns,
         value,
@@ -60,16 +68,29 @@ pub fn samples(from: i64, n: i64) -> Vec<Sample> {
         .collect()
 }
 
-/// One sample a line: service, time, value and frames, separated by tabs.
+/// The two samples of the profile record `id` of the crash tests, in one of
+/// three windows by the id. The value is the id.
+pub fn crash_samples(id: u64) -> Vec<Sample> {
+    let at = (id % 3) as i64 * PW + id as i64 * 10;
+    let own = format!("f{}", id % 5);
+    vec![
+        sample("api", at + 1, id as i64, &["read", "main"]),
+        sample("api", at + 2, id as i64, &[&own, "main"]),
+    ]
+}
+
+/// One sample a line: service, time, value, frames and start, separated by
+/// tabs.
 pub fn encode_samples(rows: &[Sample]) -> Vec<u8> {
     let mut out = String::new();
     for r in rows {
         out += &format!(
-            "{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\n",
             r.service,
             r.time_ns,
             r.value,
-            r.stack.join(",")
+            r.stack.join(","),
+            r.start_ns
         );
     }
     out.into_bytes()
@@ -100,8 +121,8 @@ pub fn to_profile_batches(rows: &[Sample]) -> Vec<RecordBatch> {
         let mut record = Vec::new();
         ProfileRecord {
             profile_id: None,
-            profile_start_ns: r.time_ns,
-            duration_ns: 0,
+            profile_start_ns: r.start_ns,
+            duration_ns: r.time_ns - r.start_ns,
             sample_type: "cpu",
             sample_unit: "nanoseconds",
             period_type: "cpu",
@@ -138,7 +159,7 @@ impl RecordDecoder for ProfileTestDecoder {
             .lines()
             .map(|line| {
                 let mut f = line.split('\t');
-                let mut next = || f.next().expect("four fields");
+                let mut next = || f.next().expect("five fields");
                 Sample {
                     service: next().to_string(),
                     time_ns: next().parse().expect("time"),
@@ -148,6 +169,7 @@ impl RecordDecoder for ProfileTestDecoder {
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                         .collect(),
+                    start_ns: next().parse().expect("start"),
                 }
             })
             .collect();
@@ -193,6 +215,7 @@ pub fn buffered(s: &Snapshot) -> Vec<Sample> {
                     .iter()
                     .map(|&f| c.frame(f as usize).function_name.to_string())
                     .collect(),
+                start_ns: c.profile(c.profile_key(row)).profile_start_ns,
             });
         }
     }
@@ -225,6 +248,7 @@ pub fn part_samples(r: &ProfilePartReader) -> Vec<Sample> {
         let time = column("time_ns");
         let value = column("value");
         let stack = column("stack");
+        let start = column("profile_start_ns");
         for i in 0..b.num_rows() {
             out.push(Sample {
                 service: service_values
@@ -233,6 +257,7 @@ pub fn part_samples(r: &ProfilePartReader) -> Vec<Sample> {
                 time_ns: time.as_primitive::<Int64Type>().value(i),
                 value: value.as_primitive::<Int64Type>().value(i),
                 stack: stacks[stack.as_primitive::<UInt32Type>().value(i) as usize].clone(),
+                start_ns: start.as_primitive::<Int64Type>().value(i),
             });
         }
     }

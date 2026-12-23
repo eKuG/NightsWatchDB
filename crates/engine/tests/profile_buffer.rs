@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use nwdb_core::{Error, PartKind};
-use nwdb_engine::Stage;
+use nwdb_engine::{Engine, Stage};
 use profile_support::*;
-use support::disk_state;
+use support::{disk_state, tree};
 
 /// Samples in three windows, out of time order.
 fn spread() -> Vec<Sample> {
@@ -158,5 +158,61 @@ fn signals_flushed_together_appear_in_one_manifest_version_each_in_its_table() {
     let s = e.stats();
     assert_eq!((s.metric_points, s.profile_samples), (1, 3));
     assert_eq!(everywhere(&e), sorted(&samples(1, 3)));
+    e.shutdown().unwrap();
+}
+
+/// Nothing but profile samples in the buffer: its size flushes it.
+#[test]
+fn profile_samples_alone_are_flushed_by_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    o.buffer_bytes = 1;
+    let e = open_profiles(o);
+    ingest_profiles(&e, &samples(1, 2)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while e.stats().profile_parts == 0 {
+        assert!(Instant::now() < deadline, "no flush");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(everywhere(&e), sorted(&samples(1, 2)));
+    e.shutdown().unwrap();
+}
+
+/// A log with profile records (tag 4, as a server writes them) does not open
+/// without a decoder for the tag, and is left as it is. With one, a replay
+/// that has to flush several times brings every sample back once.
+#[test]
+fn a_log_of_profile_records_needs_their_decoder_and_replays_each_sample_once() {
+    const TAG_4: u8 = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let decoder =
+        || -> (u8, Arc<dyn nwdb_core::RecordDecoder>) { (TAG_4, Arc::new(ProfileTestDecoder)) };
+    let e = Engine::open(opts(dir.path()), vec![decoder()]).unwrap();
+    let mut want = Vec::new();
+    for k in 0..6 {
+        let rows = samples(k * 100 + 1, 3);
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.ingest(
+            TAG_4,
+            encode_samples(&rows),
+            to_profile_batches(&rows),
+            move |r| tx.send(r).unwrap(),
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        want.extend(rows);
+    }
+    // Dropped, not shut down: everything is only in the log.
+    drop(e);
+    let before = tree(dir.path());
+    let refused = Engine::open(opts(dir.path()), Vec::new()).err();
+    assert!(matches!(refused, Some(Error::Corrupt(_))), "{refused:?}");
+    assert_eq!(tree(dir.path()), before);
+
+    let mut o = opts(dir.path());
+    o.buffer_bytes = 1;
+    let e = Engine::open(o, vec![decoder()]).unwrap();
+    assert!(e.stats().profile_parts > 1, "{:?}", e.stats());
+    assert_eq!(everywhere(&e), sorted(&want));
     e.shutdown().unwrap();
 }

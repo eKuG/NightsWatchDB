@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use nwdb_core::PartKind;
+use nwdb_core::{Error, PartKind};
 use nwdb_engine::{Engine, EngineOptions, Stage};
 use profile_support::*;
 use support::disk_state;
@@ -121,4 +121,91 @@ fn a_profile_part_published_into_an_expired_window_during_retention_is_swept() {
     assert!(disk_state(dir.path()).1.is_empty());
     e.shutdown().unwrap();
     slot.lock().unwrap().take();
+}
+
+/// A sample whose profile started four weeks before it belongs to the window
+/// of its `time_ns`: retention of one day keeps it there, a merge keeps it,
+/// and the part says when the profile started.
+#[test]
+fn a_profile_that_started_weeks_before_its_sample_is_kept_by_the_sample_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = 24 * 3_600_000_000_000i64;
+    let window = 1_000 * PW;
+    let now = Arc::new(AtomicI64::new(window + PW));
+    let mut o = compact_opts(dir.path());
+    o.retention = Some(Duration::from_nanos(day as u64));
+    o.maintenance_interval = Duration::from_secs(3600);
+    let clock = now.clone();
+    o.clock = Some(Arc::new(move || clock.load(Ordering::SeqCst)));
+    o.compaction.enabled = false;
+    let e = open_profiles(o.clone());
+    let mut old = sample("api", window + 5, 1, &["main"]);
+    old.start_ns = old.time_ns - 28 * day;
+    ingest_profiles(&e, std::slice::from_ref(&old)).unwrap();
+    e.flush().unwrap();
+    e.run_maintenance().unwrap();
+    assert_eq!(parts(&e.snapshot()), [(window, vec![old.clone()])]);
+    e.shutdown().unwrap();
+
+    o.compaction.enabled = true;
+    let e = open_profiles(o);
+    let new = sample("api", window + 9, 2, &["main"]);
+    ingest_profiles(&e, std::slice::from_ref(&new)).unwrap();
+    e.flush().unwrap();
+    compact_fully(&e);
+    assert_eq!(e.stats().retention_parts_removed, 0);
+    assert_eq!(parts(&e.snapshot()), [(window, vec![old.clone(), new])]);
+    let snapshot = e.snapshot();
+    let metas: Vec<_> = snapshot.profile_parts().map(|p| p.0.min_start_ns).collect();
+    assert_eq!(metas, [old.start_ns]);
+    e.shutdown().unwrap();
+}
+
+/// A merge that fails once its output is written leaves its inputs as they
+/// were and the output nowhere, and is tried again after the back-off only.
+#[test]
+fn a_failed_merge_of_profile_parts_keeps_the_inputs_and_backs_off() {
+    const BACKOFF: Duration = Duration::from_secs(3);
+    let dir = tempfile::tempdir().unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let tries = Arc::new(AtomicI64::new(0));
+    let mut o = compact_opts(dir.path());
+    o.compaction.retry_backoff = BACKOFF;
+    let (f, t) = (fail.clone(), tries.clone());
+    o.stage_hook = Some(Arc::new(move |s| {
+        if s == Stage::MergeStarting {
+            t.fetch_add(1, Ordering::SeqCst);
+        }
+        if s == Stage::MergeWritten && f.swap(false, Ordering::SeqCst) {
+            return Err(Error::other("injected"));
+        }
+        Ok(())
+    }));
+    let e = open_profiles(o);
+    for rows in [samples(1, 4), samples(10, 4)] {
+        ingest_profiles(&e, &rows).unwrap();
+        e.flush().unwrap();
+    }
+    let all = sorted(&[samples(1, 4), samples(10, 4)].concat());
+    let dirs = || {
+        let mut v: Vec<_> = std::fs::read_dir(dir.path().join("parts"))
+            .unwrap()
+            .map(|d| d.unwrap().file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let before = dirs();
+    assert!(e.run_maintenance().is_err());
+    assert_eq!(dirs(), before);
+    assert_eq!(e.stats().profile_parts, 2);
+    assert_eq!(everywhere(&e), all);
+    e.run_maintenance().unwrap();
+    assert_eq!(tries.load(Ordering::SeqCst), 1, "tried within the back-off");
+    std::thread::sleep(BACKOFF);
+    e.run_maintenance().unwrap();
+    assert_eq!(tries.load(Ordering::SeqCst), 2);
+    assert_eq!((e.stats().profile_parts, e.stats().merges_done), (1, 1));
+    assert_eq!(everywhere(&e), all);
+    e.shutdown().unwrap();
 }

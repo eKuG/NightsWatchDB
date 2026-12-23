@@ -93,7 +93,7 @@ fn annotation_bytes(a: &Annotation) -> usize {
 /// negative), so there is none. Metric batches (37 columns) need more: 202 a
 /// column for exponential histograms, 206 for explicit ones and 209 for
 /// gauges, at which 190 counted a batch about 1% below its heap. One value
-/// serves the three tables: 216, the largest with a few bytes to spare for
+/// serves the tables: 216, the largest with a few bytes to spare for
 /// the variation between requests
 /// (`batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold`).
 const BATCH_COLUMN_OVERHEAD_BYTES: usize = 216;
@@ -891,6 +891,10 @@ fn decode_record(
 /// The table every batch of one record is of, after checking each batch
 /// whole. Batches of two tables, or of neither, are `InvalidArgument`; a
 /// record with no batch counts as spans.
+///
+/// The check is of each batch's shape: schema, keys and the records its
+/// columns must decode. The frames of a profile batch are not decoded here;
+/// they are decoded when a part is written.
 fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
     let mut table = None;
     for b in batches {
@@ -948,8 +952,8 @@ impl Engine {
     /// Opens the database in `options.data_dir`, recovering it first.
     ///
     /// `decoders` maps the one-byte tag that precedes every log record to the
-    /// decoder that turns such a record back into batches of the span table or of
-    /// the log table.
+    /// decoder that turns such a record back into batches of one of the buffer
+    /// tables.
     ///
     /// Nothing under `manifest/` or `parts/` is created, committed, renamed
     /// or deleted until every check that can refuse the start has passed.
@@ -1724,7 +1728,7 @@ impl Engine {
                 ))
                 .or_default() += 1;
         }
-        // A window of log or metric parts for which the policy finds no merge
+        // A window of log, metric or profile parts for which the policy finds no merge
         // (the row cap, the piece ceiling or the byte cap) is as settled as it
         // will get: not counted.
         let mut log_windows: HashMap<(i64, i64, PartKind), Vec<PartInfo>> = HashMap::new();

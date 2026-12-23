@@ -127,8 +127,8 @@ pub(crate) struct PartInfo {
     /// Pieces of text the part holds (`meta.payload.pieces`); zero for an
     /// annotation part, which has none.
     pub pieces: u64,
-    /// Rows the part holds, for a log part; zero for the other kinds, which
-    /// have no cap on rows (metric parts included).
+    /// Rows the part holds, for a log or a profile part (samples), which have
+    /// a cap on rows; zero for the other kinds, metric parts included.
     pub rows: u64,
     /// Distinct stacks a profile part holds; zero for the other kinds.
     pub stacks: u64,
@@ -166,8 +166,8 @@ pub(crate) struct MergePlan {
 }
 
 /// The identity of what a merge works on: a window (start, width) and the
-/// kind of part in it. The span parts, the annotation parts, the log parts and
-/// the metric parts of one window are four of these.
+/// kind of part in it. The span parts, the annotation parts, the log parts,
+/// the metric parts and the profile parts of one window are five of these.
 pub(crate) type MergeKey = (i64, i64, PartKind);
 
 /// Chooses the merge to do now, or none. `skip` names the (window, kind)
