@@ -568,8 +568,8 @@ fn a_logs_part_survives_commit_and_reload_and_an_unknown_kind_is_refused() {
 }
 
 #[test]
-fn manifest_version_6_is_refused_with_a_message() {
-    for found in [0u32, 6] {
+fn manifest_version_7_is_refused_with_a_message() {
+    for found in [0u32, 7] {
         let tmp = tempfile::tempdir().unwrap();
         write_file(tmp.path(), 1, &json_with_format(found));
         let before = fs::read(tmp.path().join(vname(1))).unwrap();
@@ -579,11 +579,63 @@ fn manifest_version_6_is_refused_with_a_message() {
         let msg = err.to_string();
         assert!(
             msg.contains(&format!("format_version {found}"))
-                && msg.contains("versions 1, 2, 3, 4 and 5"),
+                && msg.contains("versions 1, 2, 3, 4, 5 and 6"),
             "{msg}"
         );
         assert_eq!(file_names(tmp.path()), [vname(1)]);
         assert_eq!(fs::read(tmp.path().join(vname(1))).unwrap(), before);
+    }
+}
+
+#[test]
+fn version_6_is_written_only_while_a_profiles_part_is_listed() {
+    for writer in [None, Some("w".to_string())] {
+        let without = if writer.is_some() { 5 } else { 4 };
+        let tmp = tempfile::tempdir().unwrap();
+        let m = open(tmp.path());
+        // Another newer kind alone does not ask for version 6.
+        let mut metrics = part(1);
+        metrics.kind = PartKind::Metrics;
+        let s = m
+            .commit(Edit {
+                add: vec![metrics],
+                writer: writer.clone(),
+                ..Edit::default()
+            })
+            .unwrap();
+        assert_eq!(s.format_version, without);
+
+        let mut p = part(3);
+        p.kind = PartKind::Profiles;
+        p.files = BTreeMap::from([("profiles.idx".to_string(), 33)]);
+        let s = m
+            .commit(Edit {
+                add: vec![p.clone()],
+                ..Edit::default()
+            })
+            .unwrap();
+        assert_eq!(s.format_version, 6);
+        assert_eq!(s.writer, writer);
+        assert_eq!(m.reload().unwrap().part(3), Some(&p));
+        assert_eq!(open(tmp.path()).current().part(3), Some(&p));
+        let text = fs::read_to_string(tmp.path().join(vname(2))).unwrap();
+        assert!(text.starts_with(r#"{"format_version":6,"#), "{text}");
+        assert!(text.contains(r#""kind":"profiles""#), "{text}");
+
+        // A later commit that keeps the part keeps version 6.
+        assert_eq!(m.commit(add(&[4])).unwrap().format_version, 6);
+        let s = m
+            .commit(Edit {
+                remove: vec![3],
+                ..Edit::default()
+            })
+            .unwrap();
+        assert_eq!(s.format_version, without);
+        let text = fs::read_to_string(tmp.path().join(vname(4))).unwrap();
+        assert!(
+            text.starts_with(&format!(r#"{{"format_version":{without},"#)),
+            "{text}"
+        );
     }
 }
 

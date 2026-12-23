@@ -74,7 +74,7 @@
 //! Core does not parse these bytes; the ingest crates write them and the
 //! query layer reads them.
 
-use crate::{Error, Result, metric_schema};
+use crate::{Error, Result, metric_schema, profile_schema};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use std::sync::{Arc, OnceLock};
@@ -164,6 +164,11 @@ pub mod col {
         POINTS = "points",
         SOURCE = "source",
         VALUE = "value",
+        PROFILE = "profile",
+        LINK = "link",
+        STACK = "stack",
+        VALUES = "values",
+        TIMESTAMPS = "timestamps",
         LABEL = "label",
         COMMENT = "comment",
     }
@@ -178,12 +183,15 @@ pub enum Table {
     Logs,
     /// The metric buffer table, [`metric_schema`](crate::metric_schema).
     Metrics,
+    /// The profile buffer table, [`profile_schema`](crate::profile_schema).
+    Profiles,
 }
 
 /// Says which table `batch` is: the same checks as
 /// [`SpanColumns::try_new`](crate::SpanColumns::try_new),
-/// [`LogColumns::try_new`](crate::LogColumns::try_new) and
-/// [`MetricColumns::try_new`](crate::MetricColumns::try_new) make of the
+/// [`LogColumns::try_new`](crate::LogColumns::try_new),
+/// [`MetricColumns::try_new`](crate::MetricColumns::try_new) and
+/// [`ProfileColumns::try_new`](crate::ProfileColumns::try_new) make of the
 /// columns' names, types and nulls, but not of the values (dictionary keys).
 ///
 /// Returns [`Error::InvalidArgument`] for a batch that is none of them.
@@ -194,9 +202,11 @@ pub fn table_of(batch: &RecordBatch) -> Result<Table> {
         Ok(Table::Logs)
     } else if check_batch("metric", &metric_schema(), batch).is_ok() {
         Ok(Table::Metrics)
+    } else if check_batch("profile", &profile_schema(), batch).is_ok() {
+        Ok(Table::Profiles)
     } else {
         Err(Error::invalid_argument(
-            "batch is not a span, log or metric batch",
+            "batch is not a span, log, metric or profile batch",
         ))
     }
 }

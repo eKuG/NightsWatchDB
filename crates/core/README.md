@@ -14,15 +14,19 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   into every row. `SpanColumns::record` hands out plain slices as before.
 - the log table: `log_schema`, `LogRecord`, `LogBatchBuilder`, `LogColumns`
   (see "The log table" below), and `table_of`, which says whether a batch is a
-  span batch, a log batch or a metric batch and refuses anything else. The
+  span, log, metric or profile batch and refuses anything else. The
   origin columns are built by one piece shared by the builders.
 - the metric tables: `metric_schema`, `series_schema`, `points_schema`,
   `MetricRecord`, `MetricBatchBuilder`, `MetricColumns` and
   `METRIC_WINDOW_NS` (see "Metrics" below).
+- the profile buffer table: `profile_schema`, `ProfileBatchBuilder`,
+  `ProfileColumns`, `Frame`, `ProfileRecord`, `frame_id`, `stack_id`,
+  `PROFILE_WINDOW_NS` and the part caps (see the docs of the `profile` module
+  for the layout and the frame identity).
 - `TraceSummary`, `SummaryBuilder`, `summary_schema`
 - `PartMeta`, with `PayloadTotals`: what the part's piece store holds, and
   `PartKind` (`spans`, the default when the manifest has no `kind`,
-  `annotations`, `logs` or `metrics`; an unknown kind is an error). For an annotation part `rows` is
+  `annotations`, `logs`, `metrics` or `profiles`; an unknown kind is an error). For an annotation part `rows` is
   the number of records, `traces` the number of distinct trace ids,
   `min_start_ns` and `max_end_ns` the smallest and largest `time_ns` of its
   records, `window_start_ns` and `window_ns` the window it belongs to, `files`
@@ -32,7 +36,10 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   `max_end_ns` the smallest and largest `time_ns`, and `payload` the totals of
   its piece store. For a metric part `rows` is the number of points, `traces`
   the number of series rows, `min_start_ns` and `max_end_ns` the smallest and
-  largest point time, `files` its three files and `payload` zero totals.
+  largest point time, `files` its three files and `payload` zero totals. For a
+  profile part `rows` is the number of samples, `traces` the number of stacks,
+  `min_start_ns` the smallest profile start and `max_end_ns` the largest
+  `time_ns`.
 - `ReadAt` and `PartFiles`: positioned reads over the files of a part, which
   every part reader reads through, with `DirFiles` for a local directory and
   an impl for `std::fs::File`. `read_once` is for bytes the caller keeps (a

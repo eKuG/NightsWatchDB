@@ -460,6 +460,12 @@ pub(crate) fn open_from_set(
                 local,
             )))
         }
+        // Profiles are wired in by the engine work; nothing writes them yet.
+        PartKind::Profiles => {
+            return Err(Error::invalid_argument(
+                "profile parts are not supported yet",
+            ));
+        }
     })
 }
 

@@ -196,6 +196,17 @@ impl OriginColumn {
         self.keys.append_option(key);
     }
 
+    /// Stores `value` once in the dictionary and returns its key, adding no
+    /// row.
+    pub(crate) fn intern(&mut self, hasher: &RandomState, value: &[u8]) -> u32 {
+        self.dict.intern(hasher, value)
+    }
+
+    /// Adds a row with a key from [`intern`](Self::intern), or a null.
+    pub(crate) fn push_key(&mut self, key: Option<u32>) {
+        self.keys.append_option(key.map(|k| k as i32));
+    }
+
     pub(crate) fn finish_strings(&mut self) -> ArrayRef {
         let (data, ends) = self.dict.take();
         let mut values = StringBuilder::with_capacity(ends.len(), data.len());
@@ -275,6 +286,11 @@ impl OriginBuilder {
             batch: self.batch,
             keys,
         }
+    }
+
+    /// The number of the batch being built.
+    pub(crate) fn batch(&self) -> u64 {
+        self.batch
     }
 
     pub(crate) fn is_current(&self, keys: &OriginKeys) -> bool {

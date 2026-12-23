@@ -7,6 +7,19 @@ pub const DEFAULT_WINDOW_NS: i64 = 15 * 60 * 1_000_000_000;
 /// times instead.
 pub const METRIC_WINDOW_NS: i64 = 2 * 60 * 60 * 1_000_000_000;
 
+/// Width of a profile part's time window: 2 hours, in nanoseconds. Each part
+/// repeats the stacks and frames of its window, so a wider window spreads them
+/// over more samples.
+pub const PROFILE_WINDOW_NS: i64 = 2 * 60 * 60 * 1_000_000_000;
+
+/// The most samples one profile part holds; a window with more is cut into
+/// several parts.
+pub const MAX_PROFILE_PART_SAMPLES: u64 = 10_000_000;
+
+/// The most stacks one profile part holds; a window with more is cut into
+/// several parts.
+pub const MAX_PROFILE_PART_STACKS: u64 = 4_000_000;
+
 /// Returns the start of the window of width `window_ns` that contains
 /// `ts_ns`. Windows are aligned to the Unix epoch and the division rounds
 /// toward negative infinity, so timestamps before 1970 land in the window
@@ -44,6 +57,11 @@ mod tests {
             window_start(METRIC_WINDOW_NS + 5, METRIC_WINDOW_NS),
             METRIC_WINDOW_NS
         );
+    }
+
+    #[test]
+    fn profile_window_is_two_hours() {
+        assert_eq!(PROFILE_WINDOW_NS, 7_200_000_000_000);
     }
 
     #[test]

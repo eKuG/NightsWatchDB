@@ -978,6 +978,9 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
+            // Profiles are wired in by the engine work; no plan names them
+            // yet.
+            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
@@ -1101,6 +1104,9 @@ impl Inner {
                 )?;
                 (meta, stats.duplicates_dropped, 0)
             }
+            // Profiles are wired in by the engine work; no plan names them
+            // yet.
+            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -1185,6 +1191,9 @@ impl Inner {
                 add.metrics
                     .push(LiveMetricPart::with_set(meta, reader, set));
             }
+            // Profiles are wired in by the engine work; no plan names them
+            // yet.
+            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
         }
         if let Some(since) = quiet_since {
             if let Some(p) = add.spans.first_mut() {

@@ -66,7 +66,7 @@ impl ManifestState {
         if !READABLE_VERSIONS.contains(&found) {
             // Guessing at a newer layout could resurrect deleted parts.
             return Err(bad(&format!(
-                "unsupported format_version {found}; this build reads versions 1, 2, 3, 4 and 5"
+                "unsupported format_version {found}; this build reads versions 1, 2, 3, 4, 5 and 6"
             )));
         }
         let state: Self =
@@ -77,6 +77,7 @@ impl ManifestState {
                 PartKind::Annotations => 2,
                 PartKind::Logs => 3,
                 PartKind::Metrics => 4,
+                PartKind::Profiles => 6,
             };
             if state.format_version < first {
                 return Err(bad(&format!(

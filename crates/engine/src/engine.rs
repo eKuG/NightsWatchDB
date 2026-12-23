@@ -825,7 +825,8 @@ fn decode_record(
     Ok(match table {
         Table::Spans => (Payload::Spans(batches), bytes),
         Table::Logs => (Payload::Logs(batches), bytes),
-        Table::Metrics => (Payload::Metrics(batches), bytes),
+        // `table_of_record` refuses profile batches.
+        Table::Metrics | Table::Profiles => (Payload::Metrics(batches), bytes),
     })
 }
 
@@ -845,6 +846,13 @@ fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
             Table::Spans => SpanColumns::try_new(b).map(drop)?,
             Table::Logs => LogColumns::try_new(b).map(drop)?,
             Table::Metrics => MetricColumns::try_new(b).map(drop)?,
+            // Profiles are wired in by the engine work; until then no buffer
+            // takes them.
+            Table::Profiles => {
+                return Err(Error::invalid_argument(
+                    "profile batches are not supported yet",
+                ));
+            }
         }
     }
     Ok(table.unwrap_or(Table::Spans))
@@ -1100,6 +1108,13 @@ impl Engine {
                             meta.clone(),
                             MetricPartReader::open(dir, meta)?,
                         )));
+                    }
+                    // Profiles are wired in by the engine work; nothing
+                    // writes them yet.
+                    PartKind::Profiles => {
+                        return Err(Error::invalid_argument(
+                            "profile parts are not supported yet",
+                        ));
                     }
                 }
             }
@@ -1416,7 +1431,8 @@ impl Engine {
                 payload: match table {
                     Table::Spans => Payload::Spans(batches),
                     Table::Logs => Payload::Logs(batches),
-                    Table::Metrics => Payload::Metrics(batches),
+                    // `table_of_record` refuses profile batches.
+                    Table::Metrics | Table::Profiles => Payload::Metrics(batches),
                 },
                 bytes,
                 done,

@@ -23,6 +23,11 @@
 //!   part), the buffer's builder ([`MetricBatchBuilder`]) and reader
 //!   ([`MetricColumns`]), and the width of a metric window
 //!   ([`METRIC_WINDOW_NS`]).
+//! - The definition of the profile buffer table ([`profile_schema`]), its
+//!   builder ([`ProfileBatchBuilder`]) and reader ([`ProfileColumns`]), the
+//!   encoding and identity of frames and stacks ([`Frame`], [`frame_id`],
+//!   [`stack_id`]) with the rules derived from them, and the width and caps of
+//!   a profile part ([`PROFILE_WINDOW_NS`]).
 //! - The per-trace summary ([`TraceSummary`], [`SummaryBuilder`],
 //!   [`summary_schema`]) and its batch form ([`SummaryBatchBuilder`],
 //!   [`SummaryColumns`]).
@@ -59,6 +64,7 @@ mod metric;
 mod origin;
 mod part;
 mod payload;
+mod profile;
 mod record;
 mod schema;
 mod source;
@@ -81,10 +87,18 @@ pub use metric::{
 pub use origin::{Origin, OriginKeys};
 pub use part::{PartKind, PartMeta, part_dir_name};
 pub use payload::{PayloadSplitter, PayloadTotals, RawColumn};
+pub use profile::{
+    AttrsKey, Frame, FrameKey, Link, LinkKey, ProfileBatchBuilder, ProfileColumns, ProfileKey,
+    ProfileRecord, ProfileRow, StackKey, build_id, frame_id, frame_key, frame_label,
+    normalise_address, profile_schema, stack_id, value_is_additive,
+};
 pub use record::SpanRecord;
 pub use schema::{Table, annotation_schema, col, log_schema, span_schema, table_of};
 pub use source::{DirFiles, PartFiles, ReadAt, Unavailable, is_unavailable, unavailable_in};
 pub use summary::{SummaryBuilder, TraceSummary, summary_schema};
 pub use summary_batch::{SummaryBatchBuilder, SummaryColumns};
 pub use util::{lock, put_varint};
-pub use window::{DEFAULT_WINDOW_NS, METRIC_WINDOW_NS, window_start};
+pub use window::{
+    DEFAULT_WINDOW_NS, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS, METRIC_WINDOW_NS,
+    PROFILE_WINDOW_NS, window_start,
+};

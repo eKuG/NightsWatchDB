@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
-use nwdb_core::{Error, PartMeta, Result};
+use nwdb_core::{Error, PartKind, PartMeta, Result};
 use serde::{Deserialize, Serialize};
 
 /// The on-disk format version this crate writes. Version 1 files, which can
 /// only list span parts, and version 2 and 3 files are still read; see
-/// [`READABLE_VERSIONS`].
+/// [`READABLE_VERSIONS`]. A state with a profiles part is written as
+/// [`PROFILES_FORMAT_VERSION`].
 ///
 /// Version 2 adds `kind` to the parts, so a manifest can list annotation parts.
 /// Version 3 adds the kind `logs` and version 4 the kind `metrics`. A build
@@ -20,8 +21,20 @@ pub(crate) const FORMAT_VERSION: u32 = 4;
 /// and an older build keeps reading every file that does not need the field.
 pub(crate) const WRITER_FORMAT_VERSION: u32 = 5;
 
+/// The format version of a file that lists a part of kind `profiles`, with a
+/// writer or without. A state without such a part is written as before, so an
+/// older build keeps reading it, also after the last profiles part has left.
+pub(crate) const PROFILES_FORMAT_VERSION: u32 = 6;
+
 /// Format versions this crate reads.
-pub(crate) const READABLE_VERSIONS: [u32; 5] = [1, 2, 3, FORMAT_VERSION, WRITER_FORMAT_VERSION];
+pub(crate) const READABLE_VERSIONS: [u32; 6] = [
+    1,
+    2,
+    3,
+    FORMAT_VERSION,
+    WRITER_FORMAT_VERSION,
+    PROFILES_FORMAT_VERSION,
+];
 
 /// Largest `next_part_id` accepted on load or in an edit. A real database
 /// never gets near 2^62 parts; a larger value is a damaged or hostile file,
@@ -210,7 +223,9 @@ impl ManifestState {
         }
         let writer = edit.writer.clone().or_else(|| self.writer.clone());
         Ok(Self {
-            format_version: if writer.is_some() {
+            format_version: if parts.iter().any(|p| p.kind == PartKind::Profiles) {
+                PROFILES_FORMAT_VERSION
+            } else if writer.is_some() {
                 WRITER_FORMAT_VERSION
             } else {
                 FORMAT_VERSION
