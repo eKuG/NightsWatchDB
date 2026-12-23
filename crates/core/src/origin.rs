@@ -337,6 +337,11 @@ impl OriginBuilder {
         self.columns.iter().map(|c| c.dict.data.len()).sum()
     }
 
+    /// Distinct values stored so far, over all columns.
+    pub(crate) fn dictionary_entries(&self) -> usize {
+        self.columns.iter().map(|c| c.dict.ends.len()).sum()
+    }
+
     /// Bytes held by the fullest `Utf8` dictionary.
     pub(crate) fn longest_string_dictionary(&self) -> usize {
         STRING_ORIGINS

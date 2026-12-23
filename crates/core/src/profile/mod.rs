@@ -65,6 +65,8 @@ use std::hash::RandomState;
 use std::sync::{Arc, OnceLock};
 
 const RECORD_VERSION: u8 = 1;
+/// Bytes of the offset of one value of a binary or string dictionary.
+const OFFSET_BYTES: usize = 8;
 const LINK_BYTES: usize = TraceId::LEN + SpanId::LEN;
 /// Dictionary columns beside the origin ones: profile, attrs, link, stack.
 const OWN_KEYS: usize = 4;
@@ -391,7 +393,7 @@ impl ProfileBatchBuilder {
         if key == next {
             s.frame_ids.push(id);
             s.frames.append_value(encoded);
-            self.bytes += encoded.len();
+            self.bytes += encoded.len() + OFFSET_BYTES;
         }
         let batch = self.batch;
         Ok((FrameKey { batch, key }, id))
@@ -419,7 +421,7 @@ impl ProfileBatchBuilder {
             s.stack_ids.push(id);
             s.members.extend(frames.iter().map(|f| f.key as i32));
             s.lengths.push(frames.len());
-            self.bytes += id.len() + frames.len() * KEY_BYTES;
+            self.bytes += id.len() + frames.len() * KEY_BYTES + KEY_BYTES;
         }
         StackKey {
             batch: self.batch,
@@ -552,10 +554,14 @@ impl ProfileBatchBuilder {
         self.rows == 0
     }
 
-    /// Bytes of the batch being built: each distinct dictionary value once,
-    /// and [`row_bytes`](Self::row_bytes) of every row.
+    /// Bytes of the batch being built: each distinct dictionary value and its
+    /// offset once, and [`row_bytes`](Self::row_bytes) of every row. It is a
+    /// count of the content written, not of the heap held: buffers grow by
+    /// doubling and [`finish`](Self::finish) does not shrink them.
     pub fn value_bytes(&self) -> usize {
-        self.bytes + self.origin.dictionary_bytes()
+        self.bytes
+            + self.origin.dictionary_bytes()
+            + OFFSET_BYTES * self.origin.dictionary_entries()
     }
 
     /// [`value_bytes`](Self::value_bytes) of this batch and of every batch
@@ -620,9 +626,9 @@ impl ProfileBatchBuilder {
 
 /// Stores `value` in the dictionary of `column`, counting it if it is new.
 fn intern(column: &mut OriginColumn, hasher: &RandomState, bytes: &mut usize, value: &[u8]) -> u32 {
-    let before = column.dict.data.len();
+    let (before, entries) = (column.dict.data.len(), column.dict.ends.len());
     let key = column.intern(hasher, value);
-    *bytes += column.dict.data.len() - before;
+    *bytes += column.dict.data.len() - before + OFFSET_BYTES * (column.dict.ends.len() - entries);
     key
 }
 
@@ -730,6 +736,12 @@ impl<'a> ProfileColumns<'a> {
             values: Ints::new(batch, col::VALUES)?,
             timestamps: Ints::new(batch, col::TIMESTAMPS)?,
         };
+        if columns.attrs.values.null_count() > 0
+            || columns.frames.null_count() > 0
+            || columns.stack.values.null_count() > 0
+        {
+            return Err(bad("a null attribute set, frame or stack"));
+        }
         for record in columns.profile.values.iter() {
             ProfileRecord::decode(record.ok_or_else(|| bad("a null profile record"))?)?;
         }

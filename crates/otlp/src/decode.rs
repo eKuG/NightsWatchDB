@@ -19,6 +19,10 @@ pub const RECORD_TAG_OTLP_LOGS: u8 = 2;
 /// log: the request exactly as received, after the tag.
 pub const RECORD_TAG_OTLP_METRICS: u8 = 3;
 
+/// The tag byte stored in front of an OTLP profiles request in the
+/// write-ahead log: the request exactly as received, after the tag.
+pub const RECORD_TAG_OTLP_PROFILES: u8 = 4;
+
 /// The default for [`TraceDecoder::with_max_origin_bytes`] and
 /// [`LogDecoder::with_max_origin_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_ORIGIN_BYTES: usize = 64 * 1024;
@@ -45,6 +49,22 @@ pub struct DecodeStats {
     /// A short sentence about the first rejected span or record, for the
     /// reply to the sender; `None` if none was rejected.
     pub rejected_reason: Option<String>,
+    /// Profiles stored. For a profiles request `rows` counts samples and
+    /// `rejected` counts profiles.
+    pub profiles: u64,
+    /// Function, system and file names cut to 4 KiB, once per dictionary
+    /// entry reached.
+    pub cut_names: u64,
+    /// Stacks cut in the middle, once per stack of the request reached.
+    pub cut_stacks: u64,
+    /// Units of attributes dropped, once per dictionary entry reached.
+    pub dropped_units: u64,
+    /// Bytes of `original_payload` of stored profiles, not stored.
+    pub dropped_payload_bytes: u64,
+    /// Stored profiles without samples.
+    pub empty_profiles: u64,
+    /// Stored profiles whose id was neither absent nor 16 bytes.
+    pub odd_profile_ids: u64,
 }
 
 /// Converts serialized OTLP trace requests into batches of the span table.
@@ -627,7 +647,7 @@ fn resource_spans<B: Table>(body: &[u8], sink: &mut Sink<B>) -> R<()> {
 }
 
 /// The string value of the last `service.name` attribute of a resource.
-fn service_name(resource: &[u8]) -> R<Option<&str>> {
+pub(crate) fn service_name(resource: &[u8]) -> R<Option<&str>> {
     let mut found = None;
     let mut c = Cur::new(resource);
     while let Some((f, w)) = c.next_field()? {
@@ -702,7 +722,7 @@ pub(crate) fn optional_str(bytes: &[u8]) -> R<Option<&str>> {
     Ok((!s.is_empty()).then_some(s))
 }
 
-fn instrumentation_scope(body: &[u8]) -> R<Origin<'_>> {
+pub(crate) fn instrumentation_scope(body: &[u8]) -> R<Origin<'_>> {
     let mut scope = Origin {
         scope: Some(body),
         ..Origin::default()

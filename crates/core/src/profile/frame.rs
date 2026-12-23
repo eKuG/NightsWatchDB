@@ -29,10 +29,13 @@
 //!
 //! # Attribute bytes
 //!
-//! `mapping_attrs` and `location_attrs` are OTLP `KeyValue` messages in
-//! canonical form, each preceded by its length as a protobuf varint (the
-//! framing of the `attrs` column), sorted by their bytes. The identity hashes
-//! them as given, so whoever builds a [`Frame`] must produce that form.
+//! `mapping_attrs` and `location_attrs` are OTLP `KeyValue` messages, each
+//! preceded by its length as a protobuf varint (the framing of the `attrs`
+//! column) and sorted by their bytes. Each message is canonical: the key,
+//! then the value, minimal varints; an attribute without a value is left out.
+//! No count goes before the list, unlike the list the metric series ids hash.
+//! The identity hashes these bytes as given, so whoever builds a [`Frame`]
+//! must produce this form.
 
 use crate::{Error, Result, put_varint};
 use twox_hash::XxHash3_128;
@@ -260,11 +263,16 @@ pub fn stack_id(frame_ids: &[[u8; 16]]) -> [u8; 16] {
     hash(&bytes)
 }
 
-/// The address that identifies a frame, and whether it was normalised. When
-/// the location has a mapping (`mapping_set`) and `address` lies in
-/// `[memory_start, memory_limit)`, it is `address - memory_start +
-/// file_offset`, the same wherever the file was loaded. Otherwise, or if that
-/// sum does not fit 64 bits, it is `address` unchanged.
+/// The address that identifies a frame, and whether it was normalised.
+///
+/// `mapping_set` means the mapping has a file name or at least one attribute:
+/// a relative address identifies code only together with what it is relative
+/// to, so two anonymous mappings must keep their raw addresses apart. When it
+/// is set, `address` is not 0 (which means "not available") and `address`
+/// lies in `[memory_start, memory_limit)`, the result is `address -
+/// memory_start + file_offset`, the same wherever the file was loaded. A
+/// `memory_limit` of 0 with a non-zero `memory_start` means no upper bound.
+/// Otherwise, or if the sum does not fit 64 bits, it is `address` unchanged.
 pub fn normalise_address(
     address: u64,
     memory_start: u64,
@@ -273,8 +281,9 @@ pub fn normalise_address(
     mapping_set: bool,
 ) -> (u64, bool) {
     if mapping_set
+        && address != 0
         && address >= memory_start
-        && address < memory_limit
+        && (address < memory_limit || (memory_limit == 0 && memory_start != 0))
         && let Some(n) = (address - memory_start).checked_add(file_offset)
     {
         return (n, true);
@@ -360,7 +369,7 @@ fn named<'a>(f: &Frame<'a>) -> Named<'a> {
         Named::Name(f.function_name)
     } else if !f.system_name.is_empty() {
         Named::Name(f.system_name)
-    } else if mapped && f.address != 0 {
+    } else if mapped && (f.address_is_normalised || f.address != 0) {
         Named::Place
     } else if let Some(t) = string_attribute(f.location_attrs, "profile.frame.type") {
         Named::Type(t)
@@ -371,14 +380,22 @@ fn named<'a>(f: &Frame<'a>) -> Named<'a> {
 
 /// The text shown for a frame: its function name; else its system name; else
 /// `<mapping file base name>+0x<address in hex>` (a frame with a mapping and
-/// a non-zero address); else `[<profile.frame.type>]`; else `[unknown]`.
+/// an address that is normalised or not 0; without a base name the whole file
+/// name, then the build id, then `[unknown mapping]`); else
+/// `[<profile.frame.type>]`; else `[unknown]`.
 pub fn frame_label(frame: &Frame<'_>) -> String {
     match named(frame) {
         Named::Name(name) => name.to_string(),
         Named::Place => {
             let file = frame.mapping_file_name;
             let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
-            format!("{base}+0x{:x}", frame.address)
+            let name = match [base, file].into_iter().find(|n| !n.is_empty()) {
+                Some(name) => name.to_string(),
+                None => {
+                    build_id(frame.mapping_attrs).unwrap_or_else(|| "[unknown mapping]".to_string())
+                }
+            };
+            format!("{name}+0x{:x}", frame.address)
         }
         Named::Type(t) => format!("[{t}]"),
         Named::Unknown => "[unknown]".to_string(),
@@ -398,6 +415,7 @@ pub fn frame_key(frame: &Frame<'_>) -> Vec<u8> {
         }
         Named::Place => {
             key.push(1);
+            key.push(u8::from(frame.address_is_normalised));
             put_varint(&mut key, frame.address);
             put_bytes(&mut key, frame.mapping_file_name.as_bytes());
             key.extend_from_slice(frame.mapping_attrs);
@@ -633,6 +651,49 @@ mod tests {
             (150, false)
         );
         assert_eq!(normalise_address(150, 200, 100, 7, true), (150, false));
+    }
+
+    #[test]
+    fn address_zero_is_no_address() {
+        assert_eq!(normalise_address(0, 0, 0x5000, 0x2000, true), (0, false));
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_no_upper_bound_when_the_mapping_has_a_start() {
+        assert_eq!(normalise_address(150, 100, 0, 7, true), (57, true));
+        assert_eq!(normalise_address(99, 100, 0, 7, true), (99, false));
+        assert_eq!(normalise_address(150, 0, 0, 7, true), (150, false));
+    }
+
+    #[test]
+    fn a_normalised_address_zero_is_a_place_and_the_flag_is_part_of_the_key() {
+        let mut f = Frame {
+            mapping_file_name: "/usr/lib/a.so",
+            address_is_normalised: true,
+            ..Frame::default()
+        };
+        assert_eq!(frame_label(&f), "a.so+0x0");
+        f.address = 0x10;
+        let normalised = frame_key(&f);
+        f.address_is_normalised = false;
+        assert_ne!(frame_key(&f), normalised);
+    }
+
+    #[test]
+    fn a_place_always_names_its_mapping() {
+        let id = attrs(&[("process.executable.build_id.gnu", "ab12")]);
+        let mut f = Frame {
+            mapping_file_name: "/usr/lib/",
+            address: 1,
+            ..Frame::default()
+        };
+        assert_eq!(frame_label(&f), "/usr/lib/+0x1");
+        f.mapping_file_name = "";
+        f.mapping_attrs = &id;
+        assert_eq!(frame_label(&f), "gnu:ab12+0x1");
+        let other = attrs(&[("x", "y")]);
+        f.mapping_attrs = &other;
+        assert_eq!(frame_label(&f), "[unknown mapping]+0x1");
     }
 
     #[test]

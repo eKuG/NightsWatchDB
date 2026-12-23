@@ -223,3 +223,41 @@ fn a_batch_with_another_stack_type_is_refused() {
     assert!(matches!(table_of(&other), Err(Error::InvalidArgument(_))));
     assert!(ProfileColumns::try_new(&batch.project(&[0, 1]).unwrap()).is_err());
 }
+
+#[test]
+fn a_null_attribute_set_frame_or_stack_is_refused() {
+    let mut b = ProfileBatchBuilder::new(BatchLimits::DEFAULT);
+    push(&mut b, &["a"], 1, Link::default());
+    let batch = b.finish();
+    let refused = |column: usize, array: ArrayRef| {
+        let mut columns = batch.columns().to_vec();
+        columns[column] = array;
+        let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+        let error = ProfileColumns::try_new(&batch).err().unwrap().to_string();
+        assert!(error.contains("a null attribute set"), "{error}");
+    };
+    let keys = || Int32Array::from(vec![0]);
+    let nothing: ArrayRef = Arc::new(LargeBinaryArray::from(vec![None::<&[u8]>]));
+    refused(8, Arc::new(DictionaryArray::new(keys(), nothing.clone())));
+
+    let stack: &DictionaryArray<Int32Type> = batch.column(10).as_any().downcast_ref().unwrap();
+    let values: &StructArray = stack.values().as_any().downcast_ref().unwrap();
+    let nulls = arrow_buffer::NullBuffer::new_null(1);
+    let null_stack = StructArray::new(stack_fields(), values.columns().to_vec(), Some(nulls));
+    refused(
+        10,
+        Arc::new(DictionaryArray::new(keys(), Arc::new(null_stack))),
+    );
+
+    // A null frame cannot even be put into the list: its items are not
+    // nullable, which the schema check holds a batch to.
+    let members = DictionaryArray::new(keys(), nothing);
+    let item = Arc::new(Field::new("item", members.data_type().clone(), false));
+    let list = ListArray::try_new(
+        item,
+        OffsetBuffer::from_lengths([1]),
+        Arc::new(members),
+        None,
+    );
+    assert!(list.is_err());
+}

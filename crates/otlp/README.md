@@ -622,6 +622,74 @@ one core in the unoptimised test build inside the test container
 (`decode_speed_of_a_number_heavy_request` prints it). This is rough: it is one
 run, debug build, and the machine was shared; a release build is faster.
 
+## Profiles
+
+`ProfileDecoder` converts a serialized `ExportProfilesServiceRequest` into
+batches of the profile buffer table (`nwdb_core::profile_schema()`), one row
+per `Sample`. It is registered under `RECORD_TAG_OTLP_PROFILES` (4).
+
+### Dictionary
+
+All profiles of a request refer into one dictionary. Tables of a `dictionary`
+field that occurs twice are joined. Every index, 0 included, is resolved by
+what the entry holds, because a sender need not put the zero value first: an
+entry that holds nothing means none (no mapping, no link, an attribute that is
+skipped, an empty stack). Index 0 into an absent or empty table is none; any
+other index out of range, or negative, refuses the profile that reaches it. A
+bad entry that nothing reaches is no harm.
+
+A `KeyValue` takes its inline `key` when it is not empty, else the string
+`key_strindex` names; `string_value_strindex` is replaced by the string. A
+resource or scope without references keeps its bytes as received. The service
+name is read after references are followed.
+
+### Rows
+
+| Column | Source |
+|---|---|
+| `profile` | id (null when absent, all zero or not 16 bytes), start, duration, sample and period type and unit, period, profile attributes, dropped count |
+| `attrs` | the sample's attributes as plain `KeyValue` messages, in the order sent; units dropped |
+| `link` | trace and span id; an empty or all-zero id is absent |
+| `stack` | frames, leaf first, one per location and line |
+| `time_ns` | `time_unix_nano + duration_nano`; with no start, the largest timestamp of the samples |
+| `value` | the sum of `values`, or the number of timestamps |
+| `values`, `timestamps` | as sent |
+
+With no `time_unix_nano` the start is the smallest timestamp. Mapping and
+location attributes are stored canonical and sorted, as the frame identity
+needs. A stack over 1,024 frames keeps its 512 root-most and 511 leaf-most
+frames with `[truncated]` between them.
+
+### Refused profiles
+
+A profile is checked whole before its first row is stored, so a refused one
+leaves no row. It is refused for: a reached index out of range; a reached
+string of the table that is not UTF-8; an empty sample type name, or a type or
+unit over 1,024 bytes; a sample with neither values nor timestamps, or with
+different numbers of both; a time, duration or their sum past `i64::MAX`; a sum
+of values past 64 bits; no time at all; a link id of a wrong length; an
+attribute or attribute set over 64 KiB, or a value nested 64 deep; a resource,
+scope or schema URL over 64 KiB; the output bound. Function, system and file
+names over 4 KiB are cut. Damaged protobuf fails the whole request.
+
+`DecodeStats` counts samples in `rows` and profiles in `profiles` and
+`rejected`; `rejected_reason` names the first refused profile by its place
+among the profiles of the request.
+
+### Output bound
+
+Before anything is stored, what it will hold is charged to a budget of
+`PROFILE_DECODE_FACTOR` (16) bytes per byte of request plus 1 MiB. A profile
+that does not fit is refused, and so is every later one that needs anything, so
+both memory and work stay in proportion to the request. The heap a decode
+holds, batches included, is at most `PROFILE_DECODE_FACTOR * length +
+PROFILE_DECODE_FIXED` with the default batch limits
+(`tests/profiles_memory.rs`). A row is charged about 100 bytes, so a request
+made mostly of samples under 7 bytes each is refused once it is large.
+
+Rejections depend only on the request bytes and constants, not on the batch
+limits, so replay skips the same profiles.
+
 ## Graph
 
 `nwdb_otlp::graph` derives the entity graph of a set of traces from span rows.

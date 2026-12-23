@@ -477,7 +477,7 @@ fn is_canonical_scalar(kv: &[u8]) -> bool {
 /// Appends the canonical form of a top-level attribute, or nothing when its
 /// key is empty or its value unset (the OpenTelemetry-Arrow encoder drops
 /// those). Bytes that do not parse are kept as received.
-fn put_canonical_attr(out: &mut Vec<u8>, kv: &[u8]) {
+pub(crate) fn put_canonical_attr(out: &mut Vec<u8>, kv: &[u8]) {
     if is_canonical_scalar(kv) {
         out.extend_from_slice(kv);
         return;

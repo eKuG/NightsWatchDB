@@ -20,7 +20,7 @@ twox-hash = { workspace = true, features = ["xxhash3_64"] }
 nwdb-segment = { path = "../segment" }
 tempfile.workspace = true
 prost.workspace = true
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs", "metrics"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "logs", "metrics", "profiles"] }
 rand.workspace = true
 nwdb-testkit = { path = "../testkit" }
 
