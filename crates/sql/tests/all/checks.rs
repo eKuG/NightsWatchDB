@@ -1126,6 +1126,16 @@ const README_COLUMNS: &[(&str, &str)] = &[
         "trace_id text, span_id text, time_ns bigint, time timestamptz, name text, source text, \
          value double precision, label text, comment text, arrival bigint",
     ),
+    (
+        "profile_samples",
+        "time timestamptz, time_ns bigint, value bigint, value_kind text, sample_type text, \
+         sample_unit text, period_type text, period_unit text, period bigint, profile_id text, \
+         profile_start timestamptz, duration_ns bigint, service_name text, resource text, scope text, \
+         attrs text, profile_attrs text, trace_id text, span_id text, stack_id text, \
+         timestamps bigint[], values bigint[], function text, functions text[], system_names text[], \
+         files text[], lines bigint[], addresses text[], mapping_files text[], build_ids text[], \
+         frame_types text[]",
+    ),
 ];
 
 #[test]

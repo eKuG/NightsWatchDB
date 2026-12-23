@@ -16,6 +16,7 @@ mod data;
 mod fastpath;
 mod json;
 mod limits;
+mod profiles;
 mod projection;
 mod reference;
 mod rows;

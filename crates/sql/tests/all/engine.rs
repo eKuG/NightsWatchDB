@@ -1,6 +1,5 @@
 //! The engine API: prepare, kinds, limits, deadline, cancel, concurrency.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -386,15 +385,34 @@ async fn a_slot_freed_while_waiting_is_taken() {
     .expect("test hung");
 }
 
-fn temp_entries() -> BTreeSet<std::ffi::OsString> {
-    std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.file_name()))
-        .collect()
-}
+/// Set, to the temporary directory of the process, in the process that runs the statements of the
+/// test below.
+const OWN_TMPDIR: &str = "NWDB_TEST_OWN_TMPDIR";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn memory_over_the_limit_is_an_error_and_never_spills() {
+    // The temporary directory is shared with every test that runs at the same time, so the statements
+    // run in a process of their own, whose temporary directory nothing else writes to.
+    let Some(own) = std::env::var_os(OWN_TMPDIR) else {
+        let own = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::memory_over_the_limit_is_an_error_and_never_spills",
+            ])
+            .env("TMPDIR", own.path())
+            .env(OWN_TMPDIR, own.path())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    };
+    assert_eq!(std::env::temp_dir(), std::path::Path::new(&own));
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         // 400k distinct strings: far more than 2 MiB of operator state.
         let gen_table = Arc::new(GenTable::new("gen", 50, 8192, Duration::ZERO));
@@ -403,7 +421,11 @@ async fn memory_over_the_limit_is_an_error_and_never_spills() {
             ..Limits::default()
         };
         let sql = gen_engine(&gen_table, limits);
-        let before = temp_entries();
+        // Creating an entry moves this time even if the entry is removed again. The pause is longer
+        // than the step of the file system's clock.
+        let written = || std::fs::metadata(&own).unwrap().modified().unwrap();
+        let before = written();
+        tokio::time::sleep(Duration::from_millis(50)).await;
         for (text, what) in [
             ("SELECT s, count(*) FROM gen GROUP BY s", "an aggregate"),
             ("SELECT s FROM gen ORDER BY s DESC", "a sort"),
@@ -422,7 +444,7 @@ async fn memory_over_the_limit_is_an_error_and_never_spills() {
             assert!(!e.message().contains('\n'), "{text}: {e}");
         }
         assert_eq!(
-            temp_entries(),
+            written(),
             before,
             "a temporary file or directory was created"
         );

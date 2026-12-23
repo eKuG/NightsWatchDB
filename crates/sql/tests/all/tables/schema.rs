@@ -50,6 +50,7 @@ fn every_table_has_the_documented_columns_in_order_with_plain_types() {
         ("metric_series", r::series()),
         ("metric_points", r::points()),
         ("annotations", r::annotations()),
+        ("profile_samples", r::profile_samples()),
     ];
     for (table, columns) in expected {
         let schema = run(30, async {
@@ -75,7 +76,7 @@ fn every_table_has_the_documented_columns_in_order_with_plain_types() {
 }
 
 #[test]
-fn the_catalog_lists_the_six_tables_in_order() {
+fn the_catalog_lists_the_seven_tables_in_order() {
     let w = World::open();
     let rows = super::query(
         &w,
@@ -89,6 +90,7 @@ fn the_catalog_lists_the_six_tables_in_order() {
             "logs",
             "metric_points",
             "metric_series",
+            "profile_samples",
             "spans",
             "traces"
         ]

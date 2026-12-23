@@ -4,7 +4,7 @@ Ad-hoc SQL over the stored data, read-only. The crate has three parts: a SQL
 core on DataFusion 56 that sees storage only as tables returning Arrow
 batches; a catalog that makes PostgreSQL clients (psql, CloudBeaver, Grafana)
 work; and a PostgreSQL wire front end (`wire`) that serves the core over TCP.
-The `tables` module implements the six tables over the storage engine. It is
+The `tables` module implements the seven tables over the storage engine. It is
 the only crate that uses the SQL library, and the server library does not link
 it: the server binary composes it, behind the Cargo feature `sql` (on by
 default). It adds 105,382,624 bytes to the release binary (115.1 MiB against
@@ -22,8 +22,8 @@ asked for:
 psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
 ```
 
-Six tables: `spans`, `traces`, `logs`, `metric_series`, `metric_points`,
-`annotations`. In `psql`, `\dt` lists them and `\d spans` shows the columns.
+Seven tables: `spans`, `traces`, `logs`, `metric_series`, `metric_points`,
+`annotations`, `profile_samples`. In `psql`, `\dt` lists them and `\d spans` shows the columns.
 DBeaver and CloudBeaver show the table tree and run statements, and Grafana's
 PostgreSQL data source works. For example:
 
@@ -77,23 +77,25 @@ What to know before pointing it at anything:
 
 `EngineSource::new(engine)` is the `Source` over the storage engine: the
 server passes a clone of the `Engine` handle it holds. Its `statement()` takes
-one engine snapshot and returns six tables bound to it, so a join or a
+one engine snapshot and returns seven tables bound to it, so a join or a
 sub-select over several tables sees one consistent state, whatever is
 ingested or flushed meanwhile. `spans`, `traces`, `logs`, `metric_series`,
-`metric_points` and `annotations` are the engine's six scans; their code is in
+`metric_points`, `annotations` and `profile_samples` are the engine's seven scans; their code is in
 `src/tables/`, one file for each table and `convert.rs` for the rules below.
 
 ### Conversion rules
 
 One place applies them, to every table:
 
-- **Ids** (`trace_id`, `span_id`, `parent_span_id`, `series_id`) are text of
-  lower-case hex: 32 digits for a trace or a series, 16 for a span. NULL stays
+- **Ids** (`trace_id`, `span_id`, `parent_span_id`, `series_id`, `profile_id`,
+  `stack_id`) are text of
+  lower-case hex: 32 digits for a trace, a series, a profile or a stack, 16 for a span. NULL stays
   NULL.
 - **Times.** Every stored `*_ns` time column stays a `bigint` of nanoseconds
   since the epoch under its stored name, and gets a twin of type
   `timestamptz` (nanosecond precision, UTC): `start_time` of `start_ns`,
-  `end_time` of `end_ns`, `time` of `time_ns` (logs, points and annotations),
+  `end_time` of `end_ns`, `time` of `time_ns` (logs, points, annotations and profile samples),
+  `profile_start` of `profile_start_ns` (only the twin is a column),
   `observed_time` of `observed_time_unix_nano`. The twin is NULL, not the
   epoch, for a stored value that is not above 0. OTLP uses 0 for "unset", and
   the epoch would put unset rows in 1970, where they would win every `min()`
@@ -123,7 +125,8 @@ One place applies them, to every table:
 - **Lists of numbers** (histogram bounds and bucket counts, quantiles) stay
   lists: `double precision[]` and `bigint[]`. An empty list is `[]`, not NULL.
 - **Column order:** ids first, then times, then the rest in the order of the
-  engine's schema.
+  engine's schema; `profile_samples` starts with the time of the sample and
+  keeps each id with what it belongs to.
 - **Errors.** An engine scan that was told to stop is `Cancelled`; state over
   `scan_state_bytes` is `ResourceLimit`; anything else is `Internal` with the
   engine's message.
@@ -132,7 +135,7 @@ One place applies them, to every table:
 
 - **Time ranges are fast.** A comparison (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`)
   of a constant with `start_ns` or `start_time` (`spans`, `traces`), or with
-  `time_ns` or `time` (`logs`, `metric_points`), becomes the range of the
+  `time_ns` or `time` (`logs`, `metric_points`, `profile_samples`), becomes the range of the
   scan, inclusive at both ends: the engine skips parts and row groups outside
   it. The range is a hint, and SQL filters the rows again. The other time
   columns (`end_ns`, `observed_time`, `start_ns` of a point) are not hints.
@@ -141,9 +144,15 @@ One place applies them, to every table:
   rows a scan gives for it. Any other text on the right (upper case, wrong
   length, not hex) matches no row, as it does in a scan, and nothing is read.
   The result of a lookup is held in memory, so it counts against
-  `scan_state_bytes`. No other column is a key.
+  `scan_state_bytes`. No other column of these tables is a key.
+- **`profile_samples.service_name = '...'` and `sample_type = '...'`** let the
+  scan skip the runs of a part that hold other services or types.
+- **Frames are read only when asked for.** A statement that names none of
+  `function` and the frame lists of `profile_samples` reads no frame, and one
+  that does not name `stack_id` either reads no stack. The stacks and frames a
+  scan holds count against `scan_state_bytes`.
 - **Everything else scans everything:** a filter on any other column
-  (`service_name = 'x'`, `LIKE`, a function of a column, `OR`, `IN`), every
+  (`service_name = 'x'` outside `profile_samples`, `LIKE`, a function of a column, `OR`, `IN`), every
   filter on `metric_series`, and every filter on `annotations`. Annotations
   have no time hint on purpose: a newer record replaces or deletes an older
   one whatever its time, so skipping by time could bring a replaced annotation
@@ -338,6 +347,60 @@ span or none, name, source) the newest, unless it is a delete.
 | `comment` | text | comment, NULL if none |
 | `arrival` | bigint | number of the log record it arrived in |
 
+#### profile_samples
+
+One row for each sample of a profile. The frames of its stack are parallel
+lists, leaf first: the same length in one row, empty for an empty stack. A
+stack cut because it was too deep ends in a frame named `[truncated]`.
+
+```sql
+select function, sum(value) as self from profile_samples
+where sample_type = 'cpu' group by function order by self desc limit 20;
+
+select s.name, p.function, p.value from profile_samples p
+join spans s on p.trace_id = s.trace_id and p.span_id = s.span_id;
+
+select f, sum(value) from (select unnest(functions) as f, value
+from profile_samples where sample_type = 'cpu') t group by f;
+```
+
+The last one counts a function once for each of its frames in a stack, so a
+recursive function counts more than once.
+
+| column | type | source |
+|---|---|---|
+| `time` | timestamptz | twin of `time_ns` (time hint) |
+| `time_ns` | bigint | time of the sample, nanoseconds (time hint) |
+| `value` | bigint | value |
+| `value_kind` | text | `additive` if values may be summed over time, else `unknown` |
+| `sample_type` | text | sample type, such as `cpu` |
+| `sample_unit` | text | unit of the value |
+| `period_type` | text | period type |
+| `period_unit` | text | period unit |
+| `period` | bigint | period |
+| `profile_id` | text | id of the profile, NULL if the sender gave none |
+| `profile_start` | timestamptz | start of collection |
+| `duration_ns` | bigint | length of collection |
+| `service_name` | text | `service.name` of the resource |
+| `resource` | text | JSON of the resource attributes |
+| `scope` | text | JSON of the scope attributes |
+| `attrs` | text | JSON of the sample attributes |
+| `profile_attrs` | text | JSON of the profile attributes |
+| `trace_id` | text | linked trace, NULL without a link |
+| `span_id` | text | linked span, NULL without a link |
+| `stack_id` | text | id of the stack |
+| `timestamps` | bigint[] | times of the observations, nanoseconds |
+| `values` | bigint[] | values of the observations |
+| `function` | text | label of the leaf frame, NULL for an empty stack |
+| `functions` | text[] | label of each frame: function name, else system name, else `<mapping file>+0x<address>`, else `[<frame type>]`, else `[unknown]` |
+| `system_names` | text[] | system name, empty if none |
+| `files` | text[] | source file, empty if none |
+| `lines` | bigint[] | source line |
+| `addresses` | text[] | normalised address as `0x` hex text (a kernel address does not fit a `bigint`) |
+| `mapping_files` | text[] | file of the mapping, empty if none |
+| `build_ids` | text[] | build id with its kind, `gnu:`, `go:` or `htlhash:`, empty if none |
+| `frame_types` | text[] | frame type, empty if none |
+
 ### How SQL answers can differ from the HTTP API
 
 - **Copies of a span.** `spans` shows one copy of a span that was stored
@@ -409,7 +472,7 @@ column `data_type` says `text[]`, where PostgreSQL says `ARRAY`; `udt_name` is
 in `functions.rs`) in the columns clients read: category, input, output,
 receive and send functions, array type, alignment, storage, collation. A client
 chooses number, date and array handling from them: DBeaver and CloudBeaver show
-the six tables' columns as text, numeric, date-time and boolean, show
+the seven tables' columns as text, numeric, date-time and boolean, show
 timestamps with their zone and read `text[]`, `bigint[]` and `double
 precision[]` as arrays. `pg_attribute` has the length, by-value, alignment,
 storage and dimensions of its column's type. A table's oid

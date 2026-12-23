@@ -9,7 +9,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use nwdb_core::{
     BatchLimits, LogBatchBuilder, LogRecord, MetricBatchBuilder, MetricRecord, Origin,
-    SpanBatchBuilder, SpanId, SpanRecord, TraceId,
+    RecordDecoder, SpanBatchBuilder, SpanId, SpanRecord, TraceId,
 };
 use nwdb_engine::{Annotation, Engine, Stage};
 use nwdb_sql::{EngineSource, Limits, ReadStats, Sql};
@@ -43,6 +43,22 @@ impl Gate {
     }
 }
 
+/// The log tag of the test profile records. No test reopens a database that holds one, so nothing has
+/// to decode them.
+const PROFILE_TAG: u8 = 7;
+
+struct NoReplay;
+
+impl RecordDecoder for NoReplay {
+    fn decode(&self, _: &[u8]) -> nwdb_core::Result<Vec<RecordBatch>> {
+        Ok(Vec::new())
+    }
+}
+
+pub fn ingest_profiles(e: &Engine, batch: RecordBatch) {
+    wait_ingest(e, PROFILE_TAG, vec![batch]);
+}
+
 pub struct World {
     pub engine: Engine,
     /// Keeps the directory of the database alive.
@@ -68,7 +84,9 @@ impl World {
             g.hook(stage);
             Ok(())
         }));
-        let engine = common::open(o);
+        let mut decoders = common::decoders();
+        decoders.push((PROFILE_TAG, Arc::new(NoReplay)));
+        let engine = Engine::open(o, decoders).expect("open");
         let source = Arc::new(EngineSource::new(engine.clone()));
         let stats = source.stats();
         World {

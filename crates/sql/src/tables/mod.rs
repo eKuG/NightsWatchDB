@@ -18,6 +18,7 @@ mod convert;
 mod logs;
 mod metric_points;
 mod metric_series;
+mod profile_samples;
 mod spans;
 mod traces;
 
@@ -73,6 +74,8 @@ pub(crate) struct Spec {
     pub time: Option<(&'static str, &'static str)>,
     /// The column that may be answered by `column = 'constant'`, if any.
     pub key: Option<&'static str>,
+    /// Another such column, for a scan that takes two.
+    pub second_key: Option<&'static str>,
     pub scan: ScanFn,
     schema: OnceLock<SchemaRef>,
 }
@@ -92,9 +95,15 @@ impl Spec {
             core,
             time,
             key,
+            second_key: None,
             scan,
             schema: OnceLock::new(),
         }
+    }
+
+    const fn second_key(mut self, name: &'static str) -> Self {
+        self.second_key = Some(name);
+        self
     }
 
     fn index(&self, name: &str) -> usize {
@@ -134,7 +143,7 @@ impl Spec {
                 });
             }
         }
-        if let Some(key) = self.key {
+        for key in self.key.into_iter().chain(self.second_key) {
             hints.keys.push(self.index(key));
         }
         hints
@@ -202,7 +211,7 @@ impl ReadStats {
 }
 
 /// The tables of the engine, in the order they are listed.
-fn specs() -> [&'static Spec; 6] {
+fn specs() -> [&'static Spec; 7] {
     [
         &spans::SPEC,
         &traces::SPEC,
@@ -210,11 +219,12 @@ fn specs() -> [&'static Spec; 6] {
         &metric_series::SPEC,
         &metric_points::SPEC,
         &annotations::SPEC,
+        &profile_samples::SPEC,
     ]
 }
 
-/// The storage engine as a [`Source`]: `spans`, `traces`, `logs`, `metric_series`, `metric_points` and
-/// `annotations`. Each statement takes one snapshot of the engine and every table of the statement reads it.
+/// The storage engine as a [`Source`]: `spans`, `traces`, `logs`, `metric_series`, `metric_points`,
+/// `annotations` and `profile_samples`. Each statement takes one snapshot of the engine and every table of the statement reads it.
 pub struct EngineSource {
     engine: Engine,
     stats: Arc<ReadStats>,

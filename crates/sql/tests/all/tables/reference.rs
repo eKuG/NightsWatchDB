@@ -204,6 +204,49 @@ pub fn annotations() -> Vec<C> {
     ]
 }
 
+pub fn profile_samples() -> Vec<C> {
+    let mut out = vec![t("time", "time_ns")];
+    out.extend(
+        [
+            "time_ns",
+            "value",
+            "value_kind",
+            "sample_type",
+            "sample_unit",
+            "period_type",
+            "period_unit",
+            "period",
+        ]
+        .map(p),
+    );
+    out.extend([h("profile_id"), t("profile_start", "profile_start_ns")]);
+    out.extend([p("duration_ns"), p("service_name")]);
+    out.extend([
+        j("resource", J::Resource),
+        j("scope", J::Scope),
+        j("attrs", J::Attrs),
+        j("profile_attrs", J::Attrs),
+    ]);
+    out.extend([h("trace_id"), h("span_id"), h("stack_id")]);
+    out.extend(
+        [
+            "timestamps",
+            "values",
+            "function",
+            "functions",
+            "system_names",
+            "files",
+            "lines",
+            "addresses",
+            "mapping_files",
+            "build_ids",
+            "frame_types",
+        ]
+        .map(p),
+    );
+    out
+}
+
 /// A cell of a SQL result as text, `None` for NULL. Timestamps keep their nanoseconds.
 pub fn cells(batches: &[RecordBatch]) -> Vec<Vec<Option<String>>> {
     let options = FormatOptions::default()
