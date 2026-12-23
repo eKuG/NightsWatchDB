@@ -9,12 +9,14 @@
 //! table is counted at no less than the heap it holds.
 
 mod common;
+mod profile_support;
 
 use arrow_array::RecordBatch;
 use common::*;
 use nwdb_core::{Error, METRIC_WINDOW_NS};
 use nwdb_engine::{Engine, MetricFn, MetricQuery, SeriesView, Snapshot};
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
+use profile_support::*;
 
 #[global_allocator]
 static ALLOC: Counting = Counting;
@@ -107,13 +109,13 @@ fn counted_against_held(
 /// The engine counts a buffered batch as Arrow's `get_array_memory_size` and
 /// a fixed number of bytes per column, and says that is never below the heap
 /// held. Batches of 1, 5 and 20 rows of each table, as the builders of
-/// `nwdb-core` make them for one record: spans, logs, and gauges, explicit
-/// and exponential histograms. Metric batches need up to 209 bytes a column.
+/// `nwdb-core` make them for one record: spans, logs, gauges, explicit and
+/// exponential histograms, and profile samples. Metric batches need up to 209 bytes a column.
 #[test]
 fn batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let e = open(opts(dir.path()));
+    let e = open_profiles(opts(dir.path()));
     let mut short = Vec::new();
     for n in [1i64, 5, 20] {
         let spans: Vec<TSpan> = (0..n).map(|k| TSpan::new(1, k as u64 + 1, k)).collect();
@@ -149,6 +151,13 @@ fn batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold() {
                 |e| ingest_metrics(e, rows, 0).unwrap(),
             ));
         }
+        let profiles = samples(1, n);
+        short.extend(counted_against_held(
+            &e,
+            &format!("profiles, {n} rows"),
+            || to_profile_batches(&profiles),
+            |e| ingest_profiles(e, &profiles).unwrap(),
+        ));
     }
     e.shutdown().unwrap();
     assert!(short.is_empty(), "{}", short.join("\n"));

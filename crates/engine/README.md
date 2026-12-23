@@ -232,6 +232,37 @@ everything below works on batches and on the opaque `attrs`, `exemplars` and
   active and the frozen buffer) and `metric_points_deduplicated` (copies that
   flushes and merges dropped since start-up).
 
+### Profiles
+
+A profiles request is a request like the others, with batches of the profile
+buffer table (`nwdb_core::profile_schema`), one row per sample. The WAL tag is
+4 (`RECORD_TAG_OTLP_PROFILES`) and the record is the request as received. The
+engine does not depend on the protocol crate: it is given the decoder for the
+tag, as for the other signals.
+
+- **Ingest, buffer, memory.** As for metrics: an own active and frozen buffer,
+  no `arrival` or `seq`, counted toward `buffered_bytes`. The `stack` column
+  holds further arrays inside its dictionary, which `batches_bytes` counts as
+  more columns.
+- **No de-duplication.** A request delivered twice is stored twice.
+- **Flush.** The frozen samples are sorted (`sorted_profile_rows`) and cut
+  into parts by the two-hour window of `time_ns` (`PROFILE_WINDOW_NS`, whatever
+  `window_ns` is) and by the part caps on samples, stacks and frames
+  (`profile_cuts`). The parts are written last, after the metric parts, and are
+  listed in the same single manifest commit and published in the same step. A
+  failed flush puts the frozen samples back in front of the active ones.
+- **Start-up, retention, bucket mode, eviction.** As for the other kinds.
+- **Merges.** The policy plans profile windows as log windows, smallest first.
+  It does not choose inputs whose samples, stacks or frames add up to more than
+  a part holds. The sums overstate the merged part, which shares stacks and
+  frames, so a merge it allows stays within the writer's caps. A merge that
+  fails leaves its inputs and backs off like any other.
+- **Stats** in `EngineStats`: `profiles_buffered`, `profile_parts`,
+  `profile_bytes` and `profile_samples`.
+- **Reads.** None here yet. A snapshot holds the live profile parts
+  (`Snapshot::profile_parts`) and the buffered batches, frozen before active
+  (`Snapshot::buffered_profile_batches`).
+
 **Reads.** The engine cannot parse attributes, and core must not, so a query
 takes a function from the server that maps a series to a group number or to
 "filtered out", and the series and exemplar reads take a filter. Each read works
@@ -427,7 +458,7 @@ are not in the module.
 ```
 <data_dir>/            exclusively locked (flock on the directory itself) for the life of the engine
 <data_dir>/manifest/   numbered manifest files
-<data_dir>/parts/      one directory per part, of spans, annotations, logs or metric points (and <id>.tmp while being written)
+<data_dir>/parts/      one directory per part, of spans, annotations, logs, metric points or profiles (and <id>.tmp while being written)
 <data_dir>/wal/        log files
 ```
 
@@ -475,7 +506,7 @@ finishes before the next.
 4. Check the records to be replayed. Read every record from
    `wal_flushed_lsn + 1` once and check exactly what the replay would refuse:
    not empty, a known tag (a registered decoder's, or the annotation tag),
-   decodes, decodes to the span table, the log table or the metric table, one
+   decodes, decodes to the span, log, metric or profile table, one
    table for the whole record (for an annotation record: it decodes),
    numbers contiguous, the count as
    expected. Each record's batches are dropped at
@@ -557,7 +588,7 @@ bucket changes:
    part is opened from the bucket); a partial or stale directory of a remote part is
    removed once the log has been checked. Remote parts are opened by up to 16
    threads at a time (opening a part costs a few small ranged reads, 10 for a
-   span or log part, 6 for a metric part, 2 for an annotation part); the lists
+   span or log part, 6 for a metric part, 2 for an annotation part, more for a profile part); the lists
    of live parts are built in manifest order whatever order the threads finish
    in.
 4. A replaced node with the switch now discards `wal/`, `parts/` and `node-id`,
@@ -682,9 +713,9 @@ Opening is not lazy: every live part is opened at start-up.
 One mutex (`Core`) holds the visible state and counters, and is held only to
 move pointers, never across I/O. A snapshot is a dozen `Arc` clones taken under
 it (the part list, the split map, the buffers of spans, of annotations, of
-log rows and of metric points, each an active and a frozen one, the
-annotation part list with its window index, the log part list and the metric
-part list; the frozen ones only while a flush runs). The only blocking calls in the log's callback path are the queue's short
+log rows, of metric points and of profile samples, each an active and a
+frozen one, the annotation part list with its window index, the log, metric
+and profile part lists; the frozen ones only while a flush runs). The only blocking calls in the log's callback path are the queue's short
 lock; the log is never called from a callback.
 
 Three more mutexes order the long operations: the flush gate (one flush at a
@@ -739,14 +770,14 @@ for queries or for a flush's writing of parts.
 `do_flush` (one at a time):
 
 1. **Freeze.** Under the core lock, refuse (fatal) if a frozen buffer (of
-   spans, annotations, log rows or metric points) is already present, then
-   move the whole active buffer, spans, annotations, log rows and metric points
-   together, to the frozen slots (they stay
+   spans, annotations, log rows, metric points or profile samples) is already
+   present, then move the whole active buffer, spans, annotations, log rows,
+   metric points and profile samples together, to the frozen slots (they stay
    visible to queries) and record `applied_lsn`. Because requests enter the
    buffers in log order under the same lock, every log position up to
    `applied_lsn` is in a frozen buffer or in a part, and the position is
    always a contiguous prefix. There is nothing to flush only when all
-   four active buffers are empty and `applied_lsn` equals `flushed_lsn`; a
+   five active buffers are empty and `applied_lsn` equals `flushed_lsn`; a
    buffer that holds only annotations, only log rows or only metric points is
    flushed like any other, by size, by age or on demand.
 2. **Group.** Sort the frozen rows by trace and span id, drop duplicate
@@ -790,7 +821,8 @@ for queries or for a flush's writing of parts.
    with the engine's retention epoch (see step 4).
 3. **Write parts.** Reserve fresh part ids from the manifest, one per window
    of spans, one per window of annotations, one per log part and one per
-   window of metric points (see below), in one reservation. For each window
+   window of metric points and one per profile part (see below), in one
+   reservation. For each window
    write one part through `PartWriter` in `parts/<id>.tmp`, which syncs and
    renames it to `parts/<id>`. Open a `PartReader` for it. The part writer is
    given `EngineOptions::splitter` and `EngineOptions::dedup_window_bytes`:
@@ -845,7 +877,7 @@ for queries or for a flush's writing of parts.
    flushed into an expired window, and retention that has nothing left to
    remove does not move the epoch. Under the gate, then, the windows are the
    ones decided from the list the commit extends. Then one manifest commit adds all the
-   parts, span, annotation, log and metric parts, and sets `wal_flushed_lsn`
+   parts, span, annotation, log, metric and profile parts, and sets `wal_flushed_lsn`
    to the frozen position. A log or metric part needs no epoch check: its
    window depends only on its own rows. The gate is taken only now, after the long work of step 3.
    A flush that carries only annotations commits too, even when every
@@ -855,7 +887,7 @@ for queries or for a flush's writing of parts.
    in memory, from the list the last replacement left; see Replacing parts),
    then under the core lock replace the part list and the
    split map, the annotation part list and its window index, the log part
-   list and the metric part list, and clear all four frozen buffers in one
+   list and the metric part list, and clear all five frozen buffers in one
    step, so a snapshot sees the data, annotations, log rows and metric points
    included, exactly once and its map matches its parts. Then release the
    publish gate.
@@ -925,11 +957,11 @@ Parts are immutable and a flush only adds them. Everything that takes parts
 away (retention and merging) goes through one internal operation,
 `Inner::replace_parts(remove: &[u64], add: Added) -> Result<Replaced>`: the ids
 of live parts to remove, of any kind, and `Added { spans, annotations, logs,
-metrics }`, zero or more new parts of each kind, each already written to
+metrics, profiles }`, zero or more new parts of each kind, each already written to
 `parts/` with its `PartMeta` and an open reader (`PartReader`,
-`AnnotationReader`, `LogPartReader` or `MetricPartReader`; ids reserved with
+`AnnotationReader`, `LogPartReader`, `MetricPartReader` or `ProfilePartReader`; ids reserved with
 `manifest.reserve_part_ids`, one id space for all kinds). It is "replace these
-by those". Every id in `remove` must be live in exactly one of the four lists
+by those". Every id in `remove` must be live in exactly one of the five lists
 (span parts, annotation parts, log parts, metric parts), otherwise the call is
 refused as below. There are four lists but one edit, one commit and one
 publish:
@@ -1047,7 +1079,7 @@ or the log.
 ## Retention
 
 `EngineOptions::retention` is `None` (keep everything, the default) or a
-duration. A part, of any kind (span, annotation, log or metric part), is
+duration. A part, of any kind (span, annotation, log, metric or profile part), is
 expired when its whole time window is older than the retention:
 `window_start_ns + window_ns <= now - retention`, computed without overflow (a
 metric part's window is `METRIC_WINDOW_NS`, two hours, whatever `window_ns`
@@ -1172,7 +1204,7 @@ from start-up, and a merged part from the moment it was published). It returns
 at most one merge, of parts of one kind in one window; a merge never crosses
 windows or kinds. The parts are grouped by (kind, window), and every rule below
 is applied to one such group: the span parts, the annotation parts, the log
-parts and the metric parts of a window are four groups, each with its own
+parts, the metric parts and the profile parts of a window are five groups, each with its own
 count, its own tiers and its own "quiet" (a metric window is two hours wide
 whatever `window_ns` is, so it is a window of its own anyway). The size of an annotation part is its file size from `PartMeta.files`.
 
@@ -1444,7 +1476,7 @@ flushes drop, in `metric_points_deduplicated` (see Metrics);
 `retention_parts_removed` counts parts of all kinds;
 `windows_with_many_parts` (pairs of a window and a kind of part with more than
 one live part, so `0` means every window is settled, for span, annotation, log
-and metric parts alike: a script that waits for it waits for all four; a window
+metric and profile parts alike: a script that waits for it waits for all five; a window
 of log or metric parts for which the policy finds no merge, because of the row
 cap, the piece ceiling or the byte cap, is not counted, see Compaction); `merging` (a merge is being written or
 replaced); `last_compaction_error`. `Engine::run_maintenance()` runs a pass,

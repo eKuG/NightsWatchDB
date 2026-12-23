@@ -16,15 +16,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use nwdb_core::{Error, PartKind, Result, part_dir_name};
 use nwdb_manifest::Edit;
 use nwdb_segment::{
-    AnnotationReader, LogPartReader, MergeOptions, MetricPartReader, PartReader,
-    merge_annotation_parts, merge_log_parts, merge_metric_parts, merge_parts,
+    AnnotationReader, LogPartReader, MergeOptions, MetricPartReader, PartReader, ProfilePartReader,
+    merge_annotation_parts, merge_log_parts, merge_metric_parts, merge_parts, merge_profile_parts,
 };
 use nwdb_store::PartSet;
 
 use crate::compaction::{MergeKey, MergePlan, PartInfo, Rule, choose_merge};
 use crate::engine::{
-    Added, Inner, Live, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, Stage,
-    annotation_windows, rebuilt, run_hook, sync_dir,
+    Added, Inner, Live, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LiveProfilePart,
+    Stage, annotation_windows, rebuilt, run_hook, sync_dir,
 };
 use crate::flush::{log_part_rows, panic_message};
 use crate::lock;
@@ -203,7 +203,7 @@ impl Inner {
     /// empty. The parts to remove are decided here and nowhere else: every
     /// live part, of any kind, in an expired window, from the span list
     /// the replacement is built on and, under the gate, from the parts a flush
-    /// published since and from the annotation, log and metric lists as they
+    /// published since and from the annotation, log, metric and profile lists as they
     /// are then. So a
     /// window goes whole, whatever a flush publishes while the replacement is
     /// prepared. A retention replacement that removes a span part moves
@@ -227,6 +227,8 @@ impl Inner {
             add.annotations.into_iter().map(Arc::new).collect();
         let add_logs: Vec<Arc<LiveLogPart>> = add.logs.into_iter().map(Arc::new).collect();
         let add_metrics: Vec<Arc<LiveMetricPart>> = add.metrics.into_iter().map(Arc::new).collect();
+        let add_profiles: Vec<Arc<LiveProfilePart>> =
+            add.profiles.into_iter().map(Arc::new).collect();
         let add: Vec<Arc<LivePart>> = add.spans.into_iter().map(Arc::new).collect();
 
         // The long work, before the gate: the list and the split map that the
@@ -252,7 +254,7 @@ impl Inner {
         let mut doomed: Vec<(nwdb_core::PartMeta, Option<Arc<PartSet>>)> = Vec::new();
         {
             let gate = lock(&self.publish_gate);
-            let (old_parts, old_ann, old_logs, old_metrics) = {
+            let (old_parts, old_ann, old_logs, old_metrics, old_profiles) = {
                 let c = lock(&self.core);
                 if let Some(f) = &c.fatal {
                     return Err(Error::fatal(f.clone()));
@@ -262,6 +264,7 @@ impl Inner {
                     c.vis.ann_parts.clone(),
                     c.vis.log_parts.clone(),
                     c.vis.metric_parts.clone(),
+                    c.vis.profile_parts.clone(),
                 )
             };
             let live: HashSet<u64> = old_parts
@@ -270,6 +273,7 @@ impl Inner {
                 .chain(old_ann.iter().map(|p| p.meta.part_id))
                 .chain(old_logs.iter().map(|p| p.meta.part_id))
                 .chain(old_metrics.iter().map(|p| p.meta.part_id))
+                .chain(old_profiles.iter().map(|p| p.meta.part_id))
                 .collect();
             let mut seen_twice = HashSet::new();
             for id in &remove {
@@ -301,17 +305,19 @@ impl Inner {
             // yet, so they are only left out of what is patched in.
             let (swept, later): (Vec<_>, Vec<_>) =
                 later.into_iter().partition(|p| expired(&p.meta));
-            // Annotation, log and metric parts are all taken from the lists as
+            // Annotation, log, metric and profile parts are all taken from the lists as
             // they are now, whenever they were published.
             let swept_ann = expired_ids(&old_ann, &removing, &expired);
             let swept_logs = expired_ids(&old_logs, &removing, &expired);
             let swept_metrics = expired_ids(&old_metrics, &removing, &expired);
+            let swept_profiles = expired_ids(&old_profiles, &removing, &expired);
             for id in swept
                 .iter()
                 .map(|p| p.meta.part_id)
                 .chain(swept_ann)
                 .chain(swept_logs)
                 .chain(swept_metrics)
+                .chain(swept_profiles)
             {
                 dirs.push(self.parts_dir.join(part_dir_name(id)));
                 remove.push(id);
@@ -321,6 +327,7 @@ impl Inner {
                 && add_ann.is_empty()
                 && add_logs.is_empty()
                 && add_metrics.is_empty()
+                && add_profiles.is_empty()
             {
                 return Ok(Replaced::default());
             }
@@ -332,7 +339,11 @@ impl Inner {
 
             // Nothing was uploaded for this commit: make sure the bucket
             // answers before it is attempted (see `probe_bucket`).
-            if add.is_empty() && add_ann.is_empty() && add_logs.is_empty() && add_metrics.is_empty()
+            if add.is_empty()
+                && add_ann.is_empty()
+                && add_logs.is_empty()
+                && add_metrics.is_empty()
+                && add_profiles.is_empty()
             {
                 self.probe_bucket()?;
             }
@@ -345,6 +356,7 @@ impl Inner {
                     .chain(add_ann.iter().map(|p| p.meta.clone()))
                     .chain(add_logs.iter().map(|p| p.meta.clone()))
                     .chain(add_metrics.iter().map(|p| p.meta.clone()))
+                    .chain(add_profiles.iter().map(|p| p.meta.clone()))
                     .collect(),
                 remove: remove.clone(),
                 ..Edit::default()
@@ -370,6 +382,7 @@ impl Inner {
             let ann = rebuilt(&old_ann, &removing, add_ann);
             let logs = rebuilt(&old_logs, &removing, add_logs);
             let metrics = rebuilt(&old_metrics, &removing, add_metrics);
+            let profiles = rebuilt(&old_profiles, &removing, add_profiles);
             let ann_windows = Arc::new(annotation_windows(&ann));
             {
                 let mut c = lock(&self.core);
@@ -379,6 +392,7 @@ impl Inner {
                 c.vis.ann_windows = ann_windows;
                 c.vis.log_parts = Arc::new(logs);
                 c.vis.metric_parts = Arc::new(metrics);
+                c.vis.profile_parts = Arc::new(profiles);
                 // Where an annotation is stored depends only on which span
                 // parts exist, so only removing one of them moves the epoch.
                 if expire_before.is_some() && spans_removed {
@@ -405,6 +419,12 @@ impl Inner {
                     )
                     .chain(
                         old_metrics
+                            .iter()
+                            .filter(|p| removing.contains(&p.meta.part_id))
+                            .map(|p| (p.meta.clone(), p.set.clone())),
+                    )
+                    .chain(
+                        old_profiles
                             .iter()
                             .filter(|p| removing.contains(&p.meta.part_id))
                             .map(|p| (p.meta.clone(), p.set.clone())),
@@ -618,13 +638,14 @@ impl Inner {
         let Some(store) = &self.opts.store else {
             return Ok(());
         };
-        let (parts, ann, logs, metrics) = {
+        let (parts, ann, logs, metrics, profiles) = {
             let c = lock(&self.core);
             (
                 c.vis.parts.clone(),
                 c.vis.ann_parts.clone(),
                 c.vis.log_parts.clone(),
                 c.vis.metric_parts.clone(),
+                c.vis.profile_parts.clone(),
             )
         };
         self.remove_evicted_leftovers(
@@ -634,6 +655,7 @@ impl Inner {
                 .chain(ann.iter().map(|p| p.meta.part_id))
                 .chain(logs.iter().map(|p| p.meta.part_id))
                 .chain(metrics.iter().map(|p| p.meta.part_id))
+                .chain(profiles.iter().map(|p| p.meta.part_id))
                 .collect(),
         );
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
@@ -647,6 +669,9 @@ impl Inner {
             candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
         }
         for p in metrics.iter() {
+            candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
+        }
+        for p in profiles.iter() {
             candidates.push(Candidate::of(&p.meta, &p.set, &p.local));
         }
         candidates.retain(|c| c.set.is_some() && c.local.load(Ordering::Acquire));
@@ -729,6 +754,7 @@ impl Inner {
                 .chain(c.vis.ann_parts.iter().map(|p| &p.meta))
                 .chain(c.vis.log_parts.iter().map(|p| &p.meta))
                 .chain(c.vis.metric_parts.iter().map(|p| &p.meta))
+                .chain(c.vis.profile_parts.iter().map(|p| &p.meta))
                 .any(|m| i128::from(m.window_start_ns) + i128::from(m.window_ns) <= cutoff)
         };
         if !any {
@@ -773,19 +799,21 @@ impl Inner {
                     break;
                 }
             }
-            let (parts, ann, logs, metrics) = {
+            let (parts, ann, logs, metrics, profiles) = {
                 let c = lock(&self.core);
                 (
                     c.vis.parts.clone(),
                     c.vis.ann_parts.clone(),
                     c.vis.log_parts.clone(),
                     c.vis.metric_parts.clone(),
+                    c.vis.profile_parts.clone(),
                 )
             };
-            let Some(plan) = self.next_merge(&parts, &ann, &logs, &metrics, &failed_now) else {
+            let Some(plan) = self.next_merge(&parts, &ann, &logs, &metrics, &profiles, &failed_now)
+            else {
                 break;
             };
-            match self.merge_one(&parts, &ann, &logs, &metrics, &plan) {
+            match self.merge_one(&parts, &ann, &logs, &metrics, &profiles, &plan) {
                 Ok(replaced) => {
                     if let Err(e) = replaced.into_result() {
                         first_error.get_or_insert(e);
@@ -819,6 +847,7 @@ impl Inner {
         ann: &[Arc<LiveAnnotationPart>],
         logs: &[Arc<LiveLogPart>],
         metrics: &[Arc<LiveMetricPart>],
+        profiles: &[Arc<LiveProfilePart>],
         failed_now: &HashSet<MergeKey>,
     ) -> Option<MergePlan> {
         let infos: Vec<PartInfo> = parts
@@ -831,6 +860,8 @@ impl Inner {
                 size_bytes: p.meta.size_bytes(),
                 pieces: p.meta.payload.pieces,
                 rows: 0,
+                stacks: 0,
+                frames: 0,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             })
@@ -842,6 +873,8 @@ impl Inner {
                 size_bytes: p.meta.size_bytes(),
                 pieces: 0,
                 rows: 0,
+                stacks: 0,
+                frames: 0,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             }))
@@ -853,6 +886,8 @@ impl Inner {
                 size_bytes: p.meta.size_bytes(),
                 pieces: p.meta.payload.pieces,
                 rows: p.meta.rows,
+                stacks: 0,
+                frames: 0,
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             }))
@@ -865,6 +900,21 @@ impl Inner {
                 size_bytes: p.meta.size_bytes(),
                 pieces: 0,
                 rows: 0,
+                stacks: 0,
+                frames: 0,
+                level: p.meta.level,
+                live_for: p.live_since.elapsed(),
+            }))
+            .chain(profiles.iter().map(|p| PartInfo {
+                id: p.meta.part_id,
+                kind: PartKind::Profiles,
+                window_start_ns: p.meta.window_start_ns,
+                window_ns: p.meta.window_ns,
+                size_bytes: p.meta.size_bytes(),
+                pieces: 0,
+                rows: p.meta.rows,
+                stacks: p.meta.traces,
+                frames: p.reader.frame_count(),
                 level: p.meta.level,
                 live_for: p.live_since.elapsed(),
             }))
@@ -914,6 +964,12 @@ impl Inner {
                     .filter(|p| p.is_evicted())
                     .map(|p| (p.meta.window_start_ns, p.meta.window_ns, PartKind::Metrics)),
             )
+            .chain(
+                profiles
+                    .iter()
+                    .filter(|p| p.is_evicted())
+                    .map(|p| (p.meta.window_start_ns, p.meta.window_ns, PartKind::Profiles)),
+            )
             .collect();
         let max_pieces = self.writer_options().max_pieces as u64;
         let max_rows = log_part_rows() as u64;
@@ -944,6 +1000,7 @@ impl Inner {
         live_ann: &[Arc<LiveAnnotationPart>],
         live_logs: &[Arc<LiveLogPart>],
         live_metrics: &[Arc<LiveMetricPart>],
+        live_profiles: &[Arc<LiveProfilePart>],
         plan: &MergePlan,
     ) -> Result<Replaced> {
         // Oldest first: ids grow with time. Which copy of a span a merge keeps
@@ -953,6 +1010,7 @@ impl Inner {
         let mut ann_inputs: Vec<&Arc<LiveAnnotationPart>> = Vec::new();
         let mut log_inputs: Vec<&Arc<LiveLogPart>> = Vec::new();
         let mut metric_inputs: Vec<&Arc<LiveMetricPart>> = Vec::new();
+        let mut profile_inputs: Vec<&Arc<LiveProfilePart>> = Vec::new();
         match plan.kind {
             PartKind::Spans => {
                 inputs.extend(live.iter().filter(|p| plan.parts.contains(&p.meta.part_id)))
@@ -978,14 +1036,19 @@ impl Inner {
                         .filter(|p| plan.parts.contains(&p.meta.part_id)),
                 );
             }
-            // Profiles are wired in by the engine work; no plan names them
-            // yet.
-            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
+            PartKind::Profiles => {
+                profile_inputs.extend(
+                    live_profiles
+                        .iter()
+                        .filter(|p| plan.parts.contains(&p.meta.part_id)),
+                );
+            }
         }
         inputs.sort_by_key(|p| p.meta.part_id);
         ann_inputs.sort_by_key(|p| p.meta.part_id);
         log_inputs.sort_by_key(|p| p.meta.part_id);
         metric_inputs.sort_by_key(|p| p.meta.part_id);
+        profile_inputs.sort_by_key(|p| p.meta.part_id);
         // What the steps below need of an input, whatever its kind.
         let metas: Vec<&nwdb_core::PartMeta> = inputs
             .iter()
@@ -993,6 +1056,7 @@ impl Inner {
             .chain(ann_inputs.iter().map(|p| &p.meta))
             .chain(log_inputs.iter().map(|p| &p.meta))
             .chain(metric_inputs.iter().map(|p| &p.meta))
+            .chain(profile_inputs.iter().map(|p| &p.meta))
             .collect();
         if metas.len() != plan.parts.len() {
             return Err(Error::other("a part chosen for a merge is not live"));
@@ -1104,9 +1168,25 @@ impl Inner {
                 )?;
                 (meta, stats.duplicates_dropped, 0)
             }
-            // Profiles are wired in by the engine work; no plan names them
-            // yet.
-            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
+            PartKind::Profiles => {
+                let readers: Vec<&ProfilePartReader> =
+                    profile_inputs.iter().map(|p| &p.reader).collect();
+                let options = MergeOptions {
+                    writer: self.writer_options(),
+                    level,
+                    stop: Some(self.merge_stop.clone()),
+                    ..MergeOptions::default()
+                };
+                let (meta, _) = merge_profile_parts(
+                    &readers,
+                    &self.parts_dir,
+                    id,
+                    plan.window_start_ns,
+                    plan.window_ns,
+                    options,
+                )?;
+                (meta, 0, 0)
+            }
         };
 
         // From here the output exists on disk. Until the commit an error
@@ -1147,6 +1227,7 @@ impl Inner {
                 .chain(ann_inputs.iter().map(|p| p.live_since))
                 .chain(log_inputs.iter().map(|p| p.live_since))
                 .chain(metric_inputs.iter().map(|p| p.live_since))
+                .chain(profile_inputs.iter().map(|p| p.live_since))
                 .max()
         } else {
             None
@@ -1191,9 +1272,17 @@ impl Inner {
                 add.metrics
                     .push(LiveMetricPart::with_set(meta, reader, set));
             }
-            // Profiles are wired in by the engine work; no plan names them
-            // yet.
-            PartKind::Profiles => return Err(Error::other("profile parts are not supported yet")),
+            PartKind::Profiles => {
+                let (reader, set) = self
+                    .open_new(
+                        &meta,
+                        |d| ProfilePartReader::open(d, &meta),
+                        |f| ProfilePartReader::open_from(f, &meta),
+                    )
+                    .map_err(abandon)?;
+                add.profiles
+                    .push(LiveProfilePart::with_set(meta, reader, set));
+            }
         }
         if let Some(since) = quiet_since {
             if let Some(p) = add.spans.first_mut() {
@@ -1206,6 +1295,9 @@ impl Inner {
                 p.live_since = since;
             }
             if let Some(p) = add.metrics.first_mut() {
+                p.live_since = since;
+            }
+            if let Some(p) = add.profiles.first_mut() {
                 p.live_since = since;
             }
         }

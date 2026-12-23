@@ -42,6 +42,8 @@ mod log_regression_tests;
 #[cfg(test)]
 mod log_tests;
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
 mod replace_tests;
 #[cfg(test)]
 mod scan_tests;

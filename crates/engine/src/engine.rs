@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use nwdb_core::{
     BatchLimits, DEFAULT_WINDOW_NS, Error, LogColumns, MetricColumns, PartKind, PayloadSplitter,
-    RecordDecoder, Result, SpanColumns, Table, TraceId, TraceSummary, col, table_of,
+    ProfileColumns, RecordDecoder, Result, SpanColumns, Table, TraceId, TraceSummary, col,
+    table_of,
 };
 use nwdb_manifest::{
     Edit, Manifest, ManifestOptions, OpenMode, has_part_dirs, highest_part_dir_id,
@@ -21,8 +22,8 @@ use nwdb_manifest::{
 };
 use nwdb_segment::{
     Annotation, AnnotationReader, LogPartReader, MAX_BATCH_ITEMS, MetricPartReader, PartReader,
-    check_annotation_format_version, check_log_format_version, check_metric_format_version,
-    decode_batch, encode_batch,
+    ProfilePartReader, check_annotation_format_version, check_log_format_version,
+    check_metric_format_version, check_profile_format_version, decode_batch, encode_batch,
 };
 use nwdb_store::{Counted, Counts, PartSet};
 use nwdb_wal::{Lsn, MAX_RECORD_BYTES, Wal, WalOptions};
@@ -97,12 +98,25 @@ fn annotation_bytes(a: &Annotation) -> usize {
 /// (`batches_of_every_table_are_counted_at_no_less_than_the_heap_they_hold`).
 const BATCH_COLUMN_OVERHEAD_BYTES: usize = 216;
 
+/// What the `stack` column of the profile table holds inside its dictionary
+/// (the stack ids, the frame lists, their dictionary and the frames), counted
+/// as this many more columns. Measured as above: a profile batch of 1 to 20
+/// rows holds 4,824 bytes more than its arrays, which its 15 columns alone
+/// would count 1,584 short of.
+const STACK_NESTED_ARRAYS: usize = 8;
+
 /// The bytes a request's batches count for, everywhere: in admission, in the
 /// buffer, in `buffered_bytes`, after a replay. Never below the heap held.
 fn batches_bytes(batches: &[RecordBatch]) -> usize {
     batches
         .iter()
-        .map(|b| b.get_array_memory_size() + BATCH_COLUMN_OVERHEAD_BYTES * b.num_columns())
+        .map(|b| {
+            let nested = match b.column_by_name(col::STACK) {
+                Some(_) => STACK_NESTED_ARRAYS,
+                None => 0,
+            };
+            b.get_array_memory_size() + BATCH_COLUMN_OVERHEAD_BYTES * (b.num_columns() + nested)
+        })
         .sum()
 }
 
@@ -394,6 +408,15 @@ pub struct EngineStats {
     /// earlier in the same flush, and that merges dropped because it was in
     /// an earlier input, since the engine was opened.
     pub metric_points_deduplicated: u64,
+    /// Profile samples (rows) in the active buffer and the buffer being
+    /// flushed.
+    pub profiles_buffered: usize,
+    /// Live profile parts.
+    pub profile_parts: usize,
+    /// Bytes on disk of the live profile parts.
+    pub profile_bytes: u64,
+    /// Samples in the live profile parts.
+    pub profile_samples: u64,
     /// Live log parts.
     pub log_parts: usize,
     /// Bytes on disk of the live log parts.
@@ -452,8 +475,8 @@ pub struct EngineStats {
     /// same identity (trace, span, name, source) was in the same window.
     pub annotations_superseded: u64,
     /// Pairs of a window and a kind of part (spans, annotations, logs,
-    /// metrics) that now have more than one live part: 0 means every kind is
-    /// settled. A window of log or metric parts counts only if the compaction
+    /// metrics, profiles) that now have more than one live part: 0 means every kind is
+    /// settled. A window of log, metric or profile parts counts only if the compaction
     /// policy would find a merge for it, ignoring quiet time and back-off (it
     /// asks the policy itself); one in which no two parts can be joined under
     /// the row cap, the piece ceiling and the byte cap is not counted, since
@@ -474,6 +497,7 @@ pub(crate) struct Added {
     pub annotations: Vec<LiveAnnotationPart>,
     pub logs: Vec<LiveLogPart>,
     pub metrics: Vec<LiveMetricPart>,
+    pub profiles: Vec<LiveProfilePart>,
 }
 
 /// A live part of any kind: its metadata and an open reader.
@@ -539,6 +563,7 @@ pub(crate) type LivePart = Live<PartReader>;
 pub(crate) type LiveAnnotationPart = Live<AnnotationReader>;
 pub(crate) type LiveLogPart = Live<LogPartReader>;
 pub(crate) type LiveMetricPart = Live<MetricPartReader>;
+pub(crate) type LiveProfilePart = Live<ProfilePartReader>;
 
 /// The list of live parts `old` without the parts of `remove`, with `add`,
 /// in part id order: what every kind of list becomes when a flush or a
@@ -612,7 +637,17 @@ pub(crate) struct Visible {
     pub metric_active: MetricBuf,
     /// The live metric parts in part id order.
     pub metric_parts: Arc<Vec<Arc<LiveMetricPart>>>,
+    /// The profile samples of the buffer being written out, until its parts
+    /// are live, and of the active buffer: profile batches in arrival order.
+    pub profile_frozen: Option<ProfileBuf>,
+    pub profile_active: ProfileBuf,
+    /// The live profile parts in part id order.
+    pub profile_parts: Arc<Vec<Arc<LiveProfilePart>>>,
 }
+
+/// Buffered profile samples: batches of the profile buffer table, oldest
+/// first.
+pub(crate) type ProfileBuf = Arc<Vec<Arc<RecordBatch>>>;
 
 /// Buffered metric points: batches of the metric buffer table, oldest first.
 pub(crate) type MetricBuf = Arc<Vec<Arc<RecordBatch>>>;
@@ -669,6 +704,7 @@ enum Payload {
     Spans(Vec<RecordBatch>),
     Logs(Vec<RecordBatch>),
     Metrics(Vec<RecordBatch>),
+    Profiles(Vec<RecordBatch>),
     Annotations(Vec<Annotation>),
 }
 
@@ -794,6 +830,28 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// The profile batches in the buffer at the instant of the snapshot: those
+    /// being flushed, then the active ones, oldest first.
+    #[doc(hidden)]
+    pub fn buffered_profile_batches(&self) -> Vec<Arc<RecordBatch>> {
+        let frozen = self.vis.profile_frozen.iter().flat_map(|b| b.iter());
+        frozen
+            .chain(self.vis.profile_active.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// The live profile parts at the instant of the snapshot, in part id
+    /// order: what each holds and its open reader.
+    #[doc(hidden)]
+    pub fn profile_parts(
+        &self,
+    ) -> impl Iterator<Item = (&nwdb_core::PartMeta, &ProfilePartReader)> {
+        self.vis.profile_parts.iter().map(|p| (&p.meta, &p.reader))
+    }
+}
+
 /// Decodes one log record (`[tag] + bytes`), refusing with `Corrupt` what
 /// start-up cannot replay. Returns what it holds and its memory size.
 fn decode_record(
@@ -825,8 +883,8 @@ fn decode_record(
     Ok(match table {
         Table::Spans => (Payload::Spans(batches), bytes),
         Table::Logs => (Payload::Logs(batches), bytes),
-        // `table_of_record` refuses profile batches.
-        Table::Metrics | Table::Profiles => (Payload::Metrics(batches), bytes),
+        Table::Metrics => (Payload::Metrics(batches), bytes),
+        Table::Profiles => (Payload::Profiles(batches), bytes),
     })
 }
 
@@ -846,13 +904,7 @@ fn table_of_record(batches: &[RecordBatch]) -> Result<Table> {
             Table::Spans => SpanColumns::try_new(b).map(drop)?,
             Table::Logs => LogColumns::try_new(b).map(drop)?,
             Table::Metrics => MetricColumns::try_new(b).map(drop)?,
-            // Profiles are wired in by the engine work; until then no buffer
-            // takes them.
-            Table::Profiles => {
-                return Err(Error::invalid_argument(
-                    "profile batches are not supported yet",
-                ));
-            }
+            Table::Profiles => ProfileColumns::try_new(b).map(drop)?,
         }
     }
     Ok(table.unwrap_or(Table::Spans))
@@ -1039,6 +1091,7 @@ impl Engine {
         let mut ann_parts = Vec::new();
         let mut log_parts = Vec::new();
         let mut metric_parts = Vec::new();
+        let mut profile_parts = Vec::new();
         // One listing of the bucket: every file of every part the manifest
         // names must be there at its recorded size. Before the parts are
         // opened and before the claim, so a start that is refused here fences
@@ -1072,6 +1125,7 @@ impl Engine {
                     bucket::OpenedPart::Annotations(p) => ann_parts.push(p),
                     bucket::OpenedPart::Logs(p) => log_parts.push(p),
                     bucket::OpenedPart::Metrics(p) => metric_parts.push(p),
+                    bucket::OpenedPart::Profiles(p) => profile_parts.push(p),
                 }
             }
         } else {
@@ -1109,12 +1163,12 @@ impl Engine {
                             MetricPartReader::open(dir, meta)?,
                         )));
                     }
-                    // Profiles are wired in by the engine work; nothing
-                    // writes them yet.
                     PartKind::Profiles => {
-                        return Err(Error::invalid_argument(
-                            "profile parts are not supported yet",
-                        ));
+                        check_profile_format_version(meta.format_version)?;
+                        profile_parts.push(Arc::new(LiveProfilePart::new(
+                            meta.clone(),
+                            ProfilePartReader::open(dir, meta)?,
+                        )));
                     }
                 }
             }
@@ -1122,6 +1176,7 @@ impl Engine {
         ann_parts.sort_by_key(|p: &Arc<LiveAnnotationPart>| p.meta.part_id);
         log_parts.sort_by_key(|p: &Arc<LiveLogPart>| p.meta.part_id);
         metric_parts.sort_by_key(|p: &Arc<LiveMetricPart>| p.meta.part_id);
+        profile_parts.sort_by_key(|p: &Arc<LiveProfilePart>| p.meta.part_id);
 
         // Every refusal that can be made before the disk changes has been
         // made. A replaced node now loses its log, its parts and its node id,
@@ -1265,6 +1320,9 @@ impl Engine {
                     metric_frozen: None,
                     metric_active: Arc::default(),
                     metric_parts: Arc::new(metric_parts),
+                    profile_frozen: None,
+                    profile_active: Arc::default(),
+                    profile_parts: Arc::new(profile_parts),
                 },
                 active_bytes: 0,
                 active_oldest: None,
@@ -1372,14 +1430,14 @@ impl Engine {
     /// that format; the engine logs `[tag] + record`. `batches` are the same
     /// request already decoded, and must decode from `record` identically, as
     /// they are what replay will rebuild after a crash. The batches of one
-    /// record are all of the span table or all of the log table. The engine
+    /// record are all of one table (spans, logs, metric points or profile samples). The engine
     /// sets `arrival` (the record's log position) on every row, and on a log
     /// row also `seq`, the row's index in the record across its batches in
     /// order, starting at 0.
     ///
     /// Returns an error at once, without calling `on_durable` and without
     /// changing anything, when: `tag` has no registered decoder or a batch
-    /// is not a span batch or a log batch, or the batches are not all of one
+    /// is not a batch of one of the tables, or the batches are not all of one
     /// table ([`Error::InvalidArgument`]); the buffer
     /// or the log has too much waiting ([`Error::Unavailable`], retry later);
     /// the engine is shut down ([`Error::Unavailable`]); or it is in the
@@ -1431,8 +1489,8 @@ impl Engine {
                 payload: match table {
                     Table::Spans => Payload::Spans(batches),
                     Table::Logs => Payload::Logs(batches),
-                    // `table_of_record` refuses profile batches.
-                    Table::Metrics | Table::Profiles => Payload::Metrics(batches),
+                    Table::Metrics => Payload::Metrics(batches),
+                    Table::Profiles => Payload::Profiles(batches),
                 },
                 bytes,
                 done,
@@ -1670,13 +1728,20 @@ impl Engine {
         // (the row cap, the piece ceiling or the byte cap) is as settled as it
         // will get: not counted.
         let mut log_windows: HashMap<(i64, i64, PartKind), Vec<PartInfo>> = HashMap::new();
-        let logs = c.vis.log_parts.iter().map(|p| (&p.meta, PartKind::Logs));
+        // The frame count of a profile part is not in its metadata: it comes
+        // from the open reader.
+        let logs = c.vis.log_parts.iter().map(|p| (&p.meta, PartKind::Logs, 0));
         let metrics = c
             .vis
             .metric_parts
             .iter()
-            .map(|p| (&p.meta, PartKind::Metrics));
-        for (meta, kind) in logs.chain(metrics) {
+            .map(|p| (&p.meta, PartKind::Metrics, 0));
+        let profiles = c
+            .vis
+            .profile_parts
+            .iter()
+            .map(|p| (&p.meta, PartKind::Profiles, p.reader.frame_count()));
+        for (meta, kind, frames) in logs.chain(metrics).chain(profiles) {
             log_windows
                 .entry((meta.window_start_ns, meta.window_ns, kind))
                 .or_default()
@@ -1688,7 +1753,17 @@ impl Engine {
                     size_bytes: meta.size_bytes(),
                     pieces: meta.payload.pieces,
                     // A metric part's rows are points, which nothing caps.
-                    rows: if kind == PartKind::Logs { meta.rows } else { 0 },
+                    rows: if kind == PartKind::Metrics {
+                        0
+                    } else {
+                        meta.rows
+                    },
+                    stacks: if kind == PartKind::Profiles {
+                        meta.traces
+                    } else {
+                        0
+                    },
+                    frames,
                     level: meta.level,
                     live_for: Duration::ZERO,
                 });
@@ -1726,6 +1801,21 @@ impl Engine {
             metric_bytes: c.vis.metric_parts.iter().map(|p| p.meta.size_bytes()).sum(),
             metric_points: c.vis.metric_parts.iter().map(|p| p.meta.rows).sum(),
             metric_points_deduplicated: c.metric_points_deduplicated,
+            profiles_buffered: c
+                .vis
+                .profile_active
+                .iter()
+                .chain(c.vis.profile_frozen.iter().flat_map(|f| f.iter()))
+                .map(|b| b.num_rows())
+                .sum(),
+            profile_parts: c.vis.profile_parts.len(),
+            profile_bytes: c
+                .vis
+                .profile_parts
+                .iter()
+                .map(|p| p.meta.size_bytes())
+                .sum(),
+            profile_samples: c.vis.profile_parts.iter().map(|p| p.meta.rows).sum(),
             annotations_buffered: c
                 .vis
                 .ann_active
@@ -1844,13 +1934,14 @@ impl Inner {
         Ok(())
     }
 
-    /// True if the active buffer holds no spans, annotations, log rows or
-    /// metric points.
+    /// True if the active buffer holds no spans, annotations, log rows,
+    /// metric points or profile samples.
     pub(crate) fn buffer_is_empty(&self, c: &Core) -> bool {
         c.vis.active.is_empty()
             && c.vis.ann_active.is_empty()
             && c.vis.log_active.is_empty()
             && c.vis.metric_active.is_empty()
+            && c.vis.profile_active.is_empty()
     }
 
     /// Adds a record's content to the active buffer. `lsn` is the log
@@ -1903,6 +1994,19 @@ impl Inner {
                 let added = !batches.is_empty();
                 if added {
                     Arc::make_mut(&mut c.vis.metric_active).extend(batches);
+                }
+                added
+            }
+            Payload::Profiles(batches) => {
+                // No arrival or seq, as for metrics.
+                let batches: Vec<Arc<RecordBatch>> = batches
+                    .into_iter()
+                    .filter(|b| b.num_rows() > 0)
+                    .map(Arc::new)
+                    .collect();
+                let added = !batches.is_empty();
+                if added {
+                    Arc::make_mut(&mut c.vis.profile_active).extend(batches);
                 }
                 added
             }

@@ -19,12 +19,15 @@ use nwdb_manifest::{
     has_part_dirs, highest_part_dir_id,
 };
 use nwdb_segment::{
-    AnnotationReader, LogPartReader, MetricPartReader, PartReader, check_annotation_format_version,
-    check_log_format_version, check_metric_format_version,
+    AnnotationReader, LogPartReader, MetricPartReader, PartReader, ProfilePartReader,
+    check_annotation_format_version, check_log_format_version, check_metric_format_version,
+    check_profile_format_version,
 };
 use nwdb_store::{BlockCache, BucketVersionFiles, Counted, DeleteQueue, PartSet, Remote};
 
-use crate::engine::{Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart};
+use crate::engine::{
+    Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LiveProfilePart,
+};
 use crate::lock;
 
 /// How far above everything a process has seen its part ids start. A process
@@ -409,6 +412,7 @@ pub(crate) enum OpenedPart {
     Annotations(Arc<LiveAnnotationPart>),
     Logs(Arc<LiveLogPart>),
     Metrics(Arc<LiveMetricPart>),
+    Profiles(Arc<LiveProfilePart>),
 }
 
 /// Opens the part `meta` from its sources, after the format version it was
@@ -460,11 +464,15 @@ pub(crate) fn open_from_set(
                 local,
             )))
         }
-        // Profiles are wired in by the engine work; nothing writes them yet.
         PartKind::Profiles => {
-            return Err(Error::invalid_argument(
-                "profile parts are not supported yet",
-            ));
+            check_profile_format_version(meta.format_version)?;
+            let r = ProfilePartReader::open_from(files, meta)?;
+            OpenedPart::Profiles(Arc::new(LiveProfilePart::tiered(
+                meta.clone(),
+                r,
+                set.clone(),
+                local,
+            )))
         }
     })
 }

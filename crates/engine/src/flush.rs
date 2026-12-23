@@ -12,21 +12,24 @@ use std::sync::{Arc, MutexGuard};
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
-    Error, LogBatchBuilder, LogColumns, METRIC_WINDOW_NS, MetricBatchBuilder, MetricColumns,
-    PartMeta, Result, SpanBatchBuilder, SpanColumns, TraceId, metric_schema, part_dir_name,
-    points_schema, window_start,
+    Error, LogBatchBuilder, LogColumns, MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES,
+    MAX_PROFILE_PART_STACKS, METRIC_WINDOW_NS, MetricBatchBuilder, MetricColumns,
+    PROFILE_WINDOW_NS, PartMeta, ProfileColumns, Result, SpanBatchBuilder, SpanColumns, TraceId,
+    metric_schema, part_dir_name, points_schema, window_start,
 };
 use nwdb_manifest::Edit;
 use nwdb_segment::{
     Annotation, AnnotationReader, AnnotationWriter, LogPartReader, LogPartWriter,
-    MAX_LOG_PART_ROWS, MetricPartReader, MetricPartWriter, PartReader, PartWriter, SeriesRow,
-    WriterOptions,
+    MAX_LOG_PART_ROWS, MetricPartReader, MetricPartWriter, PartReader, PartWriter,
+    ProfilePartReader, ProfilePartWriter, SeriesRow, WriterOptions, profile_cuts_capped,
+    sorted_profile_rows,
 };
 use nwdb_store::PartSet;
 
 use crate::engine::{
-    AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LogBuf, MetricBuf,
-    Stage, WindowKey, annotation_windows, rebuilt, run_hook, window_order,
+    AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LiveProfilePart,
+    LogBuf, MetricBuf, ProfileBuf, Stage, WindowKey, annotation_windows, rebuilt, run_hook,
+    window_order,
 };
 use crate::lock;
 use crate::rows::group_traces;
@@ -46,6 +49,8 @@ struct Written<'a> {
     log_readers: Vec<Opened<LogPartReader>>,
     metric_metas: Vec<PartMeta>,
     metric_readers: Vec<Opened<MetricPartReader>>,
+    profile_metas: Vec<PartMeta>,
+    profile_readers: Vec<Opened<ProfilePartReader>>,
     /// Annotation records written into parts, and annotations dropped.
     ann_written: u64,
     ann_dropped: u64,
@@ -98,7 +103,7 @@ impl Inner {
     /// [`do_flush`](Self::do_flush) for a caller that already holds the flush
     /// gate (shutdown, for its final flush).
     pub(crate) fn flush_locked(&self, trim: bool) -> Result<()> {
-        let (frozen, ann_frozen, log_frozen, metric_frozen, lsn) = {
+        let (frozen, ann_frozen, log_frozen, metric_frozen, profile_frozen, lsn) = {
             let mut c = lock(&self.core);
             if let Some(f) = &c.fatal {
                 return Err(Error::fatal(f.clone()));
@@ -107,6 +112,7 @@ impl Inner {
                 || c.vis.ann_frozen.is_some()
                 || c.vis.log_frozen.is_some()
                 || c.vis.metric_frozen.is_some()
+                || c.vis.profile_frozen.is_some()
             {
                 // Freezing again would overwrite the buffer whose data may
                 // not be in a part, and the next commit would then cover
@@ -130,17 +136,33 @@ impl Inner {
             c.vis.log_frozen = Some(log_frozen.clone());
             let metric_frozen = std::mem::take(&mut c.vis.metric_active);
             c.vis.metric_frozen = Some(metric_frozen.clone());
+            let profile_frozen = std::mem::take(&mut c.vis.profile_active);
+            c.vis.profile_frozen = Some(profile_frozen.clone());
             c.frozen_bytes = std::mem::take(&mut c.active_bytes);
             c.active_oldest = None;
             c.flushing = true;
-            (frozen, ann_frozen, log_frozen, metric_frozen, c.applied_lsn)
+            (
+                frozen,
+                ann_frozen,
+                log_frozen,
+                metric_frozen,
+                profile_frozen,
+                c.applied_lsn,
+            )
         };
 
         // A panic after the freeze must not unwind past this point with the
         // frozen buffer in place: it is a fatal error, and a restart recovers
         // from the log.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            self.write_and_commit(&frozen, &ann_frozen, &log_frozen, &metric_frozen, lsn)
+            self.write_and_commit(
+                &frozen,
+                &ann_frozen,
+                &log_frozen,
+                &metric_frozen,
+                &profile_frozen,
+                lsn,
+            )
         }))
         .unwrap_or_else(|panic| {
             Err(Error::fatal(format!(
@@ -163,12 +185,14 @@ impl Inner {
                     log_readers,
                     metric_metas,
                     metric_readers,
+                    profile_metas,
+                    profile_readers,
                     ann_written,
                     ann_dropped,
                     metric_duplicates,
                     gate,
                 } = written;
-                let (old_parts, old_split, old_ann, old_logs, old_metrics) = {
+                let (old_parts, old_split, old_ann, old_logs, old_metrics, old_profiles) = {
                     let c = lock(&self.core);
                     (
                         c.vis.parts.clone(),
@@ -176,6 +200,7 @@ impl Inner {
                         c.vis.ann_parts.clone(),
                         c.vis.log_parts.clone(),
                         c.vis.metric_parts.clone(),
+                        c.vis.profile_parts.clone(),
                     )
                 };
                 let none = HashSet::new();
@@ -209,6 +234,16 @@ impl Inner {
                             Arc::new(LiveMetricPart::with_set(meta, reader, set))
                         }),
                 );
+                let profile_parts = rebuilt(
+                    &old_profiles,
+                    &none,
+                    profile_metas
+                        .into_iter()
+                        .zip(profile_readers)
+                        .map(|(meta, (reader, set))| {
+                            Arc::new(LiveProfilePart::with_set(meta, reader, set))
+                        }),
+                );
                 let ann_windows = Arc::new(annotation_windows(&ann_parts));
                 let added = metas
                     .into_iter()
@@ -230,6 +265,8 @@ impl Inner {
                     c.vis.log_frozen = None;
                     c.vis.metric_parts = Arc::new(metric_parts);
                     c.vis.metric_frozen = None;
+                    c.vis.profile_parts = Arc::new(profile_parts);
+                    c.vis.profile_frozen = None;
                     c.annotations_written += ann_written;
                     c.annotations_dropped += ann_dropped;
                     c.metric_points_deduplicated += metric_duplicates;
@@ -281,6 +318,10 @@ impl Inner {
                     points.extend(c.vis.metric_active.iter().cloned());
                     c.vis.metric_active = Arc::new(points);
                     c.vis.metric_frozen = None;
+                    let mut samples: Vec<_> = profile_frozen.as_ref().clone();
+                    samples.extend(c.vis.profile_active.iter().cloned());
+                    c.vis.profile_active = Arc::new(samples);
+                    c.vis.profile_frozen = None;
                     c.active_bytes += std::mem::take(&mut c.frozen_bytes);
                 }
                 Err(e)
@@ -438,6 +479,7 @@ impl Inner {
         ann_frozen: &AnnBuf,
         log_frozen: &LogBuf,
         metric_frozen: &MetricBuf,
+        profile_frozen: &ProfileBuf,
         lsn: u64,
     ) -> Result<Written<'_>> {
         run_hook(&self.opts.stage_hook, Stage::FlushFrozen)?;
@@ -486,11 +528,27 @@ impl Inner {
         let (metric_refs, metric_duplicates) = sorted_metric_points(&metric_cols);
         let metric_cuts = metric_cuts(&metric_refs);
 
+        let profile_cols = profile_frozen
+            .iter()
+            .map(|b| ProfileColumns::try_new(b))
+            .collect::<Result<Vec<_>>>()?;
+        let profile_refs = sorted_profile_rows(&profile_cols, PROFILE_WINDOW_NS);
+        let profile_cuts = profile_cuts_capped(
+            &profile_cols,
+            &profile_refs,
+            PROFILE_WINDOW_NS,
+            profile_part_caps(),
+        );
+
         // Ids come from the manifest and are never reused, even by a retry
         // after an error. Span parts take the first ids, then annotation
-        // parts, log parts and metric parts.
+        // parts, log parts, metric parts and profile parts.
         let mut ids = self.reserve_part_ids(
-            (windows.len() + ann_by_window.len() + log_cuts.len() + metric_cuts.len()) as u64,
+            (windows.len()
+                + ann_by_window.len()
+                + log_cuts.len()
+                + metric_cuts.len()
+                + profile_cuts.len()) as u64,
         )?;
         let mut metas: Vec<PartMeta> = Vec::new();
         let mut readers: Vec<Opened<PartReader>> = Vec::new();
@@ -500,6 +558,8 @@ impl Inner {
         let mut log_readers: Vec<Opened<LogPartReader>> = Vec::new();
         let mut metric_metas: Vec<PartMeta> = Vec::new();
         let mut metric_readers: Vec<Opened<MetricPartReader>> = Vec::new();
+        let mut profile_metas: Vec<PartMeta> = Vec::new();
+        let mut profile_readers: Vec<Opened<ProfilePartReader>> = Vec::new();
         let mut ann_written = 0u64;
         let mut gate = None;
         let mut upload_started = false;
@@ -608,6 +668,27 @@ impl Inner {
                 )?);
                 run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
             }
+            for (w, range) in &profile_cuts {
+                let id = ids
+                    .next()
+                    .expect("an id was reserved for each profile part");
+                let mut writer = ProfilePartWriter::create(
+                    &self.parts_dir,
+                    id,
+                    *w,
+                    PROFILE_WINDOW_NS,
+                    self.writer_options(),
+                )?;
+                writer.write(&profile_cols, &profile_refs[range.clone()])?;
+                profile_metas.push(writer.finish(0)?);
+                let m = profile_metas.last().expect("just pushed");
+                profile_readers.push(self.open_new(
+                    m,
+                    |dir| ProfilePartReader::open(dir, m),
+                    |f| ProfilePartReader::open_from(f, m),
+                )?);
+                run_hook(&self.opts.stage_hook, Stage::PartWritten)?;
+            }
             run_hook(&self.opts.stage_hook, Stage::AllPartsWritten)?;
             // Bucket mode: every file is in the bucket before the manifest
             // names the parts, and before the publish gate is taken, so a slow
@@ -619,6 +700,7 @@ impl Inner {
                     .chain(&ann_metas)
                     .chain(&log_metas)
                     .chain(&metric_metas)
+                    .chain(&profile_metas)
                     .collect();
                 self.upload_parts(remote.as_ref(), &all)?;
                 run_hook(&self.opts.stage_hook, Stage::Uploaded)?;
@@ -646,6 +728,7 @@ impl Inner {
                     .chain(&ann_metas)
                     .chain(&log_metas)
                     .chain(&metric_metas)
+                    .chain(&profile_metas)
                     .cloned()
                     .collect(),
                 wal_flushed_lsn: Some(lsn),
@@ -664,6 +747,8 @@ impl Inner {
                 log_readers,
                 metric_metas,
                 metric_readers,
+                profile_metas,
+                profile_readers,
                 ann_written,
                 ann_dropped,
                 metric_duplicates,
@@ -680,6 +765,7 @@ impl Inner {
                         .chain(&ann_metas)
                         .chain(&log_metas)
                         .chain(&metric_metas)
+                        .chain(&profile_metas)
                     {
                         let _ =
                             std::fs::remove_dir_all(self.parts_dir.join(part_dir_name(m.part_id)));
@@ -690,6 +776,7 @@ impl Inner {
                             .chain(&ann_metas)
                             .chain(&log_metas)
                             .chain(&metric_metas)
+                            .chain(&profile_metas)
                             .flat_map(crate::bucket::keys_of)
                             .collect();
                         self.delete_uploaded(&keys);
@@ -720,6 +807,37 @@ pub(crate) fn log_part_rows() -> usize {
 #[cfg(not(test))]
 pub(crate) fn log_part_rows() -> usize {
     MAX_LOG_PART_ROWS as usize
+}
+
+// A flush cuts a window of profile samples into several parts above the
+// segment crate's caps on samples, stacks and frames, which its writer refuses
+// to pass; compaction does not plan a merge above them.
+#[cfg(test)]
+thread_local! {
+    /// Replaces the caps on this thread, so a test need not flush millions of
+    /// rows.
+    pub(crate) static PROFILE_PART_CAPS: std::cell::Cell<(u64, u64, u64)> = const {
+        std::cell::Cell::new((
+            MAX_PROFILE_PART_SAMPLES,
+            MAX_PROFILE_PART_STACKS,
+            MAX_PROFILE_PART_FRAMES,
+        ))
+    };
+}
+
+/// The most samples, stacks and frames of a profile part.
+#[cfg(test)]
+pub(crate) fn profile_part_caps() -> (u64, u64, u64) {
+    PROFILE_PART_CAPS.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+pub(crate) fn profile_part_caps() -> (u64, u64, u64) {
+    (
+        MAX_PROFILE_PART_SAMPLES,
+        MAX_PROFILE_PART_STACKS,
+        MAX_PROFILE_PART_FRAMES,
+    )
 }
 
 /// Where a buffered log row is and what it sorts by: 32 bytes a row, which

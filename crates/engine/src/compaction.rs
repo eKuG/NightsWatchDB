@@ -13,7 +13,7 @@
 //!   never about the event time of the data, which may be loaded long after it
 //!   happened.
 //!
-//! Span parts, annotation parts, log parts and metric parts are never merged
+//! Span, annotation, log, metric and profile parts are never merged
 //! together: the policy groups parts by kind and window, and what it says about
 //! a window it says about one kind of it.
 //!
@@ -30,6 +30,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nwdb_core::{Error, PartKind, Result};
+
+use crate::flush::profile_part_caps;
 
 /// Settings of compaction, [`EngineOptions::compaction`](crate::EngineOptions).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +130,10 @@ pub(crate) struct PartInfo {
     /// Rows the part holds, for a log part; zero for the other kinds, which
     /// have no cap on rows (metric parts included).
     pub rows: u64,
+    /// Distinct stacks a profile part holds; zero for the other kinds.
+    pub stacks: u64,
+    /// Distinct frames a profile part holds; zero for the other kinds.
+    pub frames: u64,
     /// Compaction level: 0 for a flush, one more than the highest input for
     /// a merge.
     pub level: u8,
@@ -167,7 +173,7 @@ pub(crate) type MergeKey = (i64, i64, PartKind);
 /// Chooses the merge to do now, or none. `skip` names the (window, kind)
 /// pairs that must not be chosen (backing off or damaged). Among the ones that
 /// qualify the one with the most parts goes first, the oldest window on a tie
-/// (spans, annotations, logs, metrics within one window).
+/// (spans, annotations, logs, metrics and profiles within one window).
 ///
 /// `max_rows` is the most rows one log part holds (a part is searched with a
 /// limit on the rows of a leaf, so a larger one could not be): inputs whose
@@ -282,6 +288,15 @@ fn window_plan<'a>(
     } else {
         (Rule::Tiered, tiered_run(opts, sorted, metrics)?)
     };
+    // Profile parts have their own caps, on samples (their rows), stacks and
+    // frames. The sums overstate what the merged part holds, which shares
+    // stacks and frames, so they only stop absurd merges.
+    let profiles = sorted.first().is_some_and(|p| p.kind == PartKind::Profiles);
+    let (max_rows, max_stacks, max_frames) = if profiles {
+        profile_part_caps()
+    } else {
+        (max_rows, u64::MAX, u64::MAX)
+    };
     let candidates = chosen.clone();
     while chosen.len() >= 2 {
         let sum = |f: fn(&PartInfo) -> u64| chosen.iter().map(|p| f(p)).sum::<u64>();
@@ -292,6 +307,10 @@ fn window_plan<'a>(
         };
         let out = if sum(|p| p.rows) > max_rows {
             most(|p| p.rows)
+        } else if sum(|p| p.stacks) > max_stacks {
+            most(|p| p.stacks)
+        } else if sum(|p| p.frames) > max_frames {
+            most(|p| p.frames)
         } else if sum(|p| p.pieces) > max_pieces {
             most(|p| p.pieces)
         } else if sum(|p| p.size_bytes) > opts.max_input_bytes {
@@ -307,7 +326,8 @@ fn window_plan<'a>(
     if metrics {
         return None;
     }
-    legal_pair(opts, &candidates, max_pieces, max_rows).map(|pair| (rule, pair))
+    let caps = (max_rows, max_stacks, max_frames);
+    legal_pair(opts, &candidates, max_pieces, caps).map(|pair| (rule, pair))
 }
 
 /// The two of `candidates` (smallest first, at most `max_parts` of them) that
@@ -317,13 +337,15 @@ fn legal_pair<'a>(
     opts: &CompactionOptions,
     candidates: &[&'a PartInfo],
     max_pieces: u64,
-    max_rows: u64,
+    (max_rows, max_stacks, max_frames): (u64, u64, u64),
 ) -> Option<Vec<&'a PartInfo>> {
     let mut best: Option<(u64, usize, usize)> = None;
     for (i, a) in candidates.iter().enumerate() {
         for (j, b) in candidates.iter().enumerate().skip(i + 1) {
             let bytes = a.size_bytes.saturating_add(b.size_bytes);
             let fits = a.rows.saturating_add(b.rows) <= max_rows
+                && a.stacks.saturating_add(b.stacks) <= max_stacks
+                && a.frames.saturating_add(b.frames) <= max_frames
                 && a.pieces.saturating_add(b.pieces) <= max_pieces
                 && bytes <= opts.max_input_bytes;
             if fits && best.is_none_or(|(least, ..)| bytes < least) {
@@ -390,6 +412,8 @@ mod tests {
             size_bytes: size,
             pieces: 0,
             rows: 0,
+            stacks: 0,
+            frames: 0,
             level: 0,
             live_for: Duration::from_secs(live_secs),
         }
@@ -1219,5 +1243,33 @@ mod tests {
         eprintln!("metric parts: {ratio:.2} bytes rewritten per byte, at most {most_parts} parts");
         assert!(ratio <= 7.0, "{ratio}");
         assert!(most_parts <= 3 * 7 + 4, "{most_parts}");
+    }
+
+    /// A profile window is capped by the sums of its samples, stacks and
+    /// frames; the other kinds are not.
+    #[test]
+    fn profile_inputs_over_a_cap_are_not_chosen() {
+        use nwdb_core::{
+            MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS,
+        };
+        let o = CompactionOptions::default();
+        for (rows, stacks, frames) in [
+            (MAX_PROFILE_PART_SAMPLES, 0, 0),
+            (0, MAX_PROFILE_PART_STACKS, 0),
+            (0, 0, MAX_PROFILE_PART_FRAMES),
+        ] {
+            let part = |id, extra| PartInfo {
+                kind: PartKind::Profiles,
+                rows: rows / 2 + extra,
+                stacks: stacks / 2 + extra,
+                frames: frames / 2 + extra,
+                ..p(id, 0, 10, 999)
+            };
+            let fits = [part(1, 0), part(2, 0)];
+            assert!(choose(&o, &fits, u64::MAX, &|_| false).is_some());
+            let over = [part(1, 0), part(2, 1)];
+            assert!(choose(&o, &over, u64::MAX, &|_| false).is_none());
+            assert!(!can_merge_more(&o, &over, u64::MAX, u64::MAX));
+        }
     }
 }

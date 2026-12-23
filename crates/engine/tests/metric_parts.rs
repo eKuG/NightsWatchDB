@@ -3,6 +3,7 @@
 //! wherever the point is.
 
 mod common;
+mod profile_support;
 mod support;
 
 use std::collections::BTreeMap;
@@ -15,6 +16,7 @@ use common::*;
 use nwdb_core::{Error, METRIC_WINDOW_NS, PartKind};
 use nwdb_engine::{Engine, MetricFn, Snapshot, Stage};
 use nwdb_segment::MetricPartReader;
+use profile_support::*;
 use support::{disk_state, tree};
 
 const W: i64 = METRIC_WINDOW_NS;
@@ -508,7 +510,7 @@ fn mixed_signals_in_one_wal_replay_to_the_same_answers() {
     let everything = |e: &Engine| {
         let s = e.snapshot();
         format!(
-            "{}{:?}\n{:?}\n{}",
+            "{}{:?}\n{:?}\n{}\n{:?}",
             answers(&s),
             s.list_traces(&list_all()).unwrap(),
             page_all_logs(&s, &all_logs())
@@ -516,16 +518,18 @@ fn mixed_signals_in_one_wal_replay_to_the_same_answers() {
                 .map(|r| r.1)
                 .collect::<Vec<_>>(),
             answer_text(&query_all(&s, "c", (0, 3 * W, W), MetricFn::Increase).unwrap()),
+            everywhere(e),
         )
     };
     for flush_between in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let e = open(opts(dir.path()));
+        let e = open_profiles(opts(dir.path()));
         let points = spread();
         for (i, chunk) in points.chunks(4).enumerate() {
             ingest(&e, &one(i as u128 + 1)).unwrap();
             ingest_metrics(&e, chunk, 3).unwrap();
             ingest_logs(&e, &[TLog::new(i as i64)], 0).unwrap();
+            ingest_profiles(&e, &samples(i as i64 * W / 2 + 1, 2)).unwrap();
             ingest_metrics(
                 &e,
                 &[TMetric::counter(
@@ -544,7 +548,7 @@ fn mixed_signals_in_one_wal_replay_to_the_same_answers() {
         }
         let want = everything(&e);
         drop(e);
-        let e = open(opts(dir.path()));
+        let e = open_profiles(opts(dir.path()));
         assert_eq!(everything(&e), want, "flush between: {flush_between}");
         e.flush().unwrap();
         assert_eq!(
@@ -767,7 +771,7 @@ fn kinds_by_window(dir: &std::path::Path) -> BTreeMap<i64, Vec<PartKind>> {
 fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
     let dir = tempfile::tempdir().unwrap();
     let now = Arc::new(AtomicI64::new(0));
-    let e = open(retention_opts(dir.path(), &now));
+    let e = open_profiles(retention_opts(dir.path(), &now));
     ingest(
         &e,
         &[
@@ -791,6 +795,7 @@ fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
         0,
     )
     .unwrap();
+    ingest_profiles(&e, &[samples(10, 1), samples(5 * W + 10, 1)].concat()).unwrap();
     e.flush().unwrap();
     // A second metric part in the window that expires.
     ingest_metrics(&e, &[TMetric::gauge("g", "b", 20, 3)], 0).unwrap();
@@ -799,8 +804,11 @@ fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
     assert_eq!(
         kinds_by_window(dir.path()),
         BTreeMap::from([
-            (0, vec![Spans, Annotations, Logs, Metrics, Metrics]),
-            (5 * W, vec![Spans, Annotations, Logs, Metrics]),
+            (
+                0,
+                vec![Spans, Annotations, Logs, Metrics, Metrics, Profiles]
+            ),
+            (5 * W, vec![Spans, Annotations, Logs, Metrics, Profiles]),
         ])
     );
     let (before, _) = disk_state(dir.path());
@@ -817,7 +825,7 @@ fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
     assert!(unreferenced.is_empty(), "{unreferenced:?}");
     assert_eq!(
         kinds_by_window(dir.path()),
-        BTreeMap::from([(5 * W, vec![Spans, Annotations, Logs, Metrics])])
+        BTreeMap::from([(5 * W, vec![Spans, Annotations, Logs, Metrics, Profiles])])
     );
     let s = e.stats();
     assert_eq!(
@@ -826,11 +834,13 @@ fn retention_removes_metric_parts_with_the_others_in_one_manifest_version() {
             s.annotation_parts,
             s.log_parts,
             s.metric_parts,
+            s.profile_parts,
             s.retention_parts_removed
         ),
-        (1, 1, 1, 1, 5)
+        (1, 1, 1, 1, 1, 6)
     );
     assert_eq!((s.metric_points, s.metrics_buffered), (1, 0));
+    assert_eq!(everywhere(&e), samples(5 * W + 10, 1));
     assert_eq!(s.metric_bytes, metric_metas(dir.path())[0].size_bytes());
     let count = query_all(&e.snapshot(), "g", (0, 6 * W, 6 * W), MetricFn::Count).unwrap();
     assert_eq!((count.cells, count.points_read), (vec![Some(1.0)], 1));
