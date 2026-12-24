@@ -569,6 +569,33 @@ fn a_resource_that_is_too_big_or_points_nowhere_refuses_its_profiles() {
 }
 
 #[test]
+fn a_service_name_over_1024_bytes_refuses_the_profiles_of_its_resource() {
+    let named = |n: usize| {
+        Some(Resource {
+            attributes: vec![kv("service.name", str_val(&"s".repeat(n)))],
+            ..Resource::default()
+        })
+    };
+    let mut r = Req::new();
+    r.resource = named(1025);
+    let stack = r.stack(&["main"]);
+    r.add_cpu(vec![sample(stack, 1)]);
+    r.add_cpu(vec![sample(stack, 2)]);
+    let mut request = r.request();
+    let mut next = request.resource_profiles[0].clone();
+    next.resource = named(1024);
+    next.scope_profiles[0].profiles.truncate(1);
+    request.resource_profiles.push(next);
+    let (rows, stats) = decode(&request.encode_to_vec());
+    assert_eq!((stats.profiles, stats.rejected, stats.rows), (1, 2, 1));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        refusal(&stats),
+        "profile 1 of the request: its service.name is over 1,024 bytes"
+    );
+}
+
+#[test]
 fn a_request_cut_short_is_damaged_and_gives_nothing() {
     let mut r = Req::new();
     let stack = r.stack(&["main"]);

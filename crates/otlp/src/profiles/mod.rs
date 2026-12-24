@@ -67,6 +67,9 @@ const VALUE_COST: usize = 96;
 const MAX_ORIGIN_BYTES: usize = 64 * 1024;
 /// Longest sample type, period type or unit.
 const MAX_TYPE_BYTES: usize = 1024;
+/// Longest `service.name`: every directory entry of a part and every row of
+/// a list of types carries it.
+const MAX_SERVICE_BYTES: usize = 1024;
 /// What a frame stored in a batch is charged: its entry and its offset in
 /// buffers that double, its place in the table of ids, and its id.
 const FRAME_COST: usize = 2 * FRAME_ENTRY_BYTES + 3 * 8 + entry_cost::<[u8; 16], u32>() + 3 * 16;
@@ -496,10 +499,14 @@ impl<'a> Walk<'a> {
         if schema_url.is_some_and(|u| u.len() > MAX_ORIGIN_BYTES) {
             refused = Some(TOO_BIG_ORIGIN);
         }
-        let service = match plain.as_deref() {
+        let mut service = match plain.as_deref() {
             Some(r) if refused.is_none() => service_name(r).at("resource")?,
             _ => None,
         };
+        if service.is_some_and(|s| s.len() > MAX_SERVICE_BYTES) {
+            refused = Some("its service.name is over 1,024 bytes");
+            service = None;
+        }
         let mut level = Level {
             origin: Origin {
                 resource: plain.as_deref(),

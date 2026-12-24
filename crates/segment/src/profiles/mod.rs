@@ -20,9 +20,10 @@ mod writer;
 pub use merge::merge_profile_parts;
 #[doc(hidden)]
 pub use merge::merge_profile_parts_capped;
-pub use reader::ProfilePartReader;
+pub use reader::{ProfileEntries, ProfilePartReader};
 pub use writer::ProfilePartWriter;
 
+use crate::blocks::Key;
 use crate::blocks::{i64_at, u32_at, u64_at};
 use crate::index::FileChecksum;
 use arrow_array::RecordBatch;
@@ -66,6 +67,28 @@ pub(crate) const SLICE_HEADER_BYTES: usize = 3;
 /// The most bytes of one directory entry: far above what a service name of
 /// 64 KiB and types and units of 1 KiB take.
 pub(crate) const MAX_ENTRY_BYTES: usize = 1 << 20;
+
+/// Which entries of a directory to read. A service of no name and one named
+/// `""` are different, and the first of the two sorts before the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceFilter<'a> {
+    /// Every entry.
+    All,
+    /// The entries of exactly this `service_name`.
+    Named(&'a str),
+    /// The entries of samples with no `service_name`.
+    Unnamed,
+}
+
+/// The key of a directory record: the start of the service name. No name and
+/// `""` share it.
+pub(crate) fn service_key(service: Option<&str>) -> Key {
+    let name = service.unwrap_or("").as_bytes();
+    let mut key = [0u8; 16];
+    let n = name.len().min(16);
+    key[..n].copy_from_slice(&name[..n]);
+    key
+}
 
 // Magic and version, part id and window, five counts, two times, three files
 // of 12 bytes, the table checksum, three tails of 12 bytes and the footer's
@@ -487,19 +510,20 @@ impl FrameIds {
 }
 
 /// One run of the samples of a part: the samples of one service, sample type
-/// and unit, period type and unit and period.
+/// and unit, period type and unit and period. Entries that follow each other
+/// share the names they have in common, so a clone copies no text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileEntry {
     /// `service_name`.
-    pub service_name: Option<String>,
+    pub service_name: Option<Arc<str>>,
     /// Sample type name.
-    pub sample_type: String,
+    pub sample_type: Arc<str>,
     /// Sample type unit.
-    pub sample_unit: String,
+    pub sample_unit: Arc<str>,
     /// Period type name.
-    pub period_type: String,
+    pub period_type: Arc<str>,
     /// Period type unit.
-    pub period_unit: String,
+    pub period_unit: Arc<str>,
     /// Events between two samples.
     pub period: i64,
     /// Row of its first sample in `samples.parquet`.
@@ -576,27 +600,38 @@ impl ProfileEntry {
         out.extend_from_slice(&self.times.to_le_bytes());
     }
 
-    /// Reads the record at the start of `raw` and moves `raw` past it.
-    pub(crate) fn decode(raw: &mut &[u8]) -> Option<Self> {
+    /// Reads the record at the start of `raw` and moves `raw` past it. A name
+    /// equal to that of `before` is shared with it, not copied.
+    pub(crate) fn decode(raw: &mut &[u8], before: Option<&Self>) -> Option<Self> {
         fn take<'a>(raw: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (head, rest) = raw.split_at_checked(n)?;
             *raw = rest;
             Some(head)
         }
-        fn text(raw: &mut &[u8]) -> Option<String> {
+        fn text<'a>(raw: &mut &'a [u8]) -> Option<&'a str> {
             let n = u32_at(take(raw, 4)?, 0) as usize;
-            String::from_utf8(take(raw, n)?.to_vec()).ok()
+            std::str::from_utf8(take(raw, n)?).ok()
+        }
+        fn share(s: &str, before: Option<&Arc<str>>) -> Arc<str> {
+            match before {
+                Some(b) if **b == *s => b.clone(),
+                _ => s.into(),
+            }
         }
         let present = take(raw, 1)?[0];
         let service = text(raw)?;
         if present > 1 || (present == 0 && !service.is_empty()) {
             return None;
         }
-        let (sample_type, sample_unit) = (text(raw)?, text(raw)?);
-        let (period_type, period_unit) = (text(raw)?, text(raw)?);
+        let service =
+            (present == 1).then(|| share(service, before.and_then(|b| b.service_name.as_ref())));
+        let sample_type = share(text(raw)?, before.map(|b| &b.sample_type));
+        let sample_unit = share(text(raw)?, before.map(|b| &b.sample_unit));
+        let period_type = share(text(raw)?, before.map(|b| &b.period_type));
+        let period_unit = share(text(raw)?, before.map(|b| &b.period_unit));
         let n = take(raw, 88)?;
         Some(Self {
-            service_name: (present == 1).then_some(service),
+            service_name: service,
             sample_type,
             sample_unit,
             period_type,

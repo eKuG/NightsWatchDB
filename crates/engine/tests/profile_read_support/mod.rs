@@ -521,9 +521,9 @@ pub fn got_types(list: &[ProfileType]) -> Vec<Type> {
         .map(|t| {
             assert_eq!(t.additive, t.sum.is_some());
             (
-                t.service.clone().unwrap_or_default(),
-                t.sample_type.clone(),
-                t.unit.clone(),
+                t.service.as_deref().unwrap_or_default().to_string(),
+                t.sample_type.to_string(),
+                t.unit.to_string(),
                 t.period,
                 t.rows,
                 t.first_ns,

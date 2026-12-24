@@ -677,7 +677,9 @@ unit over 1,024 bytes; a sample with neither values nor timestamps, or with
 different numbers of both; a time, duration or their sum past `i64::MAX`; a sum
 of values past 64 bits; no time at all; a link id of a wrong length; an
 attribute or attribute set over 64 KiB, or a value nested 64 deep; a resource,
-scope or schema URL over 64 KiB; the output bound. Function, system and file
+scope or schema URL over 64 KiB; a resource whose `service.name` is over 1,024
+bytes (every profile under it, the other resources of the request are stored);
+the output bound. Function, system and file
 names over 4 KiB are cut. Damaged protobuf fails the whole request, and so does
 invalid UTF-8 in an inline resource key, the scope name or version, or a schema
 URL, as in the other decoders.

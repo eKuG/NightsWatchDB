@@ -4,11 +4,11 @@ use super::writer::Sample;
 use super::{
     ENTRY_GOES_ON, ENTRY_SLICE_BYTES, ENTRY_START, FOOTER_BYTES, Footer, MAGIC, MAX_ENTRY_BYTES,
     PROFILE_FRAMES_FILE, PROFILE_INDEX_FILE, PROFILE_SAMPLES_FILE, PROFILE_STACKS_FILE,
-    ProfileEntry, ProfileSortKey, SLICE_HEADER_BYTES, check_profile_format_version, observations,
-    profile_col, profile_frame_at, profile_frames_schema, profile_samples_schema,
-    profile_stacks_schema,
+    ProfileEntry, ProfileSortKey, SLICE_HEADER_BYTES, ServiceFilter, check_profile_format_version,
+    observations, profile_col, profile_frame_at, profile_frames_schema, profile_samples_schema,
+    profile_stacks_schema, service_key,
 };
-use crate::blocks::{Blocks, u32_at};
+use crate::blocks::{Blocks, Key, u32_at};
 use crate::held::Held;
 use crate::reader::Table;
 use arrow_array::cast::AsArray;
@@ -21,6 +21,7 @@ use nwdb_core::{
     DirFiles, Error, MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES, MAX_PROFILE_PART_STACKS,
     Origin, PartFiles, PartKind, PartMeta, Result, col, frame_id, stack_id,
 };
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -44,8 +45,8 @@ fn bad_frames(msg: impl std::fmt::Display) -> Error {
 /// Rows read at a time when `verify` goes over a table.
 const VERIFY_ROWS: u64 = 8_192;
 
-/// Reads one profile part. The directory is held in memory; a read of a table
-/// goes to the files.
+/// Reads one profile part. Of the directory only the table of its blocks is
+/// held, 36 bytes a block; entries and table rows are read from the files.
 ///
 /// # Cost of a read
 ///
@@ -62,7 +63,7 @@ pub struct ProfilePartReader {
     dir: PathBuf,
     meta: PartMeta,
     footer: Footer,
-    entries: Vec<ProfileEntry>,
+    blocks: Blocks,
     samples: Table,
     stacks: Table,
     frames: Table,
@@ -79,13 +80,13 @@ impl ProfilePartReader {
     /// Checks, each failure being [`Error::Corrupt`] naming the file: the kind
     /// and format version of `meta`; the magic, format version and checksum of
     /// the footer of `profiles.idx`; that part id, window, counts and times are
-    /// those of `meta`; the block table and every block of the directory, whose
-    /// entries must be in order, chain from row 0 to the sample count and lie
-    /// in the window; and for each table its length, the checksum of its tail
+    /// those of `meta`; the block table of the directory; and for each table its length, the checksum of its tail
     /// (page indexes and Parquet footer), its exact schema and its row count.
     ///
-    /// Reads the footer, the block table, the directory blocks and the tail of
-    /// each table. No data page of a table is read: damage there is found when
+    /// Reads the footer, the block table and the tail of each table. No block
+    /// of the directory is read, so its entries are checked when
+    /// [`entries`](Self::entries) reads them, and their count only by
+    /// [`verify`](Self::verify). No data page of a table is read: damage there is found when
     /// the page does not decode, or by [`verify`](Self::verify).
     pub fn open_from(files: &dyn PartFiles, meta: &PartMeta) -> Result<Self> {
         if meta.kind != PartKind::Profiles {
@@ -169,7 +170,6 @@ impl ProfilePartReader {
             footer.blocks,
             footer.table_crc,
         )?;
-        let entries = read_entries(&blocks, &footer)?;
 
         let held = Held::new(files);
         let tables = [
@@ -223,7 +223,7 @@ impl ProfilePartReader {
             samples: open(samples, 0)?,
             stacks: open(stacks, 1)?,
             frames: open(frames, 2)?,
-            entries,
+            blocks,
             footer,
         })
     }
@@ -238,10 +238,37 @@ impl ProfilePartReader {
         &self.meta
     }
 
-    /// The directory: one entry for each run of equal service, types, units
-    /// and period, in the order of the samples. Held in memory.
-    pub fn entries(&self) -> &[ProfileEntry] {
-        &self.entries
+    /// The directory entries `service` asks for, in the order of the samples:
+    /// one for each run of equal service, types, units and period. Blocks are
+    /// read as the iterator advances, one decoded block and the entry in hand
+    /// being all it holds, and with a service named only the blocks that can
+    /// hold it are read. Damage is found when its block is read: the entries
+    /// before it come out, then the error, and the iterator ends.
+    pub fn entries<'a>(&'a self, service: ServiceFilter<'a>) -> ProfileEntries<'a> {
+        let key = match service {
+            ServiceFilter::All => None,
+            ServiceFilter::Named(name) => Some(service_key(Some(name))),
+            ServiceFilter::Unnamed => Some(service_key(None)),
+        };
+        let (lo, hi) = self.blocks.range(key);
+        ProfileEntries {
+            blocks: &self.blocks,
+            footer: &self.footer,
+            service,
+            start: lo,
+            next: lo,
+            end: hi,
+            comp: Vec::new(),
+            raw: Vec::new(),
+            at: 0,
+            pending: Vec::new(),
+            // The block before holds smaller keys than the one asked for, so
+            // an entry that runs on from it is not asked for.
+            skipping: lo > 0,
+            first_key: None,
+            before: None,
+            done: false,
+        }
     }
 
     /// Number of samples.
@@ -406,7 +433,10 @@ impl ProfilePartReader {
         let f = &self.footer;
         let mut used = 0u64;
         let (mut min_start, mut max_time) = (i64::MAX, i64::MIN);
-        for e in &self.entries {
+        let mut count = 0u64;
+        for e in self.entries(ServiceFilter::All) {
+            let e = &e?;
+            count += 1;
             let mut got = ProfileEntry {
                 min_time_ns: i64::MAX,
                 max_time_ns: i64::MIN,
@@ -471,6 +501,12 @@ impl ProfilePartReader {
             }
             min_start = min_start.min(got.min_start_ns);
             max_time = max_time.max(got.max_time_ns);
+        }
+        if count != f.entries {
+            return Err(bad(format!(
+                "the directory holds {count} entries, the footer says {}",
+                f.entries
+            )));
         }
         if used != f.stacks {
             return Err(bad_stacks("a stack that no sample uses"));
@@ -582,85 +618,168 @@ fn slices<'a>(
     Ok(table.read_slices(rows, projection, LOOKUP_SLICE_ROWS))
 }
 
-/// Loads the directory block by block and reads its entries, stopping at the
-/// first that is wrong: each record is a marker (an entry starts, or goes on),
-/// a `u16` length and that many bytes, and a slice shorter than
-/// [`ENTRY_SLICE_BYTES`] ends its entry. Checks the order of the entries, that
-/// their rows chain from 0 to the sample count, that their times are in the
-/// window and that there are as many as the footer says.
-fn read_entries(blocks: &Blocks, footer: &Footer) -> Result<Vec<ProfileEntry>> {
-    let (mut comp, mut raw, mut pending) = (Vec::new(), Vec::new(), Vec::new());
-    let mut entries: Vec<ProfileEntry> = Vec::new();
-    let mut rows = 0u64;
-    let mut take = |pending: &mut Vec<u8>, entries: &mut Vec<ProfileEntry>| -> Result<()> {
-        let mut rest = pending.as_slice();
-        let e = ProfileEntry::decode(&mut rest)
-            .filter(|_| rest.is_empty())
-            .ok_or_else(|| bad("an entry is damaged"))?;
-        let in_window = |t: i64| {
-            t.checked_sub(footer.window_start_ns)
-                .is_some_and(|d| (0..footer.window_ns).contains(&d))
-        };
-        let ok = e.first_row == rows
-            && e.rows >= 1
-            && e.rows <= footer.samples - rows
-            && (entries.len() as u64) < footer.entries
-            && entries.last().is_none_or(|l| l.identity() < e.identity())
-            && e.min_time_ns <= e.max_time_ns
-            && in_window(e.min_time_ns)
-            && in_window(e.max_time_ns);
-        if !ok {
-            return Err(bad("an entry is out of order or out of range"));
-        }
-        rows += e.rows;
-        entries.push(e);
-        pending.clear();
-        Ok(())
-    };
-    for i in 0..blocks.len() {
-        blocks.load(i, &mut comp, &mut raw)?;
-        let mut rest = raw.as_slice();
-        while !rest.is_empty() {
+/// Blocks of the directory announced to a remote source at a time.
+const ANNOUNCE_BLOCKS: usize = 32;
+
+/// The iterator of [`ProfilePartReader::entries`].
+///
+/// A record is a marker (an entry starts, or goes on), a `u16` length and that
+/// many bytes, and a slice shorter than [`ENTRY_SLICE_BYTES`] ends its entry.
+/// Checks the order of the entries, that their rows chain (from 0 and to the
+/// sample count at the ends of the directory), that their times are in the
+/// window and that a block starts with the key the table gives it.
+pub struct ProfileEntries<'a> {
+    blocks: &'a Blocks,
+    footer: &'a Footer,
+    service: ServiceFilter<'a>,
+    start: usize,
+    next: usize,
+    end: usize,
+    comp: Vec<u8>,
+    raw: Vec<u8>,
+    /// Where in `raw` the next record starts.
+    at: usize,
+    /// The slices of the entry in hand.
+    pending: Vec<u8>,
+    skipping: bool,
+    /// The key of the block whose first record is part of the entry in hand.
+    first_key: Option<Key>,
+    /// The entry decoded last, for its order, rows and names.
+    before: Option<ProfileEntry>,
+    done: bool,
+}
+
+impl ProfileEntries<'_> {
+    /// The next entry of the range, whether or not it is asked for.
+    fn entry(&mut self) -> Result<Option<ProfileEntry>> {
+        loop {
+            if self.at == self.raw.len() {
+                if self.next < self.end {
+                    if (self.next - self.start).is_multiple_of(ANNOUNCE_BLOCKS) {
+                        let to = self.end.min(self.next + ANNOUNCE_BLOCKS);
+                        self.blocks.announce(self.next, to)?;
+                    }
+                    self.blocks.load(self.next, &mut self.comp, &mut self.raw)?;
+                    self.next += 1;
+                    self.at = 0;
+                    continue;
+                }
+                if !self.pending.is_empty() {
+                    return self.decode().map(Some);
+                }
+                let rows = self.before.as_ref().map_or(0, |e| e.first_row + e.rows);
+                if self.end == self.blocks.len() && rows != self.footer.samples {
+                    return Err(bad(format!(
+                        "the directory ends after {rows} samples, the footer says {}",
+                        self.footer.samples
+                    )));
+                }
+                return Ok(None);
+            }
             let cut = || bad("a record is cut short");
-            let (head, after) = rest.split_at_checked(SLICE_HEADER_BYTES).ok_or_else(cut)?;
+            let (head, after) = self.raw[self.at..]
+                .split_at_checked(SLICE_HEADER_BYTES)
+                .ok_or_else(cut)?;
             let len = usize::from(u16::from_le_bytes([head[1], head[2]]));
-            let (slice, after) = after.split_at_checked(len).ok_or_else(cut)?;
-            rest = after;
+            let slice = after.get(..len).ok_or_else(cut)?;
+            let after_record = self.at + SLICE_HEADER_BYTES + len;
             match head[0] {
                 ENTRY_START => {
-                    // The one before ended with a full slice.
-                    if !pending.is_empty() {
-                        take(&mut pending, &mut entries)?;
+                    // The one before ended with a full slice. This record is
+                    // looked at again on the next call.
+                    if !self.pending.is_empty() {
+                        return self.decode().map(Some);
                     }
+                    self.skipping = false;
                 }
                 ENTRY_GOES_ON => {
-                    if pending.is_empty() {
+                    if self.skipping {
+                        self.at = after_record;
+                        continue;
+                    }
+                    if self.pending.is_empty() {
                         return Err(bad("a continuation where an entry is expected"));
                     }
                 }
                 _ => return Err(bad("a record with an unknown marker")),
             }
-            if len == 0 || len > ENTRY_SLICE_BYTES || pending.len() + len > MAX_ENTRY_BYTES {
+            if len == 0 || len > ENTRY_SLICE_BYTES || self.pending.len() + len > MAX_ENTRY_BYTES {
                 return Err(bad("a record of a length that no entry has"));
             }
-            pending.extend_from_slice(slice);
+            self.pending.extend_from_slice(slice);
+            if self.at == 0 {
+                self.first_key = Some(self.blocks.first_key(self.next - 1));
+            }
+            self.at = after_record;
             if len < ENTRY_SLICE_BYTES {
-                take(&mut pending, &mut entries)?;
+                return self.decode().map(Some);
             }
         }
     }
-    if !pending.is_empty() {
-        take(&mut pending, &mut entries)?;
+
+    /// Decodes and checks the entry in hand.
+    fn decode(&mut self) -> Result<ProfileEntry> {
+        let footer = self.footer;
+        let mut rest = self.pending.as_slice();
+        let e = ProfileEntry::decode(&mut rest, self.before.as_ref())
+            .filter(|_| rest.is_empty())
+            .ok_or_else(|| bad("an entry is damaged"))?;
+        self.pending.clear();
+        let in_window = |t: i64| {
+            t.checked_sub(footer.window_start_ns)
+                .is_some_and(|d| (0..footer.window_ns).contains(&d))
+        };
+        let follows = match &self.before {
+            Some(b) => e.first_row == b.first_row + b.rows && b.identity() < e.identity(),
+            None => self.start > 0 || e.first_row == 0,
+        };
+        let ok = follows
+            && e.rows >= 1
+            && e.first_row
+                .checked_add(e.rows)
+                .is_some_and(|end| end <= footer.samples)
+            && e.min_time_ns <= e.max_time_ns
+            && in_window(e.min_time_ns)
+            && in_window(e.max_time_ns)
+            && self
+                .first_key
+                .take()
+                .is_none_or(|k| k == service_key(e.service_name.as_deref()));
+        if !ok {
+            return Err(bad("an entry is out of order or out of range"));
+        }
+        self.before = Some(e.clone());
+        Ok(e)
     }
-    if rows != footer.samples || entries.len() as u64 != footer.entries {
-        return Err(bad(format!(
-            "the directory holds {} entries of {rows} samples, the footer says {} and {}",
-            entries.len(),
-            footer.entries,
-            footer.samples
-        )));
+}
+
+impl Iterator for ProfileEntries<'_> {
+    type Item = Result<ProfileEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.done {
+            let e = match self.entry() {
+                Ok(Some(e)) => e,
+                Ok(None) => break,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            };
+            let wanted = match self.service {
+                ServiceFilter::All => return Some(Ok(e)),
+                ServiceFilter::Named(name) => Some(name),
+                ServiceFilter::Unnamed => None,
+            };
+            match e.service_name.as_deref().cmp(&wanted) {
+                Ordering::Less => {}
+                Ordering::Equal => return Some(Ok(e)),
+                Ordering::Greater => break,
+            }
+        }
+        self.done = true;
+        None
     }
-    Ok(entries)
 }
 
 /// The columns of a batch of all of `samples.parquet`, typed, to read rows as

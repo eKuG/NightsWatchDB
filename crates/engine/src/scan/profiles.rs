@@ -2,8 +2,11 @@
 //! columns made from the frames of a sample's stack.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::{Future, poll_fn};
 use std::mem::size_of;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 
 use arrow_array::builder::{
     ArrayBuilder, FixedSizeBinaryBuilder, Int64Builder, LargeBinaryDictionaryBuilder, ListBuilder,
@@ -16,10 +19,12 @@ use nwdb_core::{
     Error, Frame, ProfileColumns, Result, build_id, col, frame_key, frame_label, value_is_additive,
 };
 use nwdb_segment::{
-    PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, profile_col, profile_frame_at,
+    PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, ServiceFilter, profile_col,
+    profile_frame_at,
 };
 
 use super::{ScanLimits, column_positions};
+use crate::engine::LiveProfilePart;
 use crate::query::Snapshot;
 
 /// The most sample rows of one read; a read also ends at about 8 MiB.
@@ -681,6 +686,53 @@ fn stack_numbers(batch: &RecordBatch) -> Result<&[u32]> {
     Ok(column.as_primitive::<UInt32Type>().values())
 }
 
+/// The directory entries of one part, one at a time, for a scan that lives
+/// longer than a borrow of the part: an async block owns the part and the
+/// iterator that borrows it, and gives one entry each time it is polled.
+struct Entries {
+    walk: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    slot: Arc<Mutex<Option<Result<ProfileEntry>>>>,
+}
+
+impl Entries {
+    fn new(live: Arc<LiveProfilePart>, service: Option<String>) -> Self {
+        let slot = Arc::new(Mutex::new(None));
+        let out = Arc::clone(&slot);
+        let walk = async move {
+            let filter = service
+                .as_deref()
+                .map_or(ServiceFilter::All, ServiceFilter::Named);
+            for entry in live.reader.entries(filter) {
+                let mut entry = Some(entry);
+                poll_fn(|_| match entry.take() {
+                    Some(e) => {
+                        *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                        Poll::Pending
+                    }
+                    None => Poll::Ready(()),
+                })
+                .await;
+            }
+        };
+        Self {
+            walk: Some(Box::pin(walk)),
+            slot,
+        }
+    }
+
+    fn next(&mut self) -> Option<Result<ProfileEntry>> {
+        let walk = self.walk.as_mut()?;
+        let mut context = Context::from_waker(Waker::noop());
+        if walk.as_mut().poll(&mut context).is_ready() {
+            self.walk = None;
+        }
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// The iterator of [`Snapshot::scan_profile_samples`].
 pub struct ProfileScan {
     snap: Snapshot,
@@ -698,8 +750,13 @@ pub struct ProfileScan {
     want_stacks: bool,
     needs: Needs,
     limits: ScanLimits,
+    /// `state_bytes` as given; `limits` holds what the entry in hand leaves.
+    state_bytes: usize,
     part: usize,
-    entry: usize,
+    /// The directory of the current part, as far as it is read.
+    walk: Option<Entries>,
+    /// The entry whose run is being read.
+    entry: Option<ProfileEntry>,
     /// Rows of the current entry already read.
     done_rows: u64,
     run: Run,
@@ -732,9 +789,12 @@ impl Snapshot {
     /// stacks and frames kept between rows are charged to
     /// `limits.state_bytes` and dropped when they would pass it; if one read
     /// alone passes it the scan fails with [`Error::InvalidArgument`].
-    /// `limits.stop` is checked before every read and between the slices that
-    /// stacks and frames are read in. After an error the iterator
-    /// ends.
+    /// The directory of a part is read a block at a time as the runs are
+    /// reached, with a service named only the blocks that can hold it; the
+    /// names of the entry in hand count against `limits.state_bytes`.
+    /// `limits.stop` is checked before every entry and read and between the
+    /// slices that stacks and frames are read in. After an error, damage in a
+    /// directory block included, the iterator ends.
     pub fn scan_profile_samples(
         self,
         from_ns: i64,
@@ -785,9 +845,11 @@ impl Snapshot {
             read,
             want_stacks,
             needs,
-            limits,
             part: 0,
-            entry: 0,
+            walk: None,
+            entry: None,
+            state_bytes: limits.state_bytes,
+            limits,
             done_rows: 0,
             run: Run::default(),
             batch: 0,
@@ -819,10 +881,30 @@ impl ProfileScan {
             let Some(live) = self.snap.vis.profile_parts.get(self.part) else {
                 return Ok(false);
             };
-            let Some(e) = live.reader.entries().get(self.entry) else {
-                self.part += 1;
-                self.entry = 0;
-                self.cache.clear();
+            if self.entry.is_none() {
+                self.limits.check_stop()?;
+                let walk = self
+                    .walk
+                    .get_or_insert_with(|| Entries::new(Arc::clone(live), self.service.clone()));
+                let Some(e) = walk.next() else {
+                    self.walk = None;
+                    self.part += 1;
+                    self.cache.clear();
+                    continue;
+                };
+                let e = e?;
+                // Its names are held while its run is read.
+                let held = e.service_name.as_deref().map_or(0, str::len)
+                    + e.sample_type.len()
+                    + e.sample_unit.len()
+                    + e.period_type.len()
+                    + e.period_unit.len();
+                self.limits.state_bytes = self.state_bytes;
+                self.limits.check_state(held)?;
+                self.limits.state_bytes -= held;
+                self.entry = Some(e);
+            }
+            let Some(e) = self.entry.clone() else {
                 continue;
             };
             if self.run.batches.is_empty() {
@@ -835,9 +917,9 @@ impl ProfileScan {
                     && self
                         .sample_type
                         .as_deref()
-                        .is_none_or(|t| e.sample_type == t);
+                        .is_none_or(|t| *e.sample_type == *t);
                 if !meets || self.done_rows == e.rows {
-                    self.entry += 1;
+                    self.entry = None;
                     self.done_rows = 0;
                     continue;
                 }
@@ -913,7 +995,7 @@ impl ProfileScan {
                 let bytes = push(
                     &self.names,
                     &mut self.columns,
-                    &part_row(&batch, e, row, time_ns, stack_id, &frames)?,
+                    &part_row(&batch, &e, row, time_ns, stack_id, &frames)?,
                 )?;
                 self.bytes += bytes;
                 self.rows += 1;
@@ -933,6 +1015,7 @@ impl ProfileScan {
                 return Ok(());
             };
             self.limits.check_stop()?;
+            self.limits.state_bytes = self.state_bytes;
             let cols = ProfileColumns::try_new(&batch)?;
             while self.batch_row < cols.len() && !self.full() {
                 let row = self.batch_row;

@@ -103,11 +103,10 @@ fn every_flipped_byte_of_the_directory_and_footer_is_corrupt() {
     for at in 0..len {
         let bit = (at % 8) as u8;
         flip(&path, at, bit);
-        let msg = corrupt(
-            ProfilePartReader::open(&dir, &f.meta)
-                .err()
-                .unwrap_or_else(|| panic!("byte {at} of {len} went unnoticed")),
-        );
+        // Open reads no block of the directory: `verify` does.
+        let err = everything(&dir, &f.meta)
+            .unwrap_or_else(|| panic!("byte {at} of {len} went unnoticed"));
+        let msg = corrupt(err);
         assert!(msg.starts_with(PROFILE_INDEX_FILE), "{msg}");
         flip(&path, at, bit);
     }
@@ -564,7 +563,7 @@ fn a_wrong_marker_or_sum_in_the_directory_is_refused() {
             assert_eq!(raw[at], 0);
             raw[at] = marker;
         });
-        let msg = corrupt(ProfilePartReader::open(&dir, &meta).err().unwrap());
+        let msg = verify_err(&dir, &meta);
         assert!(msg.contains(want), "{name}: {msg}");
     }
 

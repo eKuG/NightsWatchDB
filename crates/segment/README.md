@@ -1569,8 +1569,15 @@ service name cannot pass the block bound. A record is a marker byte (0: an
 entry starts here; 1: it continues the entry of the record before), a `u16`
 length and the slice. A slice shorter than 8 KiB ends its entry. A reader
 refuses a continuation where an entry is expected, the first record included.
-It reads every block at open. No entry is over 1 MiB, so the writer refuses
-names that together pass half of that. An entry is: a byte that says
+No entry is over 1 MiB, so the writer refuses names that together pass half
+of that.
+
+The key of a block is that of its first record. A reader of one service finds
+its blocks in the table and skips the continuations that start the first of
+them: they belong to a block of smaller keys, so to a service not asked for.
+
+Open reads the block table and no block. A block is checked when it is read,
+and the entry count of the footer only by `verify`, which reads them all. An entry is: a byte that says
 whether there is a service name; the name, sample type, sample unit, period
 type and period unit, each a `u32` length and bytes; then `period i64`,
 `first_row u64`, `rows u64`, `sum i128`, `observations u64`, `min_time_ns`,
@@ -1600,7 +1607,14 @@ In the `PartMeta` of a profile part `rows` is samples, `traces` is stacks,
 - A flush orders its buffered rows with `sorted_profile_rows`, cuts them with
   `profile_cuts` (one window each, at most 10,000,000 samples, 4,000,000
   stacks and 4,000,000 frames) and writes each cut with `ProfilePartWriter::write`, then `finish`.
-- `ProfilePartReader` holds the directory (`entries`). `samples` and
+- `ProfilePartReader::entries` iterates the directory for all services, one
+  `service_name` or the samples without one, holding one block and the entry
+  in hand; the names that entries in a row have in common are shared.
+- An open part holds nothing for each entry: 36 bytes for each block of the
+  directory (about 16 KiB of entries, so some 64 KB for 200,000 entries of
+  short names), the footer, its metadata and the Parquet metadata and page
+  indexes of the three tables.
+- `samples` and
   `sample_chunks` read row ranges, `stacks` and `frames` read rows by number;
   all take a projection. `profile_frame_at` turns a frame row into a `Frame`;
   `PROFILE_LABEL_COLUMNS` is the projection for `frame_key` and `frame_label`.
@@ -1613,7 +1627,7 @@ In the `PartMeta` of a profile part `rows` is samples, `traces` is stacks,
   `sample_chunks` ends a chunk at its row bound or once it holds about 8 MiB.
 - A read that gets fewer rows than it asked for is `Corrupt`, in every kind of
   part.
-- `open` checks the footer, the directory and the tail of each table.
+- `open` checks the footer, the block table and the tail of each table.
   A damaged data page is found when it does not decode, or by `verify`, which
   checks the checksum of each table and every rule above.
 - `merge_profile_parts` keeps every sample (there is no de-duplication), joins

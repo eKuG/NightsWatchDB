@@ -12,8 +12,8 @@ use nwdb_core::{
     ProfileRow, SpanId, TraceId, part_dir_name,
 };
 use nwdb_segment::{
-    ProfilePartReader, ProfilePartWriter, ProfileRowRef, WriterOptions, profile_col as p,
-    profile_cuts, profile_frame_at, sorted_profile_rows,
+    ProfileEntry, ProfilePartReader, ProfilePartWriter, ProfileRowRef, ServiceFilter,
+    WriterOptions, profile_col as p, profile_cuts, profile_frame_at, sorted_profile_rows,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -456,4 +456,9 @@ pub fn refs(n: usize) -> Vec<ProfileRowRef> {
     (0..n as u32)
         .map(|row| ProfileRowRef { batch: 0, row })
         .collect()
+}
+
+/// Every entry of the directory.
+pub fn entries(r: &ProfilePartReader) -> Vec<ProfileEntry> {
+    r.entries(ServiceFilter::All).map(Result::unwrap).collect()
 }

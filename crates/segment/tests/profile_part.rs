@@ -115,7 +115,7 @@ fn a_part_of_empty_stacks_alone_has_no_frames_and_negative_values_are_kept() {
     let r = open(tmp.path(), &meta);
     assert_eq!((r.stack_count(), r.frame_count()), (1, 0));
     assert_eq!(read_back(&r), vec![row]);
-    assert_eq!(r.entries()[0].sum, -7);
+    assert_eq!(entries(&r)[0].sum, -7);
     r.verify().unwrap();
 }
 
@@ -130,17 +130,17 @@ fn the_directory_has_one_entry_for_each_run_in_sort_order() {
     let mut times = BTreeSet::new();
     for (i, row) in sorted(&model).iter().enumerate() {
         let new = want.last().is_none_or(|e| {
-            (e.service_name.as_deref(), e.sample_type.as_str(), e.period)
+            (e.service_name.as_deref(), &*e.sample_type, e.period)
                 != (row.service.as_deref(), row.sample_type.as_str(), row.period)
         });
         if new {
             times.clear();
             want.push(ProfileEntry {
-                service_name: row.service.clone(),
-                sample_type: row.sample_type.clone(),
-                sample_unit: row.sample_unit.clone(),
-                period_type: row.period_type.clone(),
-                period_unit: row.period_unit.clone(),
+                service_name: row.service.as_deref().map(Into::into),
+                sample_type: row.sample_type.as_str().into(),
+                sample_unit: row.sample_unit.as_str().into(),
+                period_type: row.period_type.as_str().into(),
+                period_unit: row.period_unit.as_str().into(),
                 period: row.period,
                 first_row: i as u64,
                 min_time_ns: i64::MAX,
@@ -165,7 +165,7 @@ fn the_directory_has_one_entry_for_each_run_in_sort_order() {
         e.times = times.len() as u64;
     }
     assert_eq!(want.len(), 6, "three services by two types");
-    assert_eq!(r.entries(), want);
+    assert_eq!(entries(&r), want);
 }
 
 #[test]
@@ -180,8 +180,11 @@ fn a_directory_of_long_service_names_spans_blocks() {
         .collect();
     let meta = write_part(tmp.path(), 1, &model, 10, WriterOptions::default());
     let r = open(tmp.path(), &meta);
-    let names: Vec<_> = r.entries().iter().map(|e| e.service_name.clone()).collect();
-    let want: Vec<_> = model.iter().map(|r| r.service.clone()).collect();
+    let names: Vec<_> = entries(&r).into_iter().map(|e| e.service_name).collect();
+    let want: Vec<Option<std::sync::Arc<str>>> = model
+        .iter()
+        .map(|r| r.service.as_deref().map(Into::into))
+        .collect();
     assert_eq!(names, want);
     r.verify().unwrap();
 }
@@ -461,12 +464,9 @@ fn keys_that_differ_in_one_component_and_every_origin_column_are_kept() {
     let r = open(tmp.path(), &meta);
     assert_eq!(read_back(&r), sorted(&model));
     // The three that differ only in time are one run.
-    assert_eq!(r.entries().len(), 8);
-    let mut names: Vec<_> = r
-        .entries()
-        .iter()
-        .map(|e| e.service_name.as_deref())
-        .collect();
+    let all = entries(&r);
+    assert_eq!(all.len(), 8);
+    let mut names: Vec<_> = all.iter().map(|e| e.service_name.as_deref()).collect();
     names.dedup();
     assert_eq!(names, [None, Some(""), Some("\0")]);
     r.verify().unwrap();

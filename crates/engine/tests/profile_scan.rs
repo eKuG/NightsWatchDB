@@ -201,7 +201,8 @@ fn every_column_is_that_of_the_sample() {
 fn stacks_and_frames_are_read_only_when_a_column_needs_them() {
     let rows = rows();
     let (e, _dir) = engine(&rows);
-    let (_, reads) = read(scan(&e, &["time_ns", "value", "service_name", "attrs"], 0));
+    // Room for the names of the entry in hand and for no stack.
+    let (_, reads) = read(scan(&e, &["time_ns", "value", "service_name", "attrs"], 64));
     assert_eq!(reads, ProfileScanReads::default());
     let (_, reads) = read(scan(&e, &["stack_id"], 1 << 20));
     assert!(reads.stacks > 0 && reads.frames == 0, "{reads:?}");

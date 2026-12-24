@@ -265,6 +265,19 @@ impl Blocks {
         }
     }
 
+    /// Tells a source that fetches over a network that blocks `lo..hi` are
+    /// about to be read; they are next to each other in the file.
+    pub(crate) fn announce(&self, lo: usize, hi: usize) -> Result<()> {
+        if lo >= hi || !self.file.is_remote() {
+            return Ok(());
+        }
+        let (first, last) = (self.entry(lo), self.entry(hi - 1));
+        let range = first.offset..last.offset + u64::from(last.clen);
+        self.file
+            .prefetch(std::slice::from_ref(&range))
+            .map_err(|e| Error::read_failed(self.name, e))
+    }
+
     /// Reads block `i` into `comp` (its compressed bytes, checked against the
     /// table's checksum) and decompresses it into `raw`, which on success
     /// holds exactly the length the table declares.

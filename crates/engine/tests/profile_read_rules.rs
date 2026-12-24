@@ -186,10 +186,21 @@ fn a_span_needs_its_trace_and_a_total_must_fit_64_bits() {
         vec![s(2, i64::MAX, vec![f("b")])],
     ]);
     assert!(matches!(refused(&e, &cpu()), ProfileError::TotalTooLarge));
-    assert!(matches!(
-        e.snapshot().profile_types(&all_types(), &limits()),
-        Err(ProfileError::TotalTooLarge)
-    ));
+    // In the list only that entry has no sum; the others are answered.
+    let ordinary = S {
+        service: "web".into(),
+        ..s(3, 7, vec![f("c")])
+    };
+    put(&e, &[ordinary]);
+    let sums: Vec<_> = types(&e, &all_types())
+        .iter()
+        .map(|t| (t.service.as_deref().map(String::from), t.additive, t.sum))
+        .collect();
+    let want = [("api", None), ("web", Some(7))];
+    assert_eq!(
+        sums,
+        want.map(|(name, sum)| (Some(name.to_string()), true, sum))
+    );
     let q = FlameQuery {
         span_id: Some(span_id(1)),
         ..cpu()

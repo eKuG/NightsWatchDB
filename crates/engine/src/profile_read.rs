@@ -6,7 +6,7 @@
 //! overlaps that range, and the trace and span ids do the exact selection.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::fmt;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -20,7 +20,8 @@ use nwdb_core::{
     Error, Frame, ProfileColumns, SpanId, TraceId, col, frame_key, frame_label, value_is_additive,
 };
 use nwdb_segment::{
-    PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, profile_col, profile_frame_at,
+    PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, ServiceFilter, profile_col,
+    profile_frame_at,
 };
 
 use twox_hash::XxHash3_128;
@@ -232,16 +233,16 @@ pub struct ProfileTypesQuery {
 /// One entry of the list of sample types.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileType {
-    /// Service name.
-    pub service: Option<String>,
+    /// Service name. Rows with equal names share it, here and below.
+    pub service: Option<Arc<str>>,
     /// Sample type name.
-    pub sample_type: String,
+    pub sample_type: Arc<str>,
     /// Sample type unit.
-    pub unit: String,
+    pub unit: Arc<str>,
     /// Period type name.
-    pub period_type: String,
+    pub period_type: Arc<str>,
     /// Period type unit.
-    pub period_unit: String,
+    pub period_unit: Arc<str>,
     /// Events between two samples.
     pub period: i64,
     /// Samples selected.
@@ -254,7 +255,8 @@ pub struct ProfileType {
     pub largest_duration_ns: i64,
     /// Whether values may be added over time.
     pub additive: bool,
-    /// The sum of the values, only for an additive type.
+    /// The sum of the values, only for an additive type; `None` also when
+    /// it does not fit 64 bits.
     pub sum: Option<i64>,
 }
 
@@ -443,6 +445,11 @@ fn observations(values: usize, timestamps: usize) -> u64 {
     }
 }
 
+/// The directory blocks a query of this service has to read.
+fn filter(service: Option<&str>) -> ServiceFilter<'_> {
+    service.map_or(ServiceFilter::All, ServiceFilter::Named)
+}
+
 /// The sample rows of a range of a part, in chunks, with a check before each.
 fn chunks<'a>(
     reader: &'a ProfilePartReader,
@@ -463,11 +470,72 @@ fn chunks<'a>(
 }
 
 /// Service, sample type, unit, period type, period unit, period.
-type TypeKey<'a> = (Option<&'a str>, &'a str, &'a str, &'a str, &'a str, i64);
+type TypeKey = (
+    Option<Arc<str>>,
+    Arc<str>,
+    Arc<str>,
+    Arc<str>,
+    Arc<str>,
+    i64,
+);
 
-fn entry_bytes(k: &TypeKey<'_>) -> usize {
-    let text = k.0.map_or(0, str::len) + k.1.len() + k.2.len() + k.3.len() + k.4.len();
+/// What a row of the reply takes, with its texts counted at every row that
+/// shows them: whoever writes the rows out writes each of them.
+fn entry_bytes(k: &TypeKey) -> usize {
+    let text = k.0.as_deref().map_or(0, str::len) + k.1.len() + k.2.len() + k.3.len() + k.4.len();
     ENTRY_BYTES + 2 * text
+}
+
+/// The texts of a query, each held once.
+#[derive(Default)]
+struct Names(HashSet<Arc<str>>);
+
+impl Names {
+    fn get(&mut self, text: &str) -> Arc<str> {
+        if let Some(name) = self.0.get(text) {
+            return Arc::clone(name);
+        }
+        let name: Arc<str> = text.into();
+        self.0.insert(Arc::clone(&name));
+        name
+    }
+}
+
+/// The rows of a reply while they are gathered.
+#[derive(Default)]
+struct Types {
+    names: Names,
+    rows: BTreeMap<TypeKey, TypeSums>,
+    /// What the rows and their names take, here and in the reply.
+    held: usize,
+}
+
+impl Types {
+    fn add(
+        &mut self,
+        key: TypeKey,
+        sums: TypeSums,
+        limits: &ProfileLimits,
+    ) -> Result<(), ProfileError> {
+        if let Some(row) = self.rows.get_mut(&key) {
+            row.merge(sums);
+            return Ok(());
+        }
+        self.held += entry_bytes(&key);
+        limits.check_state(self.held)?;
+        let (service, sample_type, unit, period_type, period_unit, period) = key;
+        let names = &mut self.names;
+        let key = (
+            service.map(|s| names.get(&s)),
+            names.get(&sample_type),
+            names.get(&unit),
+            names.get(&period_type),
+            names.get(&period_unit),
+            period,
+        );
+        self.rows.insert(key, sums);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -497,19 +565,25 @@ impl TypeSums {
         self.first = self.first.min(first);
         self.last = self.last.max(last);
         self.duration = self.duration.max(duration);
-        self.sum += sum;
+        self.sum = self.sum.saturating_add(sum);
+    }
+
+    fn merge(&mut self, o: Self) {
+        self.add(o.rows, o.first, o.last, o.duration, o.sum);
     }
 }
 
 /// What a flame graph gathers about the selected rows, beside the tree.
 #[derive(Default)]
-struct Totals<'a> {
+struct Totals {
     /// The periods of each (unit, period type, period unit).
-    choices: BTreeMap<(&'a str, &'a str, &'a str), BTreeSet<i64>>,
+    choices: BTreeMap<Units, BTreeSet<i64>>,
     periods: usize,
+    /// Bytes of the texts of the keys of `choices` and `trace`.
+    text: usize,
     /// The trace's rows by (unit, period type, period unit, period of a
     /// count), with a span filter.
-    trace: BTreeMap<(&'a str, &'a str, &'a str, i64), TraceKind>,
+    trace: BTreeMap<Kind, TraceKind>,
     /// Their times.
     trace_times: HashSet<i64>,
     times: HashSet<i64>,
@@ -528,35 +602,56 @@ struct TraceKind {
     several: bool,
 }
 
+/// Unit, period type and period unit of some rows.
+type Units = (Arc<str>, Arc<str>, Arc<str>);
+
 /// Unit, period type, period unit and period of some rows.
-type Kind<'a> = (&'a str, &'a str, &'a str, i64);
+type Kind = (Arc<str>, Arc<str>, Arc<str>, i64);
 
 /// The periods tell rows apart only when the value is a count of them.
-fn trace_key(k: Kind<'_>) -> Kind<'_> {
-    (k.0, k.1, k.2, if k.0 == "count" { k.3 } else { 0 })
+fn trace_key(k: &Kind) -> Kind {
+    let period = if &*k.0 == "count" { k.3 } else { 0 };
+    (k.0.clone(), k.1.clone(), k.2.clone(), period)
 }
 
-impl<'a> Totals<'a> {
-    fn choose(&mut self, k: Kind<'a>) {
-        let periods = self.choices.entry((k.0, k.1, k.2)).or_default();
+fn text_bytes(k: &Kind) -> usize {
+    k.0.len() + k.1.len() + k.2.len()
+}
+
+impl Totals {
+    fn choose(&mut self, k: &Kind) {
+        let periods = match self.choices.entry((k.0.clone(), k.1.clone(), k.2.clone())) {
+            btree_map::Entry::Vacant(slot) => {
+                self.text += text_bytes(k);
+                slot.insert(BTreeSet::new())
+            }
+            btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
         self.periods += usize::from(periods.insert(k.3));
     }
 
     fn bytes(&self) -> usize {
         (self.times.len() + self.trace_times.len()) * TIME_BYTES
             + (self.periods + self.trace.len()) * ENTRY_BYTES
+            + self.text
     }
 
     /// Takes a row of the trace; returns whether it goes into the tree.
     /// `in_span` says that it is selected.
-    fn row(&mut self, k: Kind<'a>, in_span: bool, spans: bool, time: i64, value: i64) -> bool {
+    fn row(&mut self, k: &Kind, in_span: bool, spans: bool, time: i64, value: i64) -> bool {
         if spans {
             self.trace_times.insert(time);
-            let kind = self.trace.entry(trace_key(k)).or_insert(TraceKind {
-                total: 0,
-                period: k.3,
-                several: false,
-            });
+            let kind = match self.trace.entry(trace_key(k)) {
+                btree_map::Entry::Vacant(slot) => {
+                    self.text += text_bytes(k);
+                    slot.insert(TraceKind {
+                        total: 0,
+                        period: k.3,
+                        several: false,
+                    })
+                }
+                btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
             kind.several |= kind.period != k.3;
             if value >= 0 {
                 kind.total += i128::from(value);
@@ -578,7 +673,7 @@ impl<'a> Totals<'a> {
     /// them, and how many more there are.
     fn choice_list(&self) -> (Vec<ProfileChoice>, u64) {
         let (mut out, mut more) = (Vec::new(), 0u64);
-        for (&(unit, ty, per), periods) in &self.choices {
+        for ((unit, ty, per), periods) in &self.choices {
             let mut add = |period| {
                 if out.len() < MAX_CHOICES {
                     out.push(ProfileChoice {
@@ -591,7 +686,7 @@ impl<'a> Totals<'a> {
                     more += 1;
                 }
             };
-            if unit == "count" {
+            if &**unit == "count" {
                 periods.iter().for_each(|&p| add(Some(p)));
             } else {
                 add(periods.first().copied().filter(|_| periods.len() == 1));
@@ -820,18 +915,22 @@ impl Snapshot {
             span: q.span_id,
         };
         let buffers = self.buffered_profile_batches();
-        let mut types: BTreeMap<TypeKey<'_>, TypeSums> = BTreeMap::new();
-        // What the entries and their names take, here and in the reply.
-        let mut held = 0;
+        let mut types = Types::default();
         let mut projection = vec![col::TIME_NS, col::VALUE, profile_col::DURATION_NS];
         if sel.trace.is_some() {
             projection.extend([profile_col::PROFILE_START_NS, col::TRACE_ID, col::SPAN_ID]);
         }
         for (_, reader) in self.profile_parts() {
-            for e in reader.entries().iter().filter(|e| sel.meets(e)) {
-                limits.check()?;
+            for (at, e) in reader.entries(filter(sel.service)).enumerate() {
+                if at.is_multiple_of(STOP_EVERY) {
+                    limits.check()?;
+                }
+                let e = e?;
+                if !sel.meets(&e) {
+                    continue;
+                }
                 let mut sums = TypeSums::default();
-                if sel.holds(e) {
+                if sel.holds(&e) {
                     sums.add(
                         e.rows,
                         e.min_time_ns,
@@ -840,7 +939,7 @@ impl Snapshot {
                         e.sum,
                     );
                 } else {
-                    'run: for chunk in chunks(reader, e, &projection, limits) {
+                    'run: for chunk in chunks(reader, &e, &projection, limits) {
                         for batch in chunk? {
                             let rows = PartRows { batch: &batch };
                             for row in 0..batch.num_rows() {
@@ -865,19 +964,14 @@ impl Snapshot {
                 }
                 if sums.rows > 0 {
                     let key = (
-                        e.service_name.as_deref(),
-                        e.sample_type.as_str(),
-                        e.sample_unit.as_str(),
-                        e.period_type.as_str(),
-                        e.period_unit.as_str(),
+                        e.service_name,
+                        e.sample_type,
+                        e.sample_unit,
+                        e.period_type,
+                        e.period_unit,
                         e.period,
                     );
-                    let entry = types.entry(key).or_insert_with(|| {
-                        held += entry_bytes(&key);
-                        TypeSums::default()
-                    });
-                    entry.add(sums.rows, sums.first, sums.last, sums.duration, sums.sum);
-                    limits.check_state(held)?;
+                    types.add(key, sums, limits)?;
                 }
             }
         }
@@ -885,6 +979,8 @@ impl Snapshot {
             limits.check()?;
             let cols = ProfileColumns::try_new(batch)?;
             let records: Vec<_> = (0..cols.profile_count()).map(|k| cols.profile(k)).collect();
+            // Borrowed, and no larger than the batch.
+            let mut found = BTreeMap::new();
             for row in 0..cols.len() {
                 if (row as u64).is_multiple_of(limits.chunk_rows) {
                     limits.check()?;
@@ -906,39 +1002,50 @@ impl Snapshot {
                     p.period_unit,
                     p.period,
                 );
-                let entry = types.entry(key).or_insert_with(|| {
-                    held += entry_bytes(&key);
-                    TypeSums::default()
-                });
-                entry.add(1, t, t, p.duration_ns, i128::from(cols.value(row)));
-                limits.check_state(held)?;
+                found.entry(key).or_insert_with(TypeSums::default).add(
+                    1,
+                    t,
+                    t,
+                    p.duration_ns,
+                    i128::from(cols.value(row)),
+                );
+            }
+            for ((service, sample_type, unit, period_type, period_unit, period), sums) in found {
+                let names = &mut types.names;
+                let key = (
+                    service.map(|s| names.get(s)),
+                    names.get(sample_type),
+                    names.get(unit),
+                    names.get(period_type),
+                    names.get(period_unit),
+                    period,
+                );
+                types.add(key, sums, limits)?;
             }
         }
-        types
+        Ok(types
+            .rows
             .into_iter()
             .map(
                 |((service, sample_type, unit, period_type, period_unit, period), s)| {
-                    let additive = value_is_additive(sample_type, unit);
-                    let sum = additive
-                        .then(|| i64::try_from(s.sum).map_err(|_| ProfileError::TotalTooLarge))
-                        .transpose()?;
-                    Ok(ProfileType {
-                        service: service.map(String::from),
-                        sample_type: sample_type.to_string(),
-                        unit: unit.to_string(),
-                        period_type: period_type.to_string(),
-                        period_unit: period_unit.to_string(),
+                    let additive = value_is_additive(&sample_type, &unit);
+                    ProfileType {
+                        service,
+                        sample_type,
+                        unit,
+                        period_type,
+                        period_unit,
                         period,
                         rows: s.rows,
                         first_ns: s.first,
                         last_ns: s.last,
                         largest_duration_ns: s.duration,
                         additive,
-                        sum,
-                    })
+                        sum: i64::try_from(s.sum).ok().filter(|_| additive),
+                    }
                 },
             )
-            .collect()
+            .collect())
     }
 
     /// The flame graph of the rows that `q` selects.
@@ -977,6 +1084,9 @@ impl Snapshot {
             let cols = ProfileColumns::try_new(batch)?;
             let records: Vec<_> = (0..cols.profile_count()).map(|k| cols.profile(k)).collect();
             let mut sums: HashMap<usize, i128> = HashMap::new();
+            // The kind of each record that a row of it has asked for.
+            let mut names = Names::default();
+            let mut kinds: Vec<Option<Kind>> = vec![None; records.len()];
             for row in 0..cols.len() {
                 if (row as u64).is_multiple_of(limits.chunk_rows) {
                     limits.check()?;
@@ -1001,7 +1111,14 @@ impl Snapshot {
                 if !in_trace {
                     continue;
                 }
-                let kind = (p.sample_unit, p.period_type, p.period_unit, p.period);
+                let kind = kinds[cols.profile_key(row)].get_or_insert_with(|| {
+                    (
+                        names.get(p.sample_unit),
+                        names.get(p.period_type),
+                        names.get(p.period_unit),
+                        p.period,
+                    )
+                });
                 let value = cols.value(row);
                 if in_span {
                     totals.choose(kind);
@@ -1037,17 +1154,22 @@ impl Snapshot {
 }
 
 /// Sums the selected values of one part by stack row number.
-fn part_sums<'a>(
-    reader: &'a ProfilePartReader,
+fn part_sums(
+    reader: &ProfilePartReader,
     sel: &Selection<'_>,
     wanted: &dyn Fn(&str, &str, &str, &str, i64) -> bool,
-    totals: &mut Totals<'a>,
+    totals: &mut Totals,
     tree: &Tree,
     limits: &ProfileLimits,
 ) -> Result<HashMap<u32, i128>, ProfileError> {
     let mut sums: HashMap<u32, i128> = HashMap::new();
-    for e in reader.entries() {
-        if !sel.meets(e)
+    for (at, e) in reader.entries(filter(sel.service)).enumerate() {
+        if at.is_multiple_of(STOP_EVERY) {
+            limits.check()?;
+            limits.check_state(tree.bytes + totals.bytes() + sums.len() * SUM_BYTES)?;
+        }
+        let e = e?;
+        if !sel.meets(&e)
             || !wanted(
                 &e.sample_type,
                 &e.sample_unit,
@@ -1058,12 +1180,17 @@ fn part_sums<'a>(
         {
             continue;
         }
-        let kind: Kind<'a> = (&e.sample_unit, &e.period_type, &e.period_unit, e.period);
-        let whole = sel.holds(e);
+        let kind: Kind = (
+            e.sample_unit.clone(),
+            e.period_type.clone(),
+            e.period_unit.clone(),
+            e.period,
+        );
+        let whole = sel.holds(&e);
         let mut projection = vec![col::TIME_NS, col::VALUE, col::STACK];
         if whole {
             // The directory has what else is wanted of these rows.
-            totals.choose(kind);
+            totals.choose(&kind);
             totals.rows += e.rows;
             totals.observations += e.observations;
             totals.duration = totals.duration.max(e.max_duration_ns);
@@ -1073,7 +1200,7 @@ fn part_sums<'a>(
         if sel.trace.is_some() {
             projection.extend([profile_col::PROFILE_START_NS, col::TRACE_ID, col::SPAN_ID]);
         }
-        'run: for chunk in chunks(reader, e, &projection, limits) {
+        'run: for chunk in chunks(reader, &e, &projection, limits) {
             for batch in chunk? {
                 let rows = PartRows { batch: &batch };
                 let stacks = batch
@@ -1093,14 +1220,14 @@ fn part_sums<'a>(
                         }
                         (in_trace, in_span) = rows.link(sel, row);
                         if in_span {
-                            totals.choose(kind);
+                            totals.choose(&kind);
                             totals.rows += 1;
                             totals.observations += rows.int(profile_col::OBSERVATIONS, row) as u64;
                             totals.duration =
                                 totals.duration.max(rows.int(profile_col::DURATION_NS, row));
                         }
                     }
-                    if in_trace && totals.row(kind, in_span, sel.span.is_some(), t, value) {
+                    if in_trace && totals.row(&kind, in_span, sel.span.is_some(), t, value) {
                         *sums.entry(stacks.value(row)).or_default() += i128::from(value);
                     }
                 }
@@ -1121,7 +1248,7 @@ fn resolve_part(
     reader: &ProfilePartReader,
     sums: HashMap<u32, i128>,
     tree: &mut Tree,
-    totals: &Totals<'_>,
+    totals: &Totals,
     limits: &ProfileLimits,
 ) -> Result<(), ProfileError> {
     let mut sums: Vec<(u32, i128)> = sums.into_iter().collect();
@@ -1209,7 +1336,7 @@ fn resolve_part(
 fn finish(
     q: &FlameQuery,
     sel: &Selection<'_>,
-    totals: Totals<'_>,
+    totals: Totals,
     tree: &Tree,
     limits: &ProfileLimits,
 ) -> Result<FlameGraph, ProfileError> {
@@ -1222,15 +1349,14 @@ fn finish(
     // The unit and periods of the selected rows. A span without samples takes
     // those of the trace, if the trace holds one kind.
     let chosen = match selected {
-        Some((&kind, periods)) => Some((
-            kind,
+        Some(((unit, ty, per), periods)) => Some((
+            (&**unit, &**ty, &**per),
             periods.first().copied().filter(|_| periods.len() == 1),
         )),
-        None if totals.trace.len() == 1 => totals
-            .trace
-            .iter()
-            .next()
-            .map(|(k, t)| ((k.0, k.1, k.2), (!t.several).then_some(t.period))),
+        None if totals.trace.len() == 1 => totals.trace.iter().next().map(|(k, t)| {
+            let kind = (&*k.0, &*k.1, &*k.2);
+            (kind, (!t.several).then_some(t.period))
+        }),
         None => None,
     };
     let unit = chosen.map(|c| c.0.0);
@@ -1252,9 +1378,10 @@ fn finish(
     let one_kind = selected.is_some() || totals.trace.len() <= 1;
     let trace_total =
         if sel.span.is_some() && one_kind && (additive || q.sum || totals.trace_times.len() <= 1) {
-            let of_the_span = |k: &(&str, &str, &str, i64)| {
+            let of_the_span = |k: &Kind| {
                 selected.is_none_or(|(c, periods)| {
-                    (k.0, k.1, k.2) == *c && (k.0 != "count" || periods.contains(&k.3))
+                    (&k.0, &k.1, &k.2) == (&c.0, &c.1, &c.2)
+                        && (&*k.0 != "count" || periods.contains(&k.3))
                 })
             };
             Some(fit(totals

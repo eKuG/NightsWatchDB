@@ -270,7 +270,14 @@ range, and the ids select.
 
 - **Types.** One entry per (service, sample type, unit, period type, period
   unit, period). A run of a part that lies wholly in the range is answered from
-  its directory entry, unless there is a trace filter.
+  its directory entry, unless there is a trace filter. The reply rows share
+  equal names (`Arc<str>`) and each row is charged its own texts, since whoever
+  writes the rows out writes them at every row. A sum that does not fit 64 bits
+  is absent from its entry and the other entries are answered.
+- **Directory.** A part's entries are taken one at a time from its directory,
+  with a service named only from the blocks that can hold it, and never held
+  as a whole. The stop flag and the deadline are looked at every 64 entries.
+  A damaged block is the query's read error, with no partial answer.
 - **Flame graph.** Each part sums its selected values by stack row number, in
   chunks of 65,536 rows, then reads only the stacks with rows and the frames
   they name. The tree is merged across parts and buffer by `frame_key`; the
@@ -300,7 +307,8 @@ range, and the ids select.
   frames; the frames only for the latter. Stacks and frames already read are
   kept and charged to `state_bytes`, dropped when they would pass it. A batch
   ends at the engine's row limit, or with the row that reaches its byte limit,
-  counting what each row shows of shared values.
+  counting what each row shows of shared values. The names of the directory
+  entry in hand count against `state_bytes`.
 
 **Reads.** The engine cannot parse attributes, and core must not, so a query
 takes a function from the server that maps a series to a group number or to

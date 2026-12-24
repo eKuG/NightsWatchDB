@@ -5,8 +5,9 @@ use super::{
     PROFILE_FORMAT_VERSION, PROFILE_FRAMES_FILE, PROFILE_INDEX_FILE, PROFILE_SAMPLES_FILE,
     PROFILE_STACKS_FILE, ProfileEntry, ProfileRowRef, ProfileSortKey, observations,
     profile_frames_schema, profile_samples_schema, profile_sort_key, profile_stacks_schema,
+    service_key,
 };
-use crate::blocks::{BlockWriter, Key};
+use crate::blocks::BlockWriter;
 use crate::index::FileChecksum;
 use crate::rows::{
     Digest, FileWriter, METRIC_ROW_GROUP_ROWS, PartDir, ProfileTable, close_table,
@@ -433,16 +434,6 @@ impl FrameBuilders {
     }
 }
 
-/// The key of a service name in the block layer: its first 16 bytes, zero
-/// padded. Entries come in the order of the names, so keys never decrease.
-fn service_key(service: Option<&str>) -> Key {
-    let name = service.unwrap_or("").as_bytes();
-    let mut key = [0u8; 16];
-    let n = name.len().min(16);
-    key[..n].copy_from_slice(&name[..n]);
-    key
-}
-
 /// The CRC-32C of the bytes of `path` from `offset` to its end.
 fn crc_from(path: &Path, offset: u64, len: u64) -> Result<u32> {
     let file = File::open(path)?;
@@ -828,11 +819,11 @@ impl ProfilePartWriter {
         if new_run {
             self.close_entry().inspect_err(|_| self.broken = true)?;
             self.entry = Some(ProfileEntry {
-                service_name: s.key.service_name.map(str::to_string),
-                sample_type: s.key.sample_type.to_string(),
-                sample_unit: s.key.sample_unit.to_string(),
-                period_type: s.key.period_type.to_string(),
-                period_unit: s.key.period_unit.to_string(),
+                service_name: s.key.service_name.map(Into::into),
+                sample_type: s.key.sample_type.into(),
+                sample_unit: s.key.sample_unit.into(),
+                period_type: s.key.period_type.into(),
+                period_unit: s.key.period_unit.into(),
                 period: s.key.period,
                 first_row: self.rows,
                 min_time_ns: s.key.time_ns,

@@ -69,8 +69,8 @@ pub use nwdb_payload::{PieceObserver, PieceReader};
 pub use nwdb_textindex as textindex;
 pub use profiles::{
     PROFILE_FORMAT_VERSION, PROFILE_FRAMES_FILE, PROFILE_INDEX_FILE, PROFILE_INDEX_FOOTER_BYTES,
-    PROFILE_LABEL_COLUMNS, PROFILE_SAMPLES_FILE, PROFILE_STACKS_FILE, ProfileEntry,
-    ProfilePartReader, ProfilePartWriter, ProfileRowRef, ProfileSortKey,
+    PROFILE_LABEL_COLUMNS, PROFILE_SAMPLES_FILE, PROFILE_STACKS_FILE, ProfileEntries, ProfileEntry,
+    ProfilePartReader, ProfilePartWriter, ProfileRowRef, ProfileSortKey, ServiceFilter,
     check_profile_format_version, merge_profile_parts, profile_col, profile_cuts, profile_frame_at,
     profile_frames_schema, profile_samples_schema, profile_sort_key, profile_stacks_schema,
     sorted_profile_rows,
