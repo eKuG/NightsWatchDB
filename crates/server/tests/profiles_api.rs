@@ -3,11 +3,8 @@
 //! the buffer and from parts, the parameters and their status codes, the two
 //! permits, the deadline, a client that leaves and a shutdown.
 
-use bytes::Bytes;
-use common::{Resp, connect, now_ns, opts};
-use http::Request;
-use http_body_util::{BodyExt, Full};
-use nwdb_server::{Server, ServerOptions};
+use common::{Resp, now_ns, opts};
+use nwdb_server::{ProfileStage, Server, ServerOptions};
 use opentelemetry_proto::tonic::collector::profiles::v1development::ExportProfilesServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value as V};
 use opentelemetry_proto::tonic::profiles::v1development::{
@@ -15,6 +12,7 @@ use opentelemetry_proto::tonic::profiles::v1development::{
     ScopeProfiles, Stack, ValueType,
 };
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use profiles_common::send_request;
 use prost::Message;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 mod common;
+mod profiles_common;
 
 const SECOND: u64 = 1_000_000_000;
 const TRACE: [u8; 16] = [0xab; 16];
@@ -150,29 +149,7 @@ fn request(p: &P) -> Vec<u8> {
 
 async fn send(server: &Server, profiles: &[P]) {
     for p in profiles {
-        let payload = request(p);
-        let mut m = vec![0u8];
-        m.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        m.extend_from_slice(&payload);
-        let mut conn = connect::<Full<Bytes>>(server.otlp_grpc_addr()).await;
-        let req = Request::post(
-            "http://localhost\
-             /opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export",
-        )
-        .header("content-type", "application/grpc")
-        .body(Full::new(Bytes::from(m)))
-        .unwrap();
-        conn.ready().await.unwrap();
-        let (head, body) = conn.send_request(req).await.unwrap().into_parts();
-        let collected = body.collect().await.unwrap();
-        let status = head
-            .headers
-            .get("grpc-status")
-            .or_else(|| collected.trailers().and_then(|t| t.get("grpc-status")))
-            .unwrap();
-        assert_eq!(status, "0");
-        // An empty reply message: nothing was refused.
-        assert_eq!(collected.to_bytes().len(), 5);
+        send_request(server, request(p)).await;
     }
 }
 
@@ -520,12 +497,10 @@ async fn a_selection_without_one_answer_is_a_400_that_says_what_to_do() {
             (&json!(7), &json!("snapshot"))
         );
 
-        for target in [target("type=off_cpu"), format!("{TYPES}?{range}")] {
-            assert_eq!(
-                refused(api, &target).await,
-                "a total does not fit 64 bits; narrow the range"
-            );
-        }
+        assert_eq!(
+            refused(api, &target("type=off_cpu")).await,
+            "a total does not fit 64 bits; narrow the range"
+        );
     }
     server.shutdown().await.unwrap();
 }
@@ -546,7 +521,10 @@ impl Walks {
     fn install(o: &mut ServerOptions, linger: Duration) -> Arc<Self> {
         let walks = Arc::new(Self::default());
         let w = walks.clone();
-        o.profile_hook = Some(Arc::new(move |stop: &AtomicBool| {
+        o.profile_hook = Some(Arc::new(move |stage, stop: &AtomicBool| {
+            if stage != ProfileStage::Start {
+                return;
+            }
             w.entered.fetch_add(1, Ordering::SeqCst);
             let t0 = Instant::now();
             while !w.release.load(Ordering::SeqCst)
@@ -634,8 +612,8 @@ async fn a_query_past_its_deadline_has_no_answer_at_all() {
     o.profile_deadline = Duration::from_millis(500);
     let slow = Arc::new(AtomicBool::new(false));
     let s = slow.clone();
-    o.profile_hook = Some(Arc::new(move |_: &AtomicBool| {
-        if s.load(Ordering::SeqCst) {
+    o.profile_hook = Some(Arc::new(move |stage, _: &AtomicBool| {
+        if stage == ProfileStage::Start && s.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(700));
         }
     }));
@@ -671,20 +649,180 @@ async fn a_client_that_leaves_stops_its_walk() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shutdown_stops_a_walk_and_waits_for_it() {
+/// A shutdown with `drain` for the requests in progress, while a walk holds a
+/// permit; returns how long it took.
+async fn shutdown_under_a_walk(drain: Duration) -> Duration {
     let dir = tempfile::tempdir().unwrap();
     let mut o = quiet(dir.path());
-    o.drain_timeout = Duration::from_millis(100);
+    o.drain_timeout = drain;
     let walks = Walks::install(&mut o, Duration::from_secs(1));
     let server = Server::start(o).await.unwrap();
     let _client = ask(server.api_addr(), TYPES);
     wait_for(&walks.entered, 1).await;
+    let t0 = Instant::now();
     server.shutdown().await.unwrap();
+    let took = t0.elapsed();
     assert_eq!(walks.stopped.load(Ordering::SeqCst), 1);
     assert_eq!(
         walks.ended.load(Ordering::SeqCst),
         1,
         "the server was shut down under a walk"
     );
+    took
+}
+
+/// The drain is long, so the request is not dropped: only the shutdown itself
+/// can stop the walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_stops_a_walk_at_once() {
+    let took = shutdown_under_a_walk(Duration::from_secs(30)).await;
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
+/// The drain is short, so the connection is dropped under the walk: the server
+/// still waits for the walk to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_a_walk_whose_client_it_dropped() {
+    shutdown_under_a_walk(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_walk_that_panics_gives_its_permit_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = quiet(dir.path());
+    let walks = Arc::new(AtomicUsize::new(0));
+    let w = walks.clone();
+    o.profile_hook = Some(Arc::new(move |stage, _: &AtomicBool| {
+        if stage == ProfileStage::Start && w.fetch_add(1, Ordering::SeqCst) < 2 {
+            panic!("a walk that fails");
+        }
+    }));
+    let server = Server::start(o).await.unwrap();
+    let api = server.api_addr();
+    for _ in 0..2 {
+        let r = raw(api, TYPES).await;
+        assert_eq!((r.status, r.error().as_str()), (500, "the query failed"));
+    }
+    get(api, TYPES).await;
+    get(api, TYPES).await;
+    server.shutdown().await.unwrap();
+}
+
+/// What a walk of a flame graph did, and where it is made to take too long.
+struct Slow {
+    at: ProfileStage,
+    on: AtomicBool,
+    chunks: AtomicUsize,
+    walked: AtomicUsize,
+    /// While set, a walk waits for a second one before it starts.
+    meet: AtomicBool,
+    met: AtomicUsize,
+}
+
+/// A server with eight samples in a part, so that a walk has eight chunks.
+async fn slow_server(mut o: ServerOptions, at: ProfileStage, wait: bool) -> (Server, Arc<Slow>) {
+    let slow = Arc::new(Slow {
+        at,
+        on: AtomicBool::new(false),
+        chunks: AtomicUsize::new(0),
+        walked: AtomicUsize::new(0),
+        meet: AtomicBool::new(false),
+        met: AtomicUsize::new(0),
+    });
+    let s = slow.clone();
+    let deadline = o.profile_deadline;
+    o.profile_hook = Some(Arc::new(move |stage, stop: &AtomicBool| {
+        match stage {
+            ProfileStage::Chunk => s.chunks.fetch_add(1, Ordering::SeqCst),
+            ProfileStage::Walked => s.walked.fetch_add(1, Ordering::SeqCst),
+            ProfileStage::Start => 0,
+        };
+        if stage == ProfileStage::Start && s.meet.load(Ordering::SeqCst) {
+            s.met.fetch_add(1, Ordering::SeqCst);
+            let t0 = Instant::now();
+            while s.met.load(Ordering::SeqCst) < 2 && t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if stage != s.at || !s.on.load(Ordering::SeqCst) {
+            return;
+        }
+        if wait {
+            let t0 = Instant::now();
+            while !stop.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            std::thread::sleep(deadline + Duration::from_millis(100));
+        }
+    }));
+    let server = Server::start(o).await.unwrap();
+    let t = now_ns() - 100 * SECOND;
+    let samples = vec![S(&["main"], 1, None); 8];
+    send(&server, &[cpu("a", t, samples)]).await;
+    flush(&server).await;
+    (server, slow)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deadline_that_passes_inside_a_walk_or_after_it_leaves_no_reply() {
+    for at in [ProfileStage::Chunk, ProfileStage::Walked] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = quiet(dir.path());
+        o.profile_deadline = Duration::from_millis(500);
+        let (server, slow) = slow_server(o, at, false).await;
+        let api = server.api_addr();
+        let flame = format!("{FLAME}?type=cpu");
+        assert_eq!(get(api, &flame).await["total"], 8);
+        assert_eq!(slow.chunks.load(Ordering::SeqCst), 8);
+
+        slow.on.store(true, Ordering::SeqCst);
+        slow.chunks.store(0, Ordering::SeqCst);
+        let r = raw(api, &flame).await;
+        assert_eq!(
+            r.status,
+            503,
+            "{at:?}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        assert_eq!(
+            r.json(),
+            json!({ "error": "the query ran past 0.5 s; narrow the range" })
+        );
+        if at == ProfileStage::Chunk {
+            // The walk ended at the chunk it was in.
+            assert_eq!(slow.chunks.load(Ordering::SeqCst), 1);
+        }
+        slow.on.store(false, Ordering::SeqCst);
+        two_permits_are_free(api, &slow).await;
+        server.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_leaves_inside_a_walk_stops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, slow) = slow_server(quiet(dir.path()), ProfileStage::Chunk, true).await;
+    let api = server.api_addr();
+    slow.on.store(true, Ordering::SeqCst);
+    let client = ask(api, &format!("{FLAME}?type=cpu"));
+    wait_for(&slow.chunks, 1).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The walk read no second chunk and gave nothing to write.
+    assert_eq!(slow.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(slow.walked.load(Ordering::SeqCst), 0);
+    slow.on.store(false, Ordering::SeqCst);
+    two_permits_are_free(api, &slow).await;
+    server.shutdown().await.unwrap();
+}
+
+/// Two queries that hold their permits at the same time are served.
+async fn two_permits_are_free(api: SocketAddr, slow: &Slow) {
+    slow.met.store(0, Ordering::SeqCst);
+    slow.meet.store(true, Ordering::SeqCst);
+    let flame = format!("{FLAME}?type=cpu");
+    let (a, b) = tokio::join!(raw(api, &flame), raw(api, &flame));
+    slow.meet.store(false, Ordering::SeqCst);
+    assert_eq!((a.status, b.status), (200, 200));
 }

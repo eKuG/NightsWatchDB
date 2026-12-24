@@ -4,16 +4,17 @@
 
 use super::graph::Fail;
 use super::{Api, ApiError, Params, Slot, json_bytes};
-use crate::ProfileHook;
+use crate::{ProfileHook, ProfileStage};
 use axum::extract::{Extension, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use nwdb_core::{SpanId, TraceId};
 use nwdb_engine::{
-    FlameGraph, FlameQuery, PROFILE_DEFAULT_NODES, PROFILE_MAX_NODES, ProfileError, ProfileLimits,
-    ProfileType, ProfileTypesQuery, ScanLimits, Snapshot,
+    FlameGraph, FlameNode, FlameQuery, PROFILE_DEFAULT_NODES, PROFILE_MAX_NODES, ProfileError,
+    ProfileLimits, ProfileType, ProfileTypesQuery, ScanLimits, Snapshot,
 };
-use serde_json::{Map, Value, json};
+use serde::{Serialize, Serializer};
+use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,12 @@ use tokio::sync::{Semaphore, oneshot, watch};
 pub(crate) const PERMITS: usize = 2;
 /// State one query may hold.
 const STATE_BYTES: usize = 256 << 20;
+/// The most bytes of one reply. What the walk holds for its result is within
+/// [`STATE_BYTES`]; the engine does not say how much that is, so the text has
+/// a limit of its own.
+const REPLY_BYTES: usize = 64 << 20;
+/// Bytes of reply written between two looks at the stop flag and the deadline.
+const CHECK_EVERY: usize = 64 * 1024;
 
 /// What the server gives the profile routes.
 pub(crate) struct ProfileSettings {
@@ -49,11 +56,11 @@ impl Drop for ClientGone {
 }
 
 /// Takes a permit and runs `walk` on the blocking pool, where the reply is
-/// built too, so that the permit covers all the work.
-async fn query(
+/// written too, so that the permit covers all the work.
+async fn query<R: Serialize>(
     api: &Api,
     slot: Slot,
-    walk: impl FnOnce(&Snapshot, &ProfileLimits) -> Result<Vec<u8>, ProfileError> + Send + 'static,
+    walk: impl FnOnce(&Snapshot, &ProfileLimits) -> Result<R, ProfileError> + Send + 'static,
 ) -> Result<Response, Fail> {
     let st = api.profiles.clone();
     let Ok(permit) = st.gate.clone().try_acquire_owned() else {
@@ -81,17 +88,25 @@ async fn query(
     let result = api
         .run(slot, move |engine| {
             let (_permit, _over) = (permit, over);
-            if let Some(hook) = &st.hook {
-                hook(&stop);
-            }
-            let limits = ProfileLimits::new(
+            let mut limits = ProfileLimits::new(
                 ScanLimits {
-                    stop,
+                    stop: stop.clone(),
                     state_bytes: STATE_BYTES,
                 },
                 Some(deadline),
             );
-            Ok(walk(&engine.snapshot(), &limits))
+            if let Some(hook) = st.hook.clone() {
+                hook(ProfileStage::Start, &stop);
+                // A chunk of one row, so that a test can act inside a walk.
+                let stop = stop.clone();
+                limits = limits.with_chunks(1, Arc::new(move || hook(ProfileStage::Chunk, &stop)));
+            }
+            Ok(walk(&engine.snapshot(), &limits).and_then(|reply| {
+                if let Some(hook) = &st.hook {
+                    hook(ProfileStage::Walked, &stop);
+                }
+                render(&reply, &limits, REPLY_BYTES)
+            }))
         })
         .await?;
     match result {
@@ -170,25 +185,150 @@ fn common(api: &Api, p: &mut Params) -> Result<Common, ApiError> {
     })
 }
 
+// ---- writing the reply ----
+
+/// Whether the query may go on: the engine makes the same test between the
+/// chunks of its walk.
+fn check(limits: &ProfileLimits) -> Result<(), ProfileError> {
+    if limits.scan.stop.load(Ordering::SeqCst) {
+        return Err(ProfileError::Stopped);
+    }
+    if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(ProfileError::Deadline);
+    }
+    Ok(())
+}
+
+/// The text of a reply as it is written. It fails once the text would pass
+/// `cap` bytes, and once the query is stopped or past its deadline.
+struct Text<'a> {
+    out: Vec<u8>,
+    cap: usize,
+    limits: &'a ProfileLimits,
+    next_check: usize,
+    failed: Option<ProfileError>,
+}
+
+impl Text<'_> {
+    fn take(&mut self, bytes: &[u8]) -> Result<(), ProfileError> {
+        let len = self.out.len() + bytes.len();
+        if len > self.cap {
+            return Err(ProfileError::StateLimit { limit: self.cap });
+        }
+        if len >= self.next_check {
+            check(self.limits)?;
+            self.next_check = len + CHECK_EVERY;
+        }
+        if len > self.out.capacity() {
+            // Grown by hand, so that the buffer never passes the cap.
+            let room = (self.out.capacity() * 2).clamp(len, self.cap);
+            self.out.reserve_exact(room - self.out.len());
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl io::Write for Text<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.take(bytes) {
+            Ok(()) => Ok(bytes.len()),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(io::Error::other("the reply was given up"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `reply` as JSON of at most `cap` bytes, written from the values it borrows.
+fn render(
+    reply: &impl Serialize,
+    limits: &ProfileLimits,
+    cap: usize,
+) -> Result<Vec<u8>, ProfileError> {
+    check(limits)?;
+    let mut text = Text {
+        out: Vec::new(),
+        cap,
+        limits,
+        next_check: CHECK_EVERY,
+        failed: None,
+    };
+    match serde_json::to_writer(&mut text, reply) {
+        Ok(()) => Ok(text.out),
+        // Only the writer can fail: the reply holds numbers and text.
+        Err(e) => Err(text
+            .failed
+            .take()
+            .unwrap_or_else(|| ProfileError::Read(nwdb_core::Error::other(e)))),
+    }
+}
+
 // ---- types ----
 
-fn type_json(t: ProfileType) -> Value {
-    let mut m = Map::new();
-    m.insert("service".into(), json!(t.service));
-    m.insert("type".into(), t.sample_type.into());
-    m.insert("unit".into(), t.unit.into());
-    m.insert("period_type".into(), t.period_type.into());
-    m.insert("period_unit".into(), t.period_unit.into());
-    m.insert("period".into(), t.period.into());
-    m.insert("rows".into(), t.rows.into());
-    m.insert("first_ns".into(), t.first_ns.into());
-    m.insert("last_ns".into(), t.last_ns.into());
-    m.insert("largest_duration_ns".into(), t.largest_duration_ns.into());
-    m.insert("additive".into(), t.additive.into());
-    if let Some(sum) = t.sum {
-        m.insert("sum".into(), sum.into());
+struct Types {
+    from: i64,
+    to: i64,
+    types: Vec<ProfileType>,
+}
+
+/// One entry of the list, over the engine's.
+#[derive(Serialize)]
+struct Entry<'a> {
+    service: Option<&'a str>,
+    #[serde(rename = "type")]
+    sample_type: &'a str,
+    unit: &'a str,
+    period_type: &'a str,
+    period_unit: &'a str,
+    period: i64,
+    rows: u64,
+    first_ns: i64,
+    last_ns: i64,
+    largest_duration_ns: i64,
+    additive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sum: Option<i64>,
+}
+
+fn entries<S: Serializer>(types: &[ProfileType], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(types.iter().map(|t| Entry {
+        service: t.service.as_deref(),
+        sample_type: &t.sample_type,
+        unit: &t.unit,
+        period_type: &t.period_type,
+        period_unit: &t.period_unit,
+        period: t.period,
+        rows: t.rows,
+        first_ns: t.first_ns,
+        last_ns: t.last_ns,
+        largest_duration_ns: t.largest_duration_ns,
+        additive: t.additive,
+        sum: t.sum,
+    }))
+}
+
+impl Serialize for Types {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            from: i64,
+            to: i64,
+            #[serde(serialize_with = "entries")]
+            types: &'a [ProfileType],
+        }
+        Body {
+            from: self.from,
+            to: self.to,
+            types: &self.types,
+        }
+        .serialize(s)
     }
-    Value::Object(m)
 }
 
 pub(super) async fn types(
@@ -207,48 +347,78 @@ pub(super) async fn types(
         span_id: c.span_id,
     };
     query(&api, slot, move |snapshot, limits| {
-        let types: Vec<Value> = snapshot
-            .profile_types(&q, limits)?
-            .into_iter()
-            .map(type_json)
-            .collect();
-        let body = json!({ "from": q.from_ns, "to": q.to_ns, "types": types });
-        Ok(body.to_string().into_bytes())
+        Ok(Types {
+            from: q.from_ns,
+            to: q.to_ns,
+            types: snapshot.profile_types(&q, limits)?,
+        })
     })
     .await
 }
 
 // ---- flame graph ----
 
-/// The reply; `trace_total` is there only when a span was asked for.
-fn flame_json(g: FlameGraph, span: bool) -> Vec<u8> {
-    let nodes: Vec<Value> = g
-        .nodes
-        .iter()
-        .map(|n| json!([n.parent, n.name, n.total, n.self_value]))
-        .collect();
-    let mut body = json!({
-        "names": g.names,
-        "nodes": nodes,
-        "total": g.total,
-        "unit": g.unit,
-        "period_type": g.period_type,
-        "period_unit": g.period_unit,
-        "period": g.period,
-        "rows": g.rows,
-        "observations": g.observations,
-        "profile_times": g.profile_times,
-        "aggregation": g.aggregation,
-        "largest_duration_ns": g.largest_duration_ns,
-        "from": g.from_ns,
-        "to": g.to_ns,
-        "negative_rows": g.negative_rows,
-        "negative_total": g.negative_total,
-    });
-    if span {
-        body["trace_total"] = json!(g.trace_total);
+struct Flame {
+    graph: FlameGraph,
+    /// Whether a span was asked for: only then is there a `trace_total`.
+    span: bool,
+}
+
+/// A node is `[parent, name, total, self]`.
+fn nodes<S: Serializer>(nodes: &[FlameNode], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(
+        nodes
+            .iter()
+            .map(|n| (n.parent, n.name, n.total, n.self_value)),
+    )
+}
+
+impl Serialize for Flame {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            names: &'a [String],
+            #[serde(serialize_with = "nodes")]
+            nodes: &'a [FlameNode],
+            total: i64,
+            unit: Option<&'a str>,
+            period_type: Option<&'a str>,
+            period_unit: Option<&'a str>,
+            period: Option<i64>,
+            rows: u64,
+            observations: u64,
+            profile_times: u64,
+            aggregation: &'a str,
+            largest_duration_ns: i64,
+            from: i64,
+            to: i64,
+            negative_rows: u64,
+            negative_total: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            trace_total: Option<Option<i64>>,
+        }
+        let g = &self.graph;
+        Body {
+            names: &g.names,
+            nodes: &g.nodes,
+            total: g.total,
+            unit: g.unit.as_deref(),
+            period_type: g.period_type.as_deref(),
+            period_unit: g.period_unit.as_deref(),
+            period: g.period,
+            rows: g.rows,
+            observations: g.observations,
+            profile_times: g.profile_times,
+            aggregation: g.aggregation,
+            largest_duration_ns: g.largest_duration_ns,
+            from: g.from_ns,
+            to: g.to_ns,
+            negative_rows: g.negative_rows,
+            negative_total: g.negative_total,
+            trace_total: self.span.then_some(g.trace_total),
+        }
+        .serialize(s)
     }
-    body.to_string().into_bytes()
 }
 
 pub(super) async fn flamegraph(
@@ -296,8 +466,10 @@ pub(super) async fn flamegraph(
         max_nodes: Some(max_nodes),
     };
     query(&api, slot, move |snapshot, limits| {
-        let graph = snapshot.flamegraph(&q, limits)?;
-        Ok(flame_json(graph, q.span_id.is_some()))
+        Ok(Flame {
+            graph: snapshot.flamegraph(&q, limits)?,
+            span: q.span_id.is_some(),
+        })
     })
     .await
 }

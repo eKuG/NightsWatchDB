@@ -454,7 +454,9 @@ more for the decompressed request) times the decompressed size plus
 metrics, a request whose charge is more than the whole decoding pool is
 `RESOURCE_EXHAUSTED`, nothing is stored, and the message names the largest
 request accepted: with the default pool (256 MiB) that is 8,858,659 bytes,
-about 8.45 MiB. A pool under `PROFILE_DECODE_FIXED` (a `max_inflight_bytes`
+about 8.45 MiB. A zstd frame that states no size and is over about 135 KiB
+compressed is charged that largest request, so such calls run one at a time and
+other calls may wait up to the budget wait for the pool. A pool under `PROFILE_DECODE_FIXED` (a `max_inflight_bytes`
 under 22 MiB) accepts no profiles request. The header
 `otlp-profiles-development-version` may be absent; if sent, it must be there
 once with the value `1`, otherwise the call is `INVALID_ARGUMENT` before its
@@ -474,7 +476,10 @@ decoding pool is not run alone: it is `RESOURCE_EXHAUSTED` and nothing is
 stored, because a point is a few bytes on the wire and hundreds in memory.
 With the default pool (256 MiB) the largest decompressed request accepted is
 (256 MiB - 96 KiB) / 43 = 6,240,398 bytes, about 5.95 MiB (6,234,683 bytes in a
-zstd frame); a sender with more points sends several requests. Rejected points
+zstd frame); a sender with more points sends several requests. A zstd frame
+that states no size and is over about 95 KiB compressed is charged that largest
+request, so such calls run one at a time and other calls may wait up to the
+budget wait for the pool. Rejected points
 come back in `partial_success` (`rejected_data_points`, `error_message`), and
 the reply follows durability as for the others. The test
 `decoding_never_needs_more_than_the_door_charges` in
@@ -1371,8 +1376,10 @@ profile overlaps the range and it was taken in that trace (and span);
 type, unit, period type, period unit, period): `service`, `type`, `unit`,
 `period_type`, `period_unit`, `period`, `rows`, `first_ns`, `last_ns`,
 `largest_duration_ns`, `additive` and, for an additive type only, `sum`.
-Additive types are `cpu`, `off_cpu` and `wall` in `nanoseconds` or `samples`,
-and `events` in `count`; the values of any other are snapshots.
+Additive types are `cpu`, `off_cpu` and `wall` in `nanoseconds`, and `samples`
+and `events` in `count`; the values of any other are snapshots. Samples that
+came without a service name are listed with `"service": null`. They cannot be
+selected by `service`: an empty `service=` selects a service whose name is "".
 
 **Flame graph.** `type` is required. `unit`, `period_type`, `period_unit` and
 `period` narrow the selection; `agg` takes only `sum`; `max_nodes` is 1 to
@@ -1403,18 +1410,32 @@ the same filters, or null when it cannot be given.
 selected samples, those with a negative value too. The tree and `total` leave
 negative values out; `negative_rows` and `negative_total` report them.
 
+Values, totals, periods and times are plain JSON numbers and can pass 2^53: a
+reader that holds numbers as 64-bit floats loses their last digits.
+
 **Errors.** There is never a partial answer. A 400 says what to do: the values
 cannot be added (more than one unit or period type, or several periods of a
 count; the message lists the choices), the type is a snapshot and the range
 holds more than one time (narrow it, or `agg=sum`), a total does not fit 64
-bits, or the query needs more than 256 MiB of state (narrow the range).
+bits, the walk needs more than 256 MiB of state (narrow the range), or the
+reply would be more than 64 MiB (the same message with that figure; narrow the
+range or lower `max_nodes`).
+
+**The largest reply** is 64 MiB (67108864 bytes) of JSON, for either route. It
+is written straight from the result of the walk, which is within the state
+limit, and counted as it is written. The permit is free once it is written, and
+a client that reads slowly holds its reply until it has read it, as on every
+route.
 
 **Limits.** Two profile queries run at a time, both routes together: a third
 gets a 503 with `Retry-After: 1` at once and does not wait, as on the graph
 routes. A query that runs 30 s is stopped and gets a 503 that says to narrow the
 range. A client that leaves and a server that shuts down stop it too, and
 shutdown waits until it has stopped. The stop flag and the deadline are looked
-at between chunks of the walk, so a query runs past them by at most one read.
+at between chunks of the walk, between the steps that order and cut the tree,
+once more before the reply is written and after every 64 KiB of it. A query
+runs past them by at most one read or one such step (the longest is a sort of
+the tree's nodes).
 
 ## Metrics API
 

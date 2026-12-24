@@ -79,6 +79,14 @@ pub const DECODE_FIXED: usize = 64 * 1024;
 /// for an ordinary frame and up to 228,732 for a small request in a frame with
 /// an 8 MiB window (the part above 227,280 grows with the request, which the
 /// factor covers). Rounded up to 240 KiB.
+///
+/// Those frames state their size. A frame without one that sets a large window
+/// also has an output buffer of the window and two blocks, about 8.6 MiB,
+/// while it is expanded. That is not added here: such a frame is charged for at
+/// least [`UNSIZED_FLOOR`] bytes, the factor times that is more than the buffer
+/// and the output together, and the buffer is freed before decoding. A
+/// decoding pool small enough to cut the claim below the floor (under about
+/// 9 MiB) does not have that margin.
 pub const ZSTD_DECODE_FIXED: usize = 240 * 1024;
 /// A zstd frame that does not state its size is assumed to expand to this
 /// many times its length, but not below [`UNSIZED_FLOOR`].

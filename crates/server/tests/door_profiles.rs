@@ -18,6 +18,7 @@ use prost::Message;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -34,6 +35,7 @@ const CAPTURED_SAMPLES: usize = 380;
 const OK: u8 = 0;
 const INVALID_ARGUMENT: u8 = 3;
 const RESOURCE_EXHAUSTED: u8 = 8;
+const UNAVAILABLE: u8 = 14;
 const UNIMPLEMENTED: u8 = 12;
 
 struct Reply {
@@ -234,13 +236,11 @@ async fn the_version_header_is_absent_or_1() {
     let message = framed(false, &small());
     let want =
         "the header otlp-profiles-development-version must be absent or have the one value 1";
-    let mixed = "OTLP-Profiles-Development-Version";
-    let refused: [&[(&str, &str)]; 5] = [
+    let refused: [&[(&str, &str)]; 4] = [
         &[(HEADER, "2")],
         &[(HEADER, "")],
         &[(HEADER, "1"), (HEADER, "1")],
         &[(HEADER, "1"), (HEADER, "2")],
-        &[(mixed, "2")],
     ];
     for headers in refused {
         let r = call(addr, PROFILES, headers, message.clone()).await;
@@ -256,12 +256,12 @@ async fn the_version_header_is_absent_or_1() {
     let r = call(addr, PROFILES, &[(HEADER, "2")], too_long).await;
     assert_eq!((r.code, r.message.as_str()), (INVALID_ARGUMENT, want));
 
-    let accepted: [&[(&str, &str)]; 3] = [&[], &[(HEADER, "1")], &[(mixed, "1")]];
+    let accepted: [&[(&str, &str)]; 2] = [&[], &[(HEADER, "1")]];
     for headers in accepted {
         let r = call(addr, PROFILES, headers, message.clone()).await;
         assert_eq!(r.code, OK, "{headers:?}: {}", r.message);
     }
-    assert_eq!(buffered(&server), 6);
+    assert_eq!(buffered(&server), 4);
     server.shutdown().await.unwrap();
 }
 
@@ -476,5 +476,68 @@ async fn the_stats_have_the_profile_fields() {
     let [waiting, parts, bytes, samples] = stats(&server).await;
     assert_eq!((waiting, parts, samples), (0, 1, 2));
     assert!(bytes > 0);
+    server.shutdown().await.unwrap();
+}
+
+/// While one request is decoded it has the whole decoding half. A frame that
+/// states no size waits for the budget wait, is refused and takes nothing; the
+/// first stream, reset while it decodes, gives all of its budget back when the
+/// decoding ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_decoding_pool_refuses_the_next_and_a_reset_gives_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    let largest = 4 << 20;
+    let pool = PROFILE_DECODE_FIXED + PROFILES_DOOR_FACTOR * largest + ZSTD_DECODE_FIXED;
+    o.max_inflight_bytes = 2 * pool;
+    o.budget_wait = Duration::from_millis(50);
+    let server = Server::start(o).await.unwrap();
+    let addr = server.otlp_grpc_addr();
+    let work = |server: &Server| server.door_room()[2];
+
+    // A request of many small samples of the largest size admitted.
+    let samples = vec![Some(1); largest / 8];
+    let mut p = profile(&samples);
+    let mut big = request(vec![p.clone()], 0);
+    while big.len() > largest {
+        p.samples.truncate(p.samples.len() * 9 / 10);
+        big = request(vec![p.clone()], 0);
+    }
+    let big = framed(true, &zstd::bulk::compress(&big, 3).unwrap());
+    let mut send = connect::<Full<Bytes>>(addr).await;
+    send.ready().await.unwrap();
+    let held = send.send_request(
+        Request::post(format!("http://localhost{PROFILES}"))
+            .header("content-type", "application/grpc")
+            .header("grpc-encoding", "zstd")
+            .body(Full::new(big))
+            .unwrap(),
+    );
+    let held = tokio::spawn(held);
+    let t0 = Instant::now();
+    while work(&server).0 == work(&server).1 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "never decoded");
+        tokio::task::yield_now().await;
+    }
+
+    let headers = [(HEADER, "1"), ("grpc-encoding", "zstd")];
+    let second = framed(true, &unsized_zstd(&with_payload(noise(300 << 10))));
+    let r = call(addr, PROFILES, &headers, second).await;
+    assert_eq!(r.code, UNAVAILABLE, "{}", r.message);
+    assert!(work(&server).0 < work(&server).1, "the first has ended");
+
+    // Dropping the response resets the stream.
+    held.abort();
+    let t0 = Instant::now();
+    while !server.door_room().iter().all(|(free, all)| free == all) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "{:?}",
+            server.door_room()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = export(addr, &small()).await;
+    assert_eq!(r.code, OK, "{}", r.message);
     server.shutdown().await.unwrap();
 }

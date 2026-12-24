@@ -11,10 +11,23 @@ pub mod limits;
 mod serve;
 pub mod store;
 
-/// Called by a profile query that holds a permit, with its stop flag. For
+/// Where a profile query that holds a permit calls its [`ProfileHook`]. For
 /// tests.
 #[doc(hidden)]
-pub type ProfileHook = Arc<dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileStage {
+    /// Before the walk.
+    Start,
+    /// After each chunk of samples the walk reads; with a hook a chunk is one
+    /// row.
+    Chunk,
+    /// After the walk, before the reply is written.
+    Walked,
+}
+
+/// Called by a profile query with its stage and stop flag. For tests.
+#[doc(hidden)]
+pub type ProfileHook = Arc<dyn Fn(ProfileStage, &std::sync::atomic::AtomicBool) + Send + Sync>;
 
 pub use door::{
     DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, METRICS_DOOR_FACTOR,
@@ -121,8 +134,8 @@ pub struct ServerOptions {
     /// How long one profile query may run before it is stopped. Default 30 s.
     /// Not a flag; tests shorten it.
     pub profile_deadline: Duration,
-    /// Tests only: called by a profile query that holds a permit, with its
-    /// stop flag, before it walks. Default none.
+    /// Tests only: called by a profile query that holds a permit. Default
+    /// none.
     #[doc(hidden)]
     pub profile_hook: Option<ProfileHook>,
 }
