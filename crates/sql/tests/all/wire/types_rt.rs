@@ -156,7 +156,7 @@ fn expected_binary() -> Vec<Vec<Option<String>>> {
     ]
 }
 
-fn array_elements(oid: u32, mut b: &[u8]) -> Vec<Option<String>> {
+pub(crate) fn array_elements(oid: u32, mut b: &[u8]) -> Vec<Option<String>> {
     let int = |x: &mut &[u8]| {
         let v = i32::from_be_bytes(x[..4].try_into().unwrap());
         *x = &x[4..];

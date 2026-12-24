@@ -9,7 +9,8 @@ use std::task::{Context, Poll};
 
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{RecordBatch, UInt32Array};
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -35,7 +36,7 @@ pub(crate) const SCAN_QUEUE: usize = 2;
 /// A [`Table`] as the SQL library's table.
 #[derive(Debug)]
 pub(crate) struct Provider {
-    table: Arc<dyn Table>,
+    pub(crate) table: Arc<dyn Table>,
     schema: SchemaRef,
     hints: TableHints,
     /// The scan state budget of each scan of the statement; the engine sets it once it has counted the
@@ -168,8 +169,9 @@ impl ExecutionPlan for ScanExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let rows = context.session_config().batch_size();
         let stop = Arc::new(AtomicBool::new(false));
         let request = ScanRequest {
             columns: self.columns.clone(),
@@ -187,9 +189,18 @@ impl ExecutionPlan for ScanExec {
             for item in table.scan(request).map_err(to_df)? {
                 let batch = item.map_err(to_df)?;
                 check_batch(&batch, &expected)?;
-                // A failed send means the reader is gone.
-                if stop_in.load(Ordering::Relaxed) || tx.blocking_send(Ok(batch)).is_err() {
-                    break;
+                let mut at = 0;
+                loop {
+                    let n = rows.min(batch.num_rows() - at);
+                    let part = part(&batch, at, n)?;
+                    at += n;
+                    // A failed send means the reader is gone.
+                    if stop_in.load(Ordering::Relaxed) || tx.blocking_send(Ok(part)).is_err() {
+                        return Ok(());
+                    }
+                    if at == batch.num_rows() {
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -199,6 +210,19 @@ impl ExecutionPlan for ScanExec {
             stop,
         }))
     }
+}
+
+/// The `n` rows of `batch` from `at`: the batch itself when that is all of it, else a copy. A slice would
+/// share the buffers of the whole batch, and an operator that keeps it is charged all of them.
+fn part(batch: &RecordBatch, at: usize, n: usize) -> Result<RecordBatch> {
+    if n == batch.num_rows() {
+        return Ok(batch.clone());
+    }
+    if batch.num_columns() == 0 {
+        return Ok(batch.slice(at, n));
+    }
+    let rows = UInt32Array::from_iter_values(at as u32..(at + n) as u32);
+    Ok(take_record_batch(batch, &rows)?)
 }
 
 fn to_df(e: SqlError) -> DataFusionError {

@@ -18,7 +18,18 @@ pub(super) static SPEC: Spec = Spec::new(
     Some("service_name"),
     scan,
 )
-.second_key("sample_type");
+.second_key("sample_type")
+// The scan shows the frames of a shared stack again at every row.
+.long(&[
+    "functions",
+    "system_names",
+    "files",
+    "lines",
+    "addresses",
+    "mapping_files",
+    "build_ids",
+    "frame_types",
+]);
 
 const COLUMNS: &[Col] = &[
     twin("time", "time_ns"),

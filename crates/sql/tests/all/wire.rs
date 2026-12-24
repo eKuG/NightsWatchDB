@@ -13,4 +13,4 @@ mod shutdown;
 mod simple;
 mod startup;
 mod streaming;
-mod types_rt;
+pub(crate) mod types_rt;

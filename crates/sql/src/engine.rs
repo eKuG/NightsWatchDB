@@ -436,6 +436,7 @@ async fn build(
         .ok_or_else(|| SqlError::new(ErrorClass::Internal, "statement has no query"))?;
     let planned = shared.plan(stmt).await?;
     let plan = bind(planned.plan, &types, &parameters)?;
+    bound_batches(&planned.ctx, &plan)?;
     let df = planned.ctx.execute_logical_plan(plan).await?;
     let task = Arc::new(df.task_ctx());
     // Once the plan is optimized, so that nothing is planned around the wrappers.
@@ -447,6 +448,49 @@ async fn build(
     let stream = execute_stream(physical, task)?;
     let (schema, keep) = present(stream.schema().as_ref());
     Ok((stream, schema, keep))
+}
+
+/// Lowers the batch size of the statement's session when a scan reads columns whose table asks for it
+/// ([`Table::batch_rows`]). It holds for every operator of the statement; other statements keep the
+/// usual size.
+fn bound_batches(ctx: &SessionContext, plan: &LogicalPlan) -> Result<(), SqlError> {
+    // Which columns a scan reads is known once the plan is optimized. Only a statement that scans a
+    // table with such columns is optimized here as well as for the run.
+    if batch_rows(plan)?.is_none() {
+        return Ok(());
+    }
+    if let Some(rows) = batch_rows(&ctx.state().optimize(plan)?)? {
+        let state = ctx.state_ref();
+        state
+            .write()
+            .config_mut()
+            .options_mut()
+            .set("datafusion.execution.batch_size", &rows.to_string())?;
+    }
+    Ok(())
+}
+
+/// The smallest batch size any scan of `plan` asks for; a scan without a projection reads every column.
+fn batch_rows(plan: &LogicalPlan) -> Result<Option<usize>, SqlError> {
+    let mut least: Option<usize> = None;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = source_as_provider(&scan.source)
+        {
+            let any: &dyn std::any::Any = provider.as_ref();
+            if let Some(provider) = any.downcast_ref::<Provider>() {
+                let columns = scan.projection.as_ref().map_or_else(
+                    || (0..provider.table.schema().fields().len()).collect(),
+                    |p| p.to_vec(),
+                );
+                if let Some(rows) = provider.table.batch_rows(&columns) {
+                    least = Some(least.map_or(rows, |l| l.min(rows)));
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(least)
 }
 
 /// The stop signal and the deadline of a running statement, as its operators see them.

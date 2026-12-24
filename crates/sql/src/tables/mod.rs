@@ -76,6 +76,8 @@ pub(crate) struct Spec {
     pub key: Option<&'static str>,
     /// Another such column, for a scan that takes two.
     pub second_key: Option<&'static str>,
+    /// Columns that rows can repeat at length; a statement that reads one runs in small batches.
+    pub long: &'static [&'static str],
     pub scan: ScanFn,
     schema: OnceLock<SchemaRef>,
 }
@@ -96,6 +98,7 @@ impl Spec {
             time,
             key,
             second_key: None,
+            long: &[],
             scan,
             schema: OnceLock::new(),
         }
@@ -103,6 +106,11 @@ impl Spec {
 
     const fn second_key(mut self, name: &'static str) -> Self {
         self.second_key = Some(name);
+        self
+    }
+
+    const fn long(mut self, names: &'static [&'static str]) -> Self {
+        self.long = names;
         self
     }
 
@@ -149,6 +157,9 @@ impl Spec {
         hints
     }
 }
+
+/// Rows of a batch in a statement that reads a column of [`Spec::long`].
+const LONG_BATCH_ROWS: usize = 256;
 
 /// The inclusive range of a request, the whole time axis when it has none.
 fn range(request: &ScanRequest) -> (i64, i64) {
@@ -278,6 +289,11 @@ impl Table for EngineTable {
 
     fn hints(&self) -> TableHints {
         self.spec.hints()
+    }
+
+    fn batch_rows(&self, columns: &[usize]) -> Option<usize> {
+        let long = |&i: &usize| self.spec.long.contains(&self.spec.columns[i].name);
+        columns.iter().any(long).then_some(LONG_BATCH_ROWS)
     }
 
     fn scan(&self, request: ScanRequest) -> Result<ScanIter, SqlError> {

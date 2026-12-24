@@ -365,12 +365,26 @@ from profile_samples where sample_type = 'cpu') t group by f;
 ```
 
 The last one counts a function once for each of its frames in a stack, so a
-recursive function counts more than once.
+recursive function counts more than once. `unnest` belongs in the select list,
+as above: `FROM profile_samples, unnest(functions) AS f` is refused.
+
+**Batches.** Samples that share a stack each show its frames, so a statement
+that reads one of the frame lists runs in batches of at most 256 rows, all the
+way to the client, and not the usual 8,192. One row is never split: the floor
+of a batch is one sample, with a stack of up to 1,024 frames, and 256 of the
+deepest ones with every list are some tens of megabytes. `unnest` in the select
+list repeats the other columns of a row for each of its frames: at most 256
+output rows, or one input row, at a time, so up to 1,024 copies of a long value
+such as `resource`. The form above, `unnest` in a subquery that selects only
+what the outer statement groups, repeats nothing wide.
+
+The name and version of the scope are stored and not exposed yet; `scope` holds
+its attributes only.
 
 | column | type | source |
 |---|---|---|
 | `time` | timestamptz | twin of `time_ns` (time hint) |
-| `time_ns` | bigint | time of the sample, nanoseconds (time hint) |
+| `time_ns` | bigint | end of collection of the profile, nanoseconds (time hint) |
 | `value` | bigint | value |
 | `value_kind` | text | `additive` if values may be summed over time, else `unknown` |
 | `sample_type` | text | sample type, such as `cpu` |
@@ -396,7 +410,7 @@ recursive function counts more than once.
 | `system_names` | text[] | system name, empty if none |
 | `files` | text[] | source file, empty if none |
 | `lines` | bigint[] | source line |
-| `addresses` | text[] | normalised address as `0x` hex text (a kernel address does not fit a `bigint`) |
+| `addresses` | text[] | normalised address as `0x` hex text (a kernel address does not fit a `bigint`), empty if none |
 | `mapping_files` | text[] | file of the mapping, empty if none |
 | `build_ids` | text[] | build id with its kind, `gnu:`, `go:` or `htlhash:`, empty if none |
 | `frame_types` | text[] | frame type, empty if none |

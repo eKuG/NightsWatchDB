@@ -100,6 +100,7 @@ fn request(columns: Vec<usize>, stop: bool, state_bytes: usize) -> ScanRequest {
 fn a_stopped_scan_is_a_cancellation_and_state_over_the_limit_a_resource_limit() {
     let mut w = World::open();
     super::data::rich(&mut w);
+    super::profiles::ingest_samples(&w);
     let (source, all) = tables(&w);
     for name in [
         "spans",
@@ -108,17 +109,23 @@ fn a_stopped_scan_is_a_cancellation_and_state_over_the_limit_a_resource_limit() 
         "metric_series",
         "metric_points",
         "annotations",
+        "profile_samples",
     ] {
         let t = table(&all, name);
+        // The first column of the profile samples holds no state; their stacks do.
+        let column = match name {
+            "profile_samples" => t.schema().index_of("stack_id").unwrap(),
+            _ => 0,
+        };
         // Stopped before the first batch: the engine's one `Unavailable` is a cancellation.
-        let started = t.scan(request(vec![0], true, 1 << 26));
+        let started = t.scan(request(vec![column], true, 1 << 26));
         let err = match started {
             Err(e) => e,
             Ok(mut rows) => rows.next().expect("an item").expect_err("stopped"),
         };
         assert_eq!(err.class(), ErrorClass::Cancelled, "{name}: {err}");
         // A state limit of one byte.
-        let started = t.scan(request(vec![0], false, 1));
+        let started = t.scan(request(vec![column], false, 1));
         let err = match started {
             Err(e) => e,
             Ok(mut rows) => rows.find_map(Result::err).expect("an error"),
@@ -138,6 +145,7 @@ fn a_small_scan_state_limit_is_a_resource_limit_error_through_sql() {
         ..Limits::default()
     });
     super::data::rich(&mut w);
+    super::profiles::ingest_samples(&w);
     for text in [
         "SELECT * FROM spans",
         "SELECT * FROM traces",
@@ -145,6 +153,7 @@ fn a_small_scan_state_limit_is_a_resource_limit_error_through_sql() {
         "SELECT * FROM metric_series",
         "SELECT * FROM metric_points",
         "SELECT * FROM annotations",
+        "SELECT * FROM profile_samples",
         "SELECT * FROM spans WHERE trace_id = 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1'",
     ] {
         let err = error_of(&w, text);

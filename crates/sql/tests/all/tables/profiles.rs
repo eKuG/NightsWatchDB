@@ -3,18 +3,23 @@
 
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
+use futures::StreamExt;
 use nwdb_core::{
     BatchLimits, Frame, Link, Origin, ProfileBatchBuilder, ProfileRecord, ProfileRow, frame_id,
     stack_id,
 };
-use nwdb_sql::{ErrorClass, Limits};
+use nwdb_sql::{Cancel, ErrorClass, Limits};
 
+use super::reference::cells as cells_of;
 use super::values::{self as v, string};
 use super::world::*;
-use super::{error_of, query, run_sql, scalar};
+use super::{error_of, query, run, run_sql, scalar};
+use crate::wire::alloc;
+use crate::wire::client::{Client, bind, describe, execute, fields_of, parse, row_of, sync};
+use crate::wire::types_rt::array_elements;
 
 /// A frame as a sender gives it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Fr {
     function: String,
     system: &'static str,
@@ -176,8 +181,14 @@ fn samples() -> Vec<Smp> {
     vec![linked, bare, cut, other]
 }
 
+pub(super) fn ingest_samples(w: &World) {
+    ingest(w, &samples());
+}
+
 fn ingest(w: &World, rows: &[Smp]) {
     let mut b = ProfileBatchBuilder::new(BatchLimits::DEFAULT);
+    // Rows of one stack encode its frames once.
+    let mut last: Option<(&[Fr], _)> = None;
     for r in rows {
         let resource = v::resource(&[("host", string("a"))], 0);
         let scope = v::scope("lib", "1.2", &[("s.k", v::boolean(true))]);
@@ -187,16 +198,22 @@ fn ingest(w: &World, rows: &[Smp]) {
             scope: r.full.then_some(scope.as_slice()),
             ..Origin::default()
         });
-        let frames: Vec<_> = r
-            .stack
-            .iter()
-            .map(|f| {
-                let mut bytes = Vec::new();
-                f.with(|frame| frame.encode(&mut bytes));
-                b.intern_frame(&bytes).expect("a frame").0
-            })
-            .collect();
-        let stack = b.intern_stack(&frames);
+        let stack = match last {
+            Some((frames, stack)) if frames == r.stack => stack,
+            _ => {
+                let frames: Vec<_> = r
+                    .stack
+                    .iter()
+                    .map(|f| {
+                        let mut bytes = Vec::new();
+                        f.with(|frame| frame.encode(&mut bytes));
+                        b.intern_frame(&bytes).expect("a frame").0
+                    })
+                    .collect();
+                b.intern_stack(&frames)
+            }
+        };
+        last = Some((r.stack.as_slice(), stack));
         let attrs_of = |key| match r.full {
             true => v::attrs(&[(key, string("x"))]),
             false => Vec::new(),
@@ -300,15 +317,6 @@ fn row(r: &Smp) -> Vec<Option<String>> {
     ]
 }
 
-/// Every row in time order; an absent address may be shown as `0x0`.
-fn all_rows(w: &World) -> Vec<Vec<Option<String>>> {
-    let mut rows = query(w, "SELECT * FROM profile_samples ORDER BY time_ns");
-    for r in &mut rows {
-        r[27] = r[27].take().map(|a| a.replace(", 0x0]", ", ]"));
-    }
-    rows
-}
-
 #[test]
 fn every_column_of_a_sample_is_what_was_ingested_in_the_buffer_and_in_a_part() {
     let w = World::open();
@@ -316,7 +324,11 @@ fn every_column_of_a_sample_is_what_was_ingested_in_the_buffer_and_in_a_part() {
     ingest(&w, &rows);
     let want: Vec<_> = rows.iter().map(row).collect();
     for place in ["the buffer", "a part"] {
-        assert_eq!(all_rows(&w), want, "in {place}");
+        assert_eq!(
+            query(&w, "SELECT * FROM profile_samples ORDER BY time_ns"),
+            want,
+            "in {place}"
+        );
         assert_eq!(
             query(
                 &w,
@@ -520,10 +532,15 @@ fn a_statement_without_frame_columns_reads_no_frames() {
                 "{text}: {asked:?}"
             );
         }
-        for column in ["function", "functions", "addresses", "lines"] {
+        for column in ["function", "functions"] {
             let e = error_of(&w, &format!("SELECT {column} FROM profile_samples"));
             assert_eq!(e.class(), ErrorClass::ResourceLimit, "{column}: {e}");
             assert!(e.message().contains("state"), "{column}: {e}");
+        }
+        // Only the texts asked for are held, and the long one is not among these.
+        for column in ["addresses", "lines"] {
+            let rows = query(&w, &format!("SELECT {column} FROM profile_samples"));
+            assert_eq!(rows.len(), 1, "{column} in {place}");
         }
         w.flush();
     }
@@ -591,4 +608,209 @@ fn hints_reach_the_scan_and_keep_every_match() {
         .as_deref(),
         Some("0")
     );
+}
+
+#[test]
+fn a_scan_asks_for_the_columns_a_statement_uses() {
+    let w = World::open();
+    ingest(&w, &samples());
+    for (text, want) in [
+        ("SELECT count(*) FROM profile_samples", &[][..]),
+        ("SELECT function FROM profile_samples", &["function"]),
+        (
+            "SELECT value FROM profile_samples WHERE cardinality(files) > 0",
+            &["value", "files"],
+        ),
+        (
+            "SELECT value FROM profile_samples ORDER BY lines",
+            &["value", "lines"],
+        ),
+        (
+            "SELECT f FROM (SELECT unnest(functions) AS f FROM profile_samples) t",
+            &["functions"],
+        ),
+    ] {
+        query(&w, text);
+        assert_eq!(
+            w.stats.requested("profile_samples").unwrap(),
+            want,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_service_that_is_absent_is_not_a_service_that_is_empty() {
+    let w = World::open();
+    let one = |time, service| Smp {
+        service,
+        ..smp(time, 1, vec![named("main", 1, 0x50)])
+    };
+    ingest(
+        &w,
+        &[
+            one(1, None),
+            one(2, Some("")),
+            Smp {
+                ty: "wall",
+                ..one(3, Some("api"))
+            },
+            Smp {
+                ty: "alloc",
+                ..one(4, Some("web"))
+            },
+        ],
+    );
+    for place in ["the buffer", "a part"] {
+        for (filter, want) in [
+            ("service_name = ''", &["2"][..]),
+            ("service_name IS NULL", &["1"]),
+            ("sample_type IN ('cpu', 'wall')", &["1", "2", "3"]),
+            ("service_name = 'web' OR sample_type = 'wall'", &["3", "4"]),
+        ] {
+            let text =
+                format!("SELECT time_ns FROM profile_samples WHERE {filter} ORDER BY time_ns");
+            let got: Vec<_> = query(&w, &text).into_iter().flatten().flatten().collect();
+            assert_eq!(got, want, "{filter} in {place}");
+        }
+        for (service, want) in [("", "2"), ("web", "4")] {
+            let batches = run(60, async {
+                let text = "SELECT time_ns FROM profile_samples WHERE service_name = $1";
+                let prepared = w.sql.prepare(text, &[]).await.unwrap();
+                prepared
+                    .execute(&[Some(service.to_string())], Cancel::new())
+                    .await
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>()
+                    .await
+            });
+            assert_eq!(
+                cells_of(&batches),
+                cells(&[&[want]]),
+                "$1 = {service:?} in {place}"
+            );
+        }
+        w.flush();
+    }
+}
+
+/// `n` samples of one stack of `depth` frames, their values 1, in a part.
+fn repeated(n: i64, depth: usize, name: impl Fn(usize) -> String) -> World {
+    let w = World::open();
+    let stack: Vec<_> = (0..depth).map(|i| named(&name(i), 1, 0x40)).collect();
+    let rows: Vec<_> = (1..=n).map(|t| smp(t, 1, stack.clone())).collect();
+    ingest(&w, &rows);
+    w.flush();
+    w
+}
+
+/// Set in the process that measures, so that no other test allocates beside it.
+const ALONE: &str = "NWDB_TEST_ALONE";
+
+#[test]
+fn a_batch_of_frame_lists_stays_small_through_a_filter() {
+    let name = "tables::profiles::a_batch_of_frame_lists_stays_small_through_a_filter";
+    if std::env::var_os(ALONE).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let log = String::from_utf8_lossy(&out.stderr);
+        eprint!("{log}");
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{log}"
+        );
+        return;
+    }
+    let w = repeated(8_192, 1_000, |i| format!("{i:0>40}"));
+    let (rows, largest, peak) = run(120, async {
+        let text = "SELECT functions FROM profile_samples WHERE sample_type = 'cpu'";
+        let prepared = w.sql.prepare(text, &[]).await.unwrap();
+        let before = alloc::live();
+        alloc::reset_peak();
+        let mut stream = prepared.execute(&[], Cancel::new()).await.unwrap();
+        let (mut rows, mut largest) = (0, 0);
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            rows += batch.num_rows();
+            largest = largest.max(batch.get_array_memory_size());
+        }
+        (rows, largest, alloc::peak().saturating_sub(before))
+    });
+    eprintln!("frame lists: largest batch {largest} bytes, peak {peak} bytes");
+    assert_eq!(rows, 8_192);
+    assert!(largest < 32 << 20, "a batch of {largest} bytes");
+    assert!(peak < 160 << 20, "a peak of {peak} bytes");
+}
+
+#[test]
+fn folding_stacks_to_text_answers() {
+    let name = |i: usize| format!("{i:0>40}");
+    let w = repeated(8_192, 60, name);
+    let folded = (0..60).map(name).collect::<Vec<_>>().join(";");
+    let rows = query(
+        &w,
+        "SELECT array_to_string(functions, ';'), sum(value) FROM profile_samples GROUP BY 1",
+    );
+    assert_eq!(rows, cells(&[&[folded.as_str(), "8192"]]));
+}
+
+#[test]
+fn unnest_belongs_in_the_select_list() {
+    let w = World::open();
+    ingest(&w, &samples());
+    let e = error_of(&w, "SELECT f FROM profile_samples, unnest(functions) AS f");
+    assert!(e.message().contains("No field named f"), "{e}");
+}
+
+#[test]
+fn the_frame_lists_travel_as_arrays_over_the_wire() {
+    let w = World::open();
+    ingest(&w, &[smp(1, 1, vec![named("work", 10, 0x40), marker()])]);
+    let text = "SELECT functions, addresses, lines FROM profile_samples";
+    run(60, async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = nwdb_sql::wire::WireConfig::new(w.sql.clone());
+        let server = tokio::spawn(nwdb_sql::wire::serve(
+            listener,
+            config,
+            std::future::pending(),
+        ));
+        let mut c = Client::connect(addr).await;
+        for format in [0, 1] {
+            c.send_all(&[
+                parse("", text, &[]),
+                bind("", "", &[], &[], &[format]),
+                describe(b'P', ""),
+                execute("", 0),
+                sync(),
+            ])
+            .await;
+            let reply = c.until_ready().await;
+            assert!(reply.errors().is_empty(), "{:?}", reply.errors());
+            let body = |tag| &reply.msgs.iter().find(|m| m.tag == tag).unwrap().body;
+            let oids: Vec<u32> = fields_of(body(b'T')).iter().map(|f| f.oid).collect();
+            assert_eq!(oids, [1009, 1009, 1016]);
+            let row = row_of(body(b'D'));
+            for ((cell, oid), (plain, items)) in row.iter().zip(oids).zip([
+                ("{work,[truncated]}", ["work", "[truncated]"]),
+                ("{0x40,\"\"}", ["0x40", ""]),
+                ("{10,0}", ["10", "0"]),
+            ]) {
+                let cell = cell.as_deref().unwrap();
+                if format == 0 {
+                    assert_eq!(std::str::from_utf8(cell).unwrap(), plain);
+                } else {
+                    let want: Vec<_> = items.iter().map(|s| Some(s.to_string())).collect();
+                    assert_eq!(array_elements(oid, cell), want);
+                }
+            }
+        }
+        server.abort();
+    });
 }

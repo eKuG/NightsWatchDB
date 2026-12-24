@@ -31,6 +31,13 @@ pub trait Table: Send + Sync + 'static {
     /// The rows may be a superset of what the hints ask for; the SQL engine filters again. The batches
     /// have exactly the requested columns, in the requested order. Stop early once `request.stop` is set.
     fn scan(&self, request: ScanRequest) -> Result<ScanIter, SqlError>;
+
+    /// The most rows a batch may hold in a statement that reads `columns` (indexes into the schema), or
+    /// `None` for the usual size. A table asks for it when a column can repeat a long value at many rows:
+    /// filters, `unnest` and functions work on whole batches, whatever the scan handed over.
+    fn batch_rows(&self, _columns: &[usize]) -> Option<usize> {
+        None
+    }
 }
 
 /// The batches of one scan.
