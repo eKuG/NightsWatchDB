@@ -4,11 +4,13 @@
 mod profile_support;
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use nwdb_core::{Error, PartKind, frame_key, frame_label};
 use nwdb_segment::{
     PROFILE_FORMAT_VERSION, PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader,
-    ProfilePartWriter, WriterOptions, profile_cuts, profile_cuts_capped, profile_frame_at,
-    profile_frames_schema, profile_samples_schema, profile_stacks_schema, sorted_profile_rows,
+    ProfilePartWriter, WriterOptions, profile_col, profile_cuts, profile_cuts_capped,
+    profile_frame_at, profile_frames_schema, profile_samples_schema, profile_stacks_schema,
+    sorted_profile_rows,
 };
 use nwdb_testkit::parts::MemParts;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -510,4 +512,54 @@ fn the_frame_cap_cuts_a_window_and_the_writer_refuses_to_pass_it() {
     w.set_caps(u64::MAX, u64::MAX, u64::MAX);
     w.write(&cols, &refs[2..]).unwrap();
     assert_eq!(w.finish(0).unwrap().rows, 5);
+}
+
+#[test]
+fn samples_with_long_lists_come_in_shorter_chunks_with_their_observations() {
+    let model: Vec<Row> = (0..2000i64)
+        .map(|k| {
+            let mut r = Row::at(k, Vec::new());
+            let list: Vec<i64> = (0..1000).collect();
+            match k % 3 {
+                0 => r.values = list,
+                1 => r.timestamps = list[..999].to_vec(),
+                _ => {
+                    r.values = list.clone();
+                    r.timestamps = list[..998].to_vec();
+                }
+            }
+            r
+        })
+        .collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let meta = write_part(tmp.path(), 1, &model, 100, WriterOptions::default());
+    let r = open(tmp.path(), &meta);
+    let columns = [
+        profile_col::OBSERVATIONS,
+        nwdb_core::col::VALUES,
+        nwdb_core::col::TIMESTAMPS,
+    ];
+    for (chunk_rows, most) in [(100, 100), (u64::MAX, 1999)] {
+        let mut got: Vec<i64> = Vec::new();
+        let mut chunks = 0;
+        for chunk in r.sample_chunks(0..2000, chunk_rows, Some(&columns[..])) {
+            let chunk = chunk.unwrap();
+            let rows: usize = chunk.iter().map(|b| b.num_rows()).sum();
+            assert!(rows <= most, "{rows}");
+            chunks += 1;
+            for b in chunk {
+                got.extend(b.column(0).as_primitive::<Int64Type>().values().iter());
+            }
+        }
+        assert!(chunks >= 2);
+        let want: Vec<i64> = (0..2000).map(|k| [1000, 999, 998][k % 3]).collect();
+        assert_eq!(got, want);
+    }
+    assert!(
+        r.sample_chunks(1999..2001, 10, None)
+            .next()
+            .unwrap()
+            .is_err()
+    );
+    r.verify().unwrap();
 }

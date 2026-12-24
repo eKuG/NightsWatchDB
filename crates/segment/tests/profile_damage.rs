@@ -2,6 +2,8 @@
 //! the file, at open, at a read or at `verify`, and never a panic.
 
 mod profile_support;
+
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 mod support;
 
 use arrow_array::cast::AsArray;
@@ -575,4 +577,70 @@ fn a_wrong_marker_or_sum_in_the_directory_is_refused() {
     });
     let msg = verify_err(&dir, &meta);
     assert!(msg.contains("does not add up"), "{msg}");
+}
+
+#[test]
+fn observations_that_do_not_agree_with_the_lists_are_refused() {
+    let f = Fixture::new();
+    let at = read_table(&open(&f.root, &f.meta), 0)
+        .schema()
+        .index_of("observations")
+        .unwrap();
+    let (dir, meta) = forged(&f, "observations", 0, true, |b| {
+        let mut n = b.column(at).as_primitive::<Int64Type>().values().to_vec();
+        n[0] += 1;
+        replace(b, at, Arc::new(Int64Array::from(n)))
+    });
+    let msg = verify_err(&dir, &meta);
+    assert!(msg.contains("observations of a sample"), "{msg}");
+}
+
+/// Lowers the value count in the header of the first data page of `column`
+/// from 20 to 10: the column ends early and nothing else changes.
+fn shorten_page(dir: &Path, file: &str, column: &str) {
+    let path = dir.join(file);
+    let meta = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path).unwrap())
+        .unwrap()
+        .metadata()
+        .clone();
+    let chunk = meta.row_group(0).columns().iter();
+    let at = chunk
+        .into_iter()
+        .find(|c| c.column_path().string() == column)
+        .unwrap()
+        .data_page_offset() as usize;
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The data page header (field 2c) and its first field, the value count,
+    // as zigzag varints.
+    let count = at
+        + bytes[at..]
+            .windows(2)
+            .position(|w| w == [0x2c, 0x15])
+            .unwrap()
+        + 2;
+    assert_eq!(bytes[count], 40);
+    bytes[count] = 20;
+    std::fs::write(&path, bytes).unwrap();
+}
+
+#[test]
+fn a_page_with_fewer_values_than_asked_for_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model: Vec<Row> = (0..20)
+        .map(|k| Row::at(k, vec![F::named(&format!("f{k}"))]))
+        .collect();
+    let meta = write_part(tmp.path(), 1, &model, 20, WriterOptions::default());
+    let dir = part_dir(tmp.path(), 1);
+    shorten_page(&dir, PROFILE_FRAMES_FILE, "function_name");
+    shorten_page(&dir, PROFILE_SAMPLES_FILE, "period");
+    let r = ProfilePartReader::open(&dir, &meta).unwrap();
+    let rows: Vec<u32> = (0..20).collect();
+    let want = "10 rows were read where 20 were asked for";
+    let by_number = corrupt(r.frames(&rows, Some(&["function_name"])).unwrap_err());
+    assert!(by_number.contains(want), "{by_number}");
+    let by_range = corrupt(r.samples(0, 20, Some(&["period"])).unwrap_err());
+    assert!(by_range.contains(want), "{by_range}");
+    let slices = r.frame_slices(&rows, Some(&["function_name"])).unwrap();
+    let last = corrupt(slices.last().unwrap().unwrap_err());
+    assert!(last.contains(want), "{last}");
 }

@@ -55,6 +55,7 @@ pub(super) struct Sample<'a> {
     pub profile_attrs: &'a [u8],
     pub dropped_attributes_count: u32,
     pub value: i64,
+    pub observations: i64,
     pub values: &'a [i64],
     pub timestamps: &'a [i64],
     pub attrs: &'a [u8],
@@ -183,6 +184,7 @@ struct SampleBuilders {
     dropped: UInt32Builder,
     time_ns: Int64Builder,
     value: Int64Builder,
+    observations: Int64Builder,
     values: ListBuilder<Int64Builder>,
     timestamps: ListBuilder<Int64Builder>,
     attrs: Bytes,
@@ -253,6 +255,7 @@ impl SampleBuilders {
             dropped: UInt32Builder::new(),
             time_ns: Int64Builder::new(),
             value: Int64Builder::new(),
+            observations: Int64Builder::new(),
             values: int_list(),
             timestamps: int_list(),
             attrs: Bytes::new(),
@@ -286,6 +289,7 @@ impl SampleBuilders {
         self.dropped.append_value(s.dropped_attributes_count);
         self.time_ns.append_value(s.key.time_ns);
         self.value.append_value(s.value);
+        self.observations.append_value(s.observations);
         self.values.values().append_slice(s.values);
         self.values.append(true);
         self.timestamps.values().append_slice(s.timestamps);
@@ -318,6 +322,7 @@ impl SampleBuilders {
             Arc::new(self.dropped.finish()),
             Arc::new(self.time_ns.finish()),
             Arc::new(self.value.finish()),
+            Arc::new(self.observations.finish()),
             Arc::new(self.values.finish()),
             Arc::new(self.timestamps.finish()),
             self.attrs.finish(),
@@ -729,6 +734,7 @@ impl ProfilePartWriter {
                 profile_attrs: p.attrs,
                 dropped_attributes_count: p.dropped_attributes_count,
                 value: c.value(row),
+                observations: observations(c.values(row).len(), c.timestamps(row).len()) as i64,
                 values: c.values(row),
                 timestamps: c.timestamps(row),
                 attrs: c.attrs(c.attrs_key(row)),
@@ -840,7 +846,8 @@ impl ProfilePartWriter {
         let e = self.entry.as_mut().expect("a run is open");
         e.rows += 1;
         e.sum += i128::from(s.value);
-        e.observations += observations(s.values.len(), s.timestamps.len());
+        // Saturating: a merge without `verify` carries what its input says.
+        e.observations = e.observations.saturating_add(s.observations.unsigned_abs());
         e.times += u64::from(s.key.time_ns != e.max_time_ns);
         e.max_time_ns = s.key.time_ns;
         e.min_start_ns = e.min_start_ns.min(s.profile_start_ns);

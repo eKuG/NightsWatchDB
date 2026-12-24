@@ -789,23 +789,19 @@ impl Table {
             )));
         }
         let mut out = Vec::new();
-        let mut at = 0;
-        while at < rows.len() {
-            let group = self
-                .group_starts
-                .partition_point(|&s| s <= u64::from(rows[at]))
-                - 1;
+        let mut left = rows.iter().map(|&r| u64::from(r)).peekable();
+        while let Some(&first) = left.peek() {
+            let group = self.group_of(first);
             let range = self.group_range(group);
             let mut ranges: Vec<Range<usize>> = Vec::new();
-            while at < rows.len() && u64::from(rows[at]) < range.end {
-                let local = (u64::from(rows[at]) - range.start) as usize;
+            while let Some(row) = left.next_if(|&r| r < range.end) {
+                let local = (row - range.start) as usize;
                 match ranges.last_mut() {
                     Some(r) if r.end == local => r.end += 1,
                     _ => ranges.push(local..local + 1),
                 }
-                at += 1;
             }
-            let mut reader = self.group_reader(group, &ranges, projection)?;
+            let mut reader = self.group_reader(group, &ranges, projection, usize::MAX)?;
             while let Some(batch) = self.next_batch(&mut reader, projection) {
                 let mut pending = self.plan(batch?, projection, rebuild)?;
                 while let Some(batch) = pending.next(self) {
@@ -813,7 +809,85 @@ impl Table {
                 }
             }
         }
+        self.check_count(
+            out.iter().map(RecordBatch::num_rows).sum(),
+            rows.len() as u64,
+        )?;
         Ok(out)
+    }
+
+    /// The library ends a column early, without an error, when a page holds
+    /// fewer values than the file says. A short result is never handed out.
+    fn check_count(&self, got: usize, want: u64) -> Result<()> {
+        if got as u64 == want {
+            return Ok(());
+        }
+        Err(Error::corrupt_in(
+            self.name,
+            format!("{got} rows were read where {want} were asked for"),
+        ))
+    }
+
+    fn group_of(&self, row: u64) -> usize {
+        self.group_starts.partition_point(|&s| s <= row) - 1
+    }
+
+    /// The rows of `rows`, which ascend and lie inside the file, as batches of
+    /// at most `batch_rows` rows, decoded one at a time: what is held does not
+    /// grow with the number of rows asked for, and each page is decoded once.
+    /// Raw columns come as stored. Ends after the first error.
+    pub(crate) fn read_slices<'a>(
+        &'a self,
+        rows: impl Iterator<Item = u64> + 'a,
+        projection: Option<Projection>,
+        batch_rows: usize,
+    ) -> impl Iterator<Item = Result<RecordBatch>> + 'a {
+        let mut left = rows.peekable();
+        // The reader of the row group in hand, its rows asked for and read.
+        let mut group: Option<(GroupReader, u64, usize)> = None;
+        let mut failed = false;
+        std::iter::from_fn(move || {
+            while !failed {
+                if let Some((reader, want, got)) = &mut group {
+                    let out = match self.next_batch(reader, projection.as_ref()) {
+                        Some(batch) => {
+                            let batch = batch.and_then(compact_dictionaries);
+                            *got += batch.as_ref().map_or(0, RecordBatch::num_rows);
+                            batch
+                        }
+                        None => match self.check_count(*got, *want) {
+                            Ok(()) => {
+                                group = None;
+                                continue;
+                            }
+                            Err(e) => Err(e),
+                        },
+                    };
+                    failed = out.is_err();
+                    return Some(out);
+                }
+                let index = self.group_of(*left.peek()?);
+                let range = self.group_range(index);
+                let mut ranges: Vec<Range<usize>> = Vec::new();
+                let mut want = 0;
+                while let Some(row) = left.next_if(|&r| r < range.end) {
+                    let local = (row - range.start) as usize;
+                    match ranges.last_mut() {
+                        Some(r) if r.end == local => r.end += 1,
+                        _ => ranges.push(local..local + 1),
+                    }
+                    want += 1;
+                }
+                match self.group_reader(index, &ranges, projection.as_ref(), batch_rows) {
+                    Ok(reader) => group = Some((reader, want, 0)),
+                    Err(e) => {
+                        failed = true;
+                        return Some(Err(e));
+                    }
+                }
+            }
+            None
+        })
     }
 
     pub(crate) fn rows(&self) -> u64 {
@@ -928,6 +1002,7 @@ impl Table {
         group: usize,
         rows: &[Range<usize>],
         projection: Option<&Projection>,
+        batch_rows: usize,
     ) -> Result<GroupReader> {
         guard(self.name, || {
             let group_rows = self.group_rows(group);
@@ -950,7 +1025,7 @@ impl Table {
             }
             let mut builder =
                 ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.meta.clone())
-                    .with_batch_size(self.batch_rows[group])
+                    .with_batch_size(self.batch_rows[group].min(batch_rows))
                     .with_row_groups(vec![group]);
             if let Some(selection) = selection {
                 builder = builder.with_row_selection(selection);
@@ -1000,7 +1075,8 @@ impl Table {
         projection: Option<&Projection>,
         rebuild: bool,
     ) -> Result<Vec<RecordBatch>> {
-        let mut reader = self.group_reader(group, std::slice::from_ref(&rows), projection)?;
+        let mut reader =
+            self.group_reader(group, std::slice::from_ref(&rows), projection, usize::MAX)?;
         let mut out = Vec::new();
         while let Some(batch) = self.next_batch(&mut reader, projection) {
             let mut pending = self.plan(batch?, projection, rebuild)?;
@@ -1044,6 +1120,7 @@ impl Table {
             }
             group += 1;
         }
+        self.check_count(out.iter().map(RecordBatch::num_rows).sum(), count)?;
         Ok(out)
     }
 
@@ -1106,6 +1183,7 @@ impl Table {
                 group,
                 std::slice::from_ref(&(0..self.group_rows(group))),
                 None,
+                usize::MAX,
             )?;
             while let Some(batch) = self.next_batch(&mut reader, None) {
                 let mut pending = self.plan(batch?, None, true)?;
@@ -1295,6 +1373,7 @@ impl Iterator for Scan {
                     group,
                     std::slice::from_ref(&rows),
                     self.projection.as_ref(),
+                    usize::MAX,
                 ) {
                     Ok(reader) => self.reader = Some(reader),
                     Err(e) => {

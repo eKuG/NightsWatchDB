@@ -336,6 +336,7 @@ pub(crate) fn profile_parquet_props(table: ProfileTable, schema: &Schema) -> Wri
             p::PERIOD
             | p::PROFILE_ID
             | p::PROFILE_START_NS
+            | p::OBSERVATIONS
             | p::DURATION_NS
             | col::DROPPED_ATTRIBUTES_COUNT
             | col::TRACE_ID

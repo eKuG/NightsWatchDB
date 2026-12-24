@@ -31,12 +31,13 @@ use std::sync::atomic::Ordering;
 /// takes its width.
 const SAMPLE_ROW_BYTES: u64 = 192;
 const STACK_ROW_BYTES: u64 = 64;
-const FRAME_ROW_BYTES: u64 = 256;
 /// The most rows of one range.
 const RANGE_ROWS: u64 = 8_192;
 
 /// A front-to-back read of one table of one input.
-struct Cursor {
+struct Cursor<'a> {
+    /// The frames, decoded a few rows at a time.
+    frames: Option<Box<dyn Iterator<Item = Result<RecordBatch>> + 'a>>,
     table: usize,
     least_row_bytes: u64,
     next_row: u64,
@@ -45,9 +46,10 @@ struct Cursor {
     at: usize,
 }
 
-impl Cursor {
+impl<'a> Cursor<'a> {
     fn new(table: usize, least_row_bytes: u64) -> Self {
         Self {
+            frames: None,
             table,
             least_row_bytes,
             next_row: 0,
@@ -61,7 +63,7 @@ impl Cursor {
     /// at the end of the table. `fresh` is told of every batch taken up.
     fn next(
         &mut self,
-        reader: &ProfilePartReader,
+        reader: &'a ProfilePartReader,
         run_bytes: u64,
         stopped: &dyn Fn() -> bool,
         fresh: &mut dyn FnMut(&RecordBatch) -> Result<()>,
@@ -85,23 +87,31 @@ impl Cursor {
             if stopped() {
                 return Err(Error::unavailable("the merge was stopped"));
             }
+            if self.table == 2 {
+                // A row can be far larger than the file says, so the rows
+                // are not asked for by an estimate of their bytes.
+                let slices = self
+                    .frames
+                    .get_or_insert_with(|| Box::new(reader.all_frames()));
+                let Some(b) = slices.next().transpose()? else {
+                    return Ok(None);
+                };
+                self.next_row += b.num_rows() as u64;
+                self.queued = vec![b].into_iter();
+                continue;
+            }
             let est = reader
                 .estimated_row_bytes(self.table, self.next_row)
                 .max(self.least_row_bytes);
             let n = (run_bytes / est)
                 .clamp(1, RANGE_ROWS)
                 .min(total - self.next_row);
-            let batches = match self.table {
-                0 => reader.samples(self.next_row, n, None)?,
-                t => {
-                    let first = u32::try_from(self.next_row).map_err(Error::other)?;
-                    let rows: Vec<u32> = (first..first + n as u32).collect();
-                    if t == 1 {
-                        reader.stacks(&rows, None)?
-                    } else {
-                        reader.frames(&rows, None)?
-                    }
-                }
+            let batches = if self.table == 0 {
+                reader.samples(self.next_row, n, None)?
+            } else {
+                let first = u32::try_from(self.next_row).map_err(Error::other)?;
+                let rows: Vec<u32> = (first..first + n as u32).collect();
+                reader.stacks(&rows, None)?
             };
             // A batch the Parquet reader returns holds buffers sized for its
             // own batch size, so each is copied to exact size.
@@ -122,12 +132,12 @@ impl Cursor {
 struct Input<'a> {
     reader: &'a ProfilePartReader,
     index: usize,
-    samples: Cursor,
+    samples: Cursor<'a>,
     /// The typed columns of the batch of samples in hand, and the row in it
     /// that goes out next. `None` when the samples have ended.
     head: Option<(SampleArrays, usize)>,
-    stacks: Cursor,
-    frames: Cursor,
+    stacks: Cursor<'a>,
+    frames: Cursor<'a>,
     /// The output row of each input stack and frame met so far.
     stack_map: Vec<u32>,
     frame_map: Vec<u32>,
@@ -237,7 +247,8 @@ impl Input<'_> {
 ///
 /// Memory: for each input one range of rows of each table, of about
 /// `chunk_bytes` divided by the number of inputs (at most 8,192 rows; a row
-/// larger than that is a range alone), and 4 bytes for each of its stacks and
+/// larger than that is a range alone), except that the frames of an input are
+/// held 64 rows at a time, whatever their size; and 4 bytes for each of its stacks and
 /// frames; and what [`ProfilePartWriter`] holds, which includes about 50 bytes
 /// for each distinct stack and frame of the output. At the caps of 4,000,000
 /// stacks and 4,000,000 frames the join is at most about 200 MB for the stacks
@@ -351,7 +362,7 @@ pub fn merge_profile_parts_capped(
             samples: Cursor::new(0, SAMPLE_ROW_BYTES),
             head: None,
             stacks: Cursor::new(1, STACK_ROW_BYTES),
-            frames: Cursor::new(2, FRAME_ROW_BYTES),
+            frames: Cursor::new(2, 0),
             stack_map: Vec::new(),
             frame_map: Vec::new(),
         })

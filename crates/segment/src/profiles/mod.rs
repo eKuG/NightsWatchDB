@@ -93,6 +93,8 @@ pub mod profile_col {
     pub const DURATION_NS: &str = "duration_ns";
     /// Attributes of the profile.
     pub const PROFILE_ATTRS: &str = "profile_attrs";
+    /// The number of timestamps of a sample, or of values when it has none.
+    pub const OBSERVATIONS: &str = "observations";
     /// Identity of a stack.
     pub const STACK_ID: &str = "stack_id";
     /// Frame row numbers of a stack, leaf first.
@@ -174,6 +176,7 @@ pub fn profile_samples_schema() -> SchemaRef {
             f(col::DROPPED_ATTRIBUTES_COUNT, UInt32, false),
             f(col::TIME_NS, Int64, false),
             f(col::VALUE, Int64, false),
+            f(profile_col::OBSERVATIONS, Int64, false),
             f(col::VALUES, list_of(Int64), false),
             f(col::TIMESTAMPS, list_of(Int64), false),
             f(col::ATTRS, dict_of(LargeBinary), false),

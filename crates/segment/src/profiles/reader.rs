@@ -274,9 +274,10 @@ impl ProfilePartReader {
             .read_rows(first, count, projection.as_ref(), false)
     }
 
-    /// [`samples`](Self::samples) over `rows`, at most `chunk_rows` rows at a
-    /// time (at least one), so that the caller can look at a deadline between
-    /// chunks. Each chunk is one call of `samples`, with its costs.
+    /// The samples of `rows` in chunks of at most `chunk_rows` rows (at least
+    /// one), so that the caller can look at a deadline between chunks. A chunk
+    /// also ends once it holds about 8 MiB, whatever its rows hold: samples
+    /// with long lists give shorter chunks. Ends after the first error.
     pub fn sample_chunks<'a>(
         &'a self,
         rows: Range<u64>,
@@ -284,20 +285,83 @@ impl ProfilePartReader {
         projection: Option<&'a [&'a str]>,
     ) -> impl Iterator<Item = Result<Vec<RecordBatch>>> + 'a {
         let step = chunk_rows.max(1);
-        let mut at = rows.start;
+        let checked = self.samples.projection(projection).and_then(|p| {
+            if rows.start < rows.end && rows.end > self.sample_count() {
+                return Err(Error::invalid_argument(format!(
+                    "rows {rows:?} are outside the {} samples",
+                    self.sample_count()
+                )));
+            }
+            Ok(p)
+        });
+        let (mut slices, mut error) = match checked {
+            Ok(p) => {
+                let n = step.min(SAMPLE_SLICE_ROWS) as usize;
+                (Some(self.samples.read_slices(rows, p, n)), None)
+            }
+            Err(e) => (None, Some(e)),
+        };
+        let mut next: Option<RecordBatch> = None;
         std::iter::from_fn(move || {
-            (at < rows.end).then(|| {
-                let n = step.min(rows.end - at);
-                let out = self.samples(at, n, projection);
-                at += n;
-                out
-            })
+            if let Some(e) = error.take() {
+                return Some(Err(e));
+            }
+            let slices = slices.as_mut()?;
+            let (mut out, mut held, mut bytes) = (Vec::new(), 0u64, 0usize);
+            while held < step && bytes < CHUNK_BYTES {
+                let batch = match next.take().map(Ok).or_else(|| slices.next()) {
+                    Some(Ok(batch)) => batch,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => break,
+                };
+                // A batch that would pass the row bound opens the next chunk.
+                if held + batch.num_rows() as u64 > step {
+                    let fit = (step - held) as usize;
+                    next = Some(batch.slice(fit, batch.num_rows() - fit));
+                    out.push(batch.slice(0, fit));
+                    break;
+                }
+                held += batch.num_rows() as u64;
+                bytes += slice_bytes(&batch);
+                out.push(batch);
+            }
+            (!out.is_empty()).then_some(Ok(out))
         })
+    }
+
+    /// The stacks at `rows`, which must be strictly ascending, as batches of
+    /// at most 64 rows decoded one at a time, so that the caller can stop
+    /// between them and count what it holds. For long lists; a short one is
+    /// simpler with [`stacks`](Self::stacks).
+    pub fn stack_slices<'a>(
+        &'a self,
+        rows: &'a [u32],
+        projection: Option<&[&str]>,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch>> + 'a> {
+        slices(&self.stacks, rows, projection)
+    }
+
+    /// [`stack_slices`](Self::stack_slices) for the frames. A frame row can
+    /// hold two attribute sets of up to 64 KiB each, which the file stores
+    /// once and a read returns for every row.
+    pub fn frame_slices<'a>(
+        &'a self,
+        rows: &'a [u32],
+        projection: Option<&[&str]>,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch>> + 'a> {
+        slices(&self.frames, rows, projection)
+    }
+
+    /// The frames of the part, all columns, as slices.
+    pub(super) fn all_frames(&self) -> impl Iterator<Item = Result<RecordBatch>> + '_ {
+        self.frames
+            .read_slices(0..self.frame_count(), None, LOOKUP_SLICE_ROWS)
     }
 
     /// Reads the stacks at `rows`, which must be strictly ascending, with a
     /// projection of [`profile_stacks_schema`]. The batches hold one row for
-    /// each of `rows`, in order. Only the pages that hold them are read.
+    /// each of `rows`, in order. Only the pages that hold them are read. All
+    /// are returned at once: [`stack_slices`](Self::stack_slices) does not.
     pub fn stacks(&self, rows: &[u32], projection: Option<&[&str]>) -> Result<Vec<RecordBatch>> {
         let projection = self.stacks.projection(projection)?;
         self.stacks.read_selected(rows, projection.as_ref(), false)
@@ -383,7 +447,13 @@ impl ProfilePartReader {
                         got.min_start_ns = got.min_start_ns.min(s.profile_start_ns);
                         got.max_duration_ns = got.max_duration_ns.max(s.duration_ns);
                         got.sum += i128::from(s.value);
-                        got.observations += observations(s.values.len(), s.timestamps.len());
+                        let n = observations(s.values.len(), s.timestamps.len());
+                        if u64::try_from(s.observations) != Ok(n) {
+                            return Err(bad_samples(
+                                "observations of a sample do not agree with its lists",
+                            ));
+                        }
+                        got.observations += n;
                         let stack = u64::from(arrays.stack(row));
                         if stack > used || stack >= f.stacks {
                             return Err(bad_samples(format!(
@@ -414,21 +484,16 @@ impl ProfilePartReader {
     /// Returns the frame ids in row order.
     fn verify_frames(&self) -> Result<Vec<[u8; 16]>> {
         let mut ids: Vec<[u8; 16]> = Vec::new();
-        let total = self.footer.frames;
-        let mut at = 0;
-        while at < total {
-            let n = VERIFY_ROWS.min(total - at);
-            for batch in self.frames.read_rows(at, n, None, false)? {
-                let stored = batch.column(0).as_fixed_size_binary();
-                for row in 0..batch.num_rows() {
-                    let id = frame_id(&profile_frame_at(&batch, row));
-                    if stored.value(row) != id {
-                        return Err(bad_frames("a frame_id is not the hash of its frame"));
-                    }
-                    ids.push(id);
+        for batch in self.all_frames() {
+            let batch = batch?;
+            let stored = batch.column(0).as_fixed_size_binary();
+            for row in 0..batch.num_rows() {
+                let id = frame_id(&profile_frame_at(&batch, row));
+                if stored.value(row) != id {
+                    return Err(bad_frames("a frame_id is not the hash of its frame"));
                 }
+                ids.push(id);
             }
-            at += n;
         }
         // Row numbers in the order of their ids, so that the ids are held once.
         let mut order: Vec<u32> = (0..ids.len() as u32).collect();
@@ -482,6 +547,39 @@ impl ProfilePartReader {
         }
         Ok(())
     }
+}
+
+/// The most rows of one slice of stacks or frames, and of samples. Small, so
+/// that a batch of the largest rows is some megabytes.
+const LOOKUP_SLICE_ROWS: usize = 64;
+const SAMPLE_SLICE_ROWS: u64 = 256;
+/// A chunk of samples takes no further batch once it holds this much.
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// What the rows of `batch` take, not counting buffers it shares.
+fn slice_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
+        .sum()
+}
+
+fn slices<'a>(
+    table: &'a Table,
+    rows: &'a [u32],
+    projection: Option<&[&str]>,
+) -> Result<impl Iterator<Item = Result<RecordBatch>> + 'a> {
+    let projection = table.projection(projection)?;
+    if rows.windows(2).any(|w| w[0] >= w[1])
+        || rows.last().is_some_and(|&r| u64::from(r) >= table.rows())
+    {
+        return Err(Error::invalid_argument(
+            "rows must ascend and lie inside their table",
+        ));
+    }
+    let rows = rows.iter().map(|&r| u64::from(r));
+    Ok(table.read_slices(rows, projection, LOOKUP_SLICE_ROWS))
 }
 
 /// Loads the directory block by block and reads its entries, stopping at the
@@ -577,6 +675,7 @@ pub(super) struct SampleArrays {
     dropped: UInt32Array,
     time_ns: Int64Array,
     value: Int64Array,
+    observations: Int64Array,
     values: ListArray,
     timestamps: ListArray,
     trace_id: FixedSizeBinaryArray,
@@ -646,6 +745,7 @@ impl SampleArrays {
             dropped: word(col::DROPPED_ATTRIBUTES_COUNT),
             time_ns: int(col::TIME_NS),
             value: int(col::VALUE),
+            observations: int(profile_col::OBSERVATIONS),
             values: list(col::VALUES),
             timestamps: list(col::TIMESTAMPS),
             trace_id: fixed(col::TRACE_ID),
@@ -704,6 +804,7 @@ impl SampleArrays {
             profile_attrs: self.bin(2, row)?.unwrap_or_default(),
             dropped_attributes_count: self.dropped.value(row),
             value: self.value.value(row),
+            observations: self.observations.value(row),
             values: Self::ints(&self.values, row),
             timestamps: Self::ints(&self.timestamps, row),
             attrs: self.bin(3, row)?.unwrap_or_default(),

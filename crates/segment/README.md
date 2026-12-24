@@ -1544,8 +1544,13 @@ a dictionary value counted when a batch first stores it.
 | `dropped_attributes_count` | uint32 | dictionary |
 | `time_ns`, `timestamps` | int64, list of int64 | delta |
 | `value`, `values` | int64, list of int64 | byte-stream-split |
+| `observations` | int64 | dictionary |
 | `trace_id`, `span_id` | 16 and 8 bytes, nullable | dictionary |
 | `stack` | uint32 | byte-stream-split |
+
+`observations` is the number of timestamps of the sample, or of values when
+it has no timestamps, so that a reader can count without reading the lists.
+`verify` checks it against them.
 
 `stacks.parquet`: `stack_id` (16 bytes, plain) and `frames` (list of uint32,
 leaf first, byte-stream-split). Row groups close at about 16 MiB.
@@ -1601,12 +1606,19 @@ In the `PartMeta` of a profile part `rows` is samples, `traces` is stacks,
   `PROFILE_LABEL_COLUMNS` is the projection for `frame_key` and `frame_label`.
   Nothing is cached: each call decodes the dictionary pages and the data pages
   it needs again.
+- `stacks` and `frames` return everything asked for at once, for short lists.
+  A frame row can hold two attribute sets of up to 64 KiB, stored once and
+  returned for every row, so long lists go through `stack_slices` and
+  `frame_slices`: batches of at most 64 rows, decoded one at a time.
+  `sample_chunks` ends a chunk at its row bound or once it holds about 8 MiB.
+- A read that gets fewer rows than it asked for is `Corrupt`, in every kind of
+  part.
 - `open` checks the footer, the directory and the tail of each table.
   A damaged data page is found when it does not decode, or by `verify`, which
   checks the checksum of each table and every rule above.
 - `merge_profile_parts` keeps every sample (there is no de-duplication), joins
   stacks and frames by id and refuses an output past a cap. It holds one range
-  of rows of each table for each input, 4 bytes for each input stack and
+  of samples and stacks and 64 frames for each input, 4 bytes for each input stack and
   frame, and what the writer holds.
 
 ### Format version

@@ -331,9 +331,9 @@ fn profile_parts_are_byte_for_byte_as_pinned() {
         &[
             "frames.parquet 5747 e5e75733",
             "profiles.idx 533 21936d01",
-            "samples.parquet 73277 5e8077d7",
+            "samples.parquet 75864 7ca3bcc8",
             "stacks.parquet 1261 c6fe9961",
-            r#"PartMeta { part_id: 1, level: 0, window_start_ns: 1699999200000000000, window_ns: 7200000000000, rows: 600, traces: 25, min_start_ns: 1699999192272325170, max_end_ns: 1700003100000000000, files: {"frames.parquet": 5747, "profiles.idx": 533, "samples.parquet": 73277, "stacks.parquet": 1261}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Profiles }"#,
+            r#"PartMeta { part_id: 1, level: 0, window_start_ns: 1699999200000000000, window_ns: 7200000000000, rows: 600, traces: 25, min_start_ns: 1699999192272325170, max_end_ns: 1700003100000000000, files: {"frames.parquet": 5747, "profiles.idx": 533, "samples.parquet": 75864, "stacks.parquet": 1261}, created_unix_ms: 0, format_version: 1, payload: PayloadTotals { pieces: 0, logical_bytes: 0, unique_bytes: 0, stored_bytes: 0 }, kind: Profiles }"#,
         ],
     );
 }
