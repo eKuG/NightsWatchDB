@@ -4,7 +4,7 @@ The first runnable form of NightsWatchDB. One process opens a data directory
 with the storage engine and offers three doors:
 
 - an **OTLP gRPC door** that accepts trace, log, metric and profile exports,
-- a small **HTTP API** that reads traces, logs and metrics back, and
+- a small **HTTP API** that reads traces, logs, metrics and profiles back, and
 - a read-only **SQL endpoint** that speaks the PostgreSQL wire protocol (see
   SQL endpoint).
 
@@ -1375,7 +1375,8 @@ profile overlaps the range and it was taken in that trace (and span);
 **Types.** `{"from":..,"to":..,"types":[..]}` with one entry per (service, sample
 type, unit, period type, period unit, period): `service`, `type`, `unit`,
 `period_type`, `period_unit`, `period`, `rows`, `first_ns`, `last_ns`,
-`largest_duration_ns`, `additive` and, for an additive type only, `sum`.
+`largest_duration_ns`, `additive` and, for an additive type only, `sum`
+(left out if it does not fit 64 bits).
 Additive types are `cpu`, `off_cpu` and `wall` in `nanoseconds`, and `samples`
 and `events` in `count`; the values of any other are snapshots. Samples that
 came without a service name are listed with `"service": null`. They cannot be

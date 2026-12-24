@@ -6,7 +6,8 @@ store.
 
 > **Status: early development.** The design has been tested with throwaway
 > experiments and the engine is being built in checkpoints. Today it runs as a
-> single process that accepts traces, logs and metrics over OTLP gRPC and OpenTelemetry
+> single process that accepts traces, logs, metrics and profiles over OTLP gRPC,
+> the first three also over OpenTelemetry
 > Arrow (the Collector's `otelarrow` exporter) and
 > answers over HTTP: open a trace, list traces, token totals and full-text
 > search of message text, attach scores and annotations to traces afterwards,
@@ -22,7 +23,9 @@ store.
 > only the Azure emulator has been run). Two read routes answer which services,
 > hosts, databases, queues, models, agents and tools were seen in a time range
 > and who calls whom; they are derived from the stored spans on each request
-> (checkpoint 14). It is not ready for production: there is no
+> (checkpoint 14). Profiles (the development version of OTLP profiles) are read
+> as sample types, flame graphs (also of one trace or span) and a SQL table
+> (checkpoint 15). It is not ready for production: there is no
 > authentication or TLS on any listener, and no PromQL (metrics are queried
 > through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
@@ -47,7 +50,7 @@ NightsWatchDB is built around that shape:
 - **OTLP and OTel-Arrow at the door**, with its own receivers, on one gRPC port. An OTel-Arrow batch is translated at the door into ordinary OTLP requests, so both protocols take the same path to the log.
 - **Renamed names found by each other.** A table of the semantic-convention renames is read at query time, so `http.method` and `http.request.method`, or a metric stored under its old name, answer a request that uses the other. Stored data is not rewritten. Details and limits: [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 12.
 - **SQL from any PostgreSQL client.** A read-only endpoint over the wire
-  protocol, with the stored data as six tables.
+  protocol, with the stored data as seven tables.
 - **One process and nothing beside it.** No coordinator, queue or second
   database to operate.
 
@@ -85,7 +88,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 |---|---|
 | `crates/` | The database: storage crates, the engine, OTLP decoding, SQL, the server |
 | `scripts/` | Test, end-to-end and benchmark scripts |
-| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them; a topology profile with a truth file of what it sent |
+| `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them; a topology profile and a profiles mode, each with a truth file of what it sent |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
@@ -242,7 +245,7 @@ docker run -d --name nwdb \
   nightswatchdb
 ```
 
-Send traces, logs and metrics to `127.0.0.1:4317` with any OTLP gRPC exporter (all three go to the same port), then:
+Send traces, logs, metrics and profiles to `127.0.0.1:4317` with any OTLP gRPC exporter (all four go to the same port), then:
 
 ```sh
 curl 'http://127.0.0.1:4320/api/v1/traces?limit=10'
@@ -263,6 +266,8 @@ curl 'http://127.0.0.1:4320/api/v1/metrics/exemplars?name=gen_ai.client.operatio
 curl 'http://127.0.0.1:4320/api/v1/metrics/query?name=db.client.connection.count&fn=last'
 curl 'http://127.0.0.1:4320/api/v1/graph'
 curl 'http://127.0.0.1:4320/api/v1/entities?type=database'
+curl 'http://127.0.0.1:4320/api/v1/profiles/types'
+curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?type=cpu'
 ```
 
 ### Keeping the data in a bucket
@@ -389,6 +394,42 @@ The full reference is the "Entity graph" section of the
 [server README](crates/server/README.md); the rules are in
 [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 14.
 
+### Profiles
+
+The server accepts the development version of OTLP profiles. The protocol is
+still changing upstream. A Collector sends them with
+`--feature-gates=service.profilesSupport`. To try it without a profiler, the
+load generator sends a small fixed world of profiles, whose data starts at
+`2026-01-01T00:00:00Z`:
+
+```sh
+(cd bench/tracegen && go build -o tracegen . && ./tracegen --profiles --otlp-endpoint 127.0.0.1:4317)
+curl 'http://127.0.0.1:4320/api/v1/profiles/types?from=1767225000000000000&to=1767229200000000000'
+curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?from=1767225000000000000&to=1767229200000000000&type=cpu'
+```
+
+`types` lists what the range holds. `flamegraph` builds one tree of a sample
+type, and with `service`, `trace_id` and `span_id` it narrows to a service or to
+the samples of one request. Without `from` and `to` both cover the last hour.
+The limits:
+
+- Values that cannot be added are refused with the reason: mixed units or
+  periods, or snapshots such as heap profiles over more than one time (narrow
+  the range, or `agg=sum`).
+- A request that is sent again doubles its values. There is no pprof import or
+  export and no symbol lookup.
+- Two queries run at a time, a query stops after 30 s, and a reply is at most
+  64 MiB.
+
+Measured with the server on 2 CPUs: a sample takes about 13.8 bytes on disk,
+four senders loaded 570,000 samples a second without reaching the server's
+limit, and a flame graph over 8 hours (4 million rows) takes 0.13 s. The data
+was generated and has only 85 distinct stacks, so real data will differ.
+
+The full reference is the "Profiles" section of the
+[server README](crates/server/README.md); the rules are in
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 15.
+
 ## SQL
 
 The server listens for PostgreSQL clients on `127.0.0.1:4322` (`--pg-addr`;
@@ -398,7 +439,7 @@ an empty value turns it off). Any user and database name are accepted:
 psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
 ```
 
-Six tables hold the data:
+Seven tables hold the data:
 
 | Table | One row for |
 |---|---|
@@ -408,6 +449,7 @@ Six tables hold the data:
 | `metric_series` | a metric series: name, kind, unit, resource, attributes |
 | `metric_points` | a metric point, joined to its series on `series_id` |
 | `annotations` | an annotation (a score, a label or a comment on a trace or span) |
+| `profile_samples` | a profile sample, with the frames of its stack as lists |
 
 ```sql
 -- the newest traces
@@ -417,6 +459,10 @@ from traces order by start_time desc limit 20;
 -- spans and their mean length by service
 select service_name, count(*) as spans, avg(end_ns - start_ns) / 1e6 as mean_ms
 from spans group by service_name order by spans desc;
+
+-- the functions with the most CPU time of their own
+select function, sum(value) as self from profile_samples
+where sample_type = 'cpu' group by function order by self desc limit 20;
 
 -- spans of one model, by an attribute
 select name, start_time from spans
@@ -446,6 +492,7 @@ scripts/test.sh    # format check, lints, every test, in a Linux container
 scripts/e2e.sh     # build the image, load traces, kill -9, check the data
 scripts/bench.sh   # measure a dataset on a fixed resource profile
 scripts/graph-check.sh   # check the graph routes against the generator's truth file
+scripts/profiles-check.sh   # check profiles against the generator's truth file
 ```
 
 ## Licence

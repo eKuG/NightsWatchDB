@@ -6,13 +6,15 @@ measurements are in [benchmarks](benchmarks/README.md).
 
 ## Scope
 
-A self-hosted database for OpenTelemetry traces, logs and metrics, tuned for
-LLM and agent traces. It is an analytical, append-only store with two access
+A self-hosted database for OpenTelemetry traces, logs, metrics and profiles,
+tuned for LLM and agent traces. It is an analytical, append-only store with two access
 patterns that ordinary analytical stores serve badly: fetching one whole trace,
 and searching text.
 
 Metrics are stored as sent, delta and cumulative alike, and read through four
-HTTP routes of their own and through SQL. All signals can be queried with SQL
+HTTP routes of their own and through SQL. Profiles (the development version of
+OTLP profiles) are read through two routes of their own, the sample types and a
+flame graph, and through SQL. All signals can be queried with SQL
 over a read-only PostgreSQL-compatible endpoint. Out of scope for now: PromQL, the Prometheus API and
 remote write, multi-node clustering, multi-statement transactions.
 
@@ -41,7 +43,7 @@ flowchart LR
   Q[Product queries] --> B
   Q --> P
   PG[PostgreSQL clients] -->|wire protocol, read-only| SQL[nwdb-sql, optional]
-  SQL -->|six scans of a snapshot| Q
+  SQL -->|seven scans of a snapshot| Q
 ```
 
 **Write path.** A request is decoded once, appended to the write-ahead log,
@@ -82,10 +84,17 @@ parts; the compactor merges the metric parts of a window newest first, and
 retention removes them with the rest. Every read keeps one copy of each
 (series, time), wherever the copies are.
 
+**Profiles** take the same path too, over OTLP only. A profiles request is
+decoded once into one row per sample, logged, and goes to a buffer of its own
+that is queryable at once. A flush writes profile parts per 2-hour window, by
+the end of the profile's collection, in the same manifest edit as the other
+parts; the compactor merges them as log parts, with no de-duplication, and
+retention removes them with the rest.
+
 **Two query paths.** The product's own queries (open a trace, list traces,
 aggregate, search) run on a small purpose-built executor. Ad-hoc SQL runs on an
 embedded SQL engine (`nwdb-sql`, on DataFusion) that sees the storage only as
-six tables returning Arrow batches: the engine offers one scan for each, over
+seven tables returning Arrow batches: the engine offers one scan for each, over
 one snapshot for each statement, and a PostgreSQL wire front end serves the
 engine to clients. The SQL layer is read-only and never in the write path. If
 it changes or is removed, the product queries are unaffected: the server builds
@@ -116,6 +125,11 @@ from one whole trace, and the binary joins the two (decisions 59 to 66).
     series.parquet           one row per series, by stream, then series id
     points.parquet           one row per point, in series order, then by time
     metrics.idx              stream directory: each stream's series and point ranges
+  parts/<part id>/           a profile part holds these instead
+    samples.parquet          one row per sample, by service, sample type and period, then time
+    stacks.parquet           each distinct stack once, its frames as row numbers
+    frames.parquet           each distinct frame once
+    profiles.idx             directory of the runs of samples, read on demand
 ```
 
 In bucket mode the manifest and the parts have the same names and contents in
@@ -125,7 +139,8 @@ most recent parts.
 
 A span part covers one time window (15 minutes by trace start); a log part
 covers one window by the record's own time; a metric part covers 2 hours by
-the point's own time. Annotation parts are not shown. Retention removes whole
+the point's own time; a profile part covers 2 hours by the end of the
+profile's collection. Annotation parts are not shown. Retention removes whole
 windows.
 
 ## Decisions
@@ -156,7 +171,7 @@ windows.
 | 22 | A metric point's identity is `(series_id, time_ns)`. Of equal keys the first copy in snapshot order is kept, at flush, at merge and at every read. Snapshot order is parts by part id, then the frozen buffer, then the active buffer, each in arrival order. So the metric parts of a window are merged newest first, and the output gets an id above every live part, which keeps the read order | A retried request would otherwise double every sum, count and increase. Keeping the first differs from keeping the last only for unequal copies, which only a misconfigured sender makes. A flush gives its parts ids above every live part and keeps the first copy in arrival order; a merge keeps its earliest input's copy and takes the place of the newest parts. So the copy a read keeps does not change when points move into parts or parts are merged; a model walk over flushes, merges, restarts, crashes and retention checks every answer against a model that keeps every copy. Cost: a merge can only take the newest parts of a window. A quiet window of more than 32 parts is rewritten about parts / 32 times. Late data that arrives less often than the quiet period rewrites the whole window each time, the window's size over the late part's size per byte: with incompressible points, a late part every 30 s (within the quiet period) rewrote 1.5 bytes per byte flushed, a late part every 90 s rewrote 316 bytes per byte (266 MB for 844 KB). Nothing starves: a window fed steadily held at most 9 parts, and the policy's simulation of 4,096 flushes into one window stays under 7 bytes rewritten per byte and 25 parts. |
 | 23 | Read semantics of the metric routes. Ranges are (from, to], with buckets (from + i·step, min(from + (i+1)·step, to)] aligned to `from`. The whole amount of a point goes to the bucket of its time. A cumulative stream is read as chains, one per (series, start); a value below its predecessor is a reset and counts in full (for histograms: a count or bucket below, other bounds, a higher scale or another zero threshold). A point with the no-recorded-value flag is never counted and never a predecessor; its chain goes on. Cumulative `increase`, `rate` and `quantile` read back max(step, 10 minutes) for predecessors. A stream is found by the 2-hour windows the read range touches, in parts and buffer alike. Quantiles come from bucket counts, exponential ones at the lowest scale. Refused: queries of summary points, and any function not allowed for the stream's kind and temporality (`rate` of a gauge, `sum` of a cumulative sum, `last` of a delta sum) | These follow the OpenTelemetry data model where it has a rule: a point covers (start, time], a new start is a reset, the flag means no value. (from, to] puts a point exported at a bucket's end into that bucket, not the next. Chains per (series, start) keep two writers on one series from looking like resets. Nothing is split in proportion over a point's interval, so the buckets of a range add up to the total of the range. The look-back keeps totals independent of the step: a counter exported every 60 s, read over (1030, 1270], summed to 240 at step 60 and 180 at step 15 with one step of look-back, because the point at 1060 lost its predecessor; with 10 minutes it is 240 at every step (`the_total_increase_over_a_range_does_not_depend_on_the_step`). Resolving a stream by window makes the same request find the same streams before and after a flush or a merge. Costs: no extrapolation, so `rate` is not Prometheus `rate()`; a sender slower than every 10 minutes, read with a shorter step, still loses its first amount; a step that is not a multiple of the export interval makes values alternate between buckets. |
 | 24 | Memory of metrics is bounded by rules: the door charges a metrics request 43 times its decompressed size plus 96 KiB and refuses one whose charge passes the decoding pool; a query holds at most 64 MiB of state, checked after every point; series and exemplar reads share one chunk (8,192 series rows and 8,192 points) among all the parts in range; a merge sizes its reads by the bytes it measured per row of each stream | A point is a few bytes on the wire and hundreds in memory. 42 is the smallest round factor that keeps the worst decode measured at 0.85 of its bound or less: 4,097 points of 11 bytes that hold only a time, 34.4 bytes a request byte beyond the fixed part. One more is for the decompressed request that a compressed message also holds; the worst door measurement is 0.84 of the charge. 96 KiB because a request of one point already peaks near 90 KB in the 37-column builder. Traces and logs over the pool run alone; a metrics request is refused instead, and at the default 256 MiB pool the largest accepted is 6,240,398 bytes, about 5.95 MiB. A query checked after every point passes its budget by at most what one point adds; over it is a 400, never growth. The shared chunk keeps a series read at 11.2 MB over 4 parts and 11.4 MB over 48. A merge's reads follow measured bytes, not rows or a row group's average, because points of 160 or 640 buckets can share a row group with number points; at a 256 KiB chunk no merge peak is more than 10% above that of one input, from 1 to 16 inputs. The buffer counts 216 bytes per column of every batch on top of Arrow's estimate; a metric batch needs 202 to 209. Cost: a sender with more points than about 5.95 MiB of request sends several requests. |
-| 25 | SQL is for ad-hoc reads, on an embedded engine (DataFusion, pinned to one exact version) that sees storage only through a table interface; the engine crate has no SQL library in it and offers one scan for each of six tables (spans, traces, logs, metric series, metric points, annotations). A statement takes one snapshot. A scan returns Arrow batches with the columns asked for; a time range is a hint, and SQL filters again whatever a scan returns | The product queries stay as they are and SQL cannot slow or break them. A hint that may be wide cannot make an answer wrong, so a table that ignores hints is correct and only slower. Each scan follows the rule the product already has for its kind (a span: the copy that arrived first, as the trace view shows it; a metric point: the first copy per series and time; an annotation: the newest of its identity, with no pruning by time because a newer record replaces an older one whatever its time; a trace: the list's summary, which counts copies until a merge). A scan is blocking and bounded by a state limit and a stop flag. DataFusion's table and plan interfaces changed in each of four releases, so the adapter is small and the version is exact. Cost: for spans, SQL and the trace list can differ until a merge (the README of `nwdb-sql` lists the differences). |
+| 25 | SQL is for ad-hoc reads, on an embedded engine (DataFusion, pinned to one exact version) that sees storage only through a table interface; the engine crate has no SQL library in it and offers one scan for each of seven tables (spans, traces, logs, metric series, metric points, annotations, profile samples). A statement takes one snapshot. A scan returns Arrow batches with the columns asked for; a time range is a hint, and SQL filters again whatever a scan returns | The product queries stay as they are and SQL cannot slow or break them. A hint that may be wide cannot make an answer wrong, so a table that ignores hints is correct and only slower. Each scan follows the rule the product already has for its kind (a span: the copy that arrived first, as the trace view shows it; a metric point: the first copy per series and time; an annotation: the newest of its identity, with no pruning by time because a newer record replaces an older one whatever its time; a trace: the list's summary, which counts copies until a merge). A scan is blocking and bounded by a state limit and a stop flag. DataFusion's table and plan interfaces changed in each of four releases, so the adapter is small and the version is exact. Cost: for spans, SQL and the trace list can differ until a merge (the README of `nwdb-sql` lists the differences). |
 | 26 | One crate, `nwdb-sql`, holds the SQL library and the wire front end. The server library does not link it: the binary composes the endpoint, behind the Cargo feature `sql`, on by default | A spike measured the cost of the dependency: the release binary and the container image grow considerably, the dependency tree doubles in packages, and one test binary that links it is about 0.5 GB. Measured on the finished checkpoint (one clean build each, 4 CPUs and 8 GB): the release binary is 120,678,144 bytes with the feature and 15,295,520 without (7.9 times as large), a clean release build takes 234 s against 47 s, and the container image is 292,696,665 bytes (279.1 MiB). The server has 44 test binaries; had the library linked the SQL crate each would have carried it. With the feature off the server has no SQL library in its tree. The wire front end needs the planner's types, which is why it is in the same crate. The tests of the crate are one binary for the same reason. |
 | 27 | The endpoint listens on `127.0.0.1:4322` by default, set by `--pg-addr` or `NWDB_PG_ADDR`; empty turns it off | 5432 is PostgreSQL's own port, and a server that finds it taken by a local PostgreSQL would fail to start. Loopback by default is the stance of the other two listeners. |
 | 28 | Trust authentication and no TLS: any user and database are accepted, and a request for TLS is answered with a refusal | Same stance as the HTTP API and the OTLP door. Whoever can reach the address can read everything and can load the server with statements, which the documentation says first. Because one statement can still end the whole process (see the open items), the endpoint is for trusted clients on a trusted network. |
@@ -198,6 +213,20 @@ windows.
 | 64 | The engine knows nothing about OTLP or graphs: it hands out whole traces as Arrow rows. The OTLP crate derives. The binary joins them, as it does for SQL | Each piece has one job and no crate depends on a new one. Cost: the binary holds the join. |
 | 65 | A graph query's work is bounded before it reads: spans, reads of a trace's other pieces and reads from parts off the disk are counted from memory per minute of trace start, and a cap moves the start of the covered range later to a minute boundary, which the answer states. One graph query runs at a time; a second is refused with 503. A query is stopped after 30 s, when its client goes away, and at shutdown; the stop belongs to the walk, not to the request. Memory is bounded by one running total of everything the walk holds, against the state limit (256 MiB in the server); a piece of a trace in another part is read in slices of rows and charged after each, so the total passes the limit by at most one slice | A walk costs in proportion to the spans of the range, and a client that leaves must not leave a walk running that holds the one place for graph queries (the check of the built walk found that it did). Cost: a long range at a high rate is cut by the cap, and a second query is refused, not queued. |
 | 66 | Not read: OpenTelemetry entity events and `entity_refs`, and the resources of logs and metrics | The events are Development status upstream, one emitter was found and types are still being removed. Cost: a host that sends only metrics is not an entity yet. |
+| 67 | A row of the profile table is one sample, filed at the END of the collection of its profile; its start and duration are stored beside it, and ranges are (from, to]. A trace or span filter selects by overlap of the profile's interval with the range | A profile never straddles windows, and a heap profile that says it covers the whole life of its program is not expired or sorted by a time weeks ago. Cost: placement in time is exact to the length of one profile, and a filter by trace must look at intervals and not at one time. |
+| 68 | Every index into the dictionary of a profiles request, 0 included, is resolved by what the entry holds; an entry that holds nothing means none | The captured sender writes no zero entry: its entry 0 of every table is real. A rule about position would lose its requests or its build ids. |
+| 69 | A frame id is a 128-bit hash of the frame's content, a stack id a hash of its frame ids. Load addresses, mapping ranges, table positions and the `pprof.mapping.has_` attributes are never part of an id, and an address is made relative only inside a mapping with a name or an attribute | The same code must get the same id from two processes, two restarts and two scrapes: the flags say what one export managed to look up, and one failed lookup changed them for a whole program. The ids are on disk, so a change of the rule is a new format version, and there is no migration. Cost: two places in unnamed code under one generic name share an id. |
+| 70 | A part has a table of frames of its own, and a stack is a list of frame row numbers; in the buffer a batch holds the text of each mapping, function and attribute set once | A sender that profiles a whole host has many addresses under few names; with the names in every frame its requests took up to 42 bytes of memory per request byte and were partly refused. |
+| 71 | The decoder's output is at most 28 bytes per request byte plus 8 MiB, refused work included, and a profile is checked whole before its first row. These, the service name limit of 1,024 bytes and the other limits decide what a replay rejects. A limit can be raised later, never lowered | A replay must reject the same profiles as the first decode. A lower limit would drop rows that were acknowledged and are still only in the log. The constants were chosen by measuring peak heap on the captured requests multiplied in several ways. |
+| 72 | The door charges a profiles request 29 times its size plus 11 MiB and refuses one whose charge passes the decoding pool. A zstd frame that states no size is charged at most the largest admitted request (metrics too) | Charged before anything is done, a request cannot take what is not there. An assumed size is not a reason to refuse an honest sender for good. Cost: such frames above a size run one at a time. |
+| 73 | A profile part covers 2 hours and holds at most 10,000,000 samples, 4,000,000 stacks and 4,000,000 frames. The manifest is version 6 only while a profiles part is listed | Each part repeats the stacks and frames of its window (the reason of decision 21). The caps bound a flush and a merge. A database without profiles stays readable by an older build. |
+| 74 | The directory of a profile part is read on demand, by the blocks a query needs; each slice starts with a byte that says whether an entry begins there | Held in memory with its names, one export of about 3 MB made a part hold about 6 GB for as long as it lived, and honest data with many services added up too. The marker byte is what allows a read from the middle. |
+| 75 | `samples.parquet` has a column `observations`, the number of timestamps of the sample, or of values | A query that counts observations would otherwise read both lists of every row. |
+| 76 | Retried profile requests are not de-duplicated | A sample has no identity, as a log record has none (decision 17). Cost: a retried request doubles its values. |
+| 77 | A type that is not additive is refused over more than one point in time unless `agg=sum` is given, and a selection with mixed units or period types, or several periods of a count, is refused with the choices. The total of a trace given beside a span obeys the same rule | A sum of heap snapshots counts the same memory many times, and a sum across units is no quantity. A wrong number is worse than an error that says what to choose. |
+| 78 | Totals are summed in 128 bits; a total that does not fit 64 bits is an error | Values come from the sender and a sum of them can pass 64 bits. No total is ever cut or wrapped. |
+| 79 | A node of the flame graph is keyed by a 128-bit hash of the frame key | The key of an address-only frame holds its mapping's attributes, up to 64 KiB, and tens of thousands of such keys held gigabytes. |
+| 80 | Everything a profile query holds or writes is bounded: stacks and frames are read 64 rows at a time, the walk holds at most 256 MiB of state, a reply is at most 64 MiB of text, two queries run at a time, and a statement that reads a frame list runs in batches of 256 rows | A small stored datum can be repeated many times on the way out: one attribute set per frame row, one stack per sample, six characters of JSON per control character. Over a bound the answer is an error, never a part of the result. Cost: `unnest` over frame lists is slower. |
 
 ## Crate layers
 
@@ -231,6 +260,10 @@ the `ReadAt` trait in `nwdb-core` and do not know about it.
 The entity graph added no crate: the rules are a module of `nwdb-otlp` and the
 walk that hands out whole traces is in `nwdb-engine`. Nothing is in
 `nwdb-manifest`, and nothing is stored for the graph (decisions 59 to 66).
+Profiles added no crate: the table and the identity of frames and stacks are in
+`nwdb-core`, the decoder in `nwdb-otlp`, the part and its merge in
+`nwdb-segment`, the buffer, flush and reads in `nwdb-engine`, the table in
+`nwdb-sql`, and the door and the routes in the binary.
 
 ## Open items
 
@@ -255,7 +288,17 @@ walk that hands out whole traces is in `nwdb-engine`. Nothing is in
   that precedes a commit and the create still ends the process with exit code 1
   (decision 57). A copied bucket is not covered by the node id. Only the Azure emulator has been run: S3 and GCS are
   compiled and untested, and real Azure has not been run.
-- Profiles are planned as a later signal.
+- Profiles (decisions 67 to 80) follow a protocol that is in development
+  upstream. Not built: pprof import or export, symbol lookup, profile
+  comparison, OTLP over HTTP, an OTel-Arrow stream, entities from profiles and
+  de-duplication of retried requests. The scope's name and version are stored
+  and not exposed in SQL, and rows without a service cannot be selected by
+  service. The flame graph and the SQL scan make one read of samples per
+  directory entry, so very many tiny entries are slow. The door's charge for a
+  compressed request is measured, not proven. Not yet measured: data with a
+  native-code shape or with many distinct stacks and frames, the server's
+  ingest limit and a real bucket. The other limits are in the checkpoint 15
+  section of the checkpoints document.
 - Metrics have no label index: an attribute filter or a `by` reads the series
   rows of the stream in each part of the range.
 - No PromQL, no Prometheus API and no remote write; metrics are read through

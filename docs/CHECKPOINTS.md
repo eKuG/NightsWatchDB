@@ -25,7 +25,7 @@ Progress  [██████████████░░]  14 of 16 checkpoin
 | 12 | Semantic-convention mapping | done |
 | 13 | Object-store backend | done |
 | 14 | Entity graph | done |
-| 15 | Profiles | |
+| 15 | Profiles | done |
 
 Benchmarks against the baseline are re-run when a checkpoint changes the
 write or read path, and added to [benchmarks](benchmarks/README.md).
@@ -3654,3 +3654,519 @@ The load generator's topology profile, with a truth file to compare with:
 ```
 
 The flags of the profile are in the README of `bench/tracegen`.
+
+## Checkpoint 15: profiles
+
+Traces say what a request did, logs what was said, metrics how much. A profile
+says where a program spent its time or memory, down to the line. This
+checkpoint adds OpenTelemetry profiles as a fourth signal: a gRPC service on
+the same port, a fourth kind of part, two read routes,
+`GET /api/v1/profiles/types` and `GET /api/v1/profiles/flamegraph`, and a
+seventh SQL table, `profile_samples`. A sample that links to a span can be read
+by trace or span id, so the flame graph of one slow request can be asked for.
+
+The profiles signal of OpenTelemetry is in development upstream. The server
+accepts the development version of the OTLP protocol
+(`opentelemetry.proto.collector.profiles.v1development`). A later change of
+that protocol can need a change here.
+
+What was built:
+
+- **The door.** `ProfilesService/Export` beside the three other services, with
+  its own record tag in the log.
+- **The decoder.** `ProfileDecoder` in the OTLP crate, written by hand like the
+  others, with no protobuf library. Two requests captured from a real sender
+  are test fixtures.
+- **A part of four files** and manifest version 6.
+- **The engine.** Buffer, flush, recovery, merges, retention, bucket mode and
+  three reads: the sample types, a flame graph and the rows for SQL.
+- **The routes and the table.**
+- **The load generator.** `tracegen --profiles` sends a fixed, seeded world of
+  profiles, with a truth file of what a server must answer and reject.
+- **A check script.** `scripts/profiles-check.sh` compares a real server with
+  the truth file, through a new profiles mode of `bench/compare`. It runs in CI
+  as the job `profiles`.
+
+The references are the "Profiles" sections of the READMEs of the server, the
+engine, the segment crate and the OTLP crate, and `profile_samples` in the
+README of `nwdb-sql`. The decisions are 67 to 80 in the design document.
+
+### How it works
+
+**What is accepted.** A request may carry the header
+`otlp-profiles-development-version`. It may be absent; if it is sent it must
+occur once with the value `1`, or the call is `INVALID_ARGUMENT` before its
+body is read. A profile is checked whole before its first row is stored. A
+profile that cannot be stored leaves no row, is counted in
+`partial_success.rejected_profiles` with the first reason as the message, and
+the rest of the request is stored. It is rejected for an index out of range,
+a string that is not UTF-8, an empty sample type name, a type or unit over
+1,024 bytes, a sample with neither values nor timestamps or with different
+numbers of both, a time or a sum of values past 64 bits, no time at all, a
+link id of a wrong length, an attribute set, resource or scope over 64 KiB, a
+value nested 64 deep, or the output bound below. A resource whose
+`service.name` is over 1,024 bytes has all its profiles rejected. Function,
+system and file names over 4 KiB are cut. A stack over 1,024 frames keeps its
+512 root-most and 511 leaf-most frames with a frame `[truncated]` between
+them. `original_payload` and the units of attributes are dropped. Damaged
+protobuf fails the whole request, as for the other signals.
+
+The dictionary of a request is read by content. The protocol says that entry 0
+of every table is the zero value, but the captured requests have real entries
+there. So every index, 0 included, is resolved by what the entry holds, and an
+entry that holds nothing means none.
+
+**A row is one sample.** It is filed at the END of the collection of its
+profile (`time_unix_nano + duration_nano`; without a start time, the largest
+timestamp of its samples). That time decides the window, the sort order,
+retention, the SQL column `time` and the range of a query, which is
+`(from, to]`. The start and the duration are stored beside it. The values and
+timestamps of a sample are kept as sent; `value` is their sum, or the number
+of timestamps when there are no values. So placement in time is exact to the
+length of one profile. A heap profile of the captured sender arrives with the
+time of the scrape, no duration and values counted since the program started.
+
+**Frame and stack identity.** A frame is one line of one location; an inlined
+chain is several frames. Its id is a 128-bit hash of what it is: function,
+system and file name, start line, line, column, the inlined flag, the file
+name and attributes of its mapping, its address relative to the mapping, and
+the attributes of the location. A stack's id is a hash of its frame ids in
+order. Left out on purpose are table positions, attribute order, the resource,
+and:
+
+- **load addresses and mapping ranges**, so that one program loaded at two
+  addresses, or restarted, gives the same ids;
+- **the mapping attributes whose key starts with `pprof.mapping.has_`**. They
+  say what one export managed to look up, not what the code is. The Go runtime
+  clears such a flag for a whole program when one address fails, which would
+  give every frame of that program a new id from one scrape to the next. They
+  are not stored.
+
+An address is made relative only inside a mapping that has a file name or an
+attribute, because a relative address means nothing without the thing it is
+relative to.
+
+**The buffer.** A row holds one key for each thing it shares with other rows:
+the profile, the attributes, the link and the stack. A batch holds each frame
+once, and the text of each mapping, function and set of location attributes
+once. A sender that profiles a whole host has many addresses under one
+mapping; with the names repeated in every frame, its requests took up to 42
+bytes of memory for each byte sent and part of their profiles was refused.
+
+**The part.** A part of kind `profiles` covers two hours by the time of the
+row and is four files:
+
+| File | Holds |
+|---|---|
+| `samples.parquet` | one row per sample, sorted by service, sample type, unit, period type, period unit, period and time; the stack as a row number; `observations`, the number of timestamps or values |
+| `stacks.parquet` | each distinct stack once: its id and its frames as row numbers |
+| `frames.parquet` | each distinct frame once, one column per field |
+| `profiles.idx` | a directory with one entry per run of the sort key, and a footer |
+
+A part holds at most 10,000,000 samples, 4,000,000 stacks and 4,000,000
+frames; a flush cuts a window into several parts at these caps, and a merge
+that could pass them is not planned. A merge de-duplicates nothing. Each part
+repeats the stacks and frames of its window, which is why the window is 2
+hours and not 15 minutes. The directory is not held in memory: an open part
+keeps 36 bytes per block of it, and a query reads the blocks it needs, with a
+service named only those that can hold it. Each slice of the directory starts
+with a marker byte that says whether an entry begins there, which is what
+makes a read from the middle possible. The manifest is written as version 6
+only while a profiles part is listed, so a database without profiles stays
+readable by an older build.
+
+**The routes.** `/api/v1/profiles/types` lists what a range holds: one entry
+for each service, sample type, unit, period type, period unit and period, with
+its rows, first and last time, largest profile duration and, for an additive
+type, the sum (left out if it does not fit 64 bits).
+`/api/v1/profiles/flamegraph` takes one sample type and answers a tree: the
+names once, and a flat list of nodes, parents before children, each
+`[parent, name, total, self]`. The rules:
+
+- **Additive types** are `cpu`, `off_cpu` and `wall` in `nanoseconds`, and
+  `samples` and `events` in `count`. The values of any other type are
+  snapshots: adding two heap snapshots counts the same memory twice. A query
+  for one over more than one point in time is refused, unless `agg=sum` asks
+  for the sum.
+- **Mixed units.** A selection with more than one unit or period type, or
+  several periods of a count, is refused with the list of choices.
+- **Trace and span.** With `trace_id` (and `span_id`) a sample is selected
+  when it was taken in that trace and the collection of its profile OVERLAPS
+  the range, so a profile that ends after the range is still found. `from` and
+  `to` are then required. With a span the reply also gives `trace_total`,
+  absent when the snapshot rule forbids that sum.
+- **Merging.** Nodes are merged by frame key across parts and buffer: the
+  function name, else the system name, else the mapping and relative address.
+  The label shown is not the key.
+- **Node limit.** After the whole merge, the `max_nodes` largest nodes stay
+  (default 8,192, at most 65,536), and the dropped children of each become one
+  `other` node.
+- Negative values are left out of the tree and reported apart. Totals are
+  summed in 128 bits, and a total that does not fit 64 bits is a 400.
+
+There is never a partial tree: a query over a bound is an error that says what
+to change.
+
+**The table.** `profile_samples` has one row per sample, with the frames of its
+stack as parallel lists, leaf first (`functions`, `files`, `lines`,
+`addresses` and four more), and `function`, the label of the leaf. It joins to
+`spans` on `trace_id` and `span_id`. The stacks and frames of a part are read
+only for the statements that name them. The time range, `service_name` and
+`sample_type` are passed to the storage.
+
+**What bounds the memory.** A small request can name much: one stack or one
+long name, referred to millions of times. Each edge has its own bound.
+
+| Edge | Bound | What it protects against |
+|---|---|---|
+| Door | a request is charged 29 times its size plus 11 MiB before it is decoded; one whose charge passes the decoding pool is refused. At the default pool the largest request accepted is 8,858,659 bytes | a request that expands into more than the server has |
+| Compressed request | a zstd frame that states no size is charged at most the largest admitted request, and refused only when its output really passes it. This holds for metrics too | refusing an honest sender whose compressor states no size |
+| Decoder | what is stored is charged before it is copied, 28 bytes per byte of request plus 8 MiB; refused work is charged too | a dictionary that multiplies, and refused work that costs as much as kept work |
+| Part | the caps above; frames and stacks are read 64 rows at a time | a frame row that returns a large attribute set once for every row |
+| Open part | 36 bytes per directory block; a service name of at most 1,024 bytes | a directory of long names held for the life of the part |
+| Query walk | 256 MiB of state, checked between slices and as each frame is added; tree nodes keyed by a 128-bit hash; 30 s; 2 queries at a time | one request that holds gigabytes before any limit is looked at |
+| Reply | at most 64 MiB of text, written straight from the result and counted | names that grow six times longer when written as JSON |
+| SQL | a statement that reads a frame list runs in batches of 256 rows | a shared stack repeated at every row of a batch of 8,192 |
+
+The factor of the decoder, 28, and the allowance of 8 MiB were chosen by
+measuring the peak heap on the captured requests multiplied in several ways.
+The limits of the decoder, the service name limit among them, decide which
+profiles of a logged request are rejected, and a replay must reject the same
+ones. Raising a limit later is harmless. Lowering one would drop rows that
+were acknowledged and are still only in the log.
+
+**Where the code lives.** No crate was added. The table, the frame identity and
+the window are in `nwdb-core`, the decoder in `nwdb-otlp`, the part and its
+merge in `nwdb-segment`, the buffer, flush and reads in `nwdb-engine`, the
+table in `nwdb-sql`, and the door and the routes in the server.
+
+### The independent checks
+
+Seven independent checks were made, each by reading the finished code of one
+step against the design before the next step was built on it. What each looked
+at, what was wrong and what was changed:
+
+1. **The table and the identity rules.** Two places in unnamed memory got one
+   frame id; an address is now relative only inside a mapping with a name or
+   an attribute. A mapping with no upper bound gave new ids at every restart of
+   a program, and a location without an address was given one; both are fixed.
+   Two different frames shared a merge key; the key now says whether the
+   address is relative. A batch with null dictionary entries was accepted and
+   is now refused.
+2. **The part.** A directory slice did not say whether an entry starts in it,
+   so the directory could only ever be read whole; the marker byte was added
+   before any part was written. The size that closes a row group ignored most
+   of a sample and counted shared values again in every row. Nothing bounded
+   the frames of a merged part; the cap of 4,000,000 was added.
+3. **The decoder.** The export flags were part of the frame id and are now
+   left out. Refused work was not charged, so a small request could ask for
+   tens of gigabytes of copying, again at every replay. The first factor, 16,
+   refused ordinary requests of the captured sender once they grew; the
+   constants were measured again. A hash table of cached entries was charged
+   less than it holds while it grows.
+4. **The engine.** No wrong behaviour was found by reading the code; the
+   weakness was the tests. Every one gave a sample a start equal to its row
+   time, so cutting windows or expiring parts by the wrong field would have
+   passed. Tests were added for that, for a crash at every stage, a failed
+   upload, a failed merge and a replay without the decoder.
+5. **The reads.** With a span filter, the total of the trace added snapshots
+   of several times. A flame graph and the SQL scan could hold gigabytes
+   before the state limit was looked at; stacks and frames are now read in
+   slices, and each is checked. The lists of values were read only to be
+   counted; the column `observations` replaced that. A page that gave fewer
+   rows than asked for ended in a short sum or a panic, in every kind of part;
+   it is now an error.
+6. **The door and the routes.** One export of about 3 MB could make the list
+   of types build a reply of many gigabytes, and make an open part hold about
+   6 GB for as long as it lived; the directory is now read on demand, names
+   are shared, and service names are limited. The flame graph reply was
+   outside the state limit; replies are now capped. A test of shutdown passed
+   without the code it was for, and now fails without it.
+7. **The SQL table.** A `WHERE` merged the scan's small batches back to 8,192
+   rows, so ordinary stored data could take gigabytes outside the memory pool,
+   and folding stacks to text was refused on ordinary data; statements that
+   read a frame list now run in batches of 256 rows.
+
+The faults were in our own code, rules and tests, found by checks of the built
+work.
+
+### Checked against the truth file
+
+`scripts/profiles-check.sh` sends the profiles of `tracegen --profiles` to a
+real server and compares its answers with the generator's truth file, which is
+computed apart from the encoder. The comparison is the profiles mode of
+`bench/compare`. It checks:
+
+- the version header: `2` is refused with nothing stored, no header and `1` are
+  accepted;
+- the rejected profiles the sender is told of, against the truth file's count,
+  one for each request;
+- the types route, one entry per key;
+- the flame graph of every key: totals, counts and the tree as a set of paths
+  from the root;
+- every trace and every span filter: the types of the trace, the total, the
+  rows and `trace_total`;
+- the node limit, at several values of `max_nodes`;
+- in SQL, rows and sums by the columns of a key, the sum per leaf `function`
+  and per function of `unnest(functions)`, and the join to `spans`.
+
+A topology run goes first and the profile samples name its spans. The
+comparison is made in four states: with samples still in the memory buffer,
+after `kill -9` and a restart, after the profile parts are merged, and in
+bucket mode on the Azurite emulator with the parts off the disk. It must fail
+for the truth file of another seed, for a truth file with one changed number in
+a sum, in a tree total or in a span total, and for a missing file. A range
+before the data gives empty answers. It ends with `OK: 41 checks`. The CI job
+`profiles` runs it.
+
+Beside it, `scripts/bucket-check.sh` now sends profiles too, and
+`scripts/e2e.sh` expects seven tables.
+
+What it does not cover: a single time of a snapshot type is checked on its
+total, rows and observations and not on its tree; the expiry of profiles is not
+part of the bucket check; and the CI job had not run on a Linux runner when
+this was written.
+
+### Measurements
+
+Machine: an Apple M4 Pro with a Docker VM of 14 CPUs and 15.6 GiB. The server
+is limited to 2 CPUs and 4 GB; the generator and the Collector are not limited.
+Bucket mode runs against the Azurite emulator on the same machine.
+
+**The data's shape, before any number.** The profiles come from
+`tracegen --profiles`, a small fixed world: eight good profiles and one bad one
+in each request. The 16.2 million sample set holds only 85 distinct stacks,
+with a mean depth of 70 frames for `cpu` and the deepest at 1,024. So stacks
+and frames take far less space, and a flame graph walk is cheaper, than on real
+data. The generator has no native-code shape, where frames have an address
+only.
+
+**Ingest.** One sender and four senders, three request sizes; each sender sends
+one request at a time.
+
+| senders | KiB a request | requests a second | samples a second | MiB a second | server CPU us a sample | peak anonymous memory, MiB |
+|---|---|---|---|---|---|---|
+| 1 | 58 | 78 to 82 | 124,000 to 131,000 | 4.4 to 4.6 | 1.67 to 1.80 | 387 to 389 |
+| 1 | 1,031 | 4.3 | 154,000 to 156,000 | 4.3 to 4.4 | 1.94 to 1.99 | 412 to 413 |
+| 1 | 4,080 | 1.1 | 161,000 | 4.4 to 4.5 | 1.97 to 1.98 | 420 to 423 |
+| 4 | 58 | 186 | 298,000 | 10.5 | 2.57 | 535 |
+| 4 | 1,035 | 15.3 | 550,000 | 15.4 | 2.11 | 583 |
+| 4 | 4,094 | 4.0 | 570,000 | 15.8 | 2.09 | 620 |
+
+One sender leaves the server mostly idle, so its rates measure the generator.
+Four senders used about 1.15 of the 2 CPUs on average and did not reach the
+server's limit. Every run rejected exactly the bad profiles, and the samples
+held equalled the samples sent.
+
+**Size on disk.** 16,200,000 samples (475 MB of protobuf) in four 2-hour
+windows, after the flush and after merging 10 parts into 4.
+
+| | bytes a sample | `samples.parquet` | frames, stacks and directory |
+|---|---|---|---|
+| after the flush | 13.75 | 99.956 % | 0.044 % |
+| after the merge | 13.75 | 99.983 % | 0.017 % |
+
+A sample costs about 13.8 bytes on this data, essentially all of it in
+`samples.parquet`, and merging saves nothing. With the default shape of 200
+samples a profile, unmerged, it is 14.4 bytes.
+
+**Flame graph and types**, `type=cpu`, on the merged set, median of seven.
+"Restarted" is a new server process with the operating system's page cache
+kept.
+
+| range | rows walked | warm | restarted |
+|---|---|---|---|
+| 15 min | 126,000 | 14 ms | 27 ms |
+| 2 h | 1,017,000 | 36 ms | 62 ms |
+| 4 h | 2,025,000 | 68 ms | 97 ms |
+| 8 h | 4,050,000 | 132 ms | 160 ms |
+| one span, over 8 h | 373 | 192 ms | 216 ms |
+| types, 8 h | - | 2 ms | 4 ms |
+
+The walk is about 33 ns a row and grows with the range. Unmerged data (10
+parts) is within 2 ms of merged. On about a million samples still in the buffer
+(252,000 rows walked) a flame graph takes 19 ms, against 12 ms once they are
+flushed, and the types route takes 28 ms. Anonymous memory during the warm
+queries peaked at 54 to 62 MiB.
+
+**SQL**, on the same set, from `psql`, median of seven. W is a time range on
+`time_ns`.
+
+```sql
+-- A
+select sample_type, sum(value) from profile_samples where W group by sample_type order by 1
+-- B
+select function, sum(value) as self from profile_samples where sample_type='cpu' and W group by function order by self desc limit 20
+-- C
+select f, sum(value) from (select unnest(functions) as f, value from profile_samples where sample_type='cpu' and W) t group by f order by 2 desc limit 20
+```
+
+| statement | 2 h | 8 h | peak anonymous memory, MiB (2 h, 8 h) |
+|---|---|---|---|
+| A (4.05 and 16.2 million rows) | 0.39 s | 1.59 s | 11, 11 |
+| B | 0.66 s | 2.67 s | 9, 9 |
+| C | 2.07 s | 8.37 s | 42, 38 |
+
+**The batch size of statements that read frame lists**, the shipped 256 rows
+against 8,192, two rounds each over a 2 h range.
+
+| statement | 256 rows | 8,192 rows |
+|---|---|---|
+| C (`unnest`) | 2.10, 2.09 s | 1.04, 1.02 s |
+| B | 0.67, 0.68 s | 0.68, 0.68 s |
+| `select count(functions)` | 1.08, 1.13 s | 1.05, 1.06 s |
+
+The small batch costs twice the time of the `unnest` statement and saves about
+5 MiB on this data. The others are unchanged.
+
+**Bucket mode**, the same set with every part off the local disk. Cold is a
+restarted server.
+
+| query | cold | warm | cold requests (batched reads, ranges) | cold bytes down |
+|---|---|---|---|---|
+| flame graph 15 min | 40 ms | 11 ms | 8, 11 | 2.1 MB |
+| flame graph 2 h | 74 ms | 36 ms | 10, 15 | 3.7 MB |
+| flame graph 8 h | 215 ms | 133 ms | 28, 48 | 15.0 MB |
+| one span, 8 h | 270 ms | 189 ms | 22, 42 | 16.5 MB |
+| types 8 h | 8 ms | 2 ms | 4, 4 | 2.3 KB |
+
+A warm query made no request to the bucket. A cold flame graph over 8 h reads
+15 MB of the 223 MB of parts. A real bucket has more latency than the
+emulator.
+
+**The other signals against checkpoint 14.** Traces (5 million spans), logs (3
+million) and metrics (3.6 million points), no profiles sent, the two builds
+alternating, two runs each. Ingest time, server CPU and bytes on disk are
+unchanged (331,117,108 bytes in every run), and so are the reply sizes. Peak
+anonymous memory at the end of the log and metric ingest is 10 to 16 MiB (2 to
+3 %) higher in this build in both pairs; in the trace ingest the pairs
+disagree. Four queries were timed. The token sums and the metric query are
+unchanged and the trace list shows no difference. The small log query (errors,
+newest 100) is not settled: its mean of medians is 0.3 ms (6 %) higher in this
+build, and the ranges of the two builds overlap.
+
+**A real sender.** A Collector 0.166.0 profiling itself with the `pprof`
+receiver (heap and CPU every 10 s), for about 4 minutes, once with gzip and once
+with zstd.
+
+| | gzip | zstd |
+|---|---|---|
+| requests stored | 41 | 42 |
+| samples the exporter says it sent | 14,588 | 14,526 |
+| samples stored (parts and buffer) | 14,588 | 14,526 |
+| rejected profiles | none | none |
+
+SQL gives the same row counts as the types route, and `sum(value)` equals the
+flame graph totals. A heap type over the whole range is refused as a snapshot,
+as designed; at one time it answers. The answers look like a Go program
+profiling itself: the most CPU time of its own is in functions such as
+`runtime.step` and `compress/flate.(*fastEncL1).encode`.
+
+The whole workspace on the final tree, `scripts/test.sh`: 2,598 tests passed, 0
+failed and 13 were ignored, in 302 test binaries, with the formatter and the
+lints clean. New test targets of this checkpoint: `profiles_rules`,
+`profiles_identity`, `profiles_random`, `profiles_memory` and
+`profiles_fixtures` in `nwdb-otlp`; `profile_part`, `profile_reads`,
+`profile_merge`, `profile_directory`, `profile_damage`, `profile_frame_memory`
+and `profile_merge_memory` in `nwdb-segment`; `profile_buffer`,
+`profile_crash`, `profile_maintenance`, `profile_bucket`, `profile_scan` and
+six targets `profile_read_*` in `nwdb-engine`; `door_profiles`, `profiles_api`,
+`profiles_reply_memory` and `regressions_decode_peak_profiles` in the server;
+the tests of `profile_samples` in `nwdb-sql`; `profiles_test.go` in
+`bench/tracegen` and in `bench/compare`.
+
+**Not measured:**
+
+- a native-code shape, which the generator cannot make;
+- size and speed with many distinct stacks and frames;
+- the server's ingest limit;
+- the 8 CPU profile, and `samples.parquet` by column;
+- a cold disk, and a real bucket.
+
+### What was cut, and why
+
+- **OTLP over HTTP.** No signal has it.
+- **pprof import and export, and profile comparison.** The server takes OTLP
+  and answers its own tree.
+- **Symbol lookup.** A frame is shown with what the sender sent; one with an
+  address only is shown as `<mapping file>+0x<address>`.
+- **The OpenTelemetry Arrow door.** Profiles have no Arrow stream here.
+- **Entities from profiles.** The graph reads spans only.
+- **`original_payload`.** It is not stored.
+- **De-duplication of retried requests.** A sample has no identity, as a log
+  record has none.
+
+### Known limits at this checkpoint
+
+- A request that is sent again doubles its values.
+- The protocol is in development upstream.
+- There is no pprof import or export, no symbol lookup, no profile comparison,
+  no OTLP over HTTP and no Arrow stream for profiles.
+- The name and version of the scope are stored and not exposed in SQL. Neither
+  are columns, start lines, the inlined flag, raw addresses, mapping ranges or
+  other mapping and location attributes.
+- Samples without a service name are listed and cannot be selected by
+  `service`.
+- Two heap snapshots are never added unless `agg=sum` asks for it. Additive
+  types are known by exact name and unit: `samples` in `count` is additive
+  whatever its period type, and a type under another name is a snapshot.
+- Functions merge by name, so two of one name in different files under one
+  parent are one node. Places in unnamed code under the same generic mapping
+  name, or two builds of one file sent without a build id, share a frame id. A
+  real function named `[truncated]` cannot be told from the marker, and two
+  deep stacks that differ only in the removed middle share one stack id.
+- Frame and stack ids are a hash that is not made to resist a sender who wants
+  two frames to collide.
+- `unnest` over frame lists is slower because of the small batch: twice the
+  time on the generator's data (2.1 s against 1.0 s), and about 80 % longer on
+  the data of the change that lowered the batch size. `unnest` in the select
+  list also repeats the other columns of a row for each frame.
+- A flame graph with a span filter reads the trace and span columns of every
+  row in the range, so it is slower than the whole range although it keeps few
+  rows (0.19 s against 0.13 s over 8 h), and in bucket mode it downloads more
+  (16.5 MB against 15.0 MB).
+- A SQL sum is about three times slower for each row than the flame graph walk
+  (about 100 ns against 33 ns).
+- The types route is slower on buffered rows than on parts: 28 ms on a million
+  buffered samples, where parts answer from their directory in 2 ms.
+- A sample takes 13.8 bytes on disk on data with only 85 distinct stacks,
+  almost all of it in `samples.parquet`, and merging saves nothing.
+- A zstd frame that states no size and is over about 135 KiB compressed is
+  charged the largest admitted request, so such calls run one at a time and
+  others may wait for the pool.
+- The door's charge for a compressed profiles request is measured (the worst
+  shape reaches 0.97 of the charge), not proven.
+- Two of the memory constants of the flame graph were raised by a quarter
+  without being measured.
+- A merge sizes its reads of samples and stacks by the estimate of the file,
+  which can be low for long lists.
+- The SQL scan may decode a page twice where a chunk ends.
+- The flame graph and the scan make one read of samples for each directory
+  entry, so data with very many tiny entries is slow.
+- A window can stay in several parts although the merged part would fit,
+  because the merge adds up the stacks and frames of its inputs.
+- Values, totals, periods and times are JSON numbers and can pass 2^53.
+
+### How to run it
+
+```sh
+scripts/test.sh                  # format, lints and every test, in a Linux container
+scripts/profiles-check.sh        # profiles against the generator's truth file
+```
+
+By hand, against a server on the default ports. The load generator starts its
+data at `2026-01-01T00:00:00Z`, so the ranges are given:
+
+```sh
+cd bench/tracegen && go build -o tracegen .
+./tracegen --profiles --otlp-endpoint 127.0.0.1:4317 --profiles-truth-file /tmp/profiles-truth.json
+curl 'http://127.0.0.1:4320/api/v1/profiles/types?from=1767225000000000000&to=1767229200000000000'
+curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?from=1767225000000000000&to=1767229200000000000&type=cpu'
+psql -h 127.0.0.1 -p 4322 -U any -d nwdb \
+  -c "select function, sum(value) as self from profile_samples where sample_type = 'cpu' group by function order by self desc limit 10"
+```
+
+A Collector sends profiles with the feature gate
+`--feature-gates=service.profilesSupport` and an `otlp_grpc` exporter in a
+`profiles` pipeline; the configuration that produced the captured requests is
+in `crates/otlp/tests/fixtures/profiles/README.md`.
