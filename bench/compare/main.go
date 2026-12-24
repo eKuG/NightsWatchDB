@@ -1,4 +1,4 @@
-// compare has two modes.
+// compare has three modes.
 //
 // With --a and --b it reads the spans, logs and metrics of two servers through
 // their SQL port and checks that the same data reads back equal. See
@@ -7,6 +7,10 @@
 // With --graph-api and --truth it reads /api/v1/graph and /api/v1/entities of
 // one server and checks them against the truth file of the load generator's
 // topology profile (graph.go; scripts/graph-check.sh).
+//
+// With --profiles-api, --sql and --truth it checks the profile routes and the
+// SQL table of one server against the truth file of the load generator's
+// profiles mode (profiles.go; scripts/profiles-check.sh).
 package main
 
 import (
@@ -568,15 +572,25 @@ func main() {
 	flag.IntVar(&maxDiff, "max-diff", 20, "differing rows shown per table")
 	doorB := flag.String("door-b", "otelarrow", "how B was fed: otlp or otelarrow; for otlp nothing is lost upstream, so the upstream-loss steps are off")
 	graphAPI := flag.String("graph-api", "", "graph mode: HTTP address of one server, host:port; needs --truth")
-	truthFile := flag.String("truth", "", "graph mode: the truth file of the topology profile")
+	truthFile := flag.String("truth", "", "graph and profiles mode: the truth file of the load generator")
+	profilesAPI := flag.String("profiles-api", "", "profiles mode: HTTP address of one server, host:port; needs --sql and --truth")
+	sqlAddr := flag.String("sql", "", "profiles mode: SQL address of the same server, host:port")
 	graphFrom := flag.Int64("from", 0, "graph mode: start of the range, Unix nanoseconds (default: one second before the first span of the truth)")
 	graphTo := flag.Int64("to", 0, "graph mode: end of the range, Unix nanoseconds (default: one second after the last span end of the truth)")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: compare --a HOST:PORT --b HOST:PORT [--off STEPS] [--door-b otlp|otelarrow] [--max-diff N]")
 		fmt.Fprintln(os.Stderr, "       compare --graph-api HOST:PORT --truth FILE [--from NS] [--to NS]")
+		fmt.Fprintln(os.Stderr, "       compare --profiles-api HOST:PORT --sql HOST:PORT --truth FILE")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *profilesAPI != "" {
+		if *truthFile == "" || *sqlAddr == "" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		os.Exit(profilesMain(*profilesAPI, *sqlAddr, *truthFile))
+	}
 	if *graphAPI != "" {
 		if *truthFile == "" {
 			flag.Usage()

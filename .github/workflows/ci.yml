@@ -105,3 +105,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/graph-check.sh
+  profiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/profiles-check.sh

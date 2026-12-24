@@ -555,18 +555,18 @@ psql_run() {
     psql -h "$SERVER" -p 4322 -U any -d nwdb -X -A -t -v ON_ERROR_STOP=1 -c "$1"
 }
 
-# Needs SPANS: the six tables are listed and a count agrees with the generator.
+# Needs SPANS: the seven tables are listed and a count agrees with the generator.
 check_sql() {
   label=$1
   tables=$(psql_run '\dt' | cut -d'|' -f2 | sort | tr '\n' ' ') || fail "$label: psql dt failed"
-  want="annotations logs metric_points metric_series spans traces "
+  want="annotations logs metric_points metric_series profile_samples spans traces "
   [ "$tables" = "$want" ] || fail "$label: the table list is '$tables', expected '$want'"
   got=$(psql_run 'select count(*) from spans') || fail "$label: psql count failed"
   [ "$got" = "$SPANS" ] || fail "$label: SQL counts $got spans, the generator sent $SPANS"
   rows=$(psql_run 'select span_id, trace_id from spans limit 3') || fail "$label: psql select failed"
   [ "$(printf '%s\n' "$rows" | grep -c '^[0-9a-f]\{16\}|[0-9a-f]\{32\}$')" = 3 ] ||
     fail "$label: SQL did not return three span and trace ids: $rows"
-  echo "ok: $label: psql lists the six tables, counts $got spans and returns rows"
+  echo "ok: $label: psql lists the seven tables, counts $got spans and returns rows"
 }
 
 echo "== building images"

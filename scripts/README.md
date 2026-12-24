@@ -137,7 +137,7 @@ copy.
 
 SQL: after the load and after the clean stop, `psql` 17 (the image
 `postgres:17-alpine`, pulled at the start) connects to the server's PostgreSQL
-port, lists the tables with `\dt` (the names must be exactly the six tables),
+port, lists the tables with `\dt` (the names must be exactly the seven tables),
 counts `spans` (the count must equal what the generator sent) and
 selects three rows (a 16-digit span id and a 32-digit trace id each). This runs
 before the same seed is sent a second time.
@@ -208,7 +208,8 @@ gRPC only, so a Collector container forwards hand-written JSON, as in
 `semconv-check.sh`.
 
 The script creates the storage container (neither Azurite nor the database
-does), ingests spans, logs, metric points and an annotation, waits for the
+does), ingests spans, logs, metric points, an annotation and a small profiles
+run of the load generator (`nwdb-tracegen:e2e`), waits for the
 flush and records the answers of fixed queries over the HTTP API and `psql`.
 Then:
 
@@ -231,7 +232,7 @@ Then:
 - `NWDB_DISCARD_LOCAL_LOG=1` in the environment does not let a replaced node
   start; the flag on the command line does;
 - a server on the local disk only, given the same input, gives the same
-  answers to the same 25 queries as the bucket-mode server (the reference);
+  answers to the same 29 queries as the bucket-mode server (the reference);
 - a server with compaction on (`--compaction-quiet 20s`) and `--retention 1h`,
   over a bucket prefix of its own, is sent the January data (which expires) and
   three fresh traces (which do not): merges upload, retention removes parts,
@@ -322,6 +323,50 @@ are removed on exit, the images stay, and it ends with `OK: N checks`.
 
 ```sh
 scripts/graph-check.sh
+```
+
+## profiles-check.sh
+
+Checks that profiles read back equal to what was sent. It builds the three
+images `graph-check.sh` builds and needs Docker and `python3`.
+
+The comparison program in profiles mode (`compare --profiles-api HOST:PORT
+--sql HOST:PORT --truth FILE`) reads the truth file of `tracegen --profiles`
+and checks:
+
+- the types route: one entry per key with its rows, times, largest duration,
+  `additive` and, for an additive type, `sum`;
+- the flame graph of every key: the totals and counts, and the tree as a set of
+  root-to-node paths with `total` and `self`; a snapshot type over several times
+  is a 400 without `agg=sum`, and each single time of it equals that profile;
+- every trace and span of the truth file: the types of the trace, the flame
+  graph's `total` and `rows`, and `trace_total` with a span;
+- the largest tree at a few values of `max_nodes`: the root's total does not
+  change, every node's total is its self and its children, and the number of
+  nodes is the limit, the `other` nodes aside;
+- SQL: rows and sums by the columns of a key, the count of rows, the sum per
+  leaf `function` and per function of `unnest(functions)` for every key, and a
+  join to `spans` on `trace_id` and `span_id`.
+
+It prints each difference with the request, what it got and what it wanted, then
+`EQUAL` or `NOT EQUAL`, and exits 0, 1, or 2 when it could not compare.
+
+The script checks that a version header of `2` is refused with nothing stored
+and that no header and `1` are accepted; sends a topology run and a profiles
+run linked to its spans, the second at 400 samples a second so that a flush
+falls inside it; and compares (1) with samples still in the memory buffer, (2)
+after `kill -9` and a restart, (3) after a clean stop and a restart with
+compaction on, once the profile parts are merged, and (4) on a server in bucket
+mode on the Azurite emulator with `--local-bytes 1`, after the parts have left
+the local disk. The truth file of another seed, a truth file with one sum, one
+tree total or one span total changed and a missing file must fail, and a range
+before the data gives empty answers. The rejected profiles the sender was told
+of must be as many as the truth file counts. The run takes about 4 minutes
+after the images are built. Clean-up and the last line are as for
+`bucket-check.sh`.
+
+```sh
+scripts/profiles-check.sh
 ```
 
 ## bench.sh

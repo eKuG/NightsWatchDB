@@ -1,8 +1,9 @@
 #!/bin/sh
 # End-to-end check of bucket mode: the server keeps its manifest and parts in an
 # object store (the Azurite emulator here) and a node with an empty disk can
-# take the bucket over. It builds the server image, ingests a small
-# hand-written set of spans, logs, metric points and one annotation, records
+# take the bucket over. It builds the server and generator images, ingests a
+# small hand-written set of spans, logs, metric points and one annotation and a
+# small profiles run of the load generator, records
 # the answers of fixed queries (HTTP API and psql), and then checks that
 #   - the bucket holds exactly the parts the newest manifest names;
 #   - a second server on an empty disk is refused without --take-over, and the
@@ -16,7 +17,7 @@
 #     not change, and the bucket serves the reads;
 #   - --discard-local-log has no effect when it comes from the environment.
 #   - a server on the local disk only, given the same input, answers the same
-#     25 queries as the bucket-mode server does (so bucket mode is compared with
+#     29 queries as the bucket-mode server does (so bucket mode is compared with
 #     the reference too, not only with itself);
 #   - a server with compaction on and a short --retention, over a bucket of its
 #     own, merges and uploads, deletes the objects of the parts it removed, and
@@ -38,6 +39,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SERVER_IMAGE=nightswatchdb:e2e
+GEN_IMAGE=nwdb-tracegen:e2e
 PSQL_IMAGE=postgres:17-alpine
 COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.166.0
 case $(uname -m) in
@@ -176,7 +178,7 @@ wait_flushed() {
   while :; do
     st=$(stats "$API")
     z=0
-    for k in buffered_bytes metrics_buffered logs_buffered annotations_buffered; do
+    for k in buffered_bytes metrics_buffered logs_buffered annotations_buffered profiles_buffered; do
       [ "$(jnum "$st" $k)" = 0 ] || z=1
     done
     [ "$z" = 0 ] && [ "$(jnum "$st" flushes)" -ge "${1:-1}" ] && break
@@ -284,6 +286,14 @@ with_collector() {
   stop_collector
 }
 
+# send_profiles SERVER: the generator sends straight to the server. Its times
+# start at T and its ids come from its seed, so every server gets the same data.
+send_profiles() {
+  docker run --rm --name "$NAME-gen" --network "$NAME" "$GEN_IMAGE" --profiles --profiles-requests 1 \
+    --profiles-samples 20 --profiles-bad=false --otlp-endpoint "$1:4317" >/dev/null 2>"$OUT/gen.err" ||
+    { cat "$OUT/gen.err" >&2; fail "sending profiles failed"; }
+}
+
 # The annotation's time is fixed, so that it is the same on every server (the
 # default is the time of the request).
 annotate() {
@@ -317,6 +327,8 @@ metric names|/api/v1/metrics
 metric series|/api/v1/metrics/series?name=bucket.requests&$TR
 metric query|/api/v1/metrics/query?name=bucket.requests&$TR&step=3600000000000&fn=last
 metric query by host|/api/v1/metrics/query?name=bucket.requests&$TR&step=3600000000000&fn=last&by=host
+profile types|/api/v1/profiles/types?$TR
+profile flame graph: cpu|/api/v1/profiles/flamegraph?$TR&type=cpu
 Q
 }
 
@@ -329,6 +341,8 @@ metric series|select count(*) from metric_series
 metric points|select count(*) from metric_points
 annotations|select count(*) from annotations
 span names|select name from spans order by name
+profile samples|select count(*) from profile_samples
+profile values by type|select sample_type, sample_unit, sum(value) from profile_samples group by 1, 2 order by 1, 2
 log severities|select severity_text, count(*) from logs group by 1 order by 1
 Q
 }
@@ -409,8 +423,9 @@ local_part_bytes() {
 
 # --- start -------------------------------------------------------------------------
 
-echo "== building the server image"
+echo "== building the server and generator images"
 docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
+docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
 docker network create "$NAME" >/dev/null
 docker pull -q "$PSQL_IMAGE" >/dev/null
 docker image inspect "$COLLECTOR_IMAGE" >/dev/null 2>&1 || docker pull -q "$COLLECTOR_IMAGE" >/dev/null
@@ -437,6 +452,7 @@ up "$S1" "$NAME-v1" $BUCKET_ARGS
 ready "$S1"
 API1=$API
 with_collector "$S1" send_set1
+send_profiles "$S1"
 annotate
 wait_flushed
 snapshot "$OUT/rec1" "$S1"
@@ -446,6 +462,8 @@ check "the recorded search for refund and not denied finds one span" "$(grep -o 
 check "the recorded search for a word nobody wrote finds no span" "$(grep -o '"span_id"' "$OUT/rec1/10" | wc -l | tr -d ' ')" 0
 check "the recorded logs are three" "$(sq "$S1" 'select count(*) from logs')" 3
 check "the recorded annotation is there" "$(sq "$S1" 'select count(*) from annotations')" 1
+check "the recorded profile samples are those of 8 profiles of 20" "$(sq "$S1" 'select count(*) from profile_samples')" 160
+check "the recorded flame graph has rows" "$(has "$(cat "$OUT/rec1/19")" '"rows":0,')" no
 check "the recorded trace of a service nobody has is empty" "$(has "$(cat "$OUT/rec1/5")" '"traces":[]')" yes
 check "the recorded trace that does not exist is a 404" "$(has "$(cat "$OUT/rec1/6")" 'status 404')$(has "$(cat "$OUT/rec1/1")" 'status 200')" yesyes
 
@@ -480,6 +498,7 @@ up "$S12" "$NAME-v12"
 ready "$S12"
 API12=$API
 with_collector "$S12" send_set1
+send_profiles "$S12"
 annotate
 wait_flushed
 snapshot "$OUT/loc" "$S12"

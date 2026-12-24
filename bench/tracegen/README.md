@@ -432,6 +432,7 @@ nanoseconds.
   `rows`, `sum` (all rows), `observations` (timestamps of a row, 1 if it has none, added up), `first_time_ns` and
   `last_time_ns` (end of collection, or the last timestamp of a profile without a time), `min_profile_start_ns`,
   `largest_duration_ns`, `profile_times` (distinct end times), `negative_rows`, `negative_total`.
+- `keys[].snapshots`: for a type that is not additive, `time_ns`, `rows`, `sum` and `observations` of each end time.
 - `keys[].labels`: `label`, `self`, `total` (once per stack that holds the label).
 - `keys[].tree`: `[parent index, label, total, self]`, root first (parent -1, its self is the value of the empty
   stacks), parents before children. Siblings are one frame key each, so two may show one label. Rows with a negative

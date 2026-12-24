@@ -803,10 +803,20 @@ type pkeyTruth struct {
 	NegativeTotal   int64    `json:"negative_total"`
 	Labels          []plabel `json:"labels"`
 	Tree            [][]any  `json:"tree"` // [parent, label, total, self]
+	// Snapshots are the rows of each end time of a type that is not additive,
+	// which a server may be asked for one time at a time.
+	Snapshots []*psnap `json:"snapshots,omitempty"`
 
-	times  map[uint64]bool
+	times  map[uint64]*psnap
 	labels map[string]*plabel
 	root   pnode
+}
+
+type psnap struct {
+	Time         uint64 `json:"time_ns"`
+	Rows         int64  `json:"rows"`
+	Sum          int64  `json:"sum"`
+	Observations int64  `json:"observations"`
 }
 
 type pspanKey struct {
@@ -924,7 +934,7 @@ func (t *ptruth) addProfile(p *pprofile) {
 	k := t.keys[key]
 	if k == nil {
 		k = &pkeyTruth{pkey: key, Additive: additiveType(p.typ, p.unit), FirstTime: math.MaxUint64,
-			MinStart: math.MaxUint64, times: map[uint64]bool{}, labels: map[string]*plabel{}}
+			MinStart: math.MaxUint64, times: map[uint64]*psnap{}, labels: map[string]*plabel{}}
 		t.keys[key] = k
 	}
 	for i := range p.samples {
@@ -942,7 +952,14 @@ func (t *ptruth) addProfile(p *pprofile) {
 		k.Observations += int64(max(len(s.times), 1))
 		k.FirstTime, k.LastTime = min(k.FirstTime, end), max(k.LastTime, end)
 		k.MinStart, k.LargestDuration = min(k.MinStart, start), max(k.LargestDuration, p.dur)
-		k.times[end] = true
+		at := k.times[end]
+		if at == nil {
+			at = &psnap{Time: end}
+			k.times[end] = at
+		}
+		at.Rows++
+		at.Sum += v
+		at.Observations += int64(max(len(s.times), 1))
 
 		frames := t.resolve(s.stack).frames
 
@@ -1028,6 +1045,12 @@ func (t *ptruth) doc(seed uint64, flags map[string]any) map[string]any {
 	for i, k := range keys {
 		index[k.pkey] = i
 		k.ProfileTimes = len(k.times)
+		if !k.Additive {
+			for _, at := range k.times {
+				k.Snapshots = append(k.Snapshots, at)
+			}
+			sort.Slice(k.Snapshots, func(i, j int) bool { return k.Snapshots[i].Time < k.Snapshots[j].Time })
+		}
 		k.Tree = k.root.flatten(nil, -1)
 		k.Labels = []plabel{}
 		for _, a := range k.labels {
