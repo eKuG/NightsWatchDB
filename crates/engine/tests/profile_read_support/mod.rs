@@ -34,6 +34,7 @@ pub struct F {
     pub inlined: bool,
     /// File name of the mapping, or empty for no mapping.
     pub mapping: String,
+    /// `kind:id`, or an id of the gnu kind.
     pub build_id: String,
     /// Offset in the mapping; the raw address is `load + offset`.
     pub offset: u64,
@@ -59,7 +60,7 @@ pub fn place(mapping: &str, offset: u64, load: u64) -> F {
     }
 }
 
-/// One sample.
+/// One sample. An empty `service` is a resource without a service name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct S {
     pub service: String,
@@ -147,8 +148,21 @@ impl F {
         }
     }
 
+    /// The build id as the scan shows it.
+    pub fn shown_build_id(&self) -> String {
+        match self.build_id.split_once(':') {
+            _ if self.build_id.is_empty() => String::new(),
+            Some(_) => self.build_id.clone(),
+            None => format!("gnu:{}", self.build_id),
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mapping_attrs = attribute("process.executable.build_id.gnu", &self.build_id);
+        let (kind, id) = self
+            .build_id
+            .split_once(':')
+            .unwrap_or(("gnu", &self.build_id));
+        let mapping_attrs = attribute(&format!("process.executable.build_id.{kind}"), id);
         let location_attrs = attribute("profile.frame.type", &self.frame_type);
         let raw = self.load + self.offset;
         let limit = if self.load == 0 {
@@ -221,7 +235,7 @@ pub fn batch(rows: &[S]) -> RecordBatch {
     let mut b = ProfileBatchBuilder::new(BatchLimits::DEFAULT);
     for r in rows {
         let origin = b.intern_origin(&Origin {
-            service_name: Some(&r.service),
+            service_name: (!r.service.is_empty()).then_some(r.service.as_str()),
             ..Origin::default()
         });
         let frames: Vec<_> = r
@@ -416,6 +430,9 @@ pub fn model(rows: &[S], q: &FlameQuery) -> Flame {
     for r in rows {
         if r.ty != q.sample_type
             || q.service.as_ref().is_some_and(|v| *v != r.service)
+            || q.unit.as_ref().is_some_and(|v| *v != r.unit)
+            || q.period_type.as_ref().is_some_and(|v| *v != r.period_type)
+            || q.period_unit.as_ref().is_some_and(|v| *v != r.period_unit)
             || q.period.is_some_and(|v| v != r.period)
             || !in_range(r, q.from_ns, q.to_ns, q.trace_id)
             || q.trace_id
@@ -504,7 +521,7 @@ pub fn got_types(list: &[ProfileType]) -> Vec<Type> {
         .map(|t| {
             assert_eq!(t.additive, t.sum.is_some());
             (
-                t.service.clone().unwrap(),
+                t.service.clone().unwrap_or_default(),
                 t.sample_type.clone(),
                 t.unit.clone(),
                 t.period,
@@ -530,6 +547,15 @@ pub fn mixed(from: i64, n: i64) -> Vec<S> {
     };
     let stacks: Vec<Vec<F>> = vec![
         vec![f("read"), f("main")],
+        // A stack that was cut, with its marker.
+        vec![f("leaf"), f("[truncated]"), f("main")],
+        vec![
+            F {
+                build_id: "go:xyz".into(),
+                ..place("/usr/bin/server", 0x80, 0x2000)
+            },
+            f("main"),
+        ],
         vec![f("walk"), f("walk"), f("walk"), f("main")],
         vec![inline("hash", true), inline("insert", false), f("main")],
         vec![place("/usr/lib/libc.so", 0x10, 0x1000), f("main")],

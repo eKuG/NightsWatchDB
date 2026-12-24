@@ -279,13 +279,21 @@ range, and the ids select.
   `profile_times` and `largest_duration_ns` are of all selected rows. Distinct
   times are collected from the rows, because the directory's counts cannot be
   added. `aggregation` is `snapshot` for a type that is not additive shown at
-  one time, else `sum`. With a span filter, `trace_total` is the trace's total
-  in the span's unit and period type (and period, for a count). After the whole
+  one time, else `sum`. With a span filter, `trace_total` covers only the
+  trace's rows of the span's unit, period type and, for a count, period; other
+  periods and units of the trace are left out. It is absent when the type is
+  not additive, no sum was asked for and the trace holds more than one time. A
+  span without samples gives `total` 0 and takes unit and period from the
+  trace's one kind; with several kinds both and `trace_total` are absent. The
+  error of a mixed selection lists the first 100 choices. After the whole
   merge the nodes are ranked by (total descending, depth, path by name then
   key); the first `max_nodes` stay and the dropped children of each become one
   `other` node.
 - **Bounds.** `ProfileLimits` holds the stop flag, a deadline and the state
-  limit. The stop flag and the deadline are looked at between chunks. A query
+  limit. The stop flag and the deadline are looked at between chunks. Stacks
+  and frames are read in slices of 64 rows, because a frame row may hold 128 KiB
+  of attributes; the slice in hand counts towards the state, and the tree keys
+  frames by a 128-bit hash of `frame_key`. A query
   over a bound is an error (`ProfileError`), never a partial answer.
 - **Scan.** `profile_scan_empty()` gives the columns and their types. The
   stacks of a part are read only for `stack_id` or a column made from the

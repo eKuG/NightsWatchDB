@@ -5,6 +5,7 @@
 //! matches when its collection interval `[profile_start_ns, time_ns]`
 //! overlaps that range, and the trace and span ids do the exact selection.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;
@@ -22,6 +23,8 @@ use nwdb_segment::{
     PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, profile_col, profile_frame_at,
 };
 
+use twox_hash::XxHash3_128;
+
 use crate::query::Snapshot;
 use crate::scan::ScanLimits;
 
@@ -37,15 +40,24 @@ const RESOLVE_ROWS: usize = 4_096;
 
 /// What the walk holds for a tree node: the node, its entry in the map of
 /// children and its places in the lists that order and emit the reply.
-const NODE_BYTES: usize = 160;
-/// What it holds for a distinct frame key, beside its bytes and label.
-const KEY_BYTES: usize = 128;
+const NODE_BYTES: usize = 200;
+/// What it holds for a distinct frame key, beside its label.
+const KEY_BYTES: usize = 160;
 /// For each distinct stack of the source being read and its sum.
-const SUM_BYTES: usize = 48;
+const SUM_BYTES: usize = 112;
 /// For each distinct time of the selection.
 const TIME_BYTES: usize = 24;
-/// For each entry of the list of sample types, and each period of a choice.
+/// For each entry of the list of sample types, beside its names, and each
+/// period of a choice.
 const ENTRY_BYTES: usize = 192;
+/// For each frame row number of a part and the number of its key.
+const FRAME_BYTES: usize = 24;
+/// Stacks added to the tree between two looks at the stop flag.
+const STOP_EVERY: usize = 64;
+/// Nodes folded between two looks at the stop flag.
+const FOLD_EVERY: usize = 4_096;
+/// The most choices the error of a mixed selection lists.
+const MAX_CHOICES: usize = 100;
 
 /// The bounds of one query. `scan.stop` and `scan.state_bytes` are as for a
 /// scan; past `deadline` the query fails.
@@ -124,7 +136,12 @@ pub struct ProfileChoice {
 pub enum ProfileError {
     /// The selection holds values that cannot be added: more than one unit or
     /// period type, or more than one period of a count.
-    Choices(Vec<ProfileChoice>),
+    Choices {
+        /// The first 100 combinations.
+        choices: Vec<ProfileChoice>,
+        /// How many more there are.
+        more: u64,
+    },
     /// The type is a snapshot, the selection holds more than one time and the
     /// caller did not ask for a sum.
     NotAdditive {
@@ -153,7 +170,7 @@ pub enum ProfileError {
 impl fmt::Display for ProfileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Choices(choices) => {
+            Self::Choices { choices, more } => {
                 write!(f, "the values cannot be added together; choose one of")?;
                 for c in choices {
                     write!(
@@ -165,6 +182,9 @@ impl fmt::Display for ProfileError {
                         write!(f, ", period={p}")?;
                     }
                     write!(f, ")")?;
+                }
+                if *more > 0 {
+                    write!(f, " and {more} more")?;
                 }
                 Ok(())
             }
@@ -318,7 +338,11 @@ pub struct FlameGraph {
     /// The sum of their values.
     pub negative_total: i64,
     /// With a span filter: the total of the whole trace under the same
-    /// filters.
+    /// filters, over its samples of the span's unit, period type and, for a
+    /// count, period (of the trace's one such kind when the span has no
+    /// sample). `None` without a span filter, when the trace holds several
+    /// kinds and the span none, and when the type is a snapshot, no sum was
+    /// asked for and the trace holds more than one time.
     pub trace_total: Option<i64>,
 }
 
@@ -353,6 +377,13 @@ impl Selection<'_> {
         self.trace.is_none() && e.min_time_ns > self.from && e.max_time_ns <= self.to
     }
 
+    /// Whether this row and every later one of its run are after the range.
+    /// The rows of a run ascend by time; with a trace filter a later row may
+    /// still have started inside.
+    fn past(&self, time_ns: i64) -> bool {
+        self.trace.is_none() && time_ns > self.to
+    }
+
     fn time(&self, time_ns: i64, start_ns: i64) -> bool {
         let first = if self.trace.is_some() {
             start_ns
@@ -373,12 +404,6 @@ impl PartRows<'_> {
         self.batch
             .column_by_name(name)
             .map_or(0, |c| c.as_primitive::<Int64Type>().value(row))
-    }
-
-    fn len(&self, name: &str, row: usize) -> usize {
-        self.batch
-            .column_by_name(name)
-            .map_or(0, |c| c.as_list::<i32>().value_length(row) as usize)
     }
 
     fn id(&self, name: &str, row: usize) -> Option<&[u8]> {
@@ -440,6 +465,11 @@ fn chunks<'a>(
 /// Service, sample type, unit, period type, period unit, period.
 type TypeKey<'a> = (Option<&'a str>, &'a str, &'a str, &'a str, &'a str, i64);
 
+fn entry_bytes(k: &TypeKey<'_>) -> usize {
+    let text = k.0.map_or(0, str::len) + k.1.len() + k.2.len() + k.3.len() + k.4.len();
+    ENTRY_BYTES + 2 * text
+}
+
 #[derive(Clone, Copy)]
 struct TypeSums {
     rows: u64,
@@ -477,15 +507,25 @@ struct Totals<'a> {
     /// The periods of each (unit, period type, period unit).
     choices: BTreeMap<(&'a str, &'a str, &'a str), BTreeSet<i64>>,
     periods: usize,
-    /// The total of the trace's rows by (unit, period type, period unit,
-    /// period of a count).
-    trace: BTreeMap<(&'a str, &'a str, &'a str, i64), i128>,
+    /// The trace's rows by (unit, period type, period unit, period of a
+    /// count), with a span filter.
+    trace: BTreeMap<(&'a str, &'a str, &'a str, i64), TraceKind>,
+    /// Their times.
+    trace_times: HashSet<i64>,
     times: HashSet<i64>,
     rows: u64,
     observations: u64,
     duration: i64,
     negative_rows: u64,
     negative: i128,
+}
+
+/// The trace's rows of one kind.
+struct TraceKind {
+    total: i128,
+    /// The period of the first row, and whether others differ.
+    period: i64,
+    several: bool,
 }
 
 /// Unit, period type, period unit and period of some rows.
@@ -503,14 +543,24 @@ impl<'a> Totals<'a> {
     }
 
     fn bytes(&self) -> usize {
-        self.times.len() * TIME_BYTES + (self.periods + self.trace.len()) * ENTRY_BYTES
+        (self.times.len() + self.trace_times.len()) * TIME_BYTES
+            + (self.periods + self.trace.len()) * ENTRY_BYTES
     }
 
     /// Takes a row of the trace; returns whether it goes into the tree.
     /// `in_span` says that it is selected.
     fn row(&mut self, k: Kind<'a>, in_span: bool, spans: bool, time: i64, value: i64) -> bool {
-        if spans && value >= 0 {
-            *self.trace.entry(trace_key(k)).or_default() += i128::from(value);
+        if spans {
+            self.trace_times.insert(time);
+            let kind = self.trace.entry(trace_key(k)).or_insert(TraceKind {
+                total: 0,
+                period: k.3,
+                several: false,
+            });
+            kind.several |= kind.period != k.3;
+            if value >= 0 {
+                kind.total += i128::from(value);
+            }
         }
         if !in_span {
             return false;
@@ -524,32 +574,30 @@ impl<'a> Totals<'a> {
         true
     }
 
-    fn choice_list(&self) -> Vec<ProfileChoice> {
-        let mut out = Vec::new();
-        // The trace's rows stand in when the span has none.
-        let mut all: BTreeMap<(&str, &str, &str), BTreeSet<i64>> = self.choices.clone();
-        if all.is_empty() {
-            for &(unit, ty, per, period) in self.trace.keys() {
-                all.entry((unit, ty, per)).or_default().insert(period);
-            }
-        }
-        for ((unit, ty, per), periods) in all {
-            let one = (periods.len() == 1 && !(self.choices.is_empty() && unit != "count"))
-                .then(|| periods.first().copied())
-                .flatten();
-            let choice = |period| ProfileChoice {
-                unit: unit.to_string(),
-                period_type: ty.to_string(),
-                period_unit: per.to_string(),
-                period,
+    /// The combinations of the selected rows, at most [`MAX_CHOICES`] of
+    /// them, and how many more there are.
+    fn choice_list(&self) -> (Vec<ProfileChoice>, u64) {
+        let (mut out, mut more) = (Vec::new(), 0u64);
+        for (&(unit, ty, per), periods) in &self.choices {
+            let mut add = |period| {
+                if out.len() < MAX_CHOICES {
+                    out.push(ProfileChoice {
+                        unit: unit.to_string(),
+                        period_type: ty.to_string(),
+                        period_unit: per.to_string(),
+                        period,
+                    });
+                } else {
+                    more += 1;
+                }
             };
             if unit == "count" {
-                out.extend(periods.iter().map(|&p| choice(Some(p))));
+                periods.iter().for_each(|&p| add(Some(p)));
             } else {
-                out.push(choice(one));
+                add(periods.first().copied().filter(|_| periods.len() == 1));
             }
         }
-        out
+        (out, more)
     }
 }
 
@@ -562,7 +610,11 @@ struct Node {
 
 /// The merged tree. Node 0 is the root.
 struct Tree {
-    keys: HashMap<Vec<u8>, u32>,
+    /// The number of each frame key, by its 128-bit hash: a key holds all the
+    /// attributes of a mapping, which may be large.
+    keys: HashMap<u128, u32>,
+    /// The hash and label of each number.
+    hashes: Vec<u128>,
     labels: Vec<String>,
     nodes: Vec<Node>,
     children: HashMap<(u32, u32), u32>,
@@ -573,6 +625,7 @@ impl Tree {
     fn new() -> Self {
         Self {
             keys: HashMap::new(),
+            hashes: Vec::new(),
             labels: Vec::new(),
             nodes: vec![Node {
                 parent: 0,
@@ -588,14 +641,15 @@ impl Tree {
     /// The number of the frame's key. Frames with equal keys are one node
     /// under one parent.
     fn key(&mut self, frame: &Frame<'_>) -> u32 {
-        let key = frame_key(frame);
+        let key = XxHash3_128::oneshot(&frame_key(frame));
         if let Some(&n) = self.keys.get(&key) {
             return n;
         }
         let label = frame_label(frame);
-        self.bytes += KEY_BYTES + key.len() + label.len();
+        self.bytes += KEY_BYTES + label.len();
         let n = self.labels.len() as u32;
         self.labels.push(label);
+        self.hashes.push(key);
         self.keys.insert(key, n);
         n
     }
@@ -626,7 +680,11 @@ impl Tree {
 
     /// The names and nodes of the reply, with at most `max` nodes of the tree
     /// and one `other` node under each kept node that lost children.
-    fn fold(&self, max: usize) -> Result<(Vec<String>, Vec<FlameNode>), ProfileError> {
+    fn fold(
+        &self,
+        max: usize,
+        limits: &ProfileLimits,
+    ) -> Result<(Vec<String>, Vec<FlameNode>), ProfileError> {
         let n = self.nodes.len();
         let mut children: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (i, node) in self.nodes.iter().enumerate().skip(1) {
@@ -636,25 +694,30 @@ impl Tree {
             let key = self.nodes[i as usize].key;
             &self.labels[key as usize]
         };
-        // By name, then by key: the same order whatever the rows were read
-        // from.
-        let mut bytes: Vec<&[u8]> = vec![&[]; self.labels.len()];
-        for (key, &at) in &self.keys {
-            bytes[at as usize] = key;
-        }
-        for list in &mut children {
-            list.sort_unstable_by_key(|&i| (name(i), bytes[self.nodes[i as usize].key as usize]));
+        limits.check()?;
+        // By name, then by the key's hash: the same order whatever the rows
+        // were read from.
+        for (at, list) in children.iter_mut().enumerate() {
+            if at.is_multiple_of(FOLD_EVERY) {
+                limits.check()?;
+            }
+            list.sort_unstable_by_key(|&i| {
+                (name(i), self.hashes[self.nodes[i as usize].key as usize])
+            });
         }
         // Parents before children; among nodes of one depth this is the order
         // of their paths.
         let mut order = Vec::with_capacity(n);
         let mut depth = vec![0u32; n];
-        let mut todo = vec![0u32];
-        while let Some(i) = todo.pop() {
+        let mut pending = vec![0u32];
+        while let Some(i) = pending.pop() {
+            if order.len().is_multiple_of(FOLD_EVERY) {
+                limits.check()?;
+            }
             order.push(i);
             for &c in children[i as usize].iter().rev() {
                 depth[c as usize] = depth[i as usize] + 1;
-                todo.push(c);
+                pending.push(c);
             }
         }
         let mut ranked: Vec<(u32, u32)> = order
@@ -669,6 +732,7 @@ impl Tree {
                 at,
             )
         });
+        limits.check()?;
         let mut kept = vec![false; n];
         for &(_, i) in ranked.iter().take(max) {
             kept[i as usize] = true;
@@ -681,8 +745,11 @@ impl Tree {
         let mut out: Vec<FlameNode> = Vec::new();
         // The node, where its parent is in `out`; `None` for the `other` node
         // of the parent, with its value.
-        let mut todo: Vec<(Option<u32>, i32, i128)> = vec![(Some(0), -1, 0)];
-        while let Some((node, parent, other)) = todo.pop() {
+        let mut pending: Vec<(Option<u32>, i32, i128)> = vec![(Some(0), -1, 0)];
+        while let Some((node, parent, other)) = pending.pop() {
+            if out.len().is_multiple_of(FOLD_EVERY) {
+                limits.check()?;
+            }
             let at = out.len() as i32;
             let Some(i) = node else {
                 let number = *other_name.get_or_insert_with(|| {
@@ -722,11 +789,11 @@ impl Tree {
             }
             // Pushed first, so that it comes after the kept children.
             if let Some(value) = dropped {
-                todo.push((None, at, value));
+                pending.push((None, at, value));
             }
             for &c in children[i as usize].iter().rev() {
                 if kept[c as usize] {
-                    todo.push((Some(c), at, 0));
+                    pending.push((Some(c), at, 0));
                 }
             }
         }
@@ -754,6 +821,8 @@ impl Snapshot {
         };
         let buffers = self.buffered_profile_batches();
         let mut types: BTreeMap<TypeKey<'_>, TypeSums> = BTreeMap::new();
+        // What the entries and their names take, here and in the reply.
+        let mut held = 0;
         let mut projection = vec![col::TIME_NS, col::VALUE, profile_col::DURATION_NS];
         if sel.trace.is_some() {
             projection.extend([profile_col::PROFILE_START_NS, col::TRACE_ID, col::SPAN_ID]);
@@ -771,12 +840,15 @@ impl Snapshot {
                         e.sum,
                     );
                 } else {
-                    for chunk in chunks(reader, e, &projection, limits) {
+                    'run: for chunk in chunks(reader, e, &projection, limits) {
                         for batch in chunk? {
                             let rows = PartRows { batch: &batch };
                             for row in 0..batch.num_rows() {
                                 let t = rows.int(col::TIME_NS, row);
                                 let start = rows.int(profile_col::PROFILE_START_NS, row);
+                                if sel.past(t) {
+                                    break 'run;
+                                }
                                 if !sel.time(t, start) || !rows.link(&sel, row).1 {
                                     continue;
                                 }
@@ -792,18 +864,20 @@ impl Snapshot {
                     }
                 }
                 if sums.rows > 0 {
-                    types
-                        .entry((
-                            e.service_name.as_deref(),
-                            &e.sample_type,
-                            &e.sample_unit,
-                            &e.period_type,
-                            &e.period_unit,
-                            e.period,
-                        ))
-                        .or_default()
-                        .add(sums.rows, sums.first, sums.last, sums.duration, sums.sum);
-                    limits.check_state(types.len() * ENTRY_BYTES)?;
+                    let key = (
+                        e.service_name.as_deref(),
+                        e.sample_type.as_str(),
+                        e.sample_unit.as_str(),
+                        e.period_type.as_str(),
+                        e.period_unit.as_str(),
+                        e.period,
+                    );
+                    let entry = types.entry(key).or_insert_with(|| {
+                        held += entry_bytes(&key);
+                        TypeSums::default()
+                    });
+                    entry.add(sums.rows, sums.first, sums.last, sums.duration, sums.sum);
+                    limits.check_state(held)?;
                 }
             }
         }
@@ -824,18 +898,20 @@ impl Snapshot {
                 {
                     continue;
                 }
-                types
-                    .entry((
-                        service,
-                        p.sample_type,
-                        p.sample_unit,
-                        p.period_type,
-                        p.period_unit,
-                        p.period,
-                    ))
-                    .or_default()
-                    .add(1, t, t, p.duration_ns, i128::from(cols.value(row)));
-                limits.check_state(types.len() * ENTRY_BYTES)?;
+                let key = (
+                    service,
+                    p.sample_type,
+                    p.sample_unit,
+                    p.period_type,
+                    p.period_unit,
+                    p.period,
+                );
+                let entry = types.entry(key).or_insert_with(|| {
+                    held += entry_bytes(&key);
+                    TypeSums::default()
+                });
+                entry.add(1, t, t, p.duration_ns, i128::from(cols.value(row)));
+                limits.check_state(held)?;
             }
         }
         types
@@ -942,14 +1018,15 @@ impl Snapshot {
             limits.check_state(tree.bytes + totals.bytes() + sums.len() * SUM_BYTES)?;
             let mut frames: HashMap<i32, u32> = HashMap::new();
             for (at, (&stack, &value)) in sums.iter().enumerate() {
-                if at % RESOLVE_ROWS == 0 {
+                if at.is_multiple_of(STOP_EVERY) {
                     limits.check()?;
                 }
                 let members = cols.stack_frames(stack);
                 for &f in members {
-                    frames
-                        .entry(f)
-                        .or_insert_with(|| tree.key(&cols.frame(f as usize)));
+                    if let Entry::Vacant(slot) = frames.entry(f) {
+                        slot.insert(tree.key(&cols.frame(f as usize)));
+                        limits.check_state(tree.bytes + totals.bytes() + sums.len() * SUM_BYTES)?;
+                    }
                 }
                 tree.add(members.iter().rev().map(|f| frames[f]), value);
                 limits.check_state(tree.bytes + totals.bytes() + sums.len() * SUM_BYTES)?;
@@ -991,12 +1068,12 @@ fn part_sums<'a>(
             totals.observations += e.observations;
             totals.duration = totals.duration.max(e.max_duration_ns);
         } else {
-            projection.extend([profile_col::DURATION_NS, col::VALUES, col::TIMESTAMPS]);
+            projection.extend([profile_col::DURATION_NS, profile_col::OBSERVATIONS]);
         }
         if sel.trace.is_some() {
             projection.extend([profile_col::PROFILE_START_NS, col::TRACE_ID, col::SPAN_ID]);
         }
-        for chunk in chunks(reader, e, &projection, limits) {
+        'run: for chunk in chunks(reader, e, &projection, limits) {
             for batch in chunk? {
                 let rows = PartRows { batch: &batch };
                 let stacks = batch
@@ -1008,6 +1085,9 @@ fn part_sums<'a>(
                     let value = rows.int(col::VALUE, row);
                     let (mut in_trace, mut in_span) = (true, true);
                     if !whole {
+                        if sel.past(t) {
+                            break 'run;
+                        }
                         if !sel.time(t, rows.int(profile_col::PROFILE_START_NS, row)) {
                             continue;
                         }
@@ -1015,10 +1095,7 @@ fn part_sums<'a>(
                         if in_span {
                             totals.choose(kind);
                             totals.rows += 1;
-                            totals.observations += observations(
-                                rows.len(col::VALUES, row),
-                                rows.len(col::TIMESTAMPS, row),
-                            );
+                            totals.observations += rows.int(profile_col::OBSERVATIONS, row) as u64;
                             totals.duration =
                                 totals.duration.max(rows.int(profile_col::DURATION_NS, row));
                         }
@@ -1034,8 +1111,12 @@ fn part_sums<'a>(
     Ok(sums)
 }
 
+fn short_read() -> ProfileError {
+    Error::corrupt("a profile part returned another number of rows than was asked for").into()
+}
+
 /// Adds the summed stacks of one part to the tree, reading only those stacks
-/// and the frames they name.
+/// and the frames they name, a slice at a time: a frame row may be large.
 fn resolve_part(
     reader: &ProfilePartReader,
     sums: HashMap<u32, i128>,
@@ -1051,19 +1132,34 @@ fn resolve_part(
     {
         return Err(Error::corrupt("a sample names a stack its part does not have").into());
     }
+    let rows: Vec<u32> = sums.iter().map(|s| s.0).collect();
     // Frame row number to the number of its key.
     let mut keys: HashMap<u32, u32> = HashMap::new();
-    for chunk in sums.chunks(RESOLVE_ROWS) {
-        limits.check()?;
-        let rows: Vec<u32> = chunk.iter().map(|s| s.0).collect();
-        let batches = reader.stacks(&rows, Some(&[profile_col::FRAMES]))?;
-        let lists: Vec<_> = batches
-            .iter()
-            .flat_map(|b| {
-                let lists = b.column(0).as_list::<i32>();
-                (0..b.num_rows()).map(move |i| lists.value(i))
-            })
-            .collect();
+    let state = |tree: &Tree, keys: usize, held: usize| {
+        limits.check_state(
+            tree.bytes + totals.bytes() + rows.len() * SUM_BYTES + keys * FRAME_BYTES + held,
+        )
+    };
+    let mut slices = reader.stack_slices(&rows, Some(&[profile_col::FRAMES]))?;
+    let mut done = 0;
+    loop {
+        // Stacks first, so that their frames are read together.
+        let (mut lists, mut held) = (Vec::new(), 0);
+        while lists.len() < RESOLVE_ROWS {
+            let Some(batch) = slices.next() else { break };
+            limits.check()?;
+            let batch = batch?;
+            held += batch.get_array_memory_size();
+            state(tree, keys.len(), held)?;
+            let column = batch.column(0).as_list::<i32>();
+            lists.extend((0..batch.num_rows()).map(|i| column.value(i)));
+        }
+        if lists.is_empty() {
+            break;
+        }
+        let Some(values) = sums.get(done..done + lists.len()) else {
+            return Err(short_read());
+        };
         let mut missing: Vec<u32> = lists
             .iter()
             .flat_map(|l| l.as_primitive::<UInt32Type>().values().iter().copied())
@@ -1071,31 +1167,40 @@ fn resolve_part(
             .collect();
         missing.sort_unstable();
         missing.dedup();
+        held += missing.len() * size_of::<u32>();
         if missing
             .last()
             .is_some_and(|&f| u64::from(f) >= reader.frame_count())
         {
             return Err(Error::corrupt("a stack names a frame its part does not have").into());
         }
-        for wanted in missing.chunks(RESOLVE_ROWS) {
+        let mut at = missing.iter();
+        for batch in reader.frame_slices(&missing, Some(&PROFILE_LABEL_COLUMNS))? {
             limits.check()?;
-            let mut at = wanted.iter();
-            for b in reader.frames(wanted, Some(&PROFILE_LABEL_COLUMNS))? {
-                for (row, &frame) in (0..b.num_rows()).zip(at.by_ref()) {
-                    keys.insert(frame, tree.key(&profile_frame_at(&b, row)));
-                }
+            let batch = batch?;
+            let slice = batch.get_array_memory_size();
+            state(tree, keys.len(), held + slice)?;
+            for row in 0..batch.num_rows() {
+                let &frame = at.next().ok_or_else(short_read)?;
+                keys.insert(frame, tree.key(&profile_frame_at(&batch, row)));
+                state(tree, keys.len(), held + slice)?;
             }
         }
-        for (list, &(_, value)) in lists.iter().zip(chunk) {
+        if at.next().is_some() {
+            return Err(short_read());
+        }
+        for (i, (list, &(_, value))) in lists.iter().zip(values).enumerate() {
+            if i.is_multiple_of(STOP_EVERY) {
+                limits.check()?;
+            }
             let frames = list.as_primitive::<UInt32Type>().values();
             tree.add(frames.iter().rev().map(|f| keys[f]), value);
-            limits.check_state(
-                tree.bytes
-                    + totals.bytes()
-                    + sums.len() * SUM_BYTES
-                    + keys.len() * size_of::<(u32, u32)>() * 2,
-            )?;
+            state(tree, keys.len(), held)?;
         }
+        done += lists.len();
+    }
+    if done != sums.len() {
+        return Err(short_read());
     }
     Ok(())
 }
@@ -1109,11 +1214,25 @@ fn finish(
     limits: &ProfileLimits,
 ) -> Result<FlameGraph, ProfileError> {
     limits.check()?;
-    let choices = totals.choice_list();
+    let (choices, more) = totals.choice_list();
     if choices.len() > 1 {
-        return Err(ProfileError::Choices(choices));
+        return Err(ProfileError::Choices { choices, more });
     }
-    let chosen = totals.choices.iter().next();
+    let selected = totals.choices.iter().next();
+    // The unit and periods of the selected rows. A span without samples takes
+    // those of the trace, if the trace holds one kind.
+    let chosen = match selected {
+        Some((&kind, periods)) => Some((
+            kind,
+            periods.first().copied().filter(|_| periods.len() == 1),
+        )),
+        None if totals.trace.len() == 1 => totals
+            .trace
+            .iter()
+            .next()
+            .map(|(k, t)| ((k.0, k.1, k.2), (!t.several).then_some(t.period))),
+        None => None,
+    };
     let unit = chosen.map(|c| c.0.0);
     let additive = unit.is_none_or(|u| value_is_additive(&q.sample_type, u));
     let times = totals.times.len() as u64;
@@ -1128,27 +1247,32 @@ fn finish(
         });
     }
     let fit = |v: i128| i64::try_from(v).map_err(|_| ProfileError::TotalTooLarge);
-    let trace_total = match sel.span {
-        None => None,
-        // The span's unit and period of a count pick the trace's rows.
-        Some(_) => Some(fit(totals
-            .trace
-            .iter()
-            .filter(|(k, _)| {
-                chosen.is_none_or(|(c, periods)| {
+    // The trace's total follows the rules of the trace's own query: one kind,
+    // and one time for a snapshot unless a sum was asked for.
+    let one_kind = selected.is_some() || totals.trace.len() <= 1;
+    let trace_total =
+        if sel.span.is_some() && one_kind && (additive || q.sum || totals.trace_times.len() <= 1) {
+            let of_the_span = |k: &(&str, &str, &str, i64)| {
+                selected.is_none_or(|(c, periods)| {
                     (k.0, k.1, k.2) == *c && (k.0 != "count" || periods.contains(&k.3))
                 })
-            })
-            .map(|(_, v)| v)
-            .sum())?),
-    };
+            };
+            Some(fit(totals
+                .trace
+                .iter()
+                .filter(|(k, _)| of_the_span(k))
+                .map(|(_, t)| t.total)
+                .sum())?)
+        } else {
+            None
+        };
     let max = q
         .max_nodes
         .unwrap_or(PROFILE_DEFAULT_NODES)
         .clamp(1, PROFILE_MAX_NODES);
     let negative_total = fit(totals.negative)?;
     let total = fit(tree.nodes[0].total)?;
-    let (names, nodes) = tree.fold(max)?;
+    let (names, nodes) = tree.fold(max, limits)?;
     Ok(FlameGraph {
         names,
         nodes,
@@ -1156,9 +1280,7 @@ fn finish(
         unit: unit.map(String::from),
         period_type: chosen.map(|c| c.0.1.to_string()),
         period_unit: chosen.map(|c| c.0.2.to_string()),
-        period: chosen
-            .filter(|c| c.1.len() == 1)
-            .and_then(|c| c.1.first().copied()),
+        period: chosen.and_then(|c| c.1),
         rows: totals.rows,
         observations: totals.observations,
         profile_times: times,

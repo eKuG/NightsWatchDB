@@ -2383,6 +2383,7 @@ dependencies = [
  "nwdb-wal",
  "rand 0.9.5",
  "tempfile",
+ "twox-hash",
 ]
 
 [[package]]

@@ -114,7 +114,7 @@ fn failed(api: &Api, e: ProfileError) -> ApiError {
             );
         }
         ProfileError::Stopped => StatusCode::SERVICE_UNAVAILABLE,
-        ProfileError::Choices(_)
+        ProfileError::Choices { .. }
         | ProfileError::NotAdditive { .. }
         | ProfileError::SpanWithoutTrace
         | ProfileError::TotalTooLarge

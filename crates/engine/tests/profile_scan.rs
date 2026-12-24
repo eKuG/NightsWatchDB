@@ -74,6 +74,7 @@ fn want(r: &S, column: &str) -> String {
         "span_id" => format!("{:?}", [r.span; 8]),
         "profile_start_ns" => r.start.to_string(),
         "duration_ns" => (r.time - r.start).to_string(),
+        "service_name" if r.service.is_empty() => "-".into(),
         "service_name" => r.service.clone(),
         "resource" | "scope" => "-".into(),
         "attrs" => format!("{:?}", r.attrs),
@@ -86,15 +87,17 @@ fn want(r: &S, column: &str) -> String {
         "system_names" => list(&|f| f.system.clone()),
         "files" => list(&|f| f.file.clone()),
         "lines" => list(&|f| f.line.to_string()),
-        "addresses" => list(&|f| format!("0x{:x}", f.address())),
-        "mapping_files" => list(&|f| f.mapping.clone()),
-        "build_ids" => list(&|f| {
-            if f.build_id.is_empty() {
+        // Without an address (0 as sent, not normalised) there is none.
+        "addresses" => list(&|f| {
+            let normalised = !f.mapping.is_empty() && f.load > 0 && f.load + f.offset > 0;
+            if f.address() == 0 && !normalised {
                 String::new()
             } else {
-                format!("gnu:{}", f.build_id)
+                format!("0x{:x}", f.address())
             }
         }),
+        "mapping_files" => list(&|f| f.mapping.clone()),
+        "build_ids" => list(&F::shown_build_id),
         "frame_types" => list(&|f| f.frame_type.clone()),
         other => panic!("no model for {other}"),
     }
@@ -301,4 +304,36 @@ fn a_stopped_scan_is_unavailable() {
     stop.store(true, Ordering::SeqCst);
     assert!(matches!(scan.next(), Some(Err(Error::Unavailable(_)))));
     assert!(scan.next().is_none());
+}
+
+#[test]
+fn a_stop_during_a_scan_ends_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = opts(dir.path());
+    o.batch_limits.max_rows = 10;
+    let e = open_profiles(o);
+    put(&e, &rows());
+    e.flush().unwrap();
+    put(&e, &rows());
+    let limits = scan_limits(1 << 20);
+    let stop = limits.stop.clone();
+    let mut scan = e
+        .snapshot()
+        .scan_profile_samples(0, 1_000, None, None, &["functions"], limits)
+        .unwrap();
+    assert_eq!(scan.next().unwrap().unwrap().num_rows(), 10);
+    stop.store(true, Ordering::SeqCst);
+    assert!(matches!(scan.next(), Some(Err(Error::Unavailable(_)))));
+    assert!(scan.next().is_none());
+}
+
+/// An address of 0 that was not normalised is none; a normalised 0 is a place.
+#[test]
+fn an_absent_address_is_empty_and_a_place_at_0_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open_profiles(opts(dir.path()));
+    let stack = vec![f("named"), place("/usr/bin/app", 0, 0x5000)];
+    put(&e, &[s(1, 1, stack)]);
+    let (batches, _) = read(scan(&e, &["addresses"], 1 << 20));
+    assert_eq!(rows_of(&batches), [["[,0x0]"]]);
 }

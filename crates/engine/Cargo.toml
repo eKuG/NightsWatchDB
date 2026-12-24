@@ -15,6 +15,7 @@ nwdb-segment = { path = "../segment" }
 nwdb-textindex = { path = "../textindex" }
 nwdb-manifest = { path = "../manifest" }
 nwdb-store = { path = "../store" }
+twox-hash.workspace = true
 rand.workspace = true
 arrow-array.workspace = true
 

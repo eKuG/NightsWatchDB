@@ -102,7 +102,7 @@ fn values_of_two_units_or_two_periods_of_a_count_are_refused_with_the_choices() 
         period,
     };
     match refused(&e, &cpu()) {
-        ProfileError::Choices(c) => assert_eq!(
+        ProfileError::Choices { choices: c, .. } => assert_eq!(
             c,
             [
                 choice("microseconds", Some(10)),
@@ -116,7 +116,7 @@ fn values_of_two_units_or_two_periods_of_a_count_are_refused_with_the_choices() 
         ..cpu()
     };
     match refused(&e, &samples) {
-        ProfileError::Choices(c) => {
+        ProfileError::Choices { choices: c, .. } => {
             assert_eq!(c, [choice("count", Some(10)), choice("count", Some(20))])
         }
         other => panic!("{other:?}"),
@@ -342,4 +342,72 @@ fn the_node_limit_folds_the_smallest_after_the_whole_merge() {
     let all = flame(&e, &q(5));
     assert_eq!(all.nodes.len(), 5);
     assert_eq!(flame(&e, &q(0)).nodes.len(), 2, "the root is always kept");
+}
+
+#[test]
+fn the_total_of_a_trace_obeys_the_rule_of_its_own_query() {
+    let held = |time, value, span| S {
+        ty: "delay".into(),
+        trace: 1,
+        span,
+        ..s(time, value, vec![f("main")])
+    };
+    // Span 1 at time 100, span 2 at times 100 and 200.
+    let (e, _dir) = engine(&[
+        vec![held(100, 5, 1), held(100, 7, 2)],
+        vec![held(200, 9, 2)],
+    ]);
+    let q = |span, sum| FlameQuery {
+        sample_type: "delay".into(),
+        trace_id: Some(trace_id(1)),
+        span_id: Some(span_id(span)),
+        sum,
+        ..cpu()
+    };
+    let g = flame(&e, &q(1, false));
+    assert_eq!((g.total, g.trace_total), (5, None));
+    assert_eq!(flame(&e, &q(1, true)).trace_total, Some(21));
+    // A span without samples takes the trace's one kind, and is not refused.
+    for (sum, total) in [(false, None), (true, Some(21))] {
+        let g = flame(&e, &q(9, sum));
+        assert_eq!((g.total, g.rows, g.trace_total), (0, 0, total));
+        assert_eq!(g.unit.as_deref(), Some("nanoseconds"));
+        assert_eq!(
+            (g.period_type.as_deref(), g.period),
+            (Some("cpu"), Some(10))
+        );
+    }
+    // With two kinds in the trace there is nothing to take, and no refusal.
+    put(
+        &e,
+        &[S {
+            unit: "microseconds".into(),
+            ..held(100, 1, 2)
+        }],
+    );
+    let g = flame(&e, &q(9, true));
+    assert_eq!((g.total, g.unit, g.trace_total), (0, None, None));
+    // The span's kind picks the rows of the trace.
+    assert_eq!(flame(&e, &q(1, true)).trace_total, Some(21));
+}
+
+#[test]
+fn a_mixed_selection_lists_its_first_100_choices() {
+    let rows: Vec<S> = (1..=130)
+        .map(|p| S {
+            ty: "samples".into(),
+            unit: "count".into(),
+            period: p,
+            ..s(1, 1, vec![f("main")])
+        })
+        .collect();
+    let (e, _dir) = engine(&[rows]);
+    let q = FlameQuery {
+        sample_type: "samples".into(),
+        ..cpu()
+    };
+    match refused(&e, &q) {
+        ProfileError::Choices { choices, more } => assert_eq!((choices.len(), more), (100, 30)),
+        other => panic!("{other:?}"),
+    }
 }

@@ -1,7 +1,7 @@
 //! The scan of the profile samples, in the buffer table's terms plus the
 //! columns made from the frames of a sample's stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -15,13 +15,17 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use nwdb_core::{
     Error, Frame, ProfileColumns, Result, build_id, col, frame_key, frame_label, value_is_additive,
 };
-use nwdb_segment::{ProfileEntry, ProfilePartReader, profile_col, profile_frame_at};
+use nwdb_segment::{
+    PROFILE_LABEL_COLUMNS, ProfileEntry, ProfilePartReader, profile_col, profile_frame_at,
+};
 
 use super::{ScanLimits, column_positions};
 use crate::query::Snapshot;
 
-/// Sample rows read at a time.
-const CHUNK_ROWS: u64 = 1_024;
+/// The most sample rows of one read; a read also ends at about 8 MiB.
+const CHUNK_ROWS: u64 = 16_384;
+/// Sample rows whose stacks are loaded together.
+const STRETCH_ROWS: usize = 1_024;
 
 /// The column names of the scan, in the order of its schema.
 const COLUMNS: [&str; 30] = [
@@ -46,19 +50,6 @@ const COLUMNS: [&str; 30] = [
     profile_col::STACK_ID,
     col::TIMESTAMPS,
     col::VALUES,
-    "function",
-    "functions",
-    "system_names",
-    "files",
-    "lines",
-    "addresses",
-    "mapping_files",
-    "build_ids",
-    "frame_types",
-];
-
-/// The columns made from the frames.
-const FRAME_COLUMNS: [&str; 9] = [
     "function",
     "functions",
     "system_names",
@@ -248,7 +239,8 @@ impl Column {
 /// `frame_types` are lists of `Utf8`, leaf first and of equal length;
 /// `function`, `value_kind` and the type, unit and period type names are
 /// `Utf8`. An address is the normalised one as `0x` hex text; a frame without
-/// a file, mapping, build id or type has the empty string there; `function` is
+/// a file, mapping, build id or type, or without an address, has the empty
+/// string there; `function` is
 /// null for an empty stack.
 pub fn profile_scan_empty() -> RecordBatch {
     RecordBatch::try_from_iter_with_nullable(
@@ -257,51 +249,84 @@ pub fn profile_scan_empty() -> RecordBatch {
     .expect("empty columns of one length")
 }
 
-/// What a row shows of one frame.
+/// What a row shows of one frame. A text that no asked column shows is
+/// empty. Equal texts are one, whichever frames show them.
 struct Shown {
-    function: String,
-    system_name: String,
-    file: String,
+    function: Arc<str>,
+    system_name: Arc<str>,
+    file: Arc<str>,
     line: i64,
-    address: String,
-    mapping_file: String,
-    build_id: String,
-    frame_type: String,
+    address: Arc<str>,
+    mapping_file: Arc<str>,
+    build_id: Arc<str>,
+    frame_type: Arc<str>,
 }
 
-impl Shown {
-    fn new(f: &Frame<'_>) -> Self {
-        // The key of a frame with nothing but its location attributes is its
-        // type, when it has one.
-        let typed = frame_key(&Frame {
-            location_attrs: f.location_attrs,
-            ..Frame::default()
-        });
-        let frame_type = match typed.split_first() {
-            Some((2, t)) => String::from_utf8_lossy(t).into_owned(),
-            _ => String::new(),
-        };
+/// Bytes charged for a distinct text beside its own, and for a frame beside
+/// its texts.
+const TEXT_BYTES: usize = 64;
+const SHOWN_BYTES: usize = size_of::<Shown>() + 48;
+
+/// The frame columns a scan was asked for.
+#[derive(Clone, Copy, Default)]
+struct Needs {
+    label: bool,
+    system_name: bool,
+    file: bool,
+    line: bool,
+    address: bool,
+    mapping_file: bool,
+    build_id: bool,
+    frame_type: bool,
+}
+
+impl Needs {
+    fn new(names: &[&str]) -> Self {
+        let has = |n: &str| names.contains(&n);
         Self {
-            function: frame_label(f),
-            system_name: f.system_name.to_string(),
-            file: f.file_name.to_string(),
-            line: f.line,
-            address: format!("0x{:x}", f.address),
-            mapping_file: f.mapping_file_name.to_string(),
-            build_id: build_id(f.mapping_attrs).unwrap_or_default(),
-            frame_type,
+            label: has("function") || has("functions"),
+            system_name: has("system_names"),
+            file: has("files"),
+            line: has("lines"),
+            address: has("addresses"),
+            mapping_file: has("mapping_files"),
+            build_id: has("build_ids"),
+            frame_type: has("frame_types"),
         }
     }
 
-    fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.function.len()
-            + self.system_name.len()
-            + self.file.len()
-            + self.address.len()
-            + self.mapping_file.len()
-            + self.build_id.len()
-            + self.frame_type.len()
+    fn any(self) -> bool {
+        self.label
+            || self.system_name
+            || self.file
+            || self.line
+            || self.address
+            || self.mapping_file
+            || self.build_id
+            || self.frame_type
+    }
+
+    /// The columns of `frames.parquet` these need.
+    fn projection(self) -> Vec<&'static str> {
+        use profile_col as p;
+        let mut out = Vec::new();
+        for (wanted, columns) in [
+            (self.label, &PROFILE_LABEL_COLUMNS[..]),
+            (self.system_name, &[p::SYSTEM_NAME]),
+            (self.file, &[p::FILE_NAME]),
+            (self.line, &[p::LINE]),
+            (self.address, &[p::ADDRESS, p::ADDRESS_IS_NORMALISED]),
+            (self.mapping_file, &[p::MAPPING_FILE_NAME]),
+            (self.build_id, &[p::MAPPING_ATTRS]),
+            (self.frame_type, &[p::LOCATION_ATTRS]),
+        ] {
+            for &c in columns.iter().filter(|_| wanted) {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -321,6 +346,7 @@ const STACK_BYTES: usize = 64;
 struct Cache {
     stacks: HashMap<u32, Stack>,
     frames: HashMap<u32, Arc<Shown>>,
+    texts: HashSet<Arc<str>>,
     bytes: usize,
 }
 
@@ -344,32 +370,106 @@ impl Cache {
         *self = Self::default();
     }
 
+    fn text(&mut self, text: &str) -> Arc<str> {
+        if let Some(t) = self.texts.get(text) {
+            return t.clone();
+        }
+        let t: Arc<str> = Arc::from(text);
+        self.bytes += TEXT_BYTES + text.len();
+        self.texts.insert(t.clone());
+        t
+    }
+
+    fn put_frame(&mut self, number: u32, f: &Frame<'_>, needs: Needs) {
+        // The key of a frame with nothing but its location attributes is its
+        // type, when it has one.
+        let typed = needs.frame_type.then(|| {
+            frame_key(&Frame {
+                location_attrs: f.location_attrs,
+                ..Frame::default()
+            })
+        });
+        let frame_type = match typed.as_deref().and_then(<[u8]>::split_first) {
+            Some((2, t)) => String::from_utf8_lossy(t).into_owned(),
+            _ => String::new(),
+        };
+        // Address 0 as sent means that there is none; a normalised 0 is a
+        // place.
+        let address = if needs.address && (f.address != 0 || f.address_is_normalised) {
+            format!("0x{:x}", f.address)
+        } else {
+            String::new()
+        };
+        let label = if needs.label {
+            frame_label(f)
+        } else {
+            String::new()
+        };
+        let id = needs
+            .build_id
+            .then(|| build_id(f.mapping_attrs))
+            .flatten()
+            .unwrap_or_default();
+        let shown = Shown {
+            function: self.text(&label),
+            system_name: self.text(if needs.system_name { f.system_name } else { "" }),
+            file: self.text(if needs.file { f.file_name } else { "" }),
+            line: f.line,
+            address: self.text(&address),
+            mapping_file: self.text(if needs.mapping_file {
+                f.mapping_file_name
+            } else {
+                ""
+            }),
+            build_id: self.text(&id),
+            frame_type: self.text(&frame_type),
+        };
+        self.bytes += SHOWN_BYTES;
+        self.frames.insert(number, Arc::new(shown));
+    }
+
+    fn put_stack(&mut self, number: u32, id: [u8; 16], frames: Vec<u32>) {
+        self.bytes += STACK_BYTES + 4 * frames.len();
+        self.stacks.insert(number, Stack { id, frames });
+    }
+
     /// Makes the stacks numbered `wanted` (ascending, distinct), and their
-    /// frames if `frames`, all present. What is held from earlier rows is
-    /// dropped when both do not fit the limit.
+    /// frames if any frame column is asked for, all present. When they do not
+    /// fit beside what earlier rows left, that is dropped and they are read
+    /// once more.
     fn load(
         &mut self,
         source: &Source<'_>,
         wanted: &[u32],
-        frames: bool,
+        needs: Needs,
         limits: &ScanLimits,
         reads: &mut ProfileScanReads,
     ) -> Result<()> {
-        self.fill(source, wanted, frames, reads)?;
-        if self.bytes > limits.state_bytes {
+        let older = !self.stacks.is_empty();
+        let Some(mut over) = self.fill(source, wanted, needs, limits, reads)? else {
+            return Ok(());
+        };
+        if older {
             self.clear();
-            self.fill(source, wanted, frames, reads)?;
+            match self.fill(source, wanted, needs, limits, reads)? {
+                None => return Ok(()),
+                Some(bytes) => over = bytes,
+            }
         }
-        limits.check_state(self.bytes)
+        limits.check_state(over)
     }
 
+    /// Reads what is missing, a slice at a time. Stops with the bytes it would
+    /// take as soon as they pass the limit.
     fn fill(
         &mut self,
         source: &Source<'_>,
         wanted: &[u32],
-        frames: bool,
+        needs: Needs,
+        limits: &ScanLimits,
         reads: &mut ProfileScanReads,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
+        let over = |bytes: usize| (bytes > limits.state_bytes).then_some(bytes);
         let missing: Vec<u32> = wanted
             .iter()
             .copied()
@@ -385,46 +485,47 @@ impl Cache {
                         "a sample names a stack its part does not have",
                     ));
                 }
-                reads.stacks += missing.len() as u64;
                 let mut at = missing.iter();
-                for b in reader.stacks(&missing, None)? {
+                for b in reader.stack_slices(&missing, None)? {
+                    limits.check_stop()?;
+                    let b = b?;
+                    let slice = b.get_array_memory_size();
+                    if let Some(bytes) = over(self.bytes + slice) {
+                        return Ok(Some(bytes));
+                    }
                     let ids = b.column(0).as_fixed_size_binary();
                     let lists = b.column(1).as_list::<i32>();
-                    for (row, &number) in (0..b.num_rows()).zip(at.by_ref()) {
+                    for row in 0..b.num_rows() {
+                        let &number = at.next().ok_or_else(short_read)?;
                         let mut id = [0; 16];
                         id.copy_from_slice(ids.value(row));
                         let list = lists.value(row);
                         let members = list.as_primitive::<UInt32Type>().values().to_vec();
-                        self.bytes += STACK_BYTES + 4 * members.len();
-                        self.stacks.insert(
-                            number,
-                            Stack {
-                                id,
-                                frames: members,
-                            },
-                        );
+                        self.put_stack(number, id, members);
+                        reads.stacks += 1;
+                        if let Some(bytes) = over(self.bytes + slice) {
+                            return Ok(Some(bytes));
+                        }
                     }
+                }
+                if at.next().is_some() {
+                    return Err(short_read());
                 }
             }
             Source::Part(_) => {}
             Source::Buffer(cols) => {
                 for &number in &missing {
                     let key = number as usize;
-                    let members: Vec<u32> =
-                        cols.stack_frames(key).iter().map(|&f| f as u32).collect();
-                    self.bytes += STACK_BYTES + 4 * members.len();
-                    self.stacks.insert(
-                        number,
-                        Stack {
-                            id: cols.stack_id(key),
-                            frames: members,
-                        },
-                    );
+                    let members = cols.stack_frames(key).iter().map(|&f| f as u32).collect();
+                    self.put_stack(number, cols.stack_id(key), members);
+                    if let Some(bytes) = over(self.bytes) {
+                        return Ok(Some(bytes));
+                    }
                 }
             }
         }
-        if !frames {
-            return Ok(());
+        if !needs.any() {
+            return Ok(None);
         }
         let mut missing: Vec<u32> = wanted
             .iter()
@@ -434,7 +535,7 @@ impl Cache {
         missing.sort_unstable();
         missing.dedup();
         if missing.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         match source {
             Source::Part(reader) => {
@@ -446,25 +547,37 @@ impl Cache {
                         "a stack names a frame its part does not have",
                     ));
                 }
-                reads.frames += missing.len() as u64;
                 let mut at = missing.iter();
-                for b in reader.frames(&missing, None)? {
-                    for (row, &number) in (0..b.num_rows()).zip(at.by_ref()) {
-                        let shown = Shown::new(&profile_frame_at(&b, row));
-                        self.bytes += shown.bytes();
-                        self.frames.insert(number, Arc::new(shown));
+                for b in reader.frame_slices(&missing, Some(&needs.projection()))? {
+                    limits.check_stop()?;
+                    let b = b?;
+                    let slice = b.get_array_memory_size();
+                    if let Some(bytes) = over(self.bytes + slice) {
+                        return Ok(Some(bytes));
                     }
+                    for row in 0..b.num_rows() {
+                        let &number = at.next().ok_or_else(short_read)?;
+                        self.put_frame(number, &profile_frame_at(&b, row), needs);
+                        reads.frames += 1;
+                        if let Some(bytes) = over(self.bytes + slice) {
+                            return Ok(Some(bytes));
+                        }
+                    }
+                }
+                if at.next().is_some() {
+                    return Err(short_read());
                 }
             }
             Source::Buffer(cols) => {
                 for number in missing {
-                    let shown = Shown::new(&cols.frame(number as usize));
-                    self.bytes += shown.bytes();
-                    self.frames.insert(number, Arc::new(shown));
+                    self.put_frame(number, &cols.frame(number as usize), needs);
+                    if let Some(bytes) = over(self.bytes) {
+                        return Ok(Some(bytes));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The id of a loaded stack and, if frames were loaded, its frames.
@@ -481,6 +594,10 @@ impl Cache {
         };
         (stack.id, list)
     }
+}
+
+fn short_read() -> Error {
+    Error::corrupt("a profile part returned another number of rows than was asked for")
 }
 
 /// One sample as the columns take it. A field whose column was not read is
@@ -546,12 +663,22 @@ fn blob<'a>(batch: &'a RecordBatch, name: &str, row: usize) -> Result<Option<&'a
     }
 }
 
-/// The batch of samples of a part that is being turned into rows.
-struct Chunk {
-    batch: RecordBatch,
+/// The sample batches of one read of a part that are not yet rows.
+#[derive(Default)]
+struct Run {
+    batches: VecDeque<RecordBatch>,
+    /// The next row of the first batch.
     next: usize,
-    /// The row of the part that follows this batch.
-    end: u64,
+    /// How many of the batches have their stacks loaded.
+    loaded: usize,
+}
+
+/// The stack numbers of a batch of samples.
+fn stack_numbers(batch: &RecordBatch) -> Result<&[u32]> {
+    let column = batch
+        .column_by_name(col::STACK)
+        .ok_or_else(|| Error::corrupt("a profile part without a stack column"))?;
+    Ok(column.as_primitive::<UInt32Type>().values())
 }
 
 /// The iterator of [`Snapshot::scan_profile_samples`].
@@ -569,13 +696,13 @@ pub struct ProfileScan {
     /// Columns read from the samples of a part.
     read: Vec<&'static str>,
     want_stacks: bool,
-    want_frames: bool,
+    needs: Needs,
     limits: ScanLimits,
     part: usize,
     entry: usize,
     /// Rows of the current entry already read.
     done_rows: u64,
-    chunk: Option<Chunk>,
+    run: Run,
     batch: usize,
     batch_row: usize,
     cache: Cache,
@@ -605,7 +732,8 @@ impl Snapshot {
     /// stacks and frames kept between rows are charged to
     /// `limits.state_bytes` and dropped when they would pass it; if one read
     /// alone passes it the scan fails with [`Error::InvalidArgument`].
-    /// `limits.stop` is checked before every read. After an error the iterator
+    /// `limits.stop` is checked before every read and between the slices that
+    /// stacks and frames are read in. After an error the iterator
     /// ends.
     pub fn scan_profile_samples(
         self,
@@ -621,8 +749,8 @@ impl Snapshot {
         let template = profile_scan_empty()
             .project(&positions)
             .map_err(|e| Error::Other(Box::new(e)))?;
-        let want_frames = names.iter().any(|n| FRAME_COLUMNS.contains(n));
-        let want_stacks = want_frames || names.contains(&profile_col::STACK_ID);
+        let needs = Needs::new(&names);
+        let want_stacks = needs.any() || names.contains(&profile_col::STACK_ID);
         let mut read = vec![col::TIME_NS];
         for &n in &names {
             match n {
@@ -656,12 +784,12 @@ impl Snapshot {
             template,
             read,
             want_stacks,
-            want_frames,
+            needs,
             limits,
             part: 0,
             entry: 0,
             done_rows: 0,
-            chunk: None,
+            run: Run::default(),
             batch: 0,
             batch_row: 0,
             cache: Cache::default(),
@@ -697,95 +825,103 @@ impl ProfileScan {
                 self.cache.clear();
                 continue;
             };
-            let meets = e.max_time_ns >= self.from
-                && e.min_time_ns <= self.to
-                && self
-                    .service
-                    .as_deref()
-                    .is_none_or(|s| e.service_name.as_deref() == Some(s))
-                && self
-                    .sample_type
-                    .as_deref()
-                    .is_none_or(|t| e.sample_type == t);
-            if !meets || (self.chunk.is_none() && self.done_rows == e.rows) {
-                self.entry += 1;
-                self.done_rows = 0;
-                continue;
-            }
-            let mut chunk = match self.chunk.take() {
-                Some(c) => c,
-                None => {
-                    self.limits.check_stop()?;
-                    let n = CHUNK_ROWS.min(e.rows - self.done_rows);
-                    let batches =
-                        live.reader
-                            .samples(e.first_row + self.done_rows, n, Some(&self.read))?;
-                    // One read may give several batches; take the first and
-                    // come back for the rest.
-                    let batch = batches
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| Error::corrupt("a profile part returned no samples"))?;
-                    let end = self.done_rows + batch.num_rows() as u64;
-                    Chunk {
-                        batch,
-                        next: 0,
-                        end,
-                    }
+            if self.run.batches.is_empty() {
+                let meets = e.max_time_ns >= self.from
+                    && e.min_time_ns <= self.to
+                    && self
+                        .service
+                        .as_deref()
+                        .is_none_or(|s| e.service_name.as_deref() == Some(s))
+                    && self
+                        .sample_type
+                        .as_deref()
+                        .is_none_or(|t| e.sample_type == t);
+                if !meets || self.done_rows == e.rows {
+                    self.entry += 1;
+                    self.done_rows = 0;
+                    continue;
                 }
-            };
-            // What the rows not yet taken need, loaded again after a cut in
-            // case the cache was dropped.
-            if self.want_stacks {
-                let column = chunk
-                    .batch
-                    .column_by_name(col::STACK)
-                    .ok_or_else(|| Error::corrupt("a profile part without a stack column"))?;
-                let numbers = column.as_primitive::<UInt32Type>().values();
-                let mut wanted: Vec<u32> = numbers[chunk.next..].to_vec();
+                self.limits.check_stop()?;
+                let rows = e.first_row + self.done_rows..e.first_row + e.rows;
+                // All that one read returns is used, so that a page is decoded
+                // again only where one read ends and the next begins.
+                let batches = live
+                    .reader
+                    .sample_chunks(rows, CHUNK_ROWS, Some(&self.read))
+                    .next()
+                    .ok_or_else(short_read)??;
+                for batch in batches.into_iter().filter(|b| b.num_rows() > 0) {
+                    self.done_rows += batch.num_rows() as u64;
+                    self.run.batches.push_back(batch);
+                }
+                if self.run.batches.is_empty() {
+                    return Err(short_read());
+                }
+            }
+            if self.want_stacks && self.run.loaded == 0 {
+                let (mut wanted, mut rows, mut first) = (Vec::new(), 0, self.run.next);
+                for batch in &self.run.batches {
+                    if rows >= STRETCH_ROWS {
+                        break;
+                    }
+                    let numbers = stack_numbers(batch)?;
+                    for (row, &number) in numbers.iter().enumerate().skip(first) {
+                        let t = int(batch, col::TIME_NS, row);
+                        if (self.from..=self.to).contains(&t) {
+                            wanted.push(number);
+                        }
+                    }
+                    rows += numbers.len() - first;
+                    first = 0;
+                    self.run.loaded += 1;
+                }
                 wanted.sort_unstable();
                 wanted.dedup();
-                self.cache.load(
-                    &Source::Part(&live.reader),
-                    &wanted,
-                    self.want_frames,
-                    &self.limits,
-                    &mut self.reads,
-                )?;
+                if !wanted.is_empty() {
+                    self.cache.load(
+                        &Source::Part(&live.reader),
+                        &wanted,
+                        self.needs,
+                        &self.limits,
+                        &mut self.reads,
+                    )?;
+                }
             }
-            while chunk.next < chunk.batch.num_rows()
+            let batch = self.run.batches[0].clone();
+            while self.run.next < batch.num_rows()
                 && self.rows < self.snap.limits.max_rows
                 && self.bytes < self.snap.limits.max_bytes
             {
-                let row = chunk.next;
-                chunk.next += 1;
-                let time_ns = int(&chunk.batch, col::TIME_NS, row);
-                if time_ns < self.from || time_ns > self.to {
+                let row = self.run.next;
+                self.run.next += 1;
+                let time_ns = int(&batch, col::TIME_NS, row);
+                if time_ns < self.from {
                     continue;
                 }
-                let (stack_id, frames) = match self.want_stacks {
-                    true => {
-                        let numbers = chunk
-                            .batch
-                            .column_by_name(col::STACK)
-                            .expect("looked up above")
-                            .as_primitive::<UInt32Type>();
-                        self.cache.stack(numbers.value(row), self.want_frames)
-                    }
-                    false => Default::default(),
+                if time_ns > self.to {
+                    // The rows of a run ascend by time.
+                    self.run = Run::default();
+                    self.done_rows = e.rows;
+                    break;
+                }
+                let (stack_id, frames) = if self.want_stacks {
+                    self.cache
+                        .stack(stack_numbers(&batch)?[row], self.needs.any())
+                } else {
+                    Default::default()
                 };
                 let bytes = push(
                     &self.names,
                     &mut self.columns,
-                    &part_row(&chunk.batch, e, row, time_ns, stack_id, &frames)?,
+                    &part_row(&batch, e, row, time_ns, stack_id, &frames)?,
                 )?;
                 self.bytes += bytes;
                 self.rows += 1;
             }
-            if chunk.next < chunk.batch.num_rows() {
-                self.chunk = Some(chunk);
-            } else {
-                self.done_rows = chunk.end;
+            if !self.run.batches.is_empty() && self.run.next == batch.num_rows() {
+                self.run.batches.pop_front();
+                self.run.next = 0;
+                self.run.loaded = self.run.loaded.saturating_sub(1);
             }
         }
         Ok(true)
@@ -825,11 +961,11 @@ impl ProfileScan {
                     self.cache.load(
                         &Source::Buffer(&cols),
                         &[number],
-                        self.want_frames,
+                        self.needs,
                         &self.limits,
                         &mut self.reads,
                     )?;
-                    self.cache.stack(number, self.want_frames)
+                    self.cache.stack(number, self.needs.any())
                 } else {
                     Default::default()
                 };
