@@ -1,4 +1,8 @@
-//! The PostgreSQL wire protocol (version 3.0, trust authentication, no TLS) over [`Sql`].
+//! The PostgreSQL wire protocol (version 3.0) over [`Sql`].
+//!
+//! [`WireConfig::access`] says who is served. With credentials a client gives a token with the
+//! read right as its password, and the token is checked again before each statement; with a
+//! certificate a session exists only inside TLS; with neither, everybody is served in clear.
 //!
 //! The messages are `pgwire`'s; the connection state machine is ours, because a streamed result needs
 //! its own cancel, deadline and backpressure paths and the library only cancels the call that builds
@@ -140,6 +144,7 @@ impl Drop for Charge {
 
 struct Server {
     sql: Sql,
+    access: Arc<Access>,
     max_message_bytes: usize,
     max_statement_bytes: usize,
     startup_timeout: Duration,
@@ -214,6 +219,7 @@ pub async fn serve(
 ) {
     let server = Arc::new(Server {
         sql: config.sql.clone(),
+        access: config.access.clone(),
         max_message_bytes: config.max_message_bytes,
         max_statement_bytes: config.max_statement_bytes,
         startup_timeout: config.startup_timeout,
@@ -232,14 +238,14 @@ pub async fn serve(
             _ = &mut stop => break,
             Some(_) = tasks.join_next() => {}
             accepted = listener.accept() => match accepted {
-                Ok((socket, _)) => {
+                Ok((socket, peer)) => {
                     keepalive(&socket);
                     let (kill_tx, kill_rx) = oneshot::channel();
                     let heard = Arc::new(AtomicBool::new(false));
                     let id = server.admit(kill_tx, heard.clone());
                     let (server, stop) = (server.clone(), stop_rx.clone());
                     tasks.spawn(async move {
-                        conn::run(server.clone(), socket, stop, (id, heard), kill_rx).await;
+                        conn::run(server.clone(), socket, peer, stop, (id, heard), kill_rx).await;
                         server.settled(id);
                     });
                 }

@@ -2,6 +2,7 @@
 //! Every async test runs under its own time limit, so a property that stops holding fails the test
 //! instead of hanging it.
 
+mod access;
 pub(crate) mod alloc;
 mod cancel;
 pub(crate) mod checks;

@@ -1,11 +1,14 @@
 //! A raw protocol client for the tests: it writes and reads the messages itself.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use nwdb_testkit::tls::connector;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::pki_types::ServerName;
 
 /// How long a single read may wait before the test fails instead of hanging.
 const READ_LIMIT: Duration = Duration::from_secs(30);
@@ -218,8 +221,8 @@ impl Reply {
 }
 
 pub struct Client {
-    rd: BufReader<OwnedReadHalf>,
-    wr: OwnedWriteHalf,
+    rd: BufReader<Box<dyn AsyncRead + Send + Unpin>>,
+    wr: Box<dyn AsyncWrite + Send + Unpin>,
     pub pid: i32,
     pub key: Vec<u8>,
     /// ParameterStatus values from start-up.
@@ -248,6 +251,23 @@ pub fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
     v.extend(((body.len() + 4) as i32).to_be_bytes());
     v.extend(body);
     v
+}
+
+pub fn password_message(password: &str) -> Vec<u8> {
+    let mut b = password.as_bytes().to_vec();
+    b.push(0);
+    frame(b'p', &b)
+}
+
+/// An SSLRequest, which must be answered `S`, and the handshake with a client that trusts `cert`.
+pub async fn tls_stream(sock: TcpStream, cert: &Path) -> TlsStream<TcpStream> {
+    let mut sock = sock;
+    sock.write_all(&SSL_REQUEST).await.unwrap();
+    let mut s = [0u8; 1];
+    sock.read_exact(&mut s).await.unwrap();
+    assert_eq!(s[0], b'S', "SSLRequest is answered S");
+    let name = ServerName::try_from("localhost").unwrap();
+    connector(cert, &[]).connect(name, sock).await.unwrap()
 }
 
 pub fn q(sql: &str) -> Vec<u8> {
@@ -339,22 +359,55 @@ impl Client {
 
     /// Connect after an SSLRequest (answered `N`) and start up; the refusal comes back as the reply.
     pub async fn open(addr: SocketAddr, params: &[(&str, &str)]) -> Result<Client, Reply> {
-        let s = TcpStream::connect(addr).await.expect("connect");
-        let (rd, mut wr) = s.into_split();
-        let mut rd = BufReader::new(rd);
-        wr.write_all(&SSL_REQUEST).await.unwrap();
-        let mut n = [0u8; 1];
-        rd.read_exact(&mut n).await.unwrap();
-        assert_eq!(n[0], b'N', "SSLRequest is answered N");
-        wr.write_all(&startup_packet(params)).await.unwrap();
+        Self::open_with(addr, params, None, None).await
+    }
+
+    /// Like `open`; with `tls` (the certificate to trust) inside TLS. A request for a password is
+    /// answered with `password`, or with an empty one.
+    pub async fn open_with(
+        addr: SocketAddr,
+        params: &[(&str, &str)],
+        password: Option<&str>,
+        tls: Option<&Path>,
+    ) -> Result<Client, Reply> {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        let (rd, wr): (
+            Box<dyn AsyncRead + Send + Unpin>,
+            Box<dyn AsyncWrite + Send + Unpin>,
+        ) = if let Some(cert) = tls {
+            let (rd, wr) = tokio::io::split(tls_stream(s, cert).await);
+            (Box::new(rd), Box::new(wr))
+        } else {
+            s.write_all(&SSL_REQUEST).await.unwrap();
+            let mut n = [0u8; 1];
+            s.read_exact(&mut n).await.unwrap();
+            assert_eq!(n[0], b'N', "SSLRequest is answered N");
+            let (rd, wr) = s.into_split();
+            (Box::new(rd), Box::new(wr))
+        };
         let mut c = Client {
-            rd,
+            rd: BufReader::new(rd),
             wr,
             pid: 0,
             key: vec![],
             params: vec![],
         };
-        let reply = c.until_ready_or_eof().await;
+        c.send_raw(&startup_packet(params)).await;
+        let mut first = c.try_read().await;
+        // AuthenticationCleartextPassword.
+        if first
+            .as_ref()
+            .is_some_and(|m| m.tag == b'R' && m.body == 3i32.to_be_bytes())
+        {
+            c.send_raw(&password_message(password.unwrap_or(""))).await;
+            first = c.try_read().await;
+        }
+        let mut reply = Reply {
+            msgs: first.into_iter().collect(),
+        };
+        if reply.msgs.first().is_some_and(|m| m.tag == b'R') {
+            reply.msgs.extend(c.until_ready_or_eof().await.msgs);
+        }
         if reply.msgs.iter().any(|m| m.tag == b'E') || !reply.msgs.iter().any(|m| m.tag == b'Z') {
             return Err(reply);
         }
@@ -383,6 +436,7 @@ impl Client {
 
     pub async fn send_raw(&mut self, bytes: &[u8]) {
         self.wr.write_all(bytes).await.expect("write to the server");
+        self.wr.flush().await.expect("write to the server");
     }
 
     /// `unit` written `times` times, in chunks; blocks while the server does not read.

@@ -1,6 +1,7 @@
 //! Servers and tables for the wire tests.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +14,40 @@ use arrow_array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
 };
 use arrow_schema::{Field, Schema, SchemaRef};
+use nwdb_access::{Access, Settings, TlsFiles};
 use nwdb_sql::wire::{WireConfig, serve};
 use nwdb_sql::{Limits, ScanIter, ScanRequest, Source, Sql, SqlError, Table, TableHints};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::support::{Bad, BadTable, GenStats, GenTable, TestSource};
+
+/// A token with the `read` right and one with the `ingest` right. Test values, no secrets.
+pub const READ: &str = "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr";
+pub const INGEST: &str = "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii";
+
+/// Credentials of both tokens in the file `dir/tokens`, and with `tls` a certificate, whose path
+/// is returned.
+pub fn with_token(dir: &Path, tls: bool) -> (Arc<Access>, Option<PathBuf>) {
+    let auth_file = dir.join("tokens");
+    std::fs::write(
+        &auth_file,
+        format!("reader read {READ}\nwriter ingest {INGEST}\n"),
+    )
+    .unwrap();
+    let made = tls.then(|| nwdb_testkit::tls::certificate(dir, "sql"));
+    let cert = made.as_ref().map(|c| c.cert.clone());
+    let access = Access::open(&Settings {
+        auth_file: Some(auth_file),
+        token: None,
+        tls: made.map(|c| TlsFiles {
+            cert: c.cert,
+            key: c.key,
+        }),
+    })
+    .unwrap();
+    (access, cert)
+}
 
 /// A table of fixed arrays; every column is nullable.
 pub struct MemTable {
@@ -332,7 +361,11 @@ pub async fn start_with(limits: Limits, tune: impl FnOnce(&mut WireConfig)) -> S
 
 /// A server over the six product tables only, as the catalog tests see them.
 pub async fn start_product() -> Srv {
-    launch(vec![], Limits::default(), |_| {}).await
+    start_product_with(|_| {}).await
+}
+
+pub async fn start_product_with(tune: impl FnOnce(&mut WireConfig)) -> Srv {
+    launch(vec![], Limits::default(), tune).await
 }
 
 async fn launch(

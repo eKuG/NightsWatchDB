@@ -9,6 +9,9 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
+use std::mem::MaybeUninit;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -17,6 +20,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use bytes::{Buf, Bytes, BytesMut};
 use futures::{FutureExt, StreamExt};
+use nwdb_access::{Io, Listener, Pass, Refused, Right};
 use pgwire::messages::data::{FieldDescription, NoData, ParameterDescription, RowDescription};
 use pgwire::messages::extendedquery::{
     Bind, BindComplete, Close as CloseMessage, CloseComplete, Describe, Execute, Parse,
@@ -30,9 +34,8 @@ use pgwire::messages::startup::{
     Authentication, BackendKeyData, NegotiateProtocolVersion, ParameterStatus, SecretKey,
 };
 use pgwire::messages::{DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 
 use super::error::{WireErr, from_sql, scrub};
@@ -41,6 +44,10 @@ use super::{Budget, Charge, Ctl, Server};
 use crate::statement::Segment;
 use crate::{Cancel, ErrorClass, Prepared, RowStream, SERVER_VERSION, SqlError, StatementKind};
 
+/// The codes a start-up packet may carry instead of a protocol version.
+const SSL_REQUEST: i32 = 80877103;
+const GSS_REQUEST: i32 = 80877104;
+const CANCEL_REQUEST: i32 = 80877102;
 /// Output is written to the socket once it holds this many bytes.
 const FLUSH_AT: usize = 32 * 1024;
 /// A start-up packet is never longer than this (PostgreSQL's own limit).
@@ -176,8 +183,11 @@ impl Drop for Registration {
 
 struct Conn {
     server: Arc<Server>,
-    rd: OwnedReadHalf,
-    wr: OwnedWriteHalf,
+    rd: ReadHalf<Io>,
+    wr: WriteHalf<Io>,
+    peer: SocketAddr,
+    /// The proof of the password; `None` if the server asks for none.
+    pass: Option<Pass>,
     stop: watch::Receiver<bool>,
     buf: BytesMut,
     out: BytesMut,
@@ -207,50 +217,151 @@ enum Incoming {
 pub(super) async fn run(
     server: Arc<Server>,
     socket: TcpStream,
-    stop: watch::Receiver<bool>,
+    peer: SocketAddr,
+    mut stop: watch::Receiver<bool>,
     (id, heard): (u64, Arc<AtomicBool>),
     mut kill: oneshot::Receiver<()>,
 ) {
     let _ = socket.set_nodelay(true);
-    let (rd, wr) = socket.into_split();
-    let mut ctx = DecodeContext::default();
-    ctx.awaiting_frontend_ssl = false;
-    ctx.awaiting_frontend_startup = false;
-    let mut conn = Conn {
-        server: server.clone(),
-        rd,
-        wr,
-        stop,
-        buf: BytesMut::new(),
-        out: BytesMut::new(),
-        ctx,
-        ctl: Arc::new(Ctl::default()),
-        _registration: None,
-        stored: Arc::new(Budget {
-            limit: server.stored_share,
-            used: AtomicUsize::new(0),
-        }),
-        heard,
-        stmts: HashMap::new(),
-        portals: HashMap::new(),
-        suspended: None,
-        tx: Tx::Idle,
-        skip: false,
+    // One time limit for the TLS handshake, the password and the parameters together.
+    let start_up = async {
+        let (io, opening) = match opening(&server, socket, &heard, &mut stop).await {
+            Ok(o) => (o.io, Ok((o.code, o.packet))),
+            Err(Some((io, why))) => (io, Err(why)),
+            Err(None) => return None,
+        };
+        let encrypted = matches!(io, Io::Tls(_));
+        let mut conn = Conn::new(server.clone(), io, peer, stop.clone(), heard.clone());
+        let started = match opening {
+            Ok((code, packet)) => conn.handshake(code, packet, encrypted).await,
+            Err(why) => Err(why),
+        };
+        Some((conn, started))
     };
     let started = tokio::select! {
         // Closed to make room for a newer socket.
         true = async { (&mut kill).await.is_ok() } => return,
-        r = tokio::time::timeout(server.startup_timeout, conn.handshake()) => r,
+        r = tokio::time::timeout(server.startup_timeout, start_up) => r,
     };
     server.settled(id);
+    // Not a client that did not finish start-up, or whose TLS handshake failed.
+    let Ok(Some((mut conn, started))) = started else {
+        return;
+    };
     match started {
-        Ok(Ok(true)) => {}
-        // A cancel request, or a client that did not finish start-up.
-        Ok(Ok(false)) | Err(_) => return,
-        Ok(Err(why)) => return conn.finish(why).await,
+        Ok(true) => {}
+        // A cancel request.
+        Ok(false) => return,
+        Err(why) => return conn.finish(why).await,
     }
     let why = conn.session().await;
     conn.finish(why).await;
+}
+
+/// What a client says first, once it is clear whether it speaks TLS.
+struct Opening {
+    io: Io,
+    code: i32,
+    packet: BytesMut,
+}
+
+/// Answers the requests for encryption, up to the first other start-up packet. An error carries the
+/// stream to report it on; `None` is a connection to close without a word.
+async fn opening(
+    server: &Server,
+    socket: TcpStream,
+    heard: &AtomicBool,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Opening, Option<(Io, Ended)>> {
+    let tls = server.access.tls();
+    let mut io = Io::Plain(socket);
+    loop {
+        let mut packet = match startup_packet(server, &mut io, heard).await {
+            Ok(p) => p,
+            Err(why) => return Err(Some((io, why))),
+        };
+        let code = packet.get_i32();
+        let encrypted = matches!(io, Io::Tls(_));
+        match code {
+            SSL_REQUEST | GSS_REQUEST if encrypted => {
+                let e = WireErr::new("08P01", "the connection is encrypted already");
+                return Err(Some((io, Ended::Fatal(e))));
+            }
+            SSL_REQUEST if tls => {
+                let Io::Plain(mut socket) = io else {
+                    return Err(None);
+                };
+                // Nothing has been read behind the request, so the handshake starts where it
+                // should. What is there already was sent without waiting for the answer, in
+                // clear, and is refused.
+                let mut byte = [MaybeUninit::uninit()];
+                if socket2::SockRef::from(&socket)
+                    .peek(&mut byte)
+                    .is_ok_and(|n| n > 0)
+                {
+                    let e = WireErr::new("08P01", "unexpected data after the SSL request");
+                    return Err(Some((Io::Plain(socket), Ended::Fatal(e))));
+                }
+                socket.write_all(b"S").await.map_err(|_| None)?;
+                io = server
+                    .access
+                    .accept(socket, Listener::Sql, stop_requested(stop))
+                    .await
+                    .map_err(|_| None)?;
+            }
+            SSL_REQUEST | GSS_REQUEST => io.write_all(b"N").await.map_err(|_| None)?,
+            _ => {
+                return Ok(Opening { io, code, packet });
+            }
+        }
+    }
+}
+
+/// Exactly `n` bytes: nothing behind them is taken from the stream, which a TLS handshake may
+/// follow on.
+async fn read_exactly(
+    rd: &mut (impl AsyncRead + Unpin),
+    n: usize,
+    heard: &AtomicBool,
+) -> Result<BytesMut, Ended> {
+    let mut buf = BytesMut::with_capacity(n);
+    let mut rd = rd.take(n as u64);
+    while buf.len() < n {
+        match rd.read_buf(&mut buf).await {
+            Ok(0) => return Err(Ended::Eof),
+            Ok(_) => heard.store(true, Ordering::Relaxed),
+            Err(_) => return Err(Ended::Io),
+        }
+    }
+    Ok(buf)
+}
+
+/// One untagged start-up phase packet, without its length.
+async fn startup_packet(
+    server: &Server,
+    rd: &mut (impl AsyncRead + Unpin),
+    heard: &AtomicBool,
+) -> Result<BytesMut, Ended> {
+    let cap = server.max_message_bytes.min(STARTUP_MAX);
+    let mut head = read_exactly(rd, 4, heard).await?;
+    let len = head.get_i32();
+    if len < 8 || len as usize > cap {
+        return Err(Ended::Fatal(WireErr::new(
+            "08P01",
+            "invalid length of startup packet",
+        )));
+    }
+    read_exactly(rd, len as usize - 4, heard).await
+}
+
+/// Write all of `out` and flush the stream. TLS answers a write with success once it has encrypted
+/// the bytes, which may then still be in memory; a plain socket's flush does nothing. Safe to drop
+/// and call again.
+async fn push(wr: &mut (impl AsyncWrite + Unpin), out: &mut BytesMut) -> io::Result<()> {
+    while !out.is_empty() {
+        wr.write_buf(out).await?;
+    }
+    wr.flush().await
 }
 
 /// Resolves when the server has been told to stop.
@@ -262,7 +373,7 @@ async fn stop_requested(rx: &mut watch::Receiver<bool>) {
 /// Resolves when the client has closed or reset the connection. What the client sends in the meantime
 /// is read into the input buffer, which the session reads from next, so the socket can tell a close
 /// from more input; once the buffer holds all it may, nothing more is read and this never resolves.
-async fn peer_gone(rd: &mut OwnedReadHalf, buf: &mut BytesMut, limit: usize) {
+async fn peer_gone(rd: &mut ReadHalf<Io>, buf: &mut BytesMut, limit: usize) {
     loop {
         if buf.len() >= limit {
             std::future::pending::<()>().await;
@@ -316,6 +427,42 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Conn {
+    fn new(
+        server: Arc<Server>,
+        io: Io,
+        peer: SocketAddr,
+        stop: watch::Receiver<bool>,
+        heard: Arc<AtomicBool>,
+    ) -> Conn {
+        let (rd, wr) = tokio::io::split(io);
+        let mut ctx = DecodeContext::default();
+        ctx.awaiting_frontend_ssl = false;
+        ctx.awaiting_frontend_startup = false;
+        Conn {
+            stored: Arc::new(Budget {
+                limit: server.stored_share,
+                used: AtomicUsize::new(0),
+            }),
+            server,
+            rd,
+            wr,
+            peer,
+            pass: None,
+            stop,
+            buf: BytesMut::new(),
+            out: BytesMut::new(),
+            ctx,
+            ctl: Arc::new(Ctl::default()),
+            _registration: None,
+            heard,
+            stmts: HashMap::new(),
+            portals: HashMap::new(),
+            suspended: None,
+            tx: Tx::Idle,
+            skip: false,
+        }
+    }
+
     // ---- output ----
 
     fn put(&mut self, m: B) {
@@ -352,19 +499,16 @@ impl Conn {
     /// stopping ends it, and a suspended portal of this connection still loses its statement (and its
     /// slot) at its deadline.
     async fn flush(&mut self) -> Result<(), Ended> {
-        while !self.out.is_empty() {
+        loop {
             tokio::select! {
                 biased;
-                w = self.wr.write_buf(&mut self.out) => {
-                    w.map_err(|_| Ended::Io)?;
-                }
+                w = push(&mut self.wr, &mut self.out) => return w.map_err(|_| Ended::Io),
                 _ = stop_requested(&mut self.stop) => return Err(Ended::Shutdown),
                 e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
                     self.expire_suspended(e);
                 }
             }
         }
-        Ok(())
     }
 
     /// The deadline of the suspended portal has passed: its statement ends and its slot is free.
@@ -402,7 +546,7 @@ impl Conn {
             _ => return,
         }
         let second = Duration::from_secs(1);
-        let _ = tokio::time::timeout(second, self.wr.write_all(&self.out)).await;
+        let _ = tokio::time::timeout(second, push(&mut self.wr, &mut self.out)).await;
         let _ = tokio::time::timeout(second, self.wr.shutdown()).await;
         let mut sink = [0u8; 4096];
         let rd = &mut self.rd;
@@ -438,26 +582,77 @@ impl Conn {
         self.server.max_message_bytes + 1 + READ_SLACK
     }
 
-    /// One untagged start-up phase packet, without its length.
-    async fn startup_packet(&mut self) -> Result<BytesMut, Ended> {
+    /// The answer to the request for a password. It is read here and not by `next_message`: a
+    /// client that has not given a password may make the server hold no more than a start-up
+    /// packet. The password ends at its first zero byte.
+    async fn password(&mut self) -> Result<Vec<u8>, Ended> {
         let cap = self.server.max_message_bytes.min(STARTUP_MAX);
         loop {
-            if self.buf.len() >= 4 {
-                let len = i32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-                if len < 8 || len as usize > cap {
+            if self.buf.len() >= 5 {
+                if self.buf[0] != b'p' {
                     return Err(Ended::Fatal(WireErr::new(
                         "08P01",
-                        "invalid length of startup packet",
+                        "expected a password message",
                     )));
                 }
-                if self.buf.len() >= len as usize {
-                    let mut p = self.buf.split_to(len as usize);
-                    p.advance(4);
-                    return Ok(p);
+                let len = i32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
+                if len < 5 || len as usize > cap {
+                    return Err(Ended::Fatal(WireErr::new(
+                        "08P01",
+                        "invalid length of password message",
+                    )));
+                }
+                if self.buf.len() > len as usize {
+                    let message = self.buf.split_to(len as usize + 1);
+                    let body = &message[5..];
+                    let end = body.iter().position(|b| *b == 0).unwrap_or(body.len());
+                    return Ok(body[..end].to_vec());
                 }
             }
             self.fill().await?;
         }
+    }
+
+    /// Ask for the password and check it: a token with the read right.
+    async fn authenticate(&mut self) -> Result<(), Ended> {
+        self.put(B::Authentication(Authentication::CleartextPassword));
+        self.flush().await?;
+        let password = self.password().await?;
+        let checked =
+            self.server
+                .access
+                .check(Some(&password), Right::Read, Listener::Sql, self.peer);
+        let refusal = match checked {
+            Ok(pass) => {
+                self.pass = Some(pass);
+                return Ok(());
+            }
+            Err(Refused::Unknown) => WireErr::new(
+                "28P01",
+                "password authentication failed: the password is a token with the read right, \
+                 the user name is not used",
+            ),
+            Err(Refused::NoRight) => {
+                WireErr::new("42501", "the credential does not have the read right")
+            }
+        };
+        Err(Ended::Fatal(refusal))
+    }
+
+    /// The credential of the session against the credentials of now, before a statement.
+    fn still_allowed(&self) -> Result<(), Stop> {
+        let Some(pass) = &self.pass else {
+            return Ok(());
+        };
+        self.server
+            .access
+            .check_again(pass, Listener::Sql, self.peer)
+            .map_err(|_| {
+                Stop::Ended(Ended::Fatal(WireErr::new(
+                    "28P01",
+                    "the credential of this session is no longer valid",
+                )))
+            })
     }
 
     /// The next frontend message. The length is checked against the limit before anything is
@@ -575,22 +770,20 @@ impl Conn {
     // ---- start-up ----
 
     /// Returns true for a session, false for a cancel request.
-    async fn handshake(&mut self) -> Result<bool, Ended> {
-        loop {
-            let mut p = self.startup_packet().await?;
-            match p.get_i32() {
-                // SSLRequest and GSSENCRequest: no encryption here.
-                80877103 | 80877104 => self.wr.write_all(b"N").await.map_err(|_| Ended::Io)?,
-                80877102 => {
-                    self.cancel_request(&p);
-                    return Ok(false);
-                }
-                code => {
-                    self.startup(code, p).await?;
-                    return Ok(true);
-                }
-            }
+    async fn handshake(
+        &mut self,
+        code: i32,
+        packet: BytesMut,
+        encrypted: bool,
+    ) -> Result<bool, Ended> {
+        // A cancel request carries a random key and no data, and older clients send it in clear:
+        // it is taken with and without TLS, and without a password.
+        if code == CANCEL_REQUEST {
+            self.cancel_request(&packet);
+            return Ok(false);
         }
+        self.startup(code, packet, encrypted).await?;
+        Ok(true)
     }
 
     fn cancel_request(&self, p: &[u8]) {
@@ -610,13 +803,24 @@ impl Conn {
         }
     }
 
-    async fn startup(&mut self, code: i32, p: BytesMut) -> Result<(), Ended> {
+    async fn startup(&mut self, code: i32, p: BytesMut, encrypted: bool) -> Result<(), Ended> {
         let (major, minor) = ((code >> 16) & 0xffff, code & 0xffff);
         if major != 3 {
             return Err(Ended::Fatal(WireErr::new(
                 "0A000",
                 format!("unsupported frontend protocol {major}.{minor}: server supports 3.0"),
             )));
+        }
+        if self.server.access.tls() && !encrypted {
+            return Err(Ended::Fatal(WireErr::new(
+                "28000",
+                "this server accepts encrypted connections only: use sslmode=verify-full with \
+                 its certificate authority, or at least sslmode=require",
+            )));
+        }
+        // Before the parameters are looked at, a session slot is taken or anything is answered.
+        if self.server.access.required() {
+            self.authenticate().await?;
         }
         let mut params = HashMap::new();
         let mut unsupported = vec![];
@@ -849,6 +1053,7 @@ impl Conn {
         declared: &[u32],
         cancel: &Cancel,
     ) -> Result<Stmt, Stop> {
+        self.still_allowed()?;
         let first = segment.words.first().cloned().unwrap_or_default();
         self.check_tx(&first)?;
         let kinds: Vec<Option<Kind>> = declared.iter().map(|o| Kind::from_oid(*o)).collect();
@@ -1187,6 +1392,7 @@ impl Conn {
     }
 
     async fn execute(&mut self, e: Execute) -> Result<(), Stop> {
+        self.still_allowed()?;
         let name = e.name.unwrap_or_default();
         let mut portal = self
             .portals
@@ -1360,11 +1566,12 @@ impl Conn {
     async fn flush_rows(&mut self, rows: &mut RowStream, cancel: &Cancel) -> Result<(), Stop> {
         let deadline = rows.deadline_at();
         let mut ended = None;
-        while !self.out.is_empty() {
+        loop {
             tokio::select! {
                 biased;
-                w = self.wr.write_buf(&mut self.out) => {
+                w = push(&mut self.wr, &mut self.out) => {
                     w.map_err(|_| Ended::Gone)?;
+                    break;
                 }
                 e = rows.expired(), if ended.is_none() => {
                     if e.class() != ErrorClass::Cancelled {
