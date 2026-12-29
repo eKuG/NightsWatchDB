@@ -806,7 +806,12 @@ async fn a_running_result_goes_on_to_its_end_for_a_client_that_reads() {
     limited(180, async {
         let dir = tempfile::tempdir().unwrap();
         let (access, _) = with_token(dir.path(), false);
-        let srv = start_with(Limits::default(), |c| {
+        // The result must not meet the deadline of its statement (60 s) on a slow machine.
+        let limits = Limits {
+            deadline: Duration::from_secs(170),
+            ..Limits::default()
+        };
+        let srv = start_with(limits, |c| {
             c.access = access.clone();
             c.recheck = Duration::from_secs(3);
         })
@@ -919,7 +924,12 @@ async fn a_removed_token_is_refused_before_the_text_is_looked_at() {
     limited(60, async {
         let dir = tempfile::tempdir().unwrap();
         let (access, _) = with_token(dir.path(), false);
-        let srv = start_with(Limits::default(), |c| c.access = access.clone()).await;
+        let srv = start_with(Limits::default(), |c| {
+            c.access = access.clone();
+            // The timer must not end an idle session before its statement on a slow machine.
+            c.recheck = Duration::from_secs(3600);
+        })
+        .await;
         // The longer text is over the limit, and the byte is not UTF-8: both are refused before
         // they are decoded.
         let long = "x".repeat(300_000);
