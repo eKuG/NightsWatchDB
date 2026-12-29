@@ -9,8 +9,8 @@ use crate::lock;
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
-use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 /// The most lines that wait. One more is dropped and counted.
 const MAX_WAITING: usize = 256;
@@ -26,8 +26,12 @@ pub struct LineQueue {
     given: Condvar,
     /// No line waits and none is being written.
     idle: Condvar,
-    /// Held by whoever writes, so that the lines keep their order.
+    /// Held by whoever writes, so that the lines keep their order. The thread
+    /// never gives it back.
     out: Mutex<Box<dyn Write + Send>>,
+    /// While it is set the thread cannot be started.
+    #[cfg(test)]
+    refused: Mutex<Option<tests::Refused>>,
 }
 
 /// Its lock is never held during a write.
@@ -56,6 +60,8 @@ impl LineQueue {
             given: Condvar::new(),
             idle: Condvar::new(),
             out: Mutex::new(out),
+            #[cfg(test)]
+            refused: Mutex::default(),
         }
     }
 
@@ -67,13 +73,14 @@ impl LineQueue {
         let mut line = cut.text;
         line.push('\n');
         let mut state = lock(&self.state);
+        // Also if the queue is full: without the thread it stays full.
+        self.start(&mut state);
         if state.waiting.len() == MAX_WAITING {
             state.dropped += 1;
             state.untold += 1;
             return;
         }
         state.waiting.push_back(line);
-        self.start(&mut state);
         self.given.notify_one();
     }
 
@@ -81,9 +88,17 @@ impl LineQueue {
     /// system gives no thread, the next line tries again.
     fn start(&'static self, state: &mut State) -> bool {
         if !state.started {
+            #[cfg(test)]
+            {
+                let refused = *lock(&self.refused);
+                if let Some(called) = refused {
+                    called(self, state);
+                    return false;
+                }
+            }
             state.started = std::thread::Builder::new()
                 .name("nwdb-lines".into())
-                .spawn(move || self.write(true))
+                .spawn(move || self.write(lock(&self.out), true, || false))
                 .is_ok();
         }
         state.started
@@ -92,19 +107,37 @@ impl LineQueue {
     /// Waits until every line is written, at most `limit`, and says whether
     /// they are. A process calls it before it ends, which would lose the lines
     /// that wait. If the system gives no thread, the lines are written here;
-    /// only then can a writer that is stuck hold the caller for longer.
+    /// only then can a writer that is stuck hold the caller for longer, in the
+    /// one write that began within `limit`.
     pub fn flush(&'static self, limit: Duration) -> bool {
+        let start = Instant::now();
+        let left = || limit.saturating_sub(start.elapsed());
         let mut state = lock(&self.state);
-        if !state.waiting.is_empty() && !self.start(&mut state) {
-            drop(state);
-            self.write(false);
-            return true;
+        while state.writing || !state.waiting.is_empty() {
+            if left().is_zero() {
+                return false;
+            }
+            let out = if state.waiting.is_empty() || self.start(&mut state) {
+                None
+            } else {
+                // Not waited for: another flush may be stuck in a write, and a
+                // thread that another caller could start keeps it for good.
+                match self.out.try_lock() {
+                    Ok(out) => Some(out),
+                    Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                }
+            };
+            if let Some(out) = out {
+                drop(state);
+                self.write(out, false, || left().is_zero());
+                state = lock(&self.state);
+            } else {
+                let woken = self.idle.wait_timeout(state, left());
+                state = woken.unwrap_or_else(PoisonError::into_inner).0;
+            }
         }
-        let (_state, waited) = self
-            .idle
-            .wait_timeout_while(state, limit, |s| s.writing || !s.waiting.is_empty())
-            .unwrap_or_else(PoisonError::into_inner);
-        !waited.timed_out()
+        true
     }
 
     /// How many lines were dropped since the start because 256 were waiting.
@@ -113,9 +146,14 @@ impl LineQueue {
         lock(&self.state).dropped
     }
 
-    /// Writes the lines that wait, and with `forever` those that follow.
-    fn write(&self, forever: bool) {
-        let mut out = lock(&self.out);
+    /// Writes the lines that wait, and with `forever` those that follow. No
+    /// write begins once it is `late`.
+    fn write(
+        &self,
+        mut out: MutexGuard<'_, Box<dyn Write + Send>>,
+        forever: bool,
+        late: impl Fn() -> bool,
+    ) {
         // The reader may be gone or its disk full. The line is lost then, and
         // the next one is tried all the same.
         let mut put = |line: &str| {
@@ -125,12 +163,17 @@ impl LineQueue {
         loop {
             let mut state = lock(&self.state);
             let line = loop {
-                if let Some(line) = state.waiting.pop_front() {
+                if !late()
+                    && let Some(line) = state.waiting.pop_front()
+                {
                     break line;
                 }
                 state.writing = false;
                 self.idle.notify_all();
                 if !forever {
+                    // Before `state`: another flush that waits for `idle` can
+                    // then write the lines for which it is too late here.
+                    drop(out);
                     return;
                 }
                 let woken = self.given.wait(state);
@@ -142,7 +185,7 @@ impl LineQueue {
                 continue;
             }
             let untold = lock(&self.state).untold;
-            if untold > 0 {
+            if untold > 0 && !late() {
                 let s = if untold == 1 { "" } else { "s" };
                 if put(&format!(
                     "nightswatchdb: dropped {untold} line{s} that could not be written in time\n"
@@ -194,10 +237,12 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
     use std::sync::mpsc::channel;
-    use std::time::Instant;
 
     /// Long enough for everything that does not wait for ever.
     const SOON: Duration = Duration::from_secs(10);
+
+    /// Is called at each attempt to start the thread, which then fails.
+    pub(super) type Refused = fn(&'static LineQueue, &mut State);
 
     /// A place to write to that a test can hold up or make fail.
     #[derive(Clone, Default)]
@@ -347,7 +392,8 @@ mod tests {
         let limit = Duration::from_millis(50);
         let start = Instant::now();
         assert!(!soon(move || lines.flush(limit)));
-        assert!(start.elapsed() >= limit);
+        let waited = start.elapsed();
+        assert!(waited >= limit && waited < limit * 40, "{waited:?}");
 
         let waiting: Vec<_> = (0..8)
             .map(|_| std::thread::spawn(move || lines.flush(SOON)))
@@ -358,6 +404,88 @@ mod tests {
         }
         assert_eq!(out.text(), "first\n");
         assert!(lines.flush(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_flush_does_not_wait_for_the_output_behind_a_thread_that_just_started() {
+        let out = Out::default();
+        let lines = queue(out.clone());
+        *lock(&lines.refused) = Some(|_, _| ());
+        lines.say(format_args!("first"));
+        // The flush gets no thread. Before it goes on another caller gets one,
+        // and the thread takes the output.
+        *lock(&lines.refused) = Some(|lines, state| {
+            *lock(&lines.refused) = None;
+            assert!(lines.start(state));
+            while lines.out.try_lock().is_ok() {
+                std::thread::yield_now();
+            }
+        });
+        assert!(soon(move || lines.flush(SOON)));
+        assert_eq!(out.text(), "first\n");
+    }
+
+    #[test]
+    fn a_flush_without_a_thread_begins_no_write_after_its_limit() {
+        let out = Out::default();
+        let lines = queue(out.clone());
+        *lock(&lines.refused) = Some(|_, _| ());
+        for line in ["first", "second", "third"] {
+            lines.say(format_args!("{line}"));
+        }
+        let limit = Duration::from_millis(500);
+        // A flush that is in a write until its limit is over.
+        let late = |meanwhile: &dyn Fn()| {
+            out.set(|w| w.stuck = true);
+            let flush = std::thread::spawn(move || lines.flush(limit));
+            while !lock(&lines.state).writing {
+                assert!(!flush.is_finished(), "it began no write");
+                std::thread::yield_now();
+            }
+            meanwhile();
+            std::thread::sleep(limit);
+            out.set(|w| w.stuck = false);
+            flush
+        };
+
+        // Another one does not wait behind it for longer than its own limit.
+        let first = late(&|| assert!(!soon(move || lines.flush(limit / 10))));
+        assert!(!first.join().unwrap());
+        assert_eq!(out.text(), "first\n");
+
+        // One that may wait for longer writes what the late one leaves.
+        let (done, result) = channel();
+        late(&|| {
+            let done = done.clone();
+            std::thread::spawn(move || done.send(lines.flush(SOON)));
+        });
+        assert!(result.recv().unwrap());
+        assert_eq!(out.text(), "first\nsecond\nthird\n");
+    }
+
+    #[test]
+    fn a_full_queue_does_not_keep_the_thread_from_being_started() {
+        let out = Out::default();
+        let lines = queue(out.clone());
+        *lock(&lines.refused) = Some(|_, _| ());
+        (0..300).for_each(|i| lines.say(format_args!("line {i}")));
+        assert_eq!(lines.dropped(), 300 - 256);
+        *lock(&lines.refused) = None;
+        // This one is dropped too, but there is a thread now.
+        lines.say(format_args!("line 300"));
+        assert!(lock(&lines.state).started);
+        assert!(lines.flush(SOON));
+        lines.say(format_args!("last"));
+        assert!(lines.flush(SOON));
+        let written: String = (1..256).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(
+            out.text(),
+            format!(
+                "line 0\nnightswatchdb: dropped 45 lines that could not be written in time\n\
+                 {written}last\n"
+            )
+        );
+        assert_eq!(lines.dropped(), 45);
     }
 
     #[test]

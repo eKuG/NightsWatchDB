@@ -770,11 +770,23 @@ pub(crate) struct Inner {
     /// Directories of removed parts that could not be deleted yet; the next
     /// pass tries again. They are unreferenced, so a restart deletes them too.
     pub undeleted: Mutex<Vec<PathBuf>>,
-    lock_file: Mutex<Option<File>>,
+    lock_file: Mutex<Option<DirLock>>,
     threads: Mutex<Threads>,
     /// Held for the whole of `shutdown`, so a second caller waits for the
     /// first; true once shutdown has finished or is under way.
     shut_down: Mutex<bool>,
+}
+
+/// The lock on the data directory, given back by name when it is dropped.
+/// Closing the file alone would leave it held for as long as a copy of the
+/// descriptor is open, and a child process that another thread is starting has
+/// one from its fork to its exec.
+struct DirLock(File);
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// The engine threads, until shutdown takes them.
@@ -1050,6 +1062,18 @@ impl Engine {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
+        Self::open_locked(options, decoder_map, tier, DirLock(lock_file))
+    }
+
+    /// The steps of [`open`](Self::open) from the second on, in the directory
+    /// that `lock_file` locks.
+    fn open_locked(
+        options: EngineOptions,
+        decoder_map: HashMap<u8, Arc<dyn RecordDecoder>>,
+        tier: Option<Arc<bucket::Tier>>,
+        lock_file: DirLock,
+    ) -> Result<Engine> {
+        let dir = options.data_dir.clone();
 
         // 2. Read what is on disk. A manifest that does not exist next to
         // part directories is a lost manifest, never an empty database.
@@ -2259,13 +2283,8 @@ impl Inner {
             let end = Instant::now() + SHUTDOWN_DELETE_BUDGET;
             t.delete_released(&|| Instant::now() >= end);
         }
-        // The directory lock is given back by name. Closing the file alone would
-        // leave it held for as long as a copy of the descriptor is open, and a
-        // child process that another thread is starting has one from its fork to
-        // its exec.
-        if let Some(file) = lock(&self.lock_file).take() {
-            let _ = file.unlock();
-        }
+        // Gives the directory back.
+        *lock(&self.lock_file) = None;
         first_error.map_or(Ok(()), Err)
     }
 }
@@ -2284,9 +2303,39 @@ mod tests {
         let copy = lock(&engine.inner().lock_file)
             .as_ref()
             .unwrap()
+            .0
             .try_clone();
         engine.shutdown().unwrap();
         open().unwrap().shutdown().unwrap();
         drop(copy.unwrap());
+    }
+
+    /// The first start is refused because there is no database. The others fail
+    /// at a stage, the last two after the lock has passed to `Inner`.
+    #[test]
+    fn a_refused_open_gives_the_directory_back_although_a_copy_of_its_lock_is_open() {
+        for refused_at in [
+            None,
+            Some(Stage::OpenChecked),
+            Some(Stage::IdsRaised),
+            Some(Stage::ReplayFinished),
+            Some(Stage::LeftoversDeleted),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut options = EngineOptions::new(dir.path());
+            options.create_if_missing = refused_at.is_some();
+            options.stage_hook = Some(Arc::new(move |stage| match refused_at {
+                Some(at) if at == stage => Err(Error::unavailable("refused")),
+                _ => Ok(()),
+            }));
+            let file = File::open(dir.path()).unwrap();
+            file.try_lock().unwrap();
+            let copy = file.try_clone().unwrap();
+            let refused = Engine::open_locked(options, HashMap::new(), None, DirLock(file));
+            assert!(refused.is_err(), "{refused_at:?}");
+            let again = Engine::open(EngineOptions::new(dir.path()), Vec::new());
+            again.unwrap().shutdown().unwrap();
+            drop(copy);
+        }
     }
 }
