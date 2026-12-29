@@ -5,7 +5,8 @@
 //! back after a large message), the output buffer (flushed once it
 //! holds `FLUSH_AT` bytes, so at most that plus one row), and one `RecordBatch` of the result being
 //! encoded. Nothing else of a result is held: the next batch is only pulled after the previous one is
-//! on the socket.
+//! on the socket. With TLS a connection also holds the TLS library's buffers: at most 64 KiB of
+//! encrypted output, 16 KiB of decrypted input and the record that is arriving.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -37,6 +38,7 @@ use pgwire::messages::{DecodeContext, PgWireBackendMessage as B, PgWireFrontendM
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
 use super::error::{WireErr, from_sql, scrub};
 use super::types::{self, Col, Kind};
@@ -188,6 +190,8 @@ struct Conn {
     peer: SocketAddr,
     /// The proof of the password; `None` if the server asks for none.
     pass: Option<Pass>,
+    /// When the pass is checked again while the session waits for its client; `None` without a pass.
+    recheck: Option<Interval>,
     stop: watch::Receiver<bool>,
     buf: BytesMut,
     out: BytesMut,
@@ -243,19 +247,26 @@ pub(super) async fn run(
         true = async { (&mut kill).await.is_ok() } => return,
         r = tokio::time::timeout(server.startup_timeout, start_up) => r,
     };
-    server.settled(id);
     // Not a client that did not finish start-up, or whose TLS handshake failed.
     let Ok(Some((mut conn, started))) = started else {
         return;
     };
-    match started {
-        Ok(true) => {}
-        // A cancel request.
-        Ok(false) => return,
-        Err(why) => return conn.finish(why).await,
+    let why = match started {
+        Ok(true) => {
+            server.settled(id);
+            let why = conn.session().await;
+            return conn.finish(why).await;
+        }
+        // A cancel request: it is answered with no message.
+        Ok(false) => Ended::Eof,
+        Err(why) => why,
+    };
+    // A socket that got no session stays counted, and can be closed for a newer one, until it is
+    // gone.
+    tokio::select! {
+        true = async { (&mut kill).await.is_ok() } => {}
+        () = conn.finish(why) => {}
     }
-    let why = conn.session().await;
-    conn.finish(why).await;
 }
 
 /// What a client says first, once it is clear whether it speaks TLS.
@@ -276,7 +287,11 @@ async fn opening(
     let tls = server.access.tls();
     let mut io = Io::Plain(socket);
     loop {
-        let mut packet = match startup_packet(server, &mut io, heard).await {
+        let read = tokio::select! {
+            r = startup_packet(server, &mut io, heard) => r,
+            () = stop_requested(stop) => Err(Ended::Shutdown),
+        };
+        let mut packet = match read {
             Ok(p) => p,
             Err(why) => return Err(Some((io, why))),
         };
@@ -370,6 +385,25 @@ async fn stop_requested(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
+/// The next time the pass is to be checked again; never without a pass.
+async fn tick(recheck: &mut Option<Interval>) {
+    match recheck {
+        Some(i) => {
+            i.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// The name and value pairs of a start-up packet.
+fn parameters(p: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut parts = p.split(|b| *b == 0);
+    std::iter::from_fn(move || match (parts.next(), parts.next()) {
+        (Some(k), Some(v)) if !k.is_empty() => Some((k, v)),
+        _ => None,
+    })
+}
+
 /// Resolves when the client has closed or reset the connection. What the client sends in the meantime
 /// is read into the input buffer, which the session reads from next, so the socket can tell a close
 /// from more input; once the buffer holds all it may, nothing more is read and this never resolves.
@@ -448,6 +482,7 @@ impl Conn {
             wr,
             peer,
             pass: None,
+            recheck: None,
             stop,
             buf: BytesMut::new(),
             out: BytesMut::new(),
@@ -499,6 +534,7 @@ impl Conn {
     /// stopping ends it, and a suspended portal of this connection still loses its statement (and its
     /// slot) at its deadline.
     async fn flush(&mut self) -> Result<(), Ended> {
+        let mut unsent = None;
         loop {
             tokio::select! {
                 biased;
@@ -507,6 +543,7 @@ impl Conn {
                 e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
                     self.expire_suspended(e);
                 }
+                _ = tick(&mut self.recheck) => self.check_unread(&mut unsent)?,
             }
         }
     }
@@ -532,8 +569,10 @@ impl Conn {
 
     /// Write the final message of a connection that ends with an error, then close it: the peer is
     /// given a moment to read the error, and what it still sends is discarded so that closing does not
-    /// reset the connection under it.
+    /// reset the connection under it. A connection that ends without a message still closes its
+    /// sending side in order (with TLS, `close_notify`).
     async fn finish(mut self, why: Ended) {
+        let second = Duration::from_secs(1);
         match &why {
             Ended::Fatal(e) => self.put_error("FATAL", e),
             Ended::Shutdown => self.put_error(
@@ -543,9 +582,11 @@ impl Conn {
                     "terminating connection due to administrator command",
                 ),
             ),
-            _ => return,
+            _ => {
+                let _ = tokio::time::timeout(second, self.wr.shutdown()).await;
+                return;
+            }
         }
-        let second = Duration::from_secs(1);
         let _ = tokio::time::timeout(second, push(&mut self.wr, &mut self.out)).await;
         let _ = tokio::time::timeout(second, self.wr.shutdown()).await;
         let mut sink = [0u8; 4096];
@@ -584,8 +625,8 @@ impl Conn {
 
     /// The answer to the request for a password. It is read here and not by `next_message`: a
     /// client that has not given a password may make the server hold no more than a start-up
-    /// packet. The password ends at its first zero byte.
-    async fn password(&mut self) -> Result<Vec<u8>, Ended> {
+    /// packet. Returns the length (after the tag) of the whole message at the head of the buffer.
+    async fn password(&mut self) -> Result<usize, Ended> {
         let cap = self.server.max_message_bytes.min(STARTUP_MAX);
         loop {
             if self.buf.len() >= 5 {
@@ -603,10 +644,7 @@ impl Conn {
                     )));
                 }
                 if self.buf.len() > len as usize {
-                    let message = self.buf.split_to(len as usize + 1);
-                    let body = &message[5..];
-                    let end = body.iter().position(|b| *b == 0).unwrap_or(body.len());
-                    return Ok(body[..end].to_vec());
+                    return Ok(len as usize);
                 }
             }
             self.fill().await?;
@@ -617,14 +655,28 @@ impl Conn {
     async fn authenticate(&mut self) -> Result<(), Ended> {
         self.put(B::Authentication(Authentication::CleartextPassword));
         self.flush().await?;
-        let password = self.password().await?;
+        let mut stop = self.stop.clone();
+        let len = tokio::select! {
+            len = self.password() => len?,
+            () = stop_requested(&mut stop) => return Err(Ended::Shutdown),
+        };
+        // The password ends at its first zero byte. It is checked where it lies, then overwritten:
+        // the buffer lives as long as the session.
+        let body = &self.buf[5..=len];
+        let end = body.iter().position(|b| *b == 0).unwrap_or(body.len());
         let checked =
             self.server
                 .access
-                .check(Some(&password), Right::Read, Listener::Sql, self.peer);
+                .check(Some(&body[..end]), Right::Read, Listener::Sql, self.peer);
+        self.buf[..=len].fill(0);
+        self.buf.advance(len + 1);
         let refusal = match checked {
             Ok(pass) => {
                 self.pass = Some(pass);
+                let every = self.server.recheck;
+                let mut recheck = interval_at(Instant::now() + every, every);
+                recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                self.recheck = Some(recheck);
                 return Ok(());
             }
             Err(Refused::Unknown) => WireErr::new(
@@ -639,8 +691,8 @@ impl Conn {
         Err(Ended::Fatal(refusal))
     }
 
-    /// The credential of the session against the credentials of now, before a statement.
-    fn still_allowed(&self) -> Result<(), Stop> {
+    /// The credential of the session against the credentials of now.
+    fn still_allowed(&self) -> Result<(), Ended> {
         let Some(pass) = &self.pass else {
             return Ok(());
         };
@@ -648,11 +700,20 @@ impl Conn {
             .access
             .check_again(pass, Listener::Sql, self.peer)
             .map_err(|_| {
-                Stop::Ended(Ended::Fatal(WireErr::new(
+                Ended::Fatal(WireErr::new(
                     "28P01",
                     "the credential of this session is no longer valid",
-                )))
+                ))
             })
+    }
+
+    /// At a tick while a write waits: a session whose client has taken nothing since the tick
+    /// before ends if its credential is gone. A client that reads gets its answer to the end.
+    fn check_unread(&self, unsent: &mut Option<usize>) -> Result<(), Ended> {
+        if unsent.replace(self.out.len()) == Some(self.out.len()) {
+            self.still_allowed()?;
+        }
+        Ok(())
     }
 
     /// The next frontend message. The length is checked against the limit before anything is
@@ -703,6 +764,7 @@ impl Conn {
                 e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
                     self.expire_suspended(e);
                 }
+                _ = tick(&mut self.recheck) => self.still_allowed()?,
             }
         }
     }
@@ -818,27 +880,31 @@ impl Conn {
                  its certificate authority, or at least sslmode=require",
             )));
         }
-        // Before the parameters are looked at, a session slot is taken or anything is answered.
+        // Protocol options and a newer minor version are declined before the password is asked for,
+        // as PostgreSQL does. Only the names are looked at for this.
+        let unsupported: Vec<String> = parameters(&p)
+            .filter(|(k, _)| k.starts_with(b"_pq_."))
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        if minor != 0 || !unsupported.is_empty() {
+            self.put(B::NegotiateProtocolVersion(NegotiateProtocolVersion::new(
+                196608,
+                unsupported,
+            )));
+        }
+        // Before a parameter is used or a session slot is taken.
         if self.server.access.required() {
             self.authenticate().await?;
         }
-        let mut params = HashMap::new();
-        let mut unsupported = vec![];
-        let mut parts = p[..].split(|b| *b == 0);
-        while let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-            if k.is_empty() {
-                break;
-            }
-            let (k, v) = (
-                String::from_utf8_lossy(k).into_owned(),
-                String::from_utf8_lossy(v).into_owned(),
-            );
-            if k.starts_with("_pq_.") {
-                unsupported.push(k);
-            } else {
-                params.insert(k, v);
-            }
-        }
+        let mut params: HashMap<String, String> = parameters(&p)
+            .filter(|(k, _)| !k.starts_with(b"_pq_."))
+            .map(|(k, v)| {
+                (
+                    String::from_utf8_lossy(k).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect();
         let Ok(permit) = self.server.sessions.clone().try_acquire_owned() else {
             return Err(Ended::Fatal(WireErr::new(
                 "53300",
@@ -867,12 +933,6 @@ impl Conn {
             pid,
             _permit: permit,
         });
-        if minor != 0 || !unsupported.is_empty() {
-            self.put(B::NegotiateProtocolVersion(NegotiateProtocolVersion::new(
-                196608,
-                unsupported,
-            )));
-        }
         self.put(B::Authentication(Authentication::Ok));
         let app = params.remove("application_name").unwrap_or_default();
         for (k, v) in [
@@ -990,6 +1050,8 @@ impl Conn {
     }
 
     async fn simple_statements(&mut self, text: &str, cancel: &Cancel) -> Result<(), Stop> {
+        // Before the text is looked at at all.
+        self.still_allowed()?;
         let sql = self.server.sql.clone();
         let segments = self
             .watched(cancel, sql.split(text))
@@ -1178,6 +1240,7 @@ impl Conn {
     // ---- extended protocol ----
 
     async fn parse(&mut self, p: Parse) -> Result<(), Stop> {
+        self.still_allowed()?;
         let name = p.name.unwrap_or_default();
         name_fits(&name, "prepared statement")?;
         if !name.is_empty() {
@@ -1566,6 +1629,7 @@ impl Conn {
     async fn flush_rows(&mut self, rows: &mut RowStream, cancel: &Cancel) -> Result<(), Stop> {
         let deadline = rows.deadline_at();
         let mut ended = None;
+        let mut unsent = None;
         loop {
             tokio::select! {
                 biased;
@@ -1586,6 +1650,7 @@ impl Conn {
                     cancel.cancel();
                     return Err(Ended::Shutdown.into());
                 }
+                _ = tick(&mut self.recheck) => self.check_unread(&mut unsent)?,
             }
         }
         match ended {

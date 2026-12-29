@@ -1,8 +1,9 @@
 //! The PostgreSQL wire protocol (version 3.0) over [`Sql`].
 //!
 //! [`WireConfig::access`] says who is served. With credentials a client gives a token with the
-//! read right as its password, and the token is checked again before each statement; with a
-//! certificate a session exists only inside TLS; with neither, everybody is served in clear.
+//! read right as its password, and the token is checked again before each statement and every 30 s
+//! while the session waits for its client; with a certificate a session exists only inside TLS; with
+//! neither, everybody is served in clear.
 //!
 //! The messages are `pgwire`'s; the connection state machine is ours, because a streamed result needs
 //! its own cancel, deadline and backpressure paths and the library only cancels the call that builds
@@ -52,6 +53,10 @@ pub struct WireConfig {
     /// How long `serve` waits for connections to end after the stop signal, before it drops them.
     /// Default 5 s.
     pub drain: Duration,
+    /// How often the token of a session that waits for its client is checked again. Default 30 s.
+    /// Not a flag; tests shorten it.
+    #[doc(hidden)]
+    pub recheck: Duration,
 }
 
 impl WireConfig {
@@ -66,6 +71,7 @@ impl WireConfig {
             max_stored_bytes: 64 << 20,
             startup_timeout: Duration::from_secs(10),
             drain: Duration::from_secs(5),
+            recheck: Duration::from_secs(30),
         }
     }
 }
@@ -148,27 +154,29 @@ struct Server {
     max_message_bytes: usize,
     max_statement_bytes: usize,
     startup_timeout: Duration,
+    recheck: Duration,
     /// One permit per session.
     sessions: Arc<Semaphore>,
     /// Live sessions by process id: the secret key and the cancel handle.
     registry: Mutex<HashMap<i32, (i32, Arc<Ctl>)>>,
     /// What the prepared statements and portals of one connection may hold.
     stored_share: usize,
-    /// Sockets that have not finished start-up, oldest first, each with the way to close it and whether
+    /// Sockets that have not got a session, oldest first, each with the way to close it and whether
     /// it has sent anything.
     fresh: Mutex<BTreeMap<u64, Fresh>>,
     max_fresh: usize,
     next_socket: AtomicU64,
 }
 
-/// A socket that has not finished start-up: the way to close it, and whether it has sent anything.
+/// A socket that has not got a session: the way to close it, and whether it has sent anything.
 type Fresh = (oneshot::Sender<()>, Arc<AtomicBool>);
 
 impl Server {
-    /// A socket that has not started up yet holds no session. This caps how many such sockets exist, so
-    /// a flood of silent connections cannot grow without bound: to make room for the new one, the oldest
-    /// socket that has sent nothing is closed, and only when every one has sent something the oldest of
-    /// all, so a client in the middle of its start-up is not turned away by silent sockets.
+    /// A socket that has not got a session is not counted by `max_connections`. This caps how many
+    /// such sockets exist, so a flood of silent connections cannot grow without bound: to make room
+    /// for the new one, the oldest socket that has sent nothing is closed, and only when every one
+    /// has sent something the oldest of all, so a client in the middle of its start-up is not turned
+    /// away by silent sockets.
     fn admit(&self, kill: oneshot::Sender<()>, heard: Arc<AtomicBool>) -> u64 {
         let id = self.next_socket.fetch_add(1, Ordering::Relaxed);
         let mut fresh = self.fresh.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,7 +184,8 @@ impl Server {
         while fresh.len() > self.max_fresh {
             let silent = fresh
                 .iter()
-                .find(|(_, (_, heard))| !heard.load(Ordering::Relaxed))
+                // Not the new one, which has had no time to send anything.
+                .find(|(old, (_, heard))| **old != id && !heard.load(Ordering::Relaxed))
                 .map(|(id, _)| *id);
             let evicted = match silent {
                 Some(id) => fresh.remove(&id),
@@ -189,7 +198,7 @@ impl Server {
         id
     }
 
-    /// The socket has started up or ended.
+    /// The socket has got its session or ended.
     fn settled(&self, id: u64) {
         self.fresh
             .lock()
@@ -223,6 +232,7 @@ pub async fn serve(
         max_message_bytes: config.max_message_bytes,
         max_statement_bytes: config.max_statement_bytes,
         startup_timeout: config.startup_timeout,
+        recheck: config.recheck,
         sessions: Arc::new(Semaphore::new(config.max_connections)),
         registry: Mutex::new(HashMap::new()),
         stored_share: config.max_stored_bytes / config.max_connections.max(1),

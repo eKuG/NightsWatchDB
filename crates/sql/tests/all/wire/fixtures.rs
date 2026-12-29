@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
@@ -280,18 +280,29 @@ pub fn edge_table() -> MemTable {
     }
 }
 
-/// A source that can be made slow to plan.
+/// A source that can be made slow to plan, or held until the test lets it go on.
 pub struct GateSource {
     pub inner: Arc<TestSource>,
     pub delay_ms: AtomicU64,
+    /// While set, a statement waits here.
+    pub held: AtomicBool,
+    /// How many statements have waited because of `held`.
+    pub waited: AtomicUsize,
 }
 
 impl Source for GateSource {
     fn statement(&self) -> Result<Vec<Arc<dyn Table>>, SqlError> {
         let d = self.delay_ms.load(Ordering::SeqCst);
+        // This is a thread of the engine, not a worker of the test's runtime: it may just sleep.
         if d > 0 {
-            // Hands the worker's queued tasks to another thread while this one waits.
-            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(d)));
+            std::thread::sleep(Duration::from_millis(d));
+        }
+        if self.held.load(Ordering::SeqCst) {
+            self.waited.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(60);
+            while self.held.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         self.inner.statement()
     }
@@ -377,6 +388,8 @@ async fn launch(
     let gate = Arc::new(GateSource {
         inner: source.clone(),
         delay_ms: AtomicU64::new(0),
+        held: AtomicBool::new(false),
+        waited: AtomicUsize::new(0),
     });
     let mut config = WireConfig::new(Sql::new(gate.clone(), limits));
     tune(&mut config);

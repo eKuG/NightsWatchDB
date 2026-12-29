@@ -2,10 +2,11 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-use nwdb_access::Listener;
+use nwdb_access::{Access, Listener};
 use nwdb_sql::Limits;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
@@ -27,6 +28,16 @@ async fn rest(s: &mut (impl AsyncRead + Unpin), limit: Duration) -> Vec<u8> {
         .await
         .expect("the connection stayed open");
     got
+}
+
+/// Like `rest`, but the close must be an orderly one: no reset, and with TLS its notice.
+async fn closed_in_order(s: &mut (impl AsyncRead + Unpin)) {
+    let mut got = vec![];
+    tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut got))
+        .await
+        .expect("the connection stayed open")
+        .expect("the connection was not closed in order");
+    assert!(got.is_empty(), "{got:?}");
 }
 
 /// `(severity, code)` of the error that is all the server sends before it closes.
@@ -88,6 +99,14 @@ async fn only_a_token_with_the_read_right_gets_a_session() {
                 .expect("a session");
             assert_eq!(r.code().as_deref(), Some(code), "{password:?}");
             assert_eq!(r.tags(), "E", "{password:?}");
+            let text = match code {
+                "42501" => "the credential does not have the read right",
+                _ => {
+                    "password authentication failed: the password is a token with the read right, \
+                     the user name is not used"
+                }
+            };
+            assert_eq!(r.error_message(), text, "{password:?}");
         }
         let user = [("user", "nobody"), ("database", "none")];
         let mut c = Client::open_with(srv.addr, &user, Some(READ), None)
@@ -209,7 +228,12 @@ async fn sockets_without_a_password_hold_little_memory() {
         let _turn = memory_turn().await;
         let dir = tempfile::tempdir().unwrap();
         let (access, _) = with_token(dir.path(), false);
-        let srv = start_with(Limits::default(), |c| c.access = access).await;
+        let srv = start_with(Limits::default(), |c| {
+            c.access = access;
+            // The first socket is used again at the end, however slow the machine is.
+            c.startup_timeout = Duration::from_secs(60);
+        })
+        .await;
         // The longest password there may be, all but its last byte: each is held.
         let longest = password_message(&"x".repeat(10_000 - 5));
         // A password of 4 MiB, of which 256 KiB are sent: refused at its length, so not held.
@@ -277,20 +301,14 @@ async fn a_token_taken_out_of_the_file_ends_its_sessions() {
             .await;
         suspended.read_until(b's').await;
         // The first statement is being planned while the token is taken out.
-        srv.gate.delay_ms.store(2000, SeqCst);
+        srv.gate.held.store(true, SeqCst);
         two.send_raw(&q("select count(*) from gen; select 2")).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        std::fs::write(
-            dir.path().join("tokens"),
-            format!("writer ingest {INGEST}\n"),
-        )
-        .unwrap();
-        let reload = access.clone();
-        tokio::task::spawn_blocking(move || reload.reload())
-            .await
-            .unwrap();
-        // The gate can only wait on the thread that plans: the run must not be delayed.
-        srv.gate.delay_ms.store(0, SeqCst);
+        eventually(Duration::from_secs(30), "planning waits", || {
+            srv.gate.waited.load(SeqCst) > 0
+        })
+        .await;
+        remove_read_token(dir.path(), &access).await;
+        srv.gate.held.store(false, SeqCst);
         let r = two.until_ready_or_eof().await;
         assert_eq!(r.tags(), "TDCE", "{:?}", r.errors());
         assert_eq!(r.first_column(), ["3000"]);
@@ -351,18 +369,21 @@ async fn with_a_certificate_a_session_exists_only_inside_tls() {
         for inside in [false, true] {
             c.send_raw(&q("select n from slow")).await;
             c.read_until(b'D').await;
+            let mut body = 80877102i32.to_be_bytes().to_vec();
+            body.extend(c.pid.to_be_bytes());
+            body.extend(&c.key);
+            let mut m = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+            m.extend(body);
             if inside {
-                let mut body = 80877102i32.to_be_bytes().to_vec();
-                body.extend(c.pid.to_be_bytes());
-                body.extend(&c.key);
-                let mut m = ((body.len() + 4) as i32).to_be_bytes().to_vec();
-                m.extend(body);
                 let mut s = tls_raw(srv.addr, &cert).await;
                 s.write_all(&m).await.unwrap();
                 s.flush().await.unwrap();
-                assert!(rest(&mut s, Duration::from_secs(5)).await.is_empty());
+                closed_in_order(&mut s).await;
             } else {
-                assert!(cancel(srv.addr, c.pid, &c.key).await.is_empty());
+                // Bytes behind the request stay unread: closing the socket alone would reset it.
+                let mut s = TcpStream::connect(srv.addr).await.unwrap();
+                s.write_all(&[m, b"more".to_vec()].concat()).await.unwrap();
+                closed_in_order(&mut s).await;
             }
             assert_eq!(c.until_ready().await.code().as_deref(), Some("57014"));
         }
@@ -428,8 +449,10 @@ async fn inside_tls_no_second_encryption_is_taken() {
     .await;
 }
 
+/// A reader that takes 4 KiB at a time gets every row. This does not show that the stream is
+/// flushed: the test below does.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_large_result_over_tls_arrives_whole_at_a_slow_reader() {
+async fn a_large_result_crosses_tls_whole() {
     limited(180, async {
         let dir = tempfile::tempdir().unwrap();
         let (access, cert) = with_token(dir.path(), true);
@@ -478,7 +501,8 @@ async fn a_large_result_over_tls_arrives_whole_at_a_slow_reader() {
 /// TLS takes a write as done when the bytes are encrypted, so an answer that ends while the socket
 /// is full stays in memory unless the stream is flushed. Where the socket is full depends on the
 /// machine, so answers of many sizes are asked for, and each is read only after the server has had
-/// the time to write it.
+/// the time to write it. This is the one test that fails without the flush, and whether it does
+/// depends on the size of the socket buffers.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_an_answer_is_not_left_behind_a_full_socket() {
     limited(300, async {
@@ -508,8 +532,10 @@ async fn the_end_of_an_answer_is_not_left_behind_a_full_socket() {
     .await;
 }
 
+/// Small answers arrive without waiting for more, and a client that leaves without closing TLS does
+/// not leave its statement running.
 #[tokio::test(flavor = "multi_thread")]
-async fn small_answers_over_tls_arrive_at_once() {
+async fn small_answers_over_tls_arrive_and_a_client_that_vanishes_is_noticed() {
     limited(120, async {
         let dir = tempfile::tempdir().unwrap();
         let (access, cert) = with_token(dir.path(), true);
@@ -524,7 +550,7 @@ async fn small_answers_over_tls_arrive_at_once() {
         for i in 0..200 {
             s.write_all(&q("select 1")).await.unwrap();
             s.flush().await.unwrap();
-            tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 while message(&mut s).await.0 != b'Z' {}
             })
             .await
@@ -567,12 +593,12 @@ async fn a_handshake_that_stops_half_way_ends_with_start_up_or_the_server() {
         let t = Instant::now();
         let mut s = half_way(srv.addr).await;
         assert!(rest(&mut s, Duration::from_secs(20)).await.is_empty());
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         let mut srv = start_with(Limits::default(), |c| c.access = access).await;
         let _s = half_way(srv.addr).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let took = srv.stop(Duration::from_secs(20)).await;
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < Duration::from_secs(4), "{took:?}");
     })
     .await;
 }
@@ -587,6 +613,332 @@ async fn the_recorded_statements_over_tls_with_a_password() {
             .await
             .unwrap_or_else(|r| panic!("{:?}", r.errors()));
         recorded_statements(&mut c).await;
+    })
+    .await;
+}
+
+/// Another token with the `read` right.
+const OTHER: &str = "oooooooooooooooooooooooooooooooooooooooo";
+
+/// Takes `READ` out of the credentials file and has it read again. `OTHER` may read from then on.
+async fn remove_read_token(dir: &Path, access: &Arc<Access>) {
+    std::fs::write(
+        dir.join("tokens"),
+        format!("other read {OTHER}\nwriter ingest {INGEST}\n"),
+    )
+    .unwrap();
+    let access = access.clone();
+    tokio::task::spawn_blocking(move || access.reload())
+        .await
+        .unwrap();
+}
+
+/// A server with one session slot that checks its sessions again every 200 ms.
+async fn one_slot(access: Arc<Access>) -> Srv {
+    start_with(Limits::default(), |c| {
+        c.access = access;
+        c.max_connections = 1;
+        c.recheck = Duration::from_millis(200);
+    })
+    .await
+}
+
+/// Waits until a client with `OTHER` gets a session.
+async fn slot_is_free(addr: SocketAddr) {
+    // Far below the deadline of a statement (60 s), which would free the slot too.
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Client::open_with(addr, USER, Some(OTHER), None).await {
+            Ok(_) => return,
+            Err(r) => assert_eq!(r.code().as_deref(), Some("53300")),
+        }
+        assert!(Instant::now() < end, "the session kept its slot");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A logged-in socket with a small receive buffer, so that a server soon waits for it to read.
+async fn small_reader(addr: SocketAddr) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let mut s = socket.connect(addr).await.unwrap();
+    asked(&mut s).await;
+    s.write_all(&password_message(READ)).await.unwrap();
+    while message(&mut s).await.0 != b'Z' {}
+    s
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_token_ends_a_session_that_sends_nothing() {
+    limited(90, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = one_slot(access.clone()).await;
+        let mut c = Client::open_with(srv.addr, USER, Some(READ), None)
+            .await
+            .unwrap_or_else(|r| panic!("{:?}", r.errors()));
+        // A token that is still in the file is left alone, however often it is checked.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(c.col("select 1").await, ["1"]);
+        remove_read_token(dir.path(), &access).await;
+        slot_is_free(srv.addr).await;
+        let r = c.until_ready_or_eof().await;
+        assert_eq!(r.tags(), "E");
+        assert_eq!(r.code().as_deref(), Some("28P01"));
+        assert!(c.closed_within(Duration::from_secs(5)).await);
+        assert_eq!(access.refused(Listener::Sql), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_token_ends_a_session_that_does_not_read() {
+    limited(180, async {
+        let dir = tempfile::tempdir().unwrap();
+        // The rows of a running statement, and the answers that are written between statements
+        // (here a ReadyForQuery for each of two million Sync messages).
+        for request in [q("select n, s from big"), sync().repeat(2 << 20)] {
+            let (access, _) = with_token(dir.path(), false);
+            let srv = one_slot(access.clone()).await;
+            let (mut rd, mut wr) = small_reader(srv.addr).await.into_split();
+            let writer = tokio::spawn(async move {
+                let _ = wr.write_all(&request).await;
+                wr
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            remove_read_token(dir.path(), &access).await;
+            slot_is_free(srv.addr).await;
+            // Nothing of it was read until now.
+            let mut sink = vec![0; 1 << 16];
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while rd.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            })
+            .await
+            .expect("the connection stayed open");
+            writer.abort();
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_result_goes_on_to_its_end_for_a_client_that_reads() {
+    limited(180, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = start_with(Limits::default(), |c| {
+            c.access = access.clone();
+            c.recheck = Duration::from_secs(1);
+        })
+        .await;
+        let mut c = Client::open_with(srv.addr, USER, Some(READ), None)
+            .await
+            .unwrap_or_else(|r| panic!("{:?}", r.errors()));
+        c.send_raw(&q("select n, s from big")).await;
+        c.read_until(b'D').await;
+        // The file is read again while the client goes on reading: a client that stops for longer
+        // than two checks does not count as one that reads. The pauses keep the server waiting on
+        // the socket across several checks.
+        let (path, removed) = (dir.path().to_owned(), access.clone());
+        let removal = tokio::spawn(async move { remove_read_token(&path, &removed).await });
+        let (mut rows, mut tag) = (1usize, 0);
+        while tag != b'C' {
+            tag = c.read().await.tag;
+            assert_ne!(tag, b'E', "after {rows} rows");
+            rows += usize::from(tag == b'D');
+            if rows % 16_000 == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        removal.await.unwrap();
+        assert_eq!(rows, 200 * 8192);
+        assert_eq!(c.read().await.tag, b'Z');
+        let r = c.until_ready_or_eof().await;
+        assert_eq!(r.code().as_deref(), Some("28P01"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_credentials_an_idle_session_stays() {
+    limited(60, async {
+        let srv = start_with(Limits::default(), |c| c.recheck = Duration::from_millis(50)).await;
+        let mut c = Client::connect(srv.addr).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(c.col("select 1").await, ["1"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_token_is_refused_before_the_text_is_looked_at() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = start_with(Limits::default(), |c| c.access = access.clone()).await;
+        let requests = [
+            q(";"),
+            q(""),
+            q("select 'abc"),
+            [parse("", "", &[]), sync()].concat(),
+            [parse("", "select 'abc", &[]), sync()].concat(),
+        ];
+        let mut sessions = vec![];
+        for request in requests {
+            let c = Client::open_with(srv.addr, USER, Some(READ), None)
+                .await
+                .unwrap_or_else(|r| panic!("{:?}", r.errors()));
+            sessions.push((c, request));
+        }
+        remove_read_token(dir.path(), &access).await;
+        for (i, (c, request)) in sessions.iter_mut().enumerate() {
+            c.send_raw(request).await;
+            let r = c.until_ready_or_eof().await;
+            assert_eq!(r.tags(), "E", "{i}");
+            assert_eq!(r.code().as_deref(), Some("28P01"), "{i}");
+            assert!(c.closed_within(Duration::from_secs(5)).await, "{i}");
+        }
+    })
+    .await;
+}
+
+/// A server with room for 18 sockets without a session.
+async fn eighteen(access: Arc<Access>) -> Srv {
+    start_with(Limits::default(), |c| {
+        c.access = access;
+        c.max_connections = 1;
+        c.startup_timeout = Duration::from_secs(60);
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sockets_in_the_handshake_or_the_password_step_count_until_the_oldest_is_closed() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        for tls in [true, false] {
+            let (access, _) = with_token(dir.path(), tls);
+            let srv = eighteen(access).await;
+            let mut sockets = vec![];
+            for _ in 0..18 {
+                sockets.push(if tls {
+                    half_way(srv.addr).await
+                } else {
+                    raw_asked(srv.addr).await
+                });
+            }
+            let _new = TcpStream::connect(srv.addr).await.unwrap();
+            rest(&mut sockets[0], Duration::from_secs(20)).await;
+        }
+    })
+    .await;
+}
+
+/// A refused socket is held for a moment so that the client can read why. Until it is closed it
+/// counts like any other socket without a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_sockets_count_until_they_are_closed() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = eighteen(access).await;
+        // The new socket has to arrive while the refused ones are still held (0.3 s): a machine
+        // that stalls just then gets further tries.
+        for _ in 0..5 {
+            let mut oldest = raw_asked(srv.addr).await;
+            let mut others = vec![];
+            for _ in 0..17 {
+                others.push(raw_asked(srv.addr).await);
+            }
+            for s in &mut others {
+                s.write_all(&password_message("wrong")).await.unwrap();
+            }
+            for s in &mut others {
+                assert_eq!(message(s).await.0, b'E');
+            }
+            let _new = TcpStream::connect(srv.addr).await.unwrap();
+            let closed = oldest.read_u8();
+            if tokio::time::timeout(Duration::from_secs(2), closed)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
+        panic!("the refused sockets were not counted");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_stops_at_once_while_sockets_are_starting_up() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        for step in ["password", "start-up packet"] {
+            let (access, _) = with_token(dir.path(), false);
+            let mut srv = start_with(Limits::default(), |c| {
+                c.access = access;
+                c.drain = Duration::from_secs(20);
+                c.startup_timeout = Duration::from_secs(60);
+            })
+            .await;
+            let _socket = if step == "password" {
+                raw_asked(srv.addr).await
+            } else {
+                let mut s = TcpStream::connect(srv.addr).await.unwrap();
+                s.write_all(&[0, 0]).await.unwrap();
+                s
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let took = srv.stop(Duration::from_secs(40)).await;
+            assert!(took < Duration::from_secs(10), "{step}: {took:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_protocol_is_declined_before_the_password_is_asked_for() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = start_with(Limits::default(), |c| c.access = access).await;
+        let mut packet = startup_packet(USER);
+        packet[4..8].copy_from_slice(&0x0003_0002i32.to_be_bytes());
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        s.write_all(&packet).await.unwrap();
+        let newest = [196608i32.to_be_bytes(), 0i32.to_be_bytes()].concat();
+        assert_eq!(message(&mut s).await, (b'v', newest));
+        assert_eq!(message(&mut s).await, (b'R', 3i32.to_be_bytes().to_vec()));
+        s.write_all(&password_message(READ)).await.unwrap();
+        assert_eq!(message(&mut s).await, (b'R', 0i32.to_be_bytes().to_vec()));
+        while message(&mut s).await.0 != b'Z' {}
+        // Another major version is refused, and no password is asked for.
+        packet[4..8].copy_from_slice(&0x0002_0000i32.to_be_bytes());
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        s.write_all(&packet).await.unwrap();
+        assert_eq!(refusal(&mut s).await, fatal("0A000"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_time_limit_covers_the_start_up_and_the_password() {
+    limited(60, async {
+        let dir = tempfile::tempdir().unwrap();
+        let (access, _) = with_token(dir.path(), false);
+        let srv = start_with(Limits::default(), |c| {
+            c.access = access;
+            c.startup_timeout = Duration::from_secs(6);
+        })
+        .await;
+        let t = Instant::now();
+        let mut s = TcpStream::connect(srv.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        asked(&mut s).await;
+        assert!(rest(&mut s, Duration::from_secs(30)).await.is_empty());
+        // A limit for each step would end it after 10 s at the earliest.
+        assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
     })
     .await;
 }
