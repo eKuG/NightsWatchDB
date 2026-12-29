@@ -23,6 +23,11 @@ use tokio::signal::unix::{SignalKind, signal};
 /// not hold the exit.
 const LAST_LINES: Duration = Duration::from_secs(2);
 
+/// How long a panic waits for the lines that were given before it. Standard
+/// error that works takes them in far less; one that nobody reads costs each
+/// panic this much and no more.
+const EARLIER_LINES: Duration = Duration::from_millis(100);
+
 /// Waits for the last lines when it is dropped.
 struct LastLines;
 
@@ -41,8 +46,9 @@ fn panicked(info: &PanicHookInfo<'_>) {
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
     // A panic can also end the process as soon as this returns, so the lines
-    // are waited for, but not behind others that nobody reads.
-    let mut wait = lines.flush(Duration::ZERO);
+    // are waited for, but not behind others that nobody reads. Those that are
+    // still there after a moment are such.
+    let mut wait = lines.flush(EARLIER_LINES);
     lines.say(format_args!("\nthread '{name}' {info}"));
     wait = wait && lines.flush(LAST_LINES);
     let rest = if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {

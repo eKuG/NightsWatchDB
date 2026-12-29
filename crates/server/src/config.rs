@@ -1,11 +1,6 @@
 //! Command-line and environment settings, parsed by hand: three options do
 //! not justify a parser crate.
 
-#![cfg_attr(
-    not(test),
-    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
-)]
-
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -267,9 +262,11 @@ pub fn parse(
             },
         }
     };
-    let addr = |s: String, what: &str| {
-        s.parse::<SocketAddr>()
-            .map_err(|e| format!("{what} `{s}` is not an IP:PORT address: {e}"))
+    let addr = |s: String, flag: &str, what: &str| {
+        s.parse::<SocketAddr>().map_err(|e| {
+            let value = value(&s, flag);
+            format!("{what} {value} is not an IP:PORT address: {e}")
+        })
     };
     // Unlike the other addresses, an empty flag or variable turns this one off.
     // A build without the `sql` feature has it off unless it is given.
@@ -284,25 +281,37 @@ pub fn parse(
             },
         };
     let pg_addr = match pg_text {
-        None if cfg!(feature = "sql") => Some(addr("127.0.0.1:4322".into(), "PostgreSQL address")?),
+        None if cfg!(feature = "sql") => Some(addr(
+            "127.0.0.1:4322".into(),
+            "--pg-addr",
+            "PostgreSQL address",
+        )?),
         None => None,
         Some(t) if t.is_empty() => None,
-        Some(t) => Some(addr(t, "PostgreSQL address")?),
+        Some(t) => Some(addr(t, "--pg-addr", "PostgreSQL address")?),
     };
     // A flag is parsed as given, so `--retention ""` is an error; an empty
     // variable counts as unset, like the others.
-    let duration =
-        |flag: Option<String>, var: &str, what: &str| -> Result<Option<Duration>, String> {
-            match flag {
-                Some(v) => Ok(Some(parse_duration(&v, what)?)),
-                None => match pick(None, var, "")?.as_str() {
-                    "" => Ok(None),
-                    v => Ok(Some(parse_duration(v, what)?)),
-                },
-            }
-        };
-    let retention = duration(retention, "NWDB_RETENTION", "retention")?;
-    let compaction_quiet = duration(quiet, "NWDB_COMPACTION_QUIET", "compaction quiet period")?;
+    let duration = |given: Option<String>,
+                    flag: &str,
+                    var: &str,
+                    what: &str|
+     -> Result<Option<Duration>, String> {
+        match given {
+            Some(v) => Ok(Some(parse_duration(&v, flag, what)?)),
+            None => match pick(None, var, "")?.as_str() {
+                "" => Ok(None),
+                v => Ok(Some(parse_duration(v, flag, what)?)),
+            },
+        }
+    };
+    let retention = duration(retention, "--retention", "NWDB_RETENTION", "retention")?;
+    let compaction_quiet = duration(
+        quiet,
+        "--compaction-quiet",
+        "NWDB_COMPACTION_QUIET",
+        "compaction quiet period",
+    )?;
     let switch = |flag: bool, var: &str| -> Result<bool, String> {
         if flag {
             return Ok(true);
@@ -310,28 +319,50 @@ pub fn parse(
         match pick(None, var, "false")?.as_str() {
             "1" | "true" => Ok(true),
             "0" | "false" => Ok(false),
-            other => Err(format!("{var} `{other}` is not one of 1, true, 0, false")),
+            other => {
+                let value = value(other, var);
+                Err(format!("{var} {value} is not one of 1, true, 0, false"))
+            }
         }
     };
     // A flag is parsed as given; an empty variable counts as unset.
-    let bytes = |flag: Option<String>, var: &str, what: &str| -> Result<Option<u64>, String> {
-        let text = match flag {
-            Some(v) => v,
-            None => match pick(None, var, "")?.as_str() {
-                "" => return Ok(None),
-                v => v.to_owned(),
-            },
+    let bytes =
+        |given: Option<String>, flag: &str, var: &str, what: &str| -> Result<Option<u64>, String> {
+            let text = match given {
+                Some(v) => v,
+                None => match pick(None, var, "")?.as_str() {
+                    "" => return Ok(None),
+                    v => v.to_owned(),
+                },
+            };
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "{what} {} is not a whole number",
+                    value(&text, flag)
+                ));
+            }
+            text.parse()
+                .map(Some)
+                .map_err(|_| format!("{what} {} is too large", value(&text, flag)))
         };
-        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{what} `{text}` is not a whole number"));
-        }
-        text.parse()
-            .map(Some)
-            .map_err(|_| format!("{what} `{text}` is too large"))
-    };
-    let local_bytes = bytes(local_bytes, "NWDB_LOCAL_BYTES", "local bytes")?;
-    let store_cache_bytes = bytes(cache_bytes, "NWDB_STORE_CACHE_BYTES", "store cache bytes")?;
-    let graph_max_spans = bytes(graph_spans, "NWDB_GRAPH_MAX_SPANS", "graph max spans")?;
+    let local_bytes = bytes(
+        local_bytes,
+        "--local-bytes",
+        "NWDB_LOCAL_BYTES",
+        "local bytes",
+    )?;
+    let store_cache_bytes = bytes(
+        cache_bytes,
+        "--store-cache-bytes",
+        "NWDB_STORE_CACHE_BYTES",
+        "store cache bytes",
+    )?;
+    let graph_max_spans = bytes(
+        graph_spans,
+        "--graph-max-spans",
+        "NWDB_GRAPH_MAX_SPANS",
+        "graph max spans",
+    )?;
     if graph_max_spans == Some(0) {
         return Err("graph max spans must be at least 1".to_owned());
     }
@@ -391,9 +422,10 @@ pub fn parse(
             "--no-auth (NWDB_NO_AUTH) contradicts the credentials that are given".to_owned(),
         );
     }
-    let max_series = bytes(series, "NWDB_MAX_SERIES", "max series")?;
+    let max_series = bytes(series, "--max-series", "NWDB_MAX_SERIES", "max series")?;
     let max_series_per_metric = bytes(
         series_per_metric,
+        "--max-series-per-metric",
         "NWDB_MAX_SERIES_PER_METRIC",
         "max series per metric",
     )?;
@@ -418,9 +450,14 @@ pub fn parse(
         data_dir: pick(data_dir, "NWDB_DATA_DIR", "./data")?.into(),
         otlp_grpc_addr: addr(
             pick(otlp, "NWDB_OTLP_GRPC_ADDR", "127.0.0.1:4317")?,
+            "--otlp-grpc-addr",
             "OTLP gRPC address",
         )?,
-        api_addr: addr(pick(api, "NWDB_API_ADDR", "127.0.0.1:4320")?, "API address")?,
+        api_addr: addr(
+            pick(api, "NWDB_API_ADDR", "127.0.0.1:4320")?,
+            "--api-addr",
+            "API address",
+        )?,
         pg_addr,
         accept_lost_log: switch(accept_lost_log, "NWDB_ACCEPT_LOST_LOG")?,
         retention,
@@ -444,12 +481,23 @@ fn shown(arg: &str) -> String {
     }
 }
 
+/// How a message shows a value that is wrong. A token has at least 32
+/// characters: a value as long may be one that was given in the wrong place, so
+/// it is not repeated, and `name` says which flag or variable has it.
+fn value(text: &str, name: &str) -> String {
+    match text.chars().count() {
+        0..32 => format!("`{text}`"),
+        n => format!("(the value of {name}, {n} characters, not shown)"),
+    }
+}
+
 /// A positive whole number followed by `s`, `m`, `h` or `d`, such as `7d`.
 /// Nothing else is accepted: no sign, no space, no fraction, no zero.
-fn parse_duration(text: &str, what: &str) -> Result<Duration, String> {
+fn parse_duration(text: &str, flag: &str, what: &str) -> Result<Duration, String> {
+    let value = value(text, flag);
     let bad = || {
         format!(
-            "{what} `{text}` is not a positive whole number followed by s, m, h or d \
+            "{what} {value} is not a positive whole number followed by s, m, h or d \
              (for example 7d)"
         )
     };
@@ -470,7 +518,7 @@ fn parse_duration(text: &str, what: &str) -> Result<Duration, String> {
     }
     n.checked_mul(unit)
         .map(Duration::from_secs)
-        .ok_or_else(|| format!("{what} `{text}` is too large"))
+        .ok_or_else(|| format!("{what} {value} is too large"))
 }
 
 #[cfg(test)]
@@ -868,6 +916,69 @@ mod tests {
                 format!("argument {shown} is not valid UTF-8")
             );
         }
+    }
+
+    /// Every message about a value that is wrong. One of 31 characters is
+    /// repeated, one of 32 is not: the message names its flag instead.
+    #[test]
+    fn a_wrong_value_that_may_be_a_token_is_not_repeated() {
+        let duration = "is not a positive whole number followed by s, m, h or d (for example 7d)";
+        let addr = "is not an IP:PORT address: invalid socket address syntax";
+        let number = "is not a whole number";
+        let large = "is too large";
+        let switch = "is not one of 1, true, 0, false";
+        let (x, y) = ("x", "9");
+        // The digit fills the value up, `s` makes a number a duration.
+        for (name, what, fill, unit, why) in [
+            ("--otlp-grpc-addr", "OTLP gRPC address", x, "", addr),
+            ("--api-addr", "API address", x, "", addr),
+            ("--pg-addr", "PostgreSQL address", x, "", addr),
+            ("--local-bytes", "local bytes", x, "", number),
+            ("--local-bytes", "local bytes", y, "", large),
+            ("--store-cache-bytes", "store cache bytes", x, "", number),
+            ("--graph-max-spans", "graph max spans", x, "", number),
+            ("--max-series", "max series", y, "", large),
+            (
+                "--max-series-per-metric",
+                "max series per metric",
+                x,
+                "",
+                number,
+            ),
+            ("--retention", "retention", x, "", duration),
+            ("--retention", "retention", y, "s", duration),
+            (
+                "--compaction-quiet",
+                "compaction quiet period",
+                x,
+                "s",
+                duration,
+            ),
+            ("NWDB_NO_AUTH", "NWDB_NO_AUTH", x, "", switch),
+            ("NWDB_TAKE_OVER", "NWDB_TAKE_OVER", y, "", switch),
+        ] {
+            let error = |text: &str| {
+                let Some(flag) = name.strip_prefix("--") else {
+                    return config(&[], &[(name, text)]).unwrap_err();
+                };
+                let error = config(&[&format!("{name}={text}")], &[]).unwrap_err();
+                let var = format!("NWDB_{}", flag.replace('-', "_").to_uppercase());
+                assert_eq!(config(&[], &[(&var, text)]).unwrap_err(), error);
+                error
+            };
+            let text = |n: usize| fill.repeat(n - unit.len()) + unit;
+            let short = text(31);
+            assert_eq!(error(&short), format!("{what} `{short}` {why}"));
+            let shown = format!("(the value of {name}, 32 characters, not shown)");
+            assert_eq!(error(&text(32)), format!("{what} {shown} {why}"));
+        }
+        // A duration whose number fits and whose seconds do not.
+        let zeros = |n: usize| format!("{}307445734561825861d", "0".repeat(n));
+        let short = zeros(12);
+        let error = |text: &str| config(&["--retention", text], &[]).unwrap_err();
+        assert_eq!(error(&short), format!("retention `{short}` {large}"));
+        let shown = "(the value of --retention, 32 characters, not shown)";
+        assert_eq!(error(&zeros(13)), format!("retention {shown} {large}"));
     }
 
     #[test]

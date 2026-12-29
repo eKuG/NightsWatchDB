@@ -206,20 +206,25 @@ async fn guard(
     // upstream, or none at all, must not get a 421. It needs no token either.
     if req.uri().path() == "/healthz" {
         let mut response = next.run(req).await;
-        // Frees the connection's place sooner, no more. What bounds a client
-        // that asks again and again is that its connection stays new, so that
-        // it ends at the limit for the first request.
+        // No answer that was given without a look at the token keeps the
+        // connection: it would hold its place for as long as such requests
+        // come. The answers of the library to what is no request (400, 414,
+        // 431) end the connection too.
         if g.access.required() {
             close(&mut response);
         }
         return response;
     }
     if !g.hosts.allows(req.headers().get(HOST)) {
-        return ApiError::new(
+        let mut response = ApiError::new(
             StatusCode::MISDIRECTED_REQUEST,
             "the Host header is not one this server answers to; see --api-allowed-hosts",
         )
         .into_response();
+        if g.access.required() {
+            close(&mut response);
+        }
+        return response;
     }
     let post = req.method() == Method::POST;
     let right = if post { Right::Ingest } else { Right::Read };
@@ -227,17 +232,17 @@ async fn guard(
     let check = g
         .access
         .check(token.as_deref(), right, Listener::Api, peer.addr);
-    if let Err(why) = check {
-        return refused(why, right, post);
-    }
+    let pass = match check {
+        Ok(pass) => pass,
+        Err(why) => return refused(why, right, post),
+    };
     // Before the slot is awaited: the wait does not count against the
-    // connection.
-    if !peer.accepted() {
-        let mut response = ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the connection is being closed: it had no accepted request in time; retry",
-        )
-        .into_response();
+    // connection. A connection answers one request at a time, so the last
+    // accepted one is the one that is open, and nothing else counts it.
+    let accepted = peer.accept(g.access.required().then_some(pass));
+    if accepted.is_none() {
+        let mut response =
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, serve::CLOSING).into_response();
         close(&mut response);
         return response;
     }
@@ -742,6 +747,7 @@ async fn stats(State(api): State<Api>) -> Response {
     body["auth_refused_api"] = api.access.refused(Listener::Api).into();
     body["auth_refused_sql"] = api.access.refused(Listener::Sql).into();
     body["tls_handshakes_failed"] = api.access.handshakes_failed().into();
+    body["operator_lines_dropped"] = nwdb_core::operator_lines().dropped().into();
     for (name, n) in api.series.fields() {
         body[name] = n.into();
     }

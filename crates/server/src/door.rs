@@ -86,7 +86,7 @@ pub const DECODE_FIXED: usize = 64 * 1024;
 /// Those frames state their size. A frame without one that sets a large window
 /// also has an output buffer of the window and two blocks, about 8.6 MiB,
 /// while it is expanded. That is not added here: such a frame is charged for at
-/// least [`UNSIZED_FLOOR`] bytes, the factor times that is more than the buffer
+/// least `UNSIZED_FLOOR` bytes, the factor times that is more than the buffer
 /// and the output together, and the buffer is freed before decoding. A
 /// decoding pool small enough to cut the claim below the floor (under about
 /// 9 MiB) does not have that margin.
@@ -797,17 +797,17 @@ pub(crate) async fn handle(
             return Ok(reply(Err(fail)));
         }
     };
-    if !peer.accepted() {
-        let why = "the connection is being closed: it had no accepted call in time; retry";
-        return Ok(reply(Err(Fail::new(UNAVAILABLE, why))));
-    }
-    if access.required() {
-        peer.keep(pass);
-    }
+    let Some(token) = peer.accept(access.required().then_some(pass)) else {
+        return Ok(reply(Err(Fail::new(UNAVAILABLE, serve::CLOSING))));
+    };
     if let Some(signal) = arrow::route(&shared, &req) {
-        return Ok(arrow::serve(shared, req, signal).await);
+        return Ok(arrow::serve(shared, req, signal, token).await);
     }
-    Ok(reply(export(&shared, req).await))
+    // A unary call is not told that its token is gone: it ends soon by itself.
+    let answer = reply(export(&shared, req).await);
+    // Until here the call counts as open.
+    drop(token);
+    Ok(answer)
 }
 
 /// A profiles sender may leave the version header out; if it sends it, it is

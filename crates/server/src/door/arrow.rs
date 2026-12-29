@@ -54,6 +54,8 @@ const STORE_PAUSE: Duration = Duration::from_millis(50);
 /// before it looks again.
 const ROOM_PAUSE: Duration = Duration::from_millis(50);
 const IDLE: &str = "no message within arrow_idle_timeout";
+const TOKEN: &str = "the token of this stream is no longer valid; open a new one with a valid \
+                     token and send the batches without a status again";
 const DICTS_LIMIT: &str = "the Arrow streams' dictionaries (arrow_dictionary_bytes)";
 
 /// The signal of an Arrow stream, or `None` when `req` is not one.
@@ -72,10 +74,13 @@ pub(super) fn route(shared: &Shared, req: &Request<Incoming>) -> Option<Signal> 
 /// has a status to send gets a trailers-only reply. When every place among
 /// the open streams is taken, the stream that has owed no status the longest
 /// is asked to end, and this one waits for a place up to `budget_wait`.
+/// `token` is told when the token of the call is no longer valid; it is kept
+/// until the stream has ended.
 pub(super) async fn serve(
     shared: Arc<Shared>,
     req: Request<Incoming>,
     signal: Signal,
+    token: Arc<Notify>,
 ) -> Response<Reply> {
     let enc = match encoding_of(&req) {
         Ok(enc) => enc,
@@ -103,7 +108,8 @@ pub(super) async fn serve(
         }
     };
     let (head, response) = oneshot::channel();
-    tokio::spawn(run(shared, req.into_body(), signal, enc, open, head));
+    let body = req.into_body();
+    tokio::spawn(run(shared, body, signal, enc, open, head, token));
     response
         .await
         .unwrap_or_else(|_| reply(Err(Fail::new(INTERNAL, "the stream ended without a reply"))))
@@ -141,6 +147,7 @@ async fn run(
     enc: Encoding,
     open: OwnedSemaphorePermit,
     head: oneshot::Sender<Response<Reply>>,
+    token: Arc<Notify>,
 ) {
     let otap = match signal {
         Signal::Traces(_) => nwdb_otap::Signal::Traces,
@@ -194,6 +201,10 @@ async fn run(
             ), &counts.ended_stopped),
             () = live.end.notified() => {
                 break (Fail::new(UNAVAILABLE, live.why()), live.asked_why(&counts));
+            }
+            () = token.notified() => {
+                live.ask(TOKEN);
+                continue;
             }
             read = p.read() => read,
         };

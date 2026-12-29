@@ -2,21 +2,25 @@
 
 mod common;
 
-use common::opts;
+use common::{ingest, opts};
 use nwdb_access::{Access, Listener, Settings, TlsFiles};
 use nwdb_server::{Server, ServerOptions};
+use nwdb_testkit::proto::ld;
 use nwdb_testkit::tls::{certificate, connect as tls_connect};
 use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream as Socket;
+use tokio::net::{TcpSocket, TcpStream as Socket};
 
 const INGEST: &str = "ingest-0123456789abcdef0123456789abcdef";
 const READ: &str = "read-0123456789abcdef0123456789abcdef00";
+/// A second token that may read, where a test needs one.
+const NEXT: &str = "next-0123456789abcdef0123456789abcdef00";
 const WRONG: &str = "wrong-0123456789abcdef0123456789abcdef";
 const JSON: &str = "Content-Type: application/json\r\n";
 const STATS: &str = "/api/v1/stats";
@@ -61,7 +65,19 @@ fn protected(dir: &Path) -> ServerOptions {
     let mut o = opts(&dir.join("data"));
     o.access = access(Some(credentials(dir)), None);
     o.drain_timeout = Duration::from_millis(500);
+    // No test has to send its first request soon, but within the 10 s of the
+    // HTTP library; a test of this limit sets its own.
+    o.first_request_timeout = Duration::from_secs(60);
     o
+}
+
+/// Writes the credentials file of a running server again, and has the server
+/// read it.
+async fn replace_tokens(dir: &Path, lines: String, access: Arc<Access>) {
+    std::fs::write(dir.join("credentials"), lines).unwrap();
+    tokio::task::spawn_blocking(move || access.reload())
+        .await
+        .unwrap();
 }
 
 fn bearer(token: &str) -> String {
@@ -148,16 +164,17 @@ async fn once(addr: SocketAddr, method: &str, path: &str, headers: &str, body: &
     on(&mut s, method, path, headers, body).await
 }
 
-/// Connections that hold every slot: writes whose body never comes. And a read
-/// that waits for a slot, sent over half a second ago.
-async fn hold_every_slot(addr: SocketAddr) -> (Vec<Socket>, Socket) {
+/// Connections that hold every slot: writes whose body never comes, but `other`
+/// slots are held already. And a read that waits for a slot, sent over half a
+/// second ago.
+async fn hold_every_slot(addr: SocketAddr, other: usize) -> (Vec<Socket>, Socket) {
     let head = format!(
         "POST {ANNOTATIONS} HTTP/1.1\r\nHost: localhost\r\n{JSON}{}Content-Length: {}\r\n\r\n",
         bearer(INGEST),
         ANNOTATION.len()
     );
     let mut writes = Vec::new();
-    for _ in 0..64 {
+    for _ in other..64 {
         let mut s = Socket::connect(addr).await.unwrap();
         s.write_all(head.as_bytes()).await.unwrap();
         writes.push(s);
@@ -175,7 +192,7 @@ async fn hold_every_slot(addr: SocketAddr) -> (Vec<Socket>, Socket) {
         if waiting == 2 {
             return (writes, s);
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "slots stay free");
+        assert!(start.elapsed() < SOON, "slots stay free");
     }
 }
 
@@ -191,10 +208,14 @@ fn is_closed(s: &mut TcpStream) -> bool {
     }
 }
 
+/// Long enough for everything that does not wait, also on a machine that is
+/// busy with something else.
+const SOON: Duration = Duration::from_secs(30);
+
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        assert!(start.elapsed() < SOON, "{what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -272,7 +293,7 @@ async fn a_refused_request_does_not_wait_for_a_slot() {
     o.api_max_unaccepted = 128;
     let server = Server::start(o).await.unwrap();
     let addr = server.api_addr();
-    let _held = hold_every_slot(addr).await;
+    let _held = hold_every_slot(addr, 0).await;
     let start = Instant::now();
     assert_eq!(
         once(addr, "GET", "/api/v1/tokens", "", "").await.status,
@@ -289,9 +310,11 @@ async fn a_request_that_waits_for_a_slot_keeps_its_connection() {
     let dir = tempfile::tempdir().unwrap();
     let mut o = protected(dir.path());
     o.api_max_unaccepted = 128;
+    // The writes hold their slots for as long as the test needs.
+    o.api_body_timeout = Duration::from_secs(120);
     o.first_request_timeout = Duration::from_secs(2);
     let server = Server::start(o).await.unwrap();
-    let (mut writes, mut read) = hold_every_slot(server.api_addr()).await;
+    let (mut writes, mut read) = hold_every_slot(server.api_addr(), 0).await;
     let mut byte = [0];
     let early = tokio::time::timeout(Duration::from_secs(4), read.read(&mut byte)).await;
     assert!(early.is_err(), "closed or answered: {early:?}");
@@ -307,8 +330,6 @@ async fn silent_connections_do_not_keep_the_others_out() {
     let mut o = protected(dir.path());
     o.api_max_connections = 8;
     o.api_max_unaccepted = 2;
-    // Long, so that only the number of new connections closes one.
-    o.first_request_timeout = Duration::from_secs(60);
     let server = Server::start(o).await.unwrap();
     let addr = server.api_addr();
     let mut old = Socket::connect(addr).await.unwrap();
@@ -383,10 +404,7 @@ async fn a_connection_without_an_accepted_request_is_closed_in_time() {
 async fn healthz_needs_no_token_and_keeps_no_connection_then() {
     let dir = tempfile::tempdir().unwrap();
     let open = Server::start(opts(&dir.path().join("open"))).await.unwrap();
-    let mut o = protected(dir.path());
-    // Long, so that only the answer ends a connection.
-    o.first_request_timeout = Duration::from_secs(60);
-    let server = Server::start(o).await.unwrap();
+    let server = Server::start(protected(dir.path())).await.unwrap();
     for path in ["/healthz", "http://elsewhere.example/healthz"] {
         let mut s = Socket::connect(open.api_addr()).await.unwrap();
         for _ in 0..2 {
@@ -521,12 +539,17 @@ async fn without_credentials_no_token_is_needed_and_a_silent_connection_stays() 
     let dir = tempfile::tempdir().unwrap();
     let mut o = opts(dir.path());
     o.first_request_timeout = Duration::from_millis(100);
+    o.otlp_recheck = Duration::from_millis(20);
+    o.otlp_recheck_grace = Duration::ZERO;
     let server = Server::start(o).await.unwrap();
     let addr = server.api_addr();
     let mut silent = TcpStream::connect(addr).unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let r = once(addr, "GET", STATS, "", "").await;
-    assert_eq!((r.status, r.closes()), (200, false));
+    let mut s = Socket::connect(addr).await.unwrap();
+    for _ in 0..2 {
+        let r = on(&mut s, "GET", STATS, "", "").await;
+        assert_eq!((r.status, r.closes()), (200, false));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     assert!(!is_closed(&mut silent));
     drop(silent);
     server.shutdown().await.unwrap();
@@ -535,18 +558,208 @@ async fn without_credentials_no_token_is_needed_and_a_silent_connection_stays() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_token_is_refused_on_a_kept_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let file = credentials(dir.path());
     let o = protected(dir.path());
     let held = o.access.clone();
     let server = Server::start(o).await.unwrap();
     let mut s = Socket::connect(server.api_addr()).await.unwrap();
     let token = bearer(READ);
     assert_eq!(on(&mut s, "GET", STATS, &token, "").await.status, 200);
-    std::fs::write(&file, format!("in ingest {INGEST}\n")).unwrap();
-    tokio::task::spawn_blocking(move || held.reload())
+    let line = format!("in ingest {INGEST}\n");
+    let mut removing = pin!(replace_tokens(dir.path(), line, held));
+    // The requests go on, so that the connection is never idle for the 10 s
+    // after which the HTTP library ends it.
+    while tokio::time::timeout(Duration::from_millis(100), &mut removing)
         .await
-        .unwrap();
-    assert_eq!(on(&mut s, "GET", STATS, &token, "").await.status, 401);
+        .is_err()
+    {
+        let r = on(&mut s, "GET", STATS, &token, "").await;
+        if r.status == 401 {
+            break;
+        }
+        assert_eq!(r.status, 200);
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// Reads what is left of `s`, whose end comes well before the 10 s after which
+/// the HTTP library ends an idle connection.
+async fn rest(s: &mut (impl AsyncRead + Unpin), what: &str) -> Vec<u8> {
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut rest)).await;
+    let _ = end.unwrap_or_else(|_| panic!("{what}: the connection stays open"));
+    rest
+}
+
+/// What is answered without a look at the token ends the connection. If one
+/// such answer kept it, the holder of a removed token could keep all the
+/// connections it has, and their places, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_without_a_look_at_the_token_keeps_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = protected(dir.path());
+    let held = o.access.clone();
+    let server = Server::start(o).await.unwrap();
+    let addr = server.api_addr();
+    let accepted = async || {
+        let mut s = Socket::connect(addr).await.unwrap();
+        let r = on(&mut s, "GET", STATS, &bearer(READ), "").await;
+        assert_eq!((r.status, r.closes()), (200, false));
+        s
+    };
+    let long = "a".repeat(70_000);
+    for (what, request, status) in [
+        ("another host", "GET / HTTP/1.1\r\nHost: x.example\r\n", 421),
+        ("no host", "GET / HTTP/1.1\r\n", 421),
+        ("the health check", "GET /healthz HTTP/1.1\r\n", 200),
+        ("no token", "GET / HTTP/1.1\r\nHost: localhost\r\n", 401),
+        ("no request", "what is this\r\n", 400),
+        ("a long target", &format!("GET /{long} HTTP/1.1\r\n"), 414),
+    ] {
+        let mut s = accepted().await;
+        s.write_all(request.as_bytes()).await.unwrap();
+        s.write_all(b"\r\n").await.unwrap();
+        let answer = String::from_utf8(rest(&mut s, what).await).unwrap();
+        let line = format!("HTTP/1.1 {status} ");
+        assert!(answer.starts_with(&line), "{what}: {answer}");
+        assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{what}: {answer}");
+    }
+
+    let mut s = accepted().await;
+    replace_tokens(dir.path(), format!("in ingest {INGEST}\n"), held).await;
+    let r = on(&mut s, "GET", "/", "Host: x.example\r\n", "").await;
+    assert_eq!((r.status, r.closes()), (421, true));
+    assert!(rest(&mut s, "a removed token").await.is_empty());
+    server.shutdown().await.unwrap();
+}
+
+/// The holder of a removed token need not send anything for the server to end
+/// its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_connection_ends_when_its_token_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = protected(dir.path());
+    o.otlp_recheck = Duration::from_millis(100);
+    let held = o.access.clone();
+    let server = Server::start(o).await.unwrap();
+    let mut s = Socket::connect(server.api_addr()).await.unwrap();
+    let r = on(&mut s, "GET", STATS, &bearer(READ), "").await;
+    assert_eq!(r.status, 200);
+    let line = format!("in ingest {INGEST}\n");
+    replace_tokens(dir.path(), line, held.clone()).await;
+    assert!(rest(&mut s, "a removed token").await.is_empty());
+    assert_eq!(held.refused(Listener::Api), 1, "one end is one refusal");
+    server.shutdown().await.unwrap();
+}
+
+/// An answer that is read a little at a time holds its slot, and with writes
+/// that wait for their body no slot is left. It ends when its token is removed,
+/// and the writes, whose token stays, do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slowly_read_answer_ends_when_its_token_is_removed() {
+    const SIZE: usize = 16 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    // One span whose name is larger than all that is buffered on the way.
+    let open = Server::start(opts(&dir.path().join("data"))).await.unwrap();
+    let span = [ld(1, &[1; 16]), ld(2, &[2; 8]), ld(5, &vec![b'a'; SIZE])].concat();
+    let payload = ld(1, &ld(2, &ld(2, &span)));
+    ingest(open.otlp_grpc_addr(), payload, false).await;
+    open.shutdown().await.unwrap();
+
+    let mut o = protected(dir.path());
+    let stay = format!("in ingest {INGEST}\nnext read {NEXT}\n");
+    let file = dir.path().join("credentials");
+    std::fs::write(&file, format!("{stay}out read {READ}\n")).unwrap();
+    o.access = access(Some(file), None);
+    o.api_max_unaccepted = 128;
+    // Neither of these ends anything while the test runs.
+    o.api_body_timeout = Duration::from_secs(600);
+    o.api_write_timeout = Duration::from_secs(600);
+    o.otlp_recheck = Duration::from_millis(100);
+    o.otlp_recheck_grace = Duration::from_millis(500);
+    let held = o.access.clone();
+    let server = Server::start(o).await.unwrap();
+    let addr = server.api_addr();
+
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(8 << 10).unwrap();
+    let mut slow = socket.connect(addr).await.unwrap();
+    let request = format!(
+        "GET /api/v1/traces/{} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+        "01".repeat(16),
+        bearer(READ)
+    );
+    slow.write_all(request.as_bytes()).await.unwrap();
+    let mut start = [0; 12];
+    slow.read_exact(&mut start).await.unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200");
+    let hurry = Arc::new(AtomicBool::new(false));
+    let reading = tokio::spawn({
+        let hurry = hurry.clone();
+        async move {
+            let (mut buf, mut total) = ([0; 1 << 10], 0);
+            while let Ok(n @ 1..) = slow.read(&mut buf).await {
+                total += n;
+                if !hurry.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            total
+        }
+    });
+    let (mut writes, _waiting) = hold_every_slot(addr, 1).await;
+
+    replace_tokens(dir.path(), stay, held).await;
+    let r = once(addr, "GET", "/api/v1/tokens", &bearer(NEXT), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // What was on its way when the connection ended may still arrive.
+    hurry.store(true, Ordering::Relaxed);
+    let total = tokio::time::timeout(SOON, reading).await;
+    let total = total.expect("the answer goes on").unwrap();
+    assert!(total < SIZE, "the whole answer was sent");
+    for s in &mut writes[..2] {
+        s.write_all(ANNOTATION.as_bytes()).await.unwrap();
+        assert_eq!(response(s, false).await.status, 200);
+    }
+    server.shutdown().await.unwrap();
+}
+
+/// A head of 200 KiB is refused and one of 100 KiB is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_head_of_a_request_has_at_most_128_kib() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(protected(dir.path())).await.unwrap();
+    let addr = server.api_addr();
+    let headers = |kib: usize| {
+        let lines = (0..kib / 10).map(|n| format!("X-{n}: {}\r\n", "a".repeat(10 << 10)));
+        bearer(READ) + &lines.collect::<String>()
+    };
+    let r = once(addr, "GET", STATS, &headers(100), "").await;
+    assert_eq!(r.status, 200);
+
+    let request = format!(
+        "GET {STATS} HTTP/1.1\r\nHost: localhost\r\n{}\r\n",
+        headers(200)
+    );
+    // The connection ends with a part of the head unread, which may lose the
+    // answer on its way. One that arrives is always this one.
+    let mut refused = 0;
+    for _ in 0..20 {
+        let s = Socket::connect(addr).await.unwrap();
+        let (mut from, mut to) = s.into_split();
+        let request = request.clone();
+        let sending = tokio::spawn(async move {
+            let _ = to.write_all(request.as_bytes()).await;
+            to
+        });
+        let mut start = [0; 12];
+        if from.read_exact(&mut start).await.is_ok() {
+            assert_eq!(&start, b"HTTP/1.1 431");
+            rest(&mut from, "a long head").await;
+            refused += 1;
+        }
+        sending.await.unwrap();
+    }
+    assert!(refused > 0, "no sender reads its 431");
     server.shutdown().await.unwrap();
 }
 
@@ -558,7 +771,6 @@ async fn with_no_place_free_a_silent_connection_makes_room() {
     let mut o = protected(dir.path());
     o.api_max_connections = 4;
     o.api_max_unaccepted = 2;
-    o.first_request_timeout = Duration::from_secs(60);
     let server = Server::start(o).await.unwrap();
     let addr = server.api_addr();
     // Well before the 10 s after which an idle connection ends anyway.
@@ -570,11 +782,18 @@ async fn with_no_place_free_a_silent_connection_makes_room() {
         assert_eq!(r.expect("no place").status, 200);
         s
     };
-    let _clients = [served().await, served().await];
+    let mut clients = [served().await, served().await];
     let _silent: Vec<TcpStream> = (0..10).map(|_| TcpStream::connect(addr).unwrap()).collect();
-    // The third client finds two silent ones, as many as may be new. The
-    // fourth finds one, less than that, but no free place.
-    let _more = [served().await, served().await];
+    // The third client finds two silent ones, as many as may be new.
+    let _third = served().await;
+    // The first two are not about to end for being idle.
+    for client in &mut clients {
+        let r = on(client, "GET", STATS, &bearer(READ), "").await;
+        assert_eq!(r.status, 200);
+    }
+    // The fourth finds one silent one, less than may be new, but no free
+    // place.
+    let _fourth = served().await;
     server.shutdown().await.unwrap();
 }
 

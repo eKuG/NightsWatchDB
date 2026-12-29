@@ -4,6 +4,13 @@
 //! [`Server::start`] opens the database, binds both listeners and returns
 //! at once; tests start it on port 0 and read the bound addresses back.
 
+// A line for the operator goes through `nwdb_core::say!`, which neither blocks
+// nor panics.
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 mod api;
 pub mod config;
 mod door;
@@ -58,6 +65,9 @@ use tokio::task::JoinHandle;
 
 /// How often [`Server::fatal`] looks at the engine's fatal flag.
 const FATAL_CHECK: Duration = Duration::from_secs(1);
+/// The least of [`ServerOptions::otlp_recheck`] and its grace: at zero every
+/// connection would look at its tokens without a pause.
+const MIN_RECHECK: Duration = Duration::from_millis(10);
 
 /// Settings of [`Server::start`].
 pub struct ServerOptions {
@@ -154,13 +164,16 @@ pub struct ServerOptions {
     /// How long a connection may be open before its first accepted request.
     /// Only with credentials. Default 10 s.
     pub first_request_timeout: Duration,
-    /// How often a connection of the OTLP door looks whether the token of its
-    /// last accepted call is still valid; when it is not, the connection ends.
-    /// Only with credentials. Default 30 s. Not a flag; tests shorten it.
+    /// How often a connection of the OTLP door or of the API looks whether the
+    /// tokens of its open calls and of its last accepted one are still valid;
+    /// when none is, the connection ends. Only with credentials. Default 30 s,
+    /// at least 10 ms. Not a flag; tests shorten it.
     #[doc(hidden)]
     pub otlp_recheck: Duration,
     /// How long such a connection waits for its open calls before it is
-    /// dropped. Default 30 s. Not a flag; tests shorten it.
+    /// dropped. Default 45 s, at least 10 ms. A unary call may take as long:
+    /// `receive_timeout`, and `budget_wait` for its slot and for each of the
+    /// two pools. Not a flag; tests shorten it.
     #[doc(hidden)]
     pub otlp_recheck_grace: Duration,
     /// The most metric series that are stored; 0 is no cap. Default
@@ -168,7 +181,8 @@ pub struct ServerOptions {
     pub max_series: u64,
     /// The most series of one metric; `None` is a quarter of `max_series`.
     pub max_series_per_metric: Option<u64>,
-    /// Tests only: the time the series cap reads. Default the system's.
+    /// Tests only: the time the series cap reads. Default the system's time of
+    /// now plus what elapses, whatever the system's clock is set to later.
     #[doc(hidden)]
     pub series_clock: series::Clock,
 }
@@ -212,10 +226,10 @@ impl ServerOptions {
             api_max_unaccepted: 64,
             first_request_timeout: Duration::from_secs(10),
             otlp_recheck: Duration::from_secs(30),
-            otlp_recheck_grace: Duration::from_secs(30),
+            otlp_recheck_grace: Duration::from_secs(45),
             max_series: series::MAX_SERIES,
             max_series_per_metric: None,
-            series_clock: Arc::new(std::time::SystemTime::now),
+            series_clock: series::steady(std::time::SystemTime::now()),
         }
     }
 }
@@ -337,7 +351,8 @@ impl Server {
         };
         let h2 = serve::h2_builder();
         let access = options.access.clone();
-        let (recheck, grace) = (options.otlp_recheck, options.otlp_recheck_grace);
+        let every = options.otlp_recheck.max(MIN_RECHECK);
+        let grace = options.otlp_recheck_grace.max(MIN_RECHECK);
         let grpc = tokio::spawn(serve::run(
             listener,
             options.otlp_max_connections,
@@ -351,13 +366,16 @@ impl Server {
                     let Ok(io) = access.accept(sock, Listener::Otlp, shutdown).await else {
                         return;
                     };
-                    let revoked = async {
-                        peer.revoked(&access, recheck).await;
-                        grace
+                    let tokens = serve::Tokens {
+                        peer: &peer,
+                        access: &access,
+                        listener: Listener::Otlp,
+                        every,
+                        grace,
                     };
                     let service = service_fn(|req| door::handle(shared.clone(), peer.clone(), req));
                     let conn = h2.serve_connection(TokioIo::new(io), service);
-                    serve::drive(conn, stop, revoked, |c| c.graceful_shutdown()).await;
+                    serve::drive(conn, stop, tokens, |c| c.graceful_shutdown()).await;
                 }
             },
         ));
@@ -411,15 +429,19 @@ impl Server {
                         return;
                     };
                     let io = serve::TimedWrite::new(TokioIo::new(io), write_timeout);
-                    let service = service_fn(move |mut req: http::Request<Incoming>| {
+                    let tokens = serve::Tokens {
+                        peer: &peer,
+                        access: &access,
+                        listener: Listener::Api,
+                        every,
+                        grace,
+                    };
+                    let service = service_fn(|mut req: http::Request<Incoming>| {
                         req.extensions_mut().insert(peer.clone());
                         service.call(req)
                     });
                     let conn = h1.serve_connection(io, service);
-                    // No token is looked at again: the answer to a refused
-                    // request ends the connection, and so does being idle.
-                    let revoked = std::future::pending();
-                    serve::drive(conn, stop, revoked, |c| c.graceful_shutdown()).await;
+                    serve::drive(conn, stop, tokens, |c| c.graceful_shutdown()).await;
                 }
             },
         ));

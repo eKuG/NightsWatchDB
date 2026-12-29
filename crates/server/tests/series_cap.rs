@@ -17,6 +17,7 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
 };
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use prost::Message;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const CAP_10: &str = "the server has 10 metric series, the most it accepts (--max-series); \
@@ -32,10 +33,17 @@ fn capped(dir: &std::path::Path, max: u64, per_metric: u64) -> ServerOptions {
     o
 }
 
+/// The time of every point. [`t0`] steps on every 100 seconds, so it is read
+/// once.
+fn time() -> i64 {
+    static TIME: OnceLock<i64> = OnceLock::new();
+    *TIME.get_or_init(t0)
+}
+
 /// A gauge with one point for each of `series`; the value is the number of the
 /// series.
 fn metric(name: &str, series: impl IntoIterator<Item = u64>) -> Metric {
-    let t = t0();
+    let t = time();
     gauge(
         name,
         "1",
@@ -139,7 +147,7 @@ async fn exactly_the_accepted_points_are_read_back() {
         if flushed {
             flush(&server).await;
         }
-        let t = t0();
+        let t = time();
         let q = format!(
             "/api/v1/metrics/query?name=m&from={}&to={}&step={}&fn=last&by=k",
             t - SECOND,

@@ -6,21 +6,16 @@
 //! the last 8 bytes of its id are kept. The sets are not stored: they start
 //! empty, and a replay of the log is not capped.
 
-#![cfg_attr(
-    not(test),
-    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
-)]
-
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_select::filter::filter_record_batch;
-use nwdb_core::{col, say};
+use nwdb_core::{LineQueue, col, operator_lines};
 use nwdb_otlp::DecodeStats;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The answer to: is the cap on by default? 0 is off.
 pub(crate) const MAX_SERIES: u64 = 1_000_000;
@@ -34,6 +29,13 @@ const NAME_IN_REASON: usize = 128;
 /// The time the cap reads. For tests.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
+/// The clock that reads `now` now. It runs at an even pace: when the system's
+/// is set, forward or back, no set is emptied early and none is kept too long.
+pub(crate) fn steady(now: SystemTime) -> Clock {
+    let since = Instant::now();
+    Arc::new(move || now + since.elapsed())
+}
+
 /// One cap, shared by the OTLP door and the API.
 pub(crate) struct SeriesCap {
     max: u64,
@@ -43,6 +45,8 @@ pub(crate) struct SeriesCap {
     /// Hashes metric names. Keyed at random, as the sender chooses them.
     names: RandomState,
     state: Mutex<State>,
+    /// Where the first refusal of a period is told.
+    lines: &'static LineQueue,
 }
 
 #[derive(Default)]
@@ -120,6 +124,7 @@ impl SeriesCap {
             clock,
             names: RandomState::new(),
             state: Mutex::default(),
+            lines: operator_lines(),
         }
     }
 
@@ -223,7 +228,7 @@ impl SeriesCap {
         state.refused += refused;
         drop(guard);
         if let Some(line) = line {
-            say!("nightswatchdb: {line}");
+            self.lines.say(format_args!("nightswatchdb: {line}"));
         }
         (refused > 0).then_some((keep, refused))
     }
@@ -233,7 +238,13 @@ impl SeriesCap {
     fn reason(&self, full: bool, name: &str) -> String {
         let name: String = name[..name.floor_char_boundary(NAME_IN_REASON)]
             .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
+            // The separators of lines and of paragraphs are no control
+            // characters, but a reader may break a line at them all the same.
+            .map(|c| match c {
+                '\u{2028}' | '\u{2029}' => '?',
+                c if c.is_control() => '?',
+                c => c,
+            })
             .collect();
         if full {
             format!(
@@ -264,15 +275,19 @@ impl SeriesCap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nwdb_core::BatchLimits;
+    use nwdb_core::{BatchLimits, MetricColumns};
     use nwdb_otlp::MetricDecoder;
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
     use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value::Value};
     use opentelemetry_proto::tonic::metrics::v1::{
-        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+        Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
+        HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Summary,
+        SummaryDataPoint, exemplar, exponential_histogram_data_point::Buckets, metric,
+        number_data_point, summary_data_point::ValueAtQuantile,
     };
     use prost::Message;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
 
     const P: u64 = PERIOD_SECONDS;
 
@@ -280,10 +295,20 @@ mod tests {
     fn cap(max: u64, per_metric: u64) -> (SeriesCap, Arc<AtomicU64>) {
         let seconds = Arc::new(AtomicU64::new(1000 * P));
         let read = seconds.clone();
-        let clock: Clock = Arc::new(move || {
-            UNIX_EPOCH + std::time::Duration::from_secs(read.load(Ordering::SeqCst))
-        });
+        let clock: Clock =
+            Arc::new(move || UNIX_EPOCH + Duration::from_secs(read.load(Ordering::SeqCst)));
         (SeriesCap::new(max, Some(per_metric), clock), seconds)
+    }
+
+    /// The attributes that make a point one of the series `i` of its metric.
+    fn attributes(i: u64) -> Vec<KeyValue> {
+        vec![KeyValue {
+            key: "k".into(),
+            value: Some(AnyValue {
+                value: Some(Value::IntValue(i as i64)),
+            }),
+            ..Default::default()
+        }]
     }
 
     /// The batches of one request: a gauge point for each of `series` of the
@@ -291,28 +316,28 @@ mod tests {
     fn batches(name: &str, series: impl Iterator<Item = u64>, rows: usize) -> Vec<RecordBatch> {
         let data_points = series
             .map(|i| NumberDataPoint {
-                attributes: vec![KeyValue {
-                    key: "k".into(),
-                    value: Some(AnyValue {
-                        value: Some(Value::IntValue(i as i64)),
-                    }),
-                    ..Default::default()
-                }],
+                attributes: attributes(i),
                 time_unix_nano: 1,
-                value: Some(
-                    opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(1),
-                ),
+                value: Some(number_data_point::Value::AsInt(1)),
                 ..Default::default()
             })
             .collect();
+        decode(
+            vec![Metric {
+                name: name.into(),
+                data: Some(metric::Data::Gauge(Gauge { data_points })),
+                ..Default::default()
+            }],
+            rows,
+        )
+    }
+
+    /// The batches of a request with these metrics.
+    fn decode(metrics: Vec<Metric>, rows: usize) -> Vec<RecordBatch> {
         let request = ExportMetricsServiceRequest {
             resource_metrics: vec![ResourceMetrics {
                 scope_metrics: vec![ScopeMetrics {
-                    metrics: vec![Metric {
-                        name: name.into(),
-                        data: Some(metric::Data::Gauge(Gauge { data_points })),
-                        ..Default::default()
-                    }],
+                    metrics,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -409,7 +434,10 @@ mod tests {
         assert_eq!(send(&cap, "m", 0..10), (10, 0));
         for back in [3600, 86_400, start] {
             clock.store(start - back, Ordering::SeqCst);
-            assert_eq!(send(&cap, "m", 0..11), (10, 1));
+            // Only a new series is sent, which cannot bring back the ten.
+            assert_eq!(send(&cap, "m", 10..11), (0, 1));
+            assert_eq!(counted(&cap), 10);
+            assert_eq!(cap.state.lock().unwrap().period, start / P);
         }
         // Past the period it was in, the periods go on as before.
         clock.store(start + 2 * P, Ordering::SeqCst);
@@ -418,8 +446,7 @@ mod tests {
 
     #[test]
     fn a_clock_before_1970_is_read_as_1970() {
-        let clock: Clock =
-            Arc::new(|| UNIX_EPOCH - std::time::Duration::from_secs(10 * PERIOD_SECONDS));
+        let clock: Clock = Arc::new(|| UNIX_EPOCH - Duration::from_secs(10 * PERIOD_SECONDS));
         let cap = SeriesCap::new(1, None, clock);
         assert_eq!(send(&cap, "m", 0..2), (1, 1));
     }
@@ -432,15 +459,218 @@ mod tests {
 
     #[test]
     fn the_first_refusal_of_a_period_is_the_one_printed() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let out = Box::new(file.reopen().unwrap());
+        let lines: &LineQueue = Box::leak(Box::new(LineQueue::new(out)));
         let (cap, clock) = cap(1, 1);
-        let told = || cap.state.lock().unwrap().told;
+        let cap = SeriesCap { lines, ..cap };
+        let printed = || {
+            assert!(lines.flush(Duration::from_secs(30)));
+            std::fs::read_to_string(file.path()).unwrap()
+        };
+        let line = |name| {
+            format!(
+                "nightswatchdb: the server has 1 metric series, the most it accepts \
+                 (--max-series); points of further new series are not stored (metric {name})\n"
+            )
+        };
         send(&cap, "m", 0..1);
-        assert!(!told());
-        send(&cap, "m", 1..2);
-        assert!(told());
+        assert_eq!(printed(), "");
+        send(&cap, "first", 1..3);
+        assert_eq!(printed(), line("first"));
+        send(&cap, "second", 1..2);
+        assert_eq!(printed(), line("first"));
         clock.fetch_add(P, Ordering::SeqCst);
         send(&cap, "m", 0..1);
-        assert!(!told());
+        assert_eq!(printed(), line("first"));
+        send(&cap, "third", 1..2);
+        assert_eq!(printed(), line("first") + &line("third"));
+    }
+
+    /// A series is remembered for two borders of a period, which are two hours
+    /// apart, and only a batch turns the period over.
+    #[test]
+    fn a_period_is_two_hours_and_the_statistics_do_not_end_it() {
+        const DAY: u64 = 86_400;
+        let (cap, clock) = cap(1, 1);
+        clock.store(100 * DAY, Ordering::SeqCst);
+        assert_eq!(send(&cap, "m", 0..1), (1, 0));
+        clock.store(100 * DAY + 4 * 3600 - 1, Ordering::SeqCst);
+        assert_eq!(send(&cap, "m", 1..2), (0, 1));
+        clock.store(100 * DAY + 4 * 3600, Ordering::SeqCst);
+        assert_eq!(counted(&cap), 1);
+        assert_eq!(cap.state.lock().unwrap().period, 100 * DAY / P + 1);
+        assert_eq!(send(&cap, "m", 1..2), (1, 0));
+        assert_eq!(counted(&cap), 1);
+    }
+
+    /// The default clock never asks the system for the time again.
+    #[test]
+    fn the_default_clock_goes_on_from_its_start_whatever_the_system_says() {
+        let start = UNIX_EPOCH + Duration::from_secs(1000 * P);
+        let clock = steady(start);
+        let first = clock();
+        assert!(first >= start);
+        std::thread::sleep(Duration::from_millis(20));
+        let passed = clock().duration_since(first).unwrap();
+        assert!(passed >= Duration::from_millis(20), "{passed:?}");
+        // Far less than from 1970 to now, and far more than the test takes.
+        assert!(clock() < start + Duration::from_secs(P));
+    }
+
+    #[test]
+    fn a_panic_under_the_lock_does_not_stop_the_cap() {
+        let fail = Arc::new(AtomicBool::new(true));
+        let clock: Clock = Arc::new({
+            let fail = fail.clone();
+            move || {
+                assert!(!fail.load(Ordering::SeqCst), "a clock that fails");
+                UNIX_EPOCH
+            }
+        });
+        let cap = SeriesCap::new(1, None, clock);
+        let once = std::panic::AssertUnwindSafe(|| send(&cap, "m", 0..1));
+        assert!(std::panic::catch_unwind(once).is_err());
+        assert!(cap.state.is_poisoned());
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(send(&cap, "m", 0..2), (1, 1));
+        assert_eq!(counted(&cap), 1);
+    }
+
+    /// The columns with lists take another way through the filter than the
+    /// others. Every second series is refused, and each row that is kept is
+    /// the row that was sent.
+    #[test]
+    fn kept_rows_of_every_kind_of_point_are_unchanged() {
+        let exemplars = |i: u64| {
+            let with = |n: u64| Exemplar {
+                time_unix_nano: 100 * i + n,
+                span_id: vec![n as u8 + 1; 8],
+                value: Some(exemplar::Value::AsInt(i as i64)),
+                ..Default::default()
+            };
+            (0..i % 3).map(with).collect::<Vec<_>>()
+        };
+        // Lists of another length in each row.
+        let counts = |i: u64| (0..i % 5 + 1).map(|n| 10 * i + n).collect::<Vec<_>>();
+        let metrics = |series: &[u64]| {
+            let numbers = series.iter().map(|&i| NumberDataPoint {
+                attributes: attributes(i),
+                time_unix_nano: 1 + i,
+                exemplars: exemplars(i),
+                value: Some(number_data_point::Value::AsDouble(i as f64)),
+                ..Default::default()
+            });
+            let histograms = series.iter().map(|&i| HistogramDataPoint {
+                attributes: attributes(i),
+                time_unix_nano: 1 + i,
+                count: counts(i).iter().sum(),
+                explicit_bounds: (1..counts(i).len()).map(|n| n as f64).collect(),
+                bucket_counts: counts(i),
+                exemplars: exemplars(i),
+                ..Default::default()
+            });
+            let exponential = series.iter().map(|&i| ExponentialHistogramDataPoint {
+                attributes: attributes(i),
+                time_unix_nano: 1 + i,
+                count: counts(i).iter().sum::<u64>() + 1,
+                zero_count: 1,
+                scale: i as i32,
+                positive: Some(Buckets {
+                    offset: i as i32,
+                    bucket_counts: counts(i),
+                }),
+                exemplars: exemplars(i),
+                ..Default::default()
+            });
+            let summaries = series.iter().map(|&i| SummaryDataPoint {
+                attributes: attributes(i),
+                time_unix_nano: 1 + i,
+                quantile_values: (0..i % 4)
+                    .map(|n| ValueAtQuantile {
+                        quantile: n as f64 / 4.0,
+                        value: (i + n) as f64,
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let of = |name: &str, data| Metric {
+                name: name.into(),
+                data: Some(data),
+                ..Default::default()
+            };
+            vec![
+                of(
+                    "number",
+                    metric::Data::Gauge(Gauge {
+                        data_points: numbers.collect(),
+                    }),
+                ),
+                of(
+                    "histogram",
+                    metric::Data::Histogram(Histogram {
+                        data_points: histograms.collect(),
+                        aggregation_temporality: 2,
+                    }),
+                ),
+                of(
+                    "exponential",
+                    metric::Data::ExponentialHistogram(ExponentialHistogram {
+                        data_points: exponential.collect(),
+                        aggregation_temporality: 2,
+                    }),
+                ),
+                of(
+                    "summary",
+                    metric::Data::Summary(Summary {
+                        data_points: summaries.collect(),
+                    }),
+                ),
+            ]
+        };
+        const SERIES: u64 = 20;
+        let all: Vec<u64> = (0..SERIES).collect();
+        let even: Vec<u64> = (0..SERIES).step_by(2).collect();
+        let known = 4 * even.len() as u64;
+        let (cap, _) = cap(known, known);
+        let mut stats = DecodeStats {
+            rows: known,
+            ..Default::default()
+        };
+        cap.apply(decode(metrics(&even), 7), &mut stats);
+        assert_eq!((stats.rows, stats.rejected), (known, 0));
+
+        let sent = decode(metrics(&all), 7);
+        let mut stats = DecodeStats {
+            rows: 4 * SERIES,
+            ..Default::default()
+        };
+        let kept = cap.apply(sent.clone(), &mut stats);
+        assert_eq!((stats.rows, stats.rejected), (known, known));
+        let columns = |batches: &'static [RecordBatch]| {
+            let batches = batches.iter().map(|b| (b.num_rows(), b));
+            batches
+                .flat_map(|(rows, b)| {
+                    let columns = MetricColumns::try_new(b).unwrap();
+                    (0..rows).map(move |row| columns.record(row))
+                })
+                .collect::<Vec<_>>()
+        };
+        let sent = columns(sent.leak());
+        assert_eq!(sent.len() as u64, 4 * SERIES);
+        // The kinds of lists the test is about are there.
+        assert!(sent.iter().any(|r| r.bounds.is_some_and(|b| b.len() > 1)));
+        assert!(
+            sent.iter()
+                .any(|r| r.positive_counts.is_some_and(|c| c.len() > 1))
+        );
+        assert!(
+            sent.iter()
+                .any(|r| r.quantiles.is_some_and(|q| q.len() > 1))
+        );
+        assert!(sent.iter().any(|r| r.exemplars.is_some()));
+        let want: Vec<_> = sent.into_iter().step_by(2).collect();
+        assert_eq!(columns(kept.leak()), want);
     }
 
     #[test]
@@ -464,11 +694,16 @@ mod tests {
     #[test]
     fn a_name_in_a_reason_is_short_and_on_one_line() {
         let (cap, _) = cap(1, 1);
-        let name = format!("a\r\n\u{0}{}", "é".repeat(65_536));
+        // Three bytes and then two for each character: the cut would fall into
+        // the middle of one.
+        let name = format!("a\r\n{}", "é".repeat(65_536));
         let why = cap.reason(false, &name);
-        let quoted = format!("metric a???{} has 1 series", "é".repeat(62));
+        let quoted = format!("metric a??{} has 1 series", "é".repeat(62));
         assert!(why.starts_with(&quoted), "{why}");
         assert!(cap.reason(true, "").ends_with("(metric )"));
+        // What a reader may break a line at, besides the control characters.
+        let name = "a\u{0}b\u{85}c\u{2028}d\u{2029}e";
+        assert!(cap.reason(true, name).ends_with("(metric a?b?c?d?e)"));
     }
 
     #[test]

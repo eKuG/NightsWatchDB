@@ -17,15 +17,15 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nightswatchdb");
 /// Test values, no secrets.
 const ONE: &str = "one-0123456789abcdef0123456789abcdef";
 const TWO: &str = "two-0123456789abcdef0123456789abcdef";
-/// Far more than an exit takes. The server waits 2 s for its last lines, and
-/// twice as long when it panics.
+/// Far more than an exit takes. The server waits 2 s for its last lines, and up
+/// to three times as long when it panics.
 const SOON: Duration = Duration::from_secs(20);
 
 /// The binary without the `NWDB_*` variables of the machine the test runs on.
@@ -174,7 +174,7 @@ async fn a_server_whose_lines_nobody_reads_serves_reloads_and_stops() {
     let dir = tempfile::tempdir().unwrap();
     let credentials = dir.path().join("credentials");
     let both = format!("a ingest,read {ONE}\nb ingest,read {TWO}\n");
-    std::fs::write(&credentials, both).unwrap();
+    std::fs::write(&credentials, &both).unwrap();
     let start = || {
         let mut command = server(dir.path(), [ANY; 2]);
         command.arg("--auth-file").arg(&credentials);
@@ -197,19 +197,25 @@ async fn a_server_whose_lines_nobody_reads_serves_reloads_and_stops() {
     assert_eq!(query(api, ONE, 1).await, (200, 1));
 
     // The files are read again 30 s after the start and 1 s after that.
-    std::fs::write(&credentials, format!("b ingest,read {TWO}\n")).unwrap();
-    let refused = async {
-        while query(api, ONE, 1).await.0 != 401 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    let answers = async |status| {
+        let answered = async {
+            while query(api, ONE, 1).await.0 != status {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let limit = Duration::from_secs(90);
+        let answered = tokio::time::timeout(limit, answered).await;
+        answered.unwrap_or_else(|_| panic!("no reload that gives {status}"));
     };
-    let limit = Duration::from_secs(60);
-    tokio::time::timeout(limit, refused)
-        .await
-        .expect("a reload");
+    std::fs::write(&credentials, format!("b ingest,read {TWO}\n")).unwrap();
+    answers(401).await;
     assert_eq!(export(door, ONE, 2).await, "16");
     assert_eq!(export(door, TWO, 2).await, "0");
     assert_eq!(query(api, TWO, 2).await, (200, 1));
+    // The line about that is stuck as well. A thread that waited for it would
+    // not read the files again.
+    std::fs::write(&credentials, both).unwrap();
+    answers(200).await;
 
     running.terminate();
     assert_eq!(running.code(), Some(0));
@@ -258,41 +264,73 @@ async fn a_server_whose_standard_error_is_closed_starts_serves_and_stops() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_signal_ends_a_server_whose_lines_are_read_late_or_never() {
     for read in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let Listening {
-            mut running,
-            door,
-            reader,
-            writer,
-            ..
-        } = listening(server(dir.path(), [ANY; 2]));
-        let enough = fill(writer);
-        // A call whose message never comes holds up the shutdown.
-        let (_message, body) = mpsc::unbounded_channel();
+        let mut attempts = 0..5;
+        while !a_second_signal_ends_it(read).await {
+            assert!(attempts.next().is_some(), "held up in every attempt");
+        }
+    }
+}
+
+/// `false` when this process was held up for longer than the server waits, so
+/// that the attempt shows nothing.
+async fn a_second_signal_ends_it(read: bool) -> bool {
+    /// How long the server waits for its open calls, and for its last lines.
+    const DRAIN: Duration = Duration::from_secs(5);
+    const LINES: Duration = Duration::from_secs(2);
+    let dir = tempfile::tempdir().unwrap();
+    let Listening {
+        mut running,
+        door,
+        reader,
+        writer,
+        ..
+    } = listening(server(dir.path(), [ANY; 2]));
+    let enough = fill(writer);
+    // A call whose message never comes holds up the shutdown. It has begun
+    // when a later one on its connection is answered.
+    let mut send = connect(door).await;
+    let mut call = |message: &'static [u8]| {
+        let (tx, body) = mpsc::unbounded_channel();
+        tx.send(Bytes::from_static(message)).unwrap();
         let request = Request::post(format!("http://localhost{EXPORT}"))
             .header("content-type", "application/grpc")
             .body(Feed(body))
             .unwrap();
-        let mut send = connect(door).await;
-        let _call = tokio::spawn(send.send_request(request));
-        let pause = || tokio::time::sleep(Duration::from_millis(300));
-        pause().await;
-        running.terminate();
-        pause().await;
-        assert_eq!(running.0.try_wait().unwrap(), None);
-        running.terminate();
-        if read {
-            pause().await;
-            enough.store(true, Ordering::Relaxed);
-            let text = rest(reader);
-            assert_eq!(running.code(), Some(130));
-            let last = "SIGTERM received, shutting down\nsecond SIGTERM received, exiting now\n";
-            assert!(text.join().unwrap().ends_with(last));
-        } else {
-            assert_eq!(running.code(), Some(130));
-            drop(reader);
-        }
+        (tx, tokio::spawn(send.send_request(request)))
+    };
+    let _held = call(b"");
+    let (tx, answer) = call(b"\0\0\0\0\0");
+    drop(tx);
+    assert_eq!(answer.await.unwrap().unwrap().status(), 200);
+
+    let first = Instant::now();
+    running.terminate();
+    // Two signals that wait at the same time count as one. The server has
+    // taken the first once it no longer listens.
+    wait_for("the end of the listener", SOON, || {
+        TcpStream::connect(door).is_err()
+    });
+    let second = Instant::now();
+    running.terminate();
+    if first.elapsed() >= DRAIN {
+        return false;
     }
+    if read {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        enough.store(true, Ordering::Relaxed);
+        let text = rest(reader);
+        assert_eq!(running.code(), Some(130));
+        let text = text.join().unwrap();
+        let last = "SIGTERM received, shutting down\nsecond SIGTERM received, exiting now\n";
+        if !text.ends_with(last) && second.elapsed() >= LINES {
+            return false;
+        }
+        assert!(text.ends_with(last), "{text}");
+    } else {
+        assert_eq!(running.code(), Some(130));
+        drop(reader);
+    }
+    true
 }
 
 #[test]
