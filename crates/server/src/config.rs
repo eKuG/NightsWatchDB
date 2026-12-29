@@ -69,6 +69,9 @@ pub struct Config {
     pub max_series: Option<u64>,
     /// Most series of one metric; `None` is a quarter of the cap.
     pub max_series_per_metric: Option<u64>,
+    /// New data is refused while the file system of the data directory has
+    /// fewer free bytes; 0 turns the check off (see the README).
+    pub min_free_bytes: u64,
 }
 
 /// The text printed by `--help`.
@@ -89,7 +92,7 @@ Options (each also reads an environment variable; a flag wins):
                            is on by default
   --api-allowed-hosts LIST NWDB_API_ALLOWED_HOSTS [none]
                            comma-separated host names the API answers to
-                           besides localhost and the loopback addresses
+                           besides localhost and any IP address
   --accept-lost-log        NWDB_ACCEPT_LOST_LOG  [off]
                            start although log files were lost, giving up the
                            records acknowledged since the last flush
@@ -102,6 +105,10 @@ Options (each also reads an environment variable; a flag wins):
                            same syntax as --retention; a time window that has
                            received no new part for this long is merged into
                            one part
+  --min-free-bytes N       NWDB_MIN_FREE_BYTES   [1073741824]
+                           new data is refused with UNAVAILABLE while the
+                           file system of the data directory has fewer
+                           free bytes; queries go on. 0 turns the check off
   --object-store URL       NWDB_OBJECT_STORE     [off: local disk only]
                            keep the manifest and the parts in a bucket:
                            az://container/prefix, s3://bucket/prefix,
@@ -186,6 +193,7 @@ pub fn parse(
     let mut no_auth = false;
     let mut series = None;
     let mut series_per_metric = None;
+    let mut min_free = None;
     let mut args = args.into_iter().map(|a| {
         a.into_string().map_err(|a| {
             format!(
@@ -239,6 +247,7 @@ pub fn parse(
             "--tls-key" => &mut tls_key,
             "--max-series" => &mut series,
             "--max-series-per-metric" => &mut series_per_metric,
+            "--min-free-bytes" => &mut min_free,
             _ => return Err(format!("unknown argument {}", shown(&name))),
         };
         let value = match inline {
@@ -432,6 +441,13 @@ pub fn parse(
     if max_series_per_metric == Some(0) {
         return Err("max series per metric must be at least 1".to_owned());
     }
+    let min_free_bytes = bytes(
+        min_free,
+        "--min-free-bytes",
+        "NWDB_MIN_FREE_BYTES",
+        "min free bytes",
+    )?
+    .unwrap_or(1 << 30);
     Ok(Command::Run(Config {
         access: nwdb_access::Settings {
             auth_file,
@@ -441,6 +457,7 @@ pub fn parse(
         no_auth,
         max_series,
         max_series_per_metric,
+        min_free_bytes,
         object_store,
         local_bytes,
         store_cache_bytes,
@@ -1062,5 +1079,27 @@ mod tests {
             get(&["--max-series-per-metric", "0"], &[]).unwrap_err(),
             "max series per metric must be at least 1"
         );
+    }
+
+    #[test]
+    fn min_free_bytes_default_flag_and_variable() {
+        let get = |args: &[&str], env: &[(&str, &str)]| config(args, env).map(|c| c.min_free_bytes);
+        assert!(HELP.contains("--min-free-bytes N       NWDB_MIN_FREE_BYTES   [1073741824]"));
+        assert_eq!(get(&[], &[]), Ok(1_073_741_824));
+        assert_eq!(get(&["--min-free-bytes", "0"], &[]), Ok(0));
+        assert_eq!(get(&[], &[("NWDB_MIN_FREE_BYTES", "7")]), Ok(7));
+        assert_eq!(
+            get(&["--min-free-bytes=9"], &[("NWDB_MIN_FREE_BYTES", "7")]),
+            Ok(9)
+        );
+        // An empty variable is unset.
+        assert_eq!(get(&[], &[("NWDB_MIN_FREE_BYTES", "")]), Ok(1_073_741_824));
+        assert_eq!(
+            get(&["--min-free-bytes=1G"], &[]).unwrap_err(),
+            "min free bytes `1G` is not a whole number"
+        );
+        assert!(get(&["--min-free-bytes="], &[]).is_err());
+        assert!(get(&[], &[("NWDB_MIN_FREE_BYTES", "-1")]).is_err());
+        assert!(get(&["--min-free-bytes=18446744073709551616"], &[]).is_err());
     }
 }

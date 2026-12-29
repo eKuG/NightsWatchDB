@@ -723,6 +723,10 @@ async fn stats(State(api): State<Api>) -> Response {
     body["profile_parts"] = s.profile_parts.into();
     body["profile_bytes"] = s.profile_bytes.into();
     body["profile_samples"] = s.profile_samples.into();
+    body["disk_free_bytes"] = s.disk_free_bytes.into();
+    body["min_free_bytes"] = s.min_free_bytes.into();
+    body["ingest_refused_disk"] = s.ingest_refused_disk.into();
+    body["flush_failures"] = s.flush_failures.into();
     if let Some(c) = api.engine.request_counts() {
         body["bucket_requests"] = json!({
             "puts": c.puts,

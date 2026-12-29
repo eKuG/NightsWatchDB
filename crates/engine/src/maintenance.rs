@@ -551,6 +551,8 @@ impl Inner {
                 return Err(Error::fatal(f.clone()));
             }
         }
+        // Also while no request arrives the number stays current.
+        self.free_space();
         let outcome =
             catch_unwind(AssertUnwindSafe(|| self.pass_steps(merge))).unwrap_or_else(|panic| {
                 // Whether the panic fell between a commit and its publish
@@ -1060,6 +1062,17 @@ impl Inner {
         if metas.len() != plan.parts.len() {
             return Err(Error::other("a part chosen for a merge is not live"));
         }
+        // The output is written beside the inputs. Checked before anything
+        // else, so a merge that has to wait takes no part id and holds up no
+        // flush.
+        let input_bytes: u64 = metas.iter().map(|m| m.size_bytes()).sum();
+        let needed = self.opts.min_free_bytes.saturating_add(input_bytes);
+        if let Some(free) = self.free_space().filter(|&n| n < needed) {
+            return Err(Error::unavailable(format!(
+                "{free} bytes are free in the data directory; merging {input_bytes} bytes of \
+                 parts waits for {needed}"
+            )));
+        }
         let _busy = Merging::new(self);
         run_hook(&self.opts.stage_hook, Stage::MergeStarting)?;
         let id = if plan.kind == PartKind::Metrics {
@@ -1310,7 +1323,6 @@ impl Inner {
         let remove: Vec<u64> = metas.iter().map(|m| m.part_id).collect();
         let replaced = self.replace_parts(&remove, add).map_err(abandon)?;
 
-        let input_bytes: u64 = metas.iter().map(|m| m.size_bytes()).sum();
         let mut c = lock(&self.core);
         c.compaction.merges_done += 1;
         c.compaction.parts_merged_away += remove.len() as u64;

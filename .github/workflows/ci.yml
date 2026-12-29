@@ -133,3 +133,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/backup-check.sh
+
+  # Builds the container image and runs the server on a small memory file system
+  # that fills up: ingest is refused before the disk is full and taken again when
+  # there is space, and a failed log write loses nothing that was acknowledged.
+  disk-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/disk-full-check.sh

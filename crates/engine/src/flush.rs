@@ -15,7 +15,7 @@ use nwdb_core::{
     Error, LogBatchBuilder, LogColumns, MAX_PROFILE_PART_FRAMES, MAX_PROFILE_PART_SAMPLES,
     MAX_PROFILE_PART_STACKS, METRIC_WINDOW_NS, MetricBatchBuilder, MetricColumns,
     PROFILE_WINDOW_NS, PartMeta, ProfileColumns, Result, SpanBatchBuilder, SpanColumns, TraceId,
-    metric_schema, part_dir_name, points_schema, window_start,
+    metric_schema, part_dir_name, points_schema, say, window_start,
 };
 use nwdb_manifest::Edit;
 use nwdb_segment::{
@@ -252,7 +252,7 @@ impl Inner {
                     .collect();
                 let (parts, split) = change_parts(&old_parts, &old_split, &[], added);
                 let split = Arc::new(split);
-                {
+                let failures_before = {
                     let mut c = lock(&self.core);
                     // Parts and buffer change in one step, so a snapshot sees
                     // the data exactly once.
@@ -278,8 +278,12 @@ impl Inner {
                     // Expired parts may be waiting for the next pass.
                     c.maintenance_due = true;
                     self.maintenance_cv.notify_all();
-                }
+                    std::mem::take(&mut c.flush_failures_in_a_row)
+                };
                 drop(gate);
+                if failures_before > 0 {
+                    say!("a flush succeeded after {failures_before} failed attempts");
+                }
                 self.stage_after_commit(Stage::Published);
                 if trim {
                     let rotated = self.rotate_and_trim_log();
@@ -292,6 +296,11 @@ impl Inner {
                 let mut c = lock(&self.core);
                 c.flushing = false;
                 c.last_error = Some(e.to_string());
+                c.flush_failures += 1;
+                c.flush_failures_in_a_row += 1;
+                // A fatal failure is not tried again; whoever runs the engine
+                // names it when the process stops.
+                let tell = c.flush_failures_in_a_row == 1 && !matches!(e, Error::Fatal(_));
                 if matches!(e, Error::Fatal(_)) {
                     // The frozen buffer stays visible: the data is in it, and
                     // may or may not be in a part.
@@ -323,6 +332,13 @@ impl Inner {
                     c.vis.profile_active = Arc::new(samples);
                     c.vis.profile_frozen = None;
                     c.active_bytes += std::mem::take(&mut c.frozen_bytes);
+                }
+                drop(c);
+                if tell {
+                    say!(
+                        "a flush failed; the data stays in memory and in the log, and the flush \
+                         is tried again: {e}"
+                    );
                 }
                 Err(e)
             }

@@ -576,6 +576,7 @@ empty `NWDB_PG_ADDR` means something, SQL off.
 | `--retention` | `NWDB_RETENTION` | unset: keep everything; otherwise a positive whole number and a unit `s`, `m`, `h` or `d`, such as `7d` |
 | `--no-compaction` | `NWDB_NO_COMPACTION` | off; a switch like `--accept-lost-log`: do not merge parts |
 | `--compaction-quiet` | `NWDB_COMPACTION_QUIET` | `60s`; the same syntax as `--retention` |
+| `--min-free-bytes` | `NWDB_MIN_FREE_BYTES` | `1073741824` (1 GiB); a whole number of bytes; `0` turns the check off (see A full disk) |
 | `--object-store` | `NWDB_OBJECT_STORE` | unset: local mode, the files in the data directory are the database; otherwise a bucket URL (see Bucket mode) |
 | `--local-bytes` | `NWDB_LOCAL_BYTES` | `21474836480` (20 GiB); a whole number of bytes; bucket mode only |
 | `--store-cache-bytes` | `NWDB_STORE_CACHE_BYTES` | `268435456` (256 MiB); a whole number of bytes; bucket mode only |
@@ -757,6 +758,30 @@ carries on with the parts that exist. A new database is never refused.
 Logs are plain lines on standard error: the addresses, a recovery summary,
 shutdown, errors, warnings and what was read again. Nothing is logged for each
 request. A line can be lost when nobody reads them (see Lines to the operator).
+
+### A full disk
+
+The server stops taking data before the disk is full. While the file system of
+the data directory has less than `--min-free-bytes` free (1 GiB by default; `0`
+turns the check off), every export, Arrow batch and annotation is refused with
+`UNAVAILABLE` (503 on the API), which a Collector sends again. Nothing is
+acknowledged that is not on disk. Queries go on, what is in memory is still
+written out, retention still removes expired data, and merges wait until there
+is room for their output. Ingest comes back by itself when space does.
+`/api/v1/stats` shows `disk_free_bytes`, `min_free_bytes`, `ingest_refused_disk`
+and `flush_failures`, and one line on standard error says when ingest stops and
+when it is taken again. `/healthz` stays `ok`: the server is healthy for reads.
+
+The floor is a margin, not a reservation. If another program takes the last
+space faster than the server can notice, or the check is off, a write of the log
+fails. The server then stops with exit code 1 and `No space left on device` in
+its last line, as for every failed log write. Nothing that was acknowledged is
+lost. Started again, it answers queries and, with the check on, refuses ingest
+until space is back. To start it needs little: room for one small file, and room
+for one flush if the records waiting in the log fill the buffer of 256 MiB. With
+less free than the floor from the beginning the server starts too, and says
+among its first lines that it takes no data.
+`scripts/disk-full-check.sh` runs both cases on a small disk.
 
 ## The OTLP door
 
@@ -1297,7 +1322,13 @@ that flushes dropped because the same series and time came earlier in the same
 flush, and that merges dropped because an earlier input held them), and for
 profiles `profiles_buffered` (samples in the memory buffers), `profile_parts`,
 `profile_bytes` and `profile_samples` (the live profile parts, their size and
-their samples), and
+their samples), and for the disk (see "A full disk") `disk_free_bytes` (the
+bytes that were free in the data directory when the server last looked, some
+seconds ago at most while nothing is sent; null while the check is off or the
+number cannot be read), `min_free_bytes` (the floor, 0 for none),
+`ingest_refused_disk` (requests refused because less was free, since the start;
+an Arrow batch that waits is refused several times) and `flush_failures`
+(flushes that failed since the start), and
 what the OpenTelemetry Arrow streams did since the start: the streams that
 got a place (`arrow_streams_opened`) and why each ended
 (`arrow_streams_ended_sender_closed`, `arrow_streams_ended_asked`: asked to

@@ -1,10 +1,27 @@
-//! The open-files limit. Every live part keeps its files open, so the soft
-//! limit is raised to the hard limit at start-up.
+//! What the system gives the process. The open-files limit: every live part
+//! keeps its files open, so the soft limit is raised to the hard limit at
+//! start-up. And the free space of a file system.
 
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use rustix::fs::statvfs;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// What macOS lets one process open whatever the hard limit says.
 const MACOS_CAP: u64 = 10_240;
+
+/// The bytes the process may still write to the file system that holds `dir`,
+/// without what is kept back for root.
+pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    // `rustix` takes a `Path`, and turns its errors into `std` ones, only with
+    // its feature `std`, which this crate does not ask for.
+    let dir = CString::new(dir.as_os_str().as_bytes())?;
+    let s =
+        statvfs(dir.as_c_str()).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
 
 fn show(n: Option<u64>) -> String {
     n.map_or_else(|| "unlimited".to_string(), |n| n.to_string())
@@ -45,6 +62,21 @@ pub fn raise_open_files() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn free_bytes_of_a_directory_and_of_what_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(dir.path()).unwrap() > 0);
+        // A file is in a file system too.
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(free_bytes(&file).unwrap() > 0);
+        let missing = free_bytes(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        let zero = free_bytes(Path::new("a\0b")).unwrap_err();
+        assert_eq!(zero.kind(), ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn the_soft_limit_goes_up_to_the_hard_limit_or_the_cap() {

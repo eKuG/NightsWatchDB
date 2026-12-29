@@ -51,6 +51,10 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// it earlier.
 const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a reading of [`EngineOptions::free_bytes`] is used before the next
+/// caller that needs the number asks again.
+const FREE_READING_AGE: Duration = Duration::from_millis(100);
+
 /// The tag of a log record that holds annotations: `[0xA1]` followed by
 /// `nwdb_segment::encode_batch`. [`Engine::open`] refuses a door decoder
 /// registered under it.
@@ -220,7 +224,21 @@ pub struct EngineOptions {
     /// part is uploaded before it is committed, and start-up claims the bucket
     /// (see the README, "Bucket mode"). Default `None`.
     pub store: Option<StoreOptions>,
+    /// While [`free_bytes`](Self::free_bytes) gives fewer bytes than this,
+    /// [`Engine::ingest`] and [`Engine::annotate`] return `Unavailable`, and a
+    /// merge waits until there is room for its inputs a second time above it.
+    /// Reads, flushes and retention go on. 0 turns the check off. Default 0;
+    /// the server sets 1 GiB.
+    pub min_free_bytes: u64,
+    /// Gives the free bytes of the file system that holds `data_dir`. It is
+    /// called at most every 100 ms, on the thread that needs the number, so it
+    /// must not wait. While it fails the number is unknown and nothing is held
+    /// back. `None` turns the check off. Default `None`; the server sets it.
+    pub free_bytes: Option<FreeBytes>,
 }
+
+/// The type of [`EngineOptions::free_bytes`].
+pub type FreeBytes = Arc<dyn Fn() -> std::io::Result<u64> + Send + Sync>;
 
 /// The type of [`EngineOptions::stage_hook`].
 pub type StageHook = Arc<dyn Fn(Stage) -> Result<()> + Send + Sync>;
@@ -340,6 +358,8 @@ impl std::fmt::Debug for EngineOptions {
             .field("clock", &self.clock.as_ref().map(|_| "<clock>"))
             .field("compaction", &self.compaction)
             .field("store", &self.store)
+            .field("min_free_bytes", &self.min_free_bytes)
+            .field("free_bytes", &self.free_bytes.as_ref().map(|_| "<free>"))
             .finish()
     }
 }
@@ -371,6 +391,8 @@ impl EngineOptions {
             clock: None,
             compaction: CompactionOptions::default(),
             store: None,
+            min_free_bytes: 0,
+            free_bytes: None,
         }
     }
 }
@@ -488,6 +510,17 @@ pub struct EngineStats {
     /// The most recent compaction failure, if any, naming the window (and the
     /// part, for damage). A later success does not clear it.
     pub last_compaction_error: Option<String>,
+    /// The last reading of [`EngineOptions::free_bytes`]. `None` while the
+    /// check is off or the last reading failed. Never measured for the
+    /// statistics.
+    pub disk_free_bytes: Option<u64>,
+    /// [`EngineOptions::min_free_bytes`] as set.
+    pub min_free_bytes: u64,
+    /// Requests refused because fewer bytes than that were free, since the
+    /// engine was opened. A request that is offered again counts again.
+    pub ingest_refused_disk: u64,
+    /// Flushes that failed before their commit since the engine was opened.
+    pub flush_failures: u64,
 }
 
 /// The parts a replacement adds, by kind.
@@ -682,6 +715,10 @@ pub(crate) struct Core {
     pub records: u64,
     pub bytes: u64,
     pub flushes: u64,
+    pub flush_failures: u64,
+    /// Those of `flush_failures` since the last flush that worked.
+    pub flush_failures_in_a_row: u64,
+    pub refused_disk: u64,
     pub annotations_written: u64,
     pub annotations_dropped: u64,
     pub metric_points_deduplicated: u64,
@@ -697,6 +734,16 @@ pub(crate) struct Core {
     pub retention_epoch: u64,
     pub last_maintenance_error: Option<String>,
     pub compaction: crate::maintenance::CompactionState,
+}
+
+/// The last reading of [`EngineOptions::free_bytes`].
+#[derive(Default)]
+struct FreeReading {
+    /// `None` when there was no reading yet, or it failed.
+    free: Option<u64>,
+    at: Option<Instant>,
+    /// A thread is calling the function now.
+    measuring: bool,
 }
 
 /// What one log record holds.
@@ -770,6 +817,8 @@ pub(crate) struct Inner {
     /// Directories of removed parts that could not be deleted yet; the next
     /// pass tries again. They are unreferenced, so a restart deletes them too.
     pub undeleted: Mutex<Vec<PathBuf>>,
+    /// Taken for a moment only, never while the free space is measured.
+    free: Mutex<FreeReading>,
     lock_file: Mutex<Option<DirLock>>,
     threads: Mutex<Threads>,
     /// Held for the whole of `shutdown`, so a second caller waits for the
@@ -1364,6 +1413,9 @@ impl Engine {
                 records: 0,
                 bytes: 0,
                 flushes: 0,
+                flush_failures: 0,
+                flush_failures_in_a_row: 0,
+                refused_disk: 0,
                 annotations_written: 0,
                 annotations_dropped: 0,
                 metric_points_deduplicated: 0,
@@ -1393,6 +1445,7 @@ impl Engine {
             maintenance_gate: Mutex::new(()),
             merge_stop: Arc::new(AtomicBool::new(false)),
             undeleted: Mutex::new(Vec::new()),
+            free: Mutex::default(),
             lock_file: Mutex::new(Some(lock_file)),
             threads: Mutex::new(Threads::default()),
             shut_down: Mutex::new(false),
@@ -1430,7 +1483,9 @@ impl Engine {
         run_hook(&inner.opts.stage_hook, Stage::LeftoversDeleted)?;
         *inner.wal.write().unwrap_or_else(|e| e.into_inner()) = Some(wal);
 
-        // 7. Accept requests.
+        // 7. Accept requests, the first one already with a reading of the free
+        // space.
+        inner.free_space();
         if let Err(e) = inner.spawn_threads() {
             let _ = inner.shutdown_inner(false);
             return Err(e);
@@ -1467,8 +1522,9 @@ impl Engine {
     /// changing anything, when: `tag` has no registered decoder or a batch
     /// is not a batch of one of the tables, or the batches are not all of one
     /// table ([`Error::InvalidArgument`]); the buffer
-    /// or the log has too much waiting ([`Error::Unavailable`], retry later);
-    /// the engine is shut down ([`Error::Unavailable`]); or it is in the
+    /// or the log has too much waiting, or the disk has too little space left
+    /// (see [`EngineOptions::min_free_bytes`]) ([`Error::Unavailable`], retry
+    /// later); the engine is shut down ([`Error::Unavailable`]); or it is in the
     /// fatal state ([`Error::Fatal`]).
     ///
     /// Otherwise `on_durable` is called exactly once, on an engine thread: with
@@ -1535,7 +1591,8 @@ impl Engine {
     /// Fails as a whole, changing nothing, with [`Error::InvalidArgument`] for
     /// no items or more than [`nwdb_segment::MAX_BATCH_ITEMS`], and with the
     /// errors of [`ingest`](Self::ingest) when the buffer or the log has too
-    /// much waiting, the engine is shutting down or it is fatal.
+    /// much waiting, the disk has too little space left, the engine is
+    /// shutting down or it is fatal.
     ///
     /// Each item is checked in turn: `validate` (the message is the reason),
     /// then that its trace is known (rows in the buffers or in a live part;
@@ -1730,6 +1787,7 @@ impl Engine {
 
     /// Counters and positions.
     pub fn stats(&self) -> EngineStats {
+        let disk_free_bytes = lock(&self.inner().free).free;
         let c = lock(&self.inner().core);
         let (mut payload_logical_bytes, mut payload_unique_bytes, mut payload_stored_bytes) =
             (0, 0, 0);
@@ -1881,6 +1939,10 @@ impl Engine {
             windows_with_many_parts: windows.values().filter(|&&n| n > 1).count() + log_unsettled,
             merging: c.compaction.merging,
             last_compaction_error: c.compaction.last_error.clone(),
+            disk_free_bytes,
+            min_free_bytes: self.inner().opts.min_free_bytes,
+            ingest_refused_disk: c.refused_disk,
+            flush_failures: c.flush_failures,
         }
     }
 
@@ -1928,6 +1990,57 @@ impl Inner {
         self.flusher_cv.notify_all();
     }
 
+    /// The free bytes of the data directory's file system, or `None` while the
+    /// check is off or the number is unknown. Calls the function when the last
+    /// reading is too old, unless another thread is calling it: the old number
+    /// is used then, so a slow function holds up one caller and not all.
+    ///
+    /// Never call it with the core lock held: it calls the function and prints
+    /// a line when the answer to "is there room" changes.
+    pub(crate) fn free_space(&self) -> Option<u64> {
+        let floor = self.opts.min_free_bytes;
+        let measure = self.opts.free_bytes.as_ref().filter(|_| floor > 0)?;
+        {
+            let mut r = lock(&self.free);
+            if r.measuring || r.at.is_some_and(|at| at.elapsed() <= FREE_READING_AGE) {
+                return r.free;
+            }
+            r.measuring = true;
+        }
+        let reading = catch_unwind(AssertUnwindSafe(|| measure()))
+            .unwrap_or_else(|_| Err(std::io::Error::other("the measurement panicked")));
+        let free = reading.as_ref().ok().copied();
+        let before = {
+            let mut r = lock(&self.free);
+            std::mem::replace(
+                &mut *r,
+                FreeReading {
+                    free,
+                    at: Some(Instant::now()),
+                    measuring: false,
+                },
+            )
+        };
+        let was_low = before.free.is_some_and(|n| n < floor);
+        match reading {
+            Ok(free) if free < floor && !was_low => say!(
+                "low on disk space: {free} bytes are free in the data directory, the floor is \
+                 {floor}; new data is refused until space is back"
+            ),
+            Ok(free) if free >= floor && was_low => say!(
+                "disk space is back: {free} bytes are free in the data directory; new data is \
+                 accepted again"
+            ),
+            // The one before did not fail: it gave a number, or was not there.
+            Err(e) if before.free.is_some() || before.at.is_none() => say!(
+                "the free space of the data directory cannot be read ({e}); the check is off \
+                 until it can"
+            ),
+            _ => {}
+        }
+        free
+    }
+
     /// The admission check of every request that is logged: refuses with
     /// `Fatal` or `Unavailable` and changes nothing, or counts the request as
     /// in flight. `bytes` is the request's memory size as the buffer will
@@ -1935,12 +2048,20 @@ impl Inner {
     /// tag. `wal` is the log, read-locked by the caller.
     fn admit(&self, wal: &Wal, bytes: usize, record_len: usize) -> Result<()> {
         let wal_pending = wal.stats().pending_bytes;
+        let free = self.free_space();
         let mut c = lock(&self.core);
         if let Some(f) = &c.fatal {
             return Err(Error::fatal(f.clone()));
         }
         if c.closing {
             return Err(Error::unavailable("the engine is shutting down"));
+        }
+        let floor = self.opts.min_free_bytes;
+        if let Some(free) = free.filter(|&n| n < floor) {
+            c.refused_disk += 1;
+            return Err(Error::unavailable(format!(
+                "{free} bytes are free in the data directory, the floor is {floor}"
+            )));
         }
         let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes;
         if used > 0 && used + bytes > self.opts.max_buffered_bytes {

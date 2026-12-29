@@ -35,6 +35,20 @@ engine.shutdown()?;
 5. After a crash `open` loads the manifest, opens the parts and replays the log
    from the position the manifest records through the registered decoders.
 
+Besides the room in the buffer (`max_buffered_bytes`) and in the log
+(`max_wal_pending_bytes`), step 1 looks at the free space of the disk when
+`EngineOptions::free_bytes` gives it: while it is below `min_free_bytes` a
+request is refused with `Unavailable`, nothing changes, and
+`ingest_refused_disk` counts it. Reads, flushes, the trim of the log, retention
+and shutdown go on below the floor, a merge waits for room (see Known limits),
+and requests are taken again as soon as there is space. The function is called
+at most every 100 ms, by an admission, by a merge that is about to start, at the
+start of a maintenance pass and once by `open`, on the thread that needs the
+number; whoever comes while it runs uses the number before. A reading that fails
+makes the number unknown, which holds nothing back. A line on standard error
+says when the free space falls below the floor and when it is back, when it
+cannot be read, and when a flush fails for the first time and works again.
+
 ### Annotations
 
 An annotation is a score, label or comment attached, after the spans were
@@ -2548,11 +2562,38 @@ lists of the parts a flush writes have the budgets
   64 blocks or the range that are running, or the writer's `finish`, whichever is
   longest; a merge whose output is written is finished, not stopped. A window that gets a
   small late part more rarely than `quiet` is rewritten whole each time.
-- There is no check of free space before a merge. Its output, up to
-  `max_input_bytes` of data, is written while its inputs are still on disk, so
-  a merge needs that much space in addition. A full disk makes the merge fail
-  (the window backs off and is tried again) and also fails log appends, which
-  is `Fatal` for the log.
+- The output of a merge, up to `max_input_bytes` of data, is written while its
+  inputs are still on disk, so a merge needs that much space in addition. With
+  `min_free_bytes` set it is not started until the floor and the bytes of its
+  inputs are free. An output that is larger than its inputs is possible in
+  principle and was not measured. A merge that has to wait counts as a failed
+  one: its window is tried again after 30 seconds, then after 60, up to 32
+  minutes, and after space is back it can still wait that long. Without the
+  check a full disk makes the merge fail (the window backs off and is tried
+  again) and also fails log appends, which is `Fatal` for the log.
+- `min_free_bytes` is a margin, not a reservation. Another writer that takes the
+  space faster than the 100 ms between two readings, or a floor that is too low,
+  still makes a write of the log fail, which is `Fatal`; nothing acknowledged is
+  lost. What has to fit into the floor is one flush of everything buffered, whose
+  records are in the log until it is committed. How many bytes a flush writes has
+  no bound in the code: for text of words it was 0.47 of the bytes the buffer
+  counted, for random text, which does not compress, 1.61 (40 requests of 1 MiB
+  each; more than half of it is the text index).
+- Below the floor a flush that does not fit is tried again when its buffer is a
+  `flush_interval` old, or every second with a full buffer, and writes until the
+  disk is full each time. What a failed attempt wrote is removed.
+- A start needs room for one manifest version when a crash left a part directory
+  behind, and room for a flush when the records in the log fill the buffer. With
+  less it fails, and works when there is space.
+- The free space is that of the file system of the data directory. Inodes are
+  not counted, and in bucket mode no local part is evicted because space is
+  short.
+- An admission that finds the reading old measures on its own thread, with the
+  read lock of the log that every admission holds. On a network file system that
+  does not answer it waits, and `shutdown` with it, which needs that lock for
+  itself; the other admissions go on with the old number. `min_free_bytes` 0
+  takes the call away. While no request arrives, `disk_free_bytes` is as old as
+  the last maintenance pass: about 10 seconds, and longer while a merge runs.
 - The inputs of a merge are ordered by part id, which is the order of flushes,
   not of the data they hold (a merged part has a newer id than a flush
   published before it was merged). For the other kinds only which of two

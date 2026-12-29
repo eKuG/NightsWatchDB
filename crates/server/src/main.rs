@@ -308,6 +308,9 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     if let Some(quiet) = config.compaction_quiet {
         options.engine.compaction.quiet = quiet;
     }
+    options.engine.min_free_bytes = config.min_free_bytes;
+    let dir = config.data_dir.clone();
+    options.engine.free_bytes = Some(Arc::new(move || nwdb_server::limits::free_bytes(&dir)));
     say!("nightswatchdb: {}", nwdb_server::limits::raise_open_files());
     say!(
         "nightswatchdb {}: opening {}",

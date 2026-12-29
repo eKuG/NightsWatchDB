@@ -59,7 +59,8 @@ mod search_tests;
 pub use bucket::StoreOptions;
 pub use compaction::CompactionOptions;
 pub use engine::{
-    ANNOTATION_RECORD_TAG, Annotated, Clock, Engine, EngineOptions, EngineStats, Stage, StageHook,
+    ANNOTATION_RECORD_TAG, Annotated, Clock, Engine, EngineOptions, EngineStats, FreeBytes, Stage,
+    StageHook,
 };
 pub use logs::{LogKey, LogListStats, LogPage, LogQuery, MAX_LOG_LIMIT};
 pub use metric_read::{
