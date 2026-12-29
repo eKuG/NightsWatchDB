@@ -21,7 +21,8 @@ This page is about the crate.
   - `check` says whether a token has a right, and gives a `Pass`. `check_again`
     says whether a `Pass` still holds.
   - `describe` is the line that tells what is in force. `refused` and
-    `handshakes_failed` are the counters.
+    `handshakes_failed` are the counters. A handshake counts when it ends in an
+    error, and not when the listener drops the connection before that.
 - `token_of`: the token in the value of an `Authorization` header, `Bearer` and,
   where the caller allows it, `Basic`.
 - `Io`: a stream that is plain TCP or TLS.
@@ -34,15 +35,18 @@ This page is about the crate.
   cannot be opened as a regular file is not repeated, because it may be a token
   that was given by mistake; the message names the flag instead. A name of 32
   characters or more is counted and not shown.
-- **Only hashes are kept.** A token is hashed with SHA-256 when it is read and when
-  a client presents it. The hash is compared with every stored one in constant
-  time, and the comparison does not stop at the first match. A presented text of
-  more than 512 bytes is refused without that.
+- **The credentials in use are kept as hashes only.** A token is hashed with
+  SHA-256 when it is read and when a client presents it. The hash is compared with
+  every stored one in constant time, and the comparison does not stop at the first
+  match. A presented text of more than 512 bytes is refused without that. The bytes
+  still pass through memory: the file is read whole every 30 s, and `NWDB_TOKEN`
+  stays in the environment of the process.
 - **The files are read again every 30 s.** A changed file is read a second time
   after one second, and is used if both readings agree and it is valid. The
   credentials are taken or refused by themselves, and the certificate and its key
   as a pair, so a broken certificate does not keep a removed token valid. Otherwise
-  what was read before stays in use and one line says why.
+  what was read before stays in use and one line says why. That holds for a
+  credentials file that is empty or gone too, so emptying it takes no token away.
 - **A file is a regular file of at most 1 MiB.** A directory, a pipe or a missing
   file is an error at once and not a wait.
 - **Lines go through the queue of `nwdb-core`**, so neither a request nor the thread

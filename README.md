@@ -292,10 +292,12 @@ docker run -d --name nwdb \
 ```
 
 `NWDB_NO_AUTH=1` lets the server serve everybody who can reach its ports, and
-`-p 127.0.0.1:...` makes that this machine. The server in the container cannot
-see how its ports are published, so without the variable and without credentials
-it does not start. The binary listens on `127.0.0.1` by default and needs
-neither. For other machines, see [Tokens and TLS](#tokens-and-tls).
+`-p 127.0.0.1:...` makes that this machine. Other containers on the same Docker
+network reach the three ports directly, whatever `-p` says. The server in the
+container cannot see how its ports are published, so without the variable and
+without credentials it does not start. The binary listens on `127.0.0.1` by
+default and needs neither. For other machines, see
+[Tokens and TLS](#tokens-and-tls).
 
 Send traces, logs, metrics and profiles to `127.0.0.1:4317` with any OTLP gRPC exporter (all four go to the same port), then:
 
@@ -325,8 +327,9 @@ curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?type=cpu'
 ### Tokens and TLS
 
 A client shows who it is with a token. A token may write (`ingest`), read
-(`read`) or do both. With a certificate all three ports speak TLS and nothing
-else. This example runs the image built above for other machines, with one token
+(`read`) or do both. With a certificate all three ports serve requests inside TLS
+only (the SQL port also takes a cancel request in clear, which carries no data).
+This example runs the image built above for other machines, with one token
 for a Collector and one for a person who reads. It needs `openssl`. If the open
 server is still running, stop it first: `docker stop nwdb && docker rm nwdb`.
 
@@ -345,6 +348,9 @@ openssl rand -hex 32 > reader.token
   echo "reader read $(cat reader.token)"
 } > server/credentials
 ```
+
+A comment in this file goes on a line of its own. A `#` right behind a token
+becomes part of the token, without an error, and the client is then refused.
 
 Then a certificate for the names and addresses that clients use, here
 `nwdb.example.com`. If you have one, copy it with its chain to
@@ -391,7 +397,14 @@ The log says `authentication on (2 credentials: collector, reader), TLS on`. It
 also warns that other users can read the credentials and the key: the server
 cannot see that the directory above them keeps the others out.
 
-Each client needs `ca.crt` and its token. A Collector:
+**Look for that line after every start.** A variable that is set and empty counts
+as not set, so a template that leaves `NWDB_TLS_CERT` and `NWDB_TLS_KEY` empty
+starts a server whose line ends in `TLS off`, and `NWDB_NO_AUTH=1` with an empty
+`NWDB_TOKEN` starts one that says `authentication off` and serves everybody.
+
+Each client needs `ca.crt` and its token. For a Collector, this is the exporter
+only; its configuration also needs a receiver and a pipeline that names the
+exporter:
 
 ```yaml
 exporters:
@@ -402,6 +415,9 @@ exporters:
     tls:
       ca_file: /etc/otelcol/ca.crt
 ```
+
+The Collector 0.166.0 warns that the name `otlp` is deprecated and to use
+`otlp_grpc` instead. The name here is the one that `scripts/access-check.sh` runs.
 
 The HTTP API, with the token in a file so that it is not in the list of
 processes, and SQL, where the token is the password and the user name is not
@@ -424,38 +440,61 @@ To try the last two on the same machine, use `localhost` in place of
   certificate the server starts too, and warns that tokens and data can be read on
   the network: that is for a proxy in front that ends TLS.
 - **To change a token**, write a new file beside the old one that has the new token
-  on a line of its own, rename it over the old one (`mv`), change the clients, then
-  take the old line out in the same way. The server reads the files every 30 s. A
-  certificate and its key are replaced in the same way.
+  on a line of its own, and rename it over the old one (`mv`). **Wait until `docker
+  logs nwdb` shows a new line `read the credentials file again`**: it reads the files
+  every 30 s, so that is at most about 31 s after the container sees the new file.
+  Only then change the clients, and then take the old line out in the same way. A
+  client that is changed too early sends a token that the server does not know yet,
+  and that can cost data (next point).
 - **A refused token can cost data.** The Collector's `otlp` exporter drops what it
   sends with a wrong token at once. Its `otelarrow` exporter keeps the data and
   tries again without a pause.
+- **A certificate and its key are replaced in the same way.** Every new file, the
+  credentials too, must be readable by the user 10001 of the container before it is
+  renamed (`chmod 644`, as above): OpenSSL writes a new key that only its owner can
+  read. If the server cannot read a file, it says `cannot be read` once and goes on
+  with what it read before, the old pair for a key, and the next start ends with
+  exit code 2.
+- **Emptying or deleting the credentials file takes no token away.** What was read
+  before stays in use, without a time limit. To shut everybody out, put a file with
+  one new token in its place, or restart the server: without a credential in the
+  file it does not start.
 - **A `read` token reads everything that is stored**, prompts included, and its
   holder may be able to end the server with a SQL statement. `--pg-addr ''` after
-  the name of the image turns SQL off.
+  the name of the image turns SQL off. `/api/v1/stats` needs such a token too, so
+  whatever watches the server can read everything; only `/healthz` needs none.
 
 The rules, what a refused client sees, how long a removed token lives on, the
 limits and what is not protected are in the
 [server README](crates/server/README.md#security-read-this-first).
-`scripts/access-check.sh` runs these settings with a Collector, `curl` and `psql`.
+`scripts/access-check.sh` runs a credentials file, a certificate and client
+settings like these with a Collector, `curl` and `psql`. It publishes the OTLP port
+and the API on the loopback address, reaches the API by address and not by a name,
+and runs `psql` inside the Docker network.
 
 ### Keeping the data in a bucket
 
 With `--object-store` the manifest and a copy of every part are kept in an
 object store, and the disk holds the write-ahead log and the most recent parts
 (`--local-bytes`, 20 GiB by default). Older parts are read from the bucket
-through a memory cache (`--store-cache-bytes`, 256 MiB by default).
+through a memory cache (`--store-cache-bytes`, 256 MiB by default). If a container
+`nwdb` from the examples above is still there, remove it first (`docker stop nwdb
+&& docker rm nwdb`).
 
 ```sh
 docker run -d --name nwdb \
   -e NWDB_NO_AUTH=1 \
   -e AZURE_STORAGE_ACCOUNT_NAME=<account> -e AZURE_STORAGE_ACCOUNT_KEY=<key> \
-  -v nwdb-data:/var/lib/nightswatchdb \
+  -v nwdb-bucket-data:/var/lib/nightswatchdb \
   -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   nightswatchdb --object-store az://<container>/<prefix>
 ```
 
-The container must exist. `s3://` and `gs://` URLs take the provider's usual
+The volume is a new one on purpose: a data directory that holds a local database
+(`nwdb-data` above) is refused in bucket mode. The process then ends with exit code
+1, and its last line has the words `corrupt data` and `so it belongs to a database
+in local mode`; nothing is damaged, and nothing in it was changed. The storage
+container must exist. `s3://` and `gs://` URLs take the provider's usual
 environment variables. The limits that matter when choosing it:
 
 - **The log is local.** What was acknowledged after the last flush (every 30
@@ -490,6 +529,11 @@ exporters:
     arrow:
       disable_downgrade: true
 ```
+
+That is for the open server. For one with tokens and TLS the exporter takes
+`headers` and `tls: ca_file` as the `otlp` exporter does in
+[Tokens and TLS](#tokens-and-tls), in place of `insecure: true`
+(`scripts/access-check/collector.yaml` has both).
 
 `disable_downgrade` keeps the exporter from falling back to plain OTLP if the
 Arrow service is not there; leave it out if you want that fallback. Compression

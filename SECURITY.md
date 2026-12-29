@@ -2,10 +2,12 @@
 
 ## Supported versions
 
-Only the newest release gets security fixes. There are no fixes for older
-releases: update to the newest one.
+Fixes go into the newest release only. There are no fixes for older releases:
+update to the newest one.
 
-Release 0.1.0 has no tokens and no TLS. Keep its ports on the loopback address.
+Release 0.1.0 has no tokens and no TLS: keep its ports on the loopback address.
+Both came after it. What is said below about tokens and TLS is about the main
+branch and the releases after 0.1.0.
 
 ## Reporting a vulnerability
 
@@ -27,10 +29,11 @@ release, and the changelog says what was wrong.
 In scope: reading or writing data without a valid token on a server that has
 credentials; doing something with a token that its rights do not allow; a token
 that is still accepted after the bounds the documents give for its removal; a
-token or a key that is printed in a line, an answer or a statistic; ending the
-server, or making it use memory without a bound, without a valid token; a page of
-another site that reads or writes through a browser; and a SQL statement that
-writes, or reads a file of the machine.
+token of the credentials file or of `NWDB_TOKEN`, or a key, that is printed in a
+line, an answer or a statistic; ending the server, or making it use memory without
+a bound, without a valid token on a server that has credentials; a page of another
+site that reads or writes through a browser; and a SQL statement that writes, or
+reads a file of the machine.
 
 Known and documented, so not a vulnerability by itself: a server that was told to
 serve everybody (`--no-auth`), or that is on loopback without credentials, serves

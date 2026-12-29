@@ -24,7 +24,9 @@ add to it, is decided by three things:
   to do what it asks: `ingest` or `read`. Two things need none: `/healthz`, and
   the request of PostgreSQL clients that cancels a running statement, which
   carries the random key of its session.
-- **TLS.** With a certificate, all three listeners speak TLS and nothing else.
+- **TLS.** With a certificate, all three listeners serve requests inside TLS only.
+  The SQL port still takes a cancel request in clear (it carries a key and no data)
+  and answers a client that did not ask for TLS with an error in clear.
 
 A server for other machines, in short (each part is explained below):
 
@@ -38,8 +40,10 @@ nightswatchdb --data-dir ./data \
 
 The complete example for Docker, with the certificate and three clients, is in
 the [README of the repository](../../README.md#tokens-and-tls).
-`scripts/access-check.sh` runs the same settings with a Collector, `curl` and
-`psql`.
+`scripts/access-check.sh` runs a credentials file, a certificate and client
+settings like these with a Collector, `curl` and `psql`. It runs the image, not the
+binary with flags, publishes the OTLP port and the API on the loopback address, and
+reaches the API by address and not by a name.
 
 ### When the server starts
 
@@ -50,8 +54,10 @@ the [README of the repository](../../README.md#tokens-and-tls).
 | one or more elsewhere | none | with or without | no | does not start, exit code 2 |
 | one or more elsewhere | none | with or without | yes | starts, with a warning that names the addresses |
 | one or more elsewhere | given | none | no | starts, with a warning that tokens, SQL passwords and data can be read on the network |
-| one or more elsewhere | given | given | no | starts without a warning |
+| one or more elsewhere | given | given | no | starts; the rule adds no warning |
 | any | given | any | yes | does not start, exit code 2: the two contradict each other |
+| any | a file and `NWDB_TOKEN` | any | any | does not start, exit code 2 |
+| any | any | only one of the two files | any | does not start, exit code 2 |
 
 - Loopback is `127.0.0.0/8` and `::1`. `0.0.0.0`, `::` and an IPv4 address
   written as IPv6 (`::ffff:127.0.0.1`) are not.
@@ -62,6 +68,13 @@ the [README of the repository](../../README.md#tokens-and-tls).
   a proxy does with it. That is why the container image, which listens on
   `0.0.0.0`, needs credentials or `NWDB_NO_AUTH=1` also when its ports are
   published on the loopback address only.
+- **An empty variable counts as not set**, also `NWDB_TOKEN`, `NWDB_AUTH_FILE`,
+  `NWDB_TLS_CERT` and `NWDB_TLS_KEY`. A template that leaves both TLS variables
+  empty starts a server with tokens and without TLS, with one warning on an address
+  outside loopback and none on it. An empty `NWDB_TOKEN` on loopback starts an open
+  server, and together with `NWDB_NO_AUTH=1` an open server on every address, where
+  a real token would have been refused as a contradiction. Read the line about
+  authentication and TLS (below) after every start.
 
 The refusal names the addresses and the ways out:
 
@@ -70,8 +83,9 @@ nightswatchdb: 0.0.0.0:4317, 0.0.0.0:4320, 0.0.0.0:4322 can be reached from othe
 ```
 
 One line of every start tells what is in force, for example `nightswatchdb:
-authentication on (2 credentials: collector, grafana), TLS on`. It has the names
-only when there are at most 10 credentials.
+authentication on (2 credentials: collector, grafana), TLS on`, or `nightswatchdb:
+authentication off, TLS off`. It has the names only when there are at most 10
+credentials.
 
 The rule is in the binary. A program that embeds the library decides for itself:
 the default of `ServerOptions::access` serves everybody.
@@ -98,16 +112,19 @@ eval-job   ingest,read  <a third token>
 - **Token**: 32 to 512 printable ASCII characters without a space. `openssl rand
   -hex 32` makes one. The same token on two lines is an error.
 - Spaces or tabs separate the three. Empty lines are skipped, and so are lines
-  that begin with `#`; a `#` after a credential is an error, not a comment. A
-  file has at most 1,000 credentials and 1 MiB, is UTF-8 without a byte order
-  mark, and has at least one credential: an empty one is an error, at the start
-  and later.
+  that begin with `#`. A comment goes on a line of its own: a `#` after a credential
+  is an error when a space stands before it, and **right behind the token it becomes
+  part of the token, without an error**. A file has at most 1,000 credentials and
+  1 MiB, is UTF-8 without a byte order mark, and has at least one credential: an
+  empty one is an error, at the start and later.
 
 A mistake ends the start with exit code 2 and a message that names the line and
 quotes none of it. Everybody who can read the file has the tokens: it holds them
-as they are. When other users of the machine can read it (or the key of the
-certificate), the server says so in a warning and starts, because secret mounts
-often look like that.
+as they are. There is no hashed form: a hash in the place of a token is taken as the
+token itself. At the start the server looks at the mode of this file and of the key
+of the certificate. If it gives other users any right, a warning says that they can
+read the file, and the server starts all the same, because secret mounts often look
+like that. When a file is read again later its mode is not looked at.
 
 **One token without a file.** `NWDB_TOKEN` holds a single token with both
 rights. It cannot be given together with a file, and it changes only with a
@@ -123,8 +140,9 @@ shown there.
 SHA-256 when it reads it and keeps the hashes. A token that a client sends is
 hashed too, and the hash is compared with every stored one in constant time. No
 line and no answer holds a token, and no answer says whether a token exists. The
-bytes of a token do pass through memory that is not cleared: the buffers of the
-HTTP and TLS libraries hold them until they are used again, for an idle SQL
+bytes of a token do pass through memory that is not cleared: the file is read whole
+every 30 s, `NWDB_TOKEN` stays in the environment of the process, and the buffers of
+the HTTP and TLS libraries hold them until they are used again, for an idle SQL
 session under TLS as long as it is idle.
 
 How a client sends it:
@@ -147,10 +165,14 @@ TLS 1.3 and 1.2 are spoken. The OTLP port needs a client that offers `h2`, as
 gRPC clients do (one that offers no protocol is closed after the handshake); the
 API offers `http/1.1`. A handshake has 10 s. A client that does not speak TLS
 gets no answer it understands on the OTLP port and the API; the SQL port tells it
-to turn TLS on.
+to turn TLS on. A client that speaks TLS to a server without a certificate fails in
+its handshake on the OTLP port and the API; the SQL port answers `N`, and a client
+that requires TLS ends there.
 
-The server does not look at the dates of the certificate: an expired one is
-served, and only clients that verify it refuse it. It does not ask clients for certificates.
+The server does not look at the dates of the certificate, nor at its names or its
+chain: one that has expired, or that does not carry the name a client uses, is
+served, and only clients that verify it refuse it. It does not ask clients for
+certificates.
 
 ### Changing tokens and certificates
 
@@ -159,14 +181,25 @@ needed. New content is used when two readings one second apart agree and it is
 valid. Otherwise what was read before stays in use, and one line says why, for
 example `key /etc/nightswatchdb/server.key: keys may not be consistent:
 KeyMismatch; what was read before stays in use`. The credentials file is taken
-or refused by itself, the certificate and its key together.
+or refused by itself, the certificate and its key together. The time counts from
+when the new file can be read where the server runs: a secret mount of an
+orchestrator, a network file system or a shared folder can show it later.
 
+- **Emptying or deleting the credentials file takes no token away.** That is no
+  valid content, so every token that was read before stays valid, without a time
+  limit (see A token that was removed).
 - **Replace a file by renaming a new one over it**: write it beside the old one,
   then `mv`. A file that is written in place can be read when it is half
   written. If it stays like that for the second between the two readings, and
   what is there is a valid file, it is used, and the credentials that are missing
   from it are refused: honest sessions end, and the Collector's `otlp` exporter
   drops what it sends.
+- **The new file must already be readable by the server's user** when it is renamed,
+  in the container the user 10001: it belongs to that user, or its mode lets others
+  read it (`chmod 644`). OpenSSL writes a new key that only its owner can read. If
+  the server cannot read the file, it says `cannot be read` once and goes on with
+  what it read before, for a key or a certificate with the old pair, and **the next
+  start ends with exit code 2**.
 - **To change a token**, add the new one on a line of its own, wait until the
   line `read the credentials file again: ...` is written, move the clients to
   it, then remove the old line. A token that is refused can cost data (see What
@@ -199,7 +232,8 @@ without a token every path but `/healthz` is 401, one that does not exist and an
 `OPTIONS` request included. A `POST` needs `ingest`, every other method `read`.
 With credentials a 401, a 421, a 403 to a `POST` and every answer of `/healthz`
 end their connection, so a health check that keeps its connection has to connect
-again for each probe.
+again for each probe. Each such probe is a new connection and takes one of the 64
+places for them (see Connections without an accepted request).
 
 What the clients make of it, as seen with the Collector 0.166.0 and `psql` 17:
 
@@ -223,30 +257,42 @@ What the clients make of it, as seen with the Collector 0.166.0 and `psql` 17:
 At most once a minute a line on standard error says how many requests were
 refused, on which listener the last one was and from which address: `nightswatchdb:
 refused 12 requests without a valid credential since the last such line; the last
-was on the OTLP listener from 192.0.2.7:51234`. Nothing records which token read
-or wrote what.
+was on the OTLP listener from 192.0.2.7:51234`. Requests with a valid token that
+does not have the right are in that number too. The line is written when a refusal
+comes: refusals after the last line are told with the next one, however late it is,
+and the counters in `/api/v1/stats` have them at once. Nothing records which token
+read or wrote what.
 
 ### A token that was removed
 
-A change of the credentials file is known to the server about 31 s later at the
-latest (it reads every 30 s and waits one second for the second reading). From
-then on the token is refused for everything new. What was open ends later:
+**A file without a credential, or one that is gone or cannot be read, takes nothing
+away**: every token stays valid, without a time limit, and one line says why. To
+shut everybody out, put a file with one new token in its place, or restart the
+server: without a credential in the file it does not start. `NWDB_TOKEN` is removed
+only by a restart.
 
-| What was open | When it ends |
+A change of the credentials file is known to the server at most about 31 s later as
+a rule (it reads every 30 s and waits one second for the second reading). If the
+file changes again within that second, the next reading takes it, about 31 s later,
+and every time below moves with it. From then on the token is refused for everything
+new. What was open ends later. Every time in the table counts from the same moment,
+the change of the file as the server's file system shows it, and is the longest:
+
+| What was open | When it ends, counted from the change of the file |
 |---|---|
-| An OpenTelemetry Arrow stream | The server looks every 30 s at the token of each open call, so within about a minute of the change. Every batch that was read whole gets its status first; then the stream ends with `UNAVAILABLE` (14) and `the token of this stream is no longer valid; open a new one with a valid token and send the batches without a status again`. |
-| An export call (OTLP), or an answer of the API that its client reads slowly | It may finish. When a connection has no valid token left it is asked to end, and dropped if it is still there about a minute later: about two minutes after the change at the longest. |
-| An export call on a connection that a valid token of another sender keeps open (a proxy in between) | Nothing ends it but its own limits, which add up to about 150 s after it was accepted. |
-| A SQL session that is idle | At the next look, every 30 s, and about 2 s for the closing. It is told `the credential of this session is no longer valid`. |
-| A SQL statement that runs | Its rows go on to the end or to the statement's deadline of 60 s, but the session ends sooner when its client has taken nothing between two looks; over TLS a client that reads very slowly can count as one that takes nothing. The planning of a statement has no limit of its own. The next statement is refused. |
+| An OpenTelemetry Arrow stream | The server looks every 30 s at the token of each open call, so after about 61 s (31 + 30) it reads no more. Every batch that was read whole gets its status first; then the stream ends with `UNAVAILABLE` (14) and `the token of this stream is no longer valid; open a new one with a valid token and send the batches without a status again`. |
+| An export call (OTLP), or an answer of the API that its client reads slowly | It may finish. A connection that has no valid token left is asked to end at the next look, and dropped if it is still there 60 s after that: after about 121 s (31 + 30 + 60). |
+| An export call on a connection that a valid token of another sender keeps open (a proxy in between) | Nothing ends it but its own limits, which add up to about 150 s after it was accepted: less than 200 s after the change. Its message is then decoded and stored, which has no limit of its own. |
+| A SQL session that is idle | At the next look, every 30 s, and about 2 s for the closing: after about 65 s (31 + 30 + 2, rounded up). It is told `the credential of this session is no longer valid`. |
+| A SQL statement that runs | Its rows go on to the end or to the statement's deadline of 60 s, but the session ends sooner when its client has taken nothing between two looks; over TLS a client that reads very slowly can count as one that takes nothing. The next statement is refused, and without one the session ends at the next look: after about 125 s (31 + 60 + 30 + 2, rounded up), and the time that the planning of the statement takes, which has no limit of its own. |
 
 The times are the server's settings added up, not measurements; the script
 allows 45 s for a changed file and 90 s for an idle session.
 
 - A connection is looked at by the tokens of its open calls and of the last call
   that was accepted. On a connection that several senders share, the others may
-  have to connect again once, when the removed token made the last call. Nothing
-  is lost by that.
+  have to connect again once, when the removed token made the last call. A sender
+  that tries again loses nothing.
 - A request with a valid token can arrive while such a connection is being
   closed. It is not carried out: the answer is `UNAVAILABLE` or 503 with `the
   connection is being closed; retry`, or the connection ends without one.
@@ -262,8 +308,8 @@ handshake included. At most 256 may be new on the OTLP port and 64 on the API;
 when one more arrives, or when no connection place is free, the oldest new one
 is closed. So connections without a token hold at most a quarter of the 1,024
 and 256 places. The three numbers are fields of `ServerOptions` and not flags.
-The SQL port has the same kind of limit with and without credentials (see
-`crates/sql/README.md`, "Connection limits").
+The SQL port has the same kind of limit, with the same weak side, with and without
+credentials (see `crates/sql/README.md`, "Connection limits").
 
 - On a server without credentials nothing of this applies, also with TLS:
   connections that send nothing can take every place.
@@ -296,7 +342,10 @@ name (`--max-series-per-metric`).
   ...`. An Arrow batch carries it in its status message. The first refusal of a
   period prints the same as a line.
 - When the cap was filled, new series of honest senders are refused too, up to
-  four hours after the flood ended. Series in steady use are not touched.
+  four hours after the flood ended. Series that were seen in the running period or
+  the one before are not touched. After a restart there are none: every series is
+  new, and while a flood goes on, series in steady use compete with it for the
+  places. A series that sends less often than every two hours can be new each time.
 - The sets are in memory. They are empty after a restart, and the replay of the
   log is not capped: after a crash, points can appear that were refused in a
   request of which other points were stored. The periods are counted from the
@@ -335,7 +384,7 @@ the lines that are left.
 | Name | Meaning, since the start unless it says otherwise |
 |---|---|
 | `auth_refused_otlp`, `auth_refused_api`, `auth_refused_sql` | requests of that listener without a valid token or without the right, and open connections, calls and sessions whose token was found removed. The first request of a browser, which it sends before it asks for the password, counts too |
-| `tls_handshakes_failed` | TLS handshakes that failed or took longer than 10 s, all listeners together. A probe that opens a port and closes it counts each time. A SQL client that runs into the time limit of the start-up does not |
+| `tls_handshakes_failed` | TLS handshakes that failed with an error, all listeners together. A probe that opens a port and closes it counts each time. One that is too slow (10 s) counts on the OTLP port and the API of a server without credentials. With credentials the limits for new connections can end it first, and then it may not be counted. A SQL client that runs into the time limit of the start-up is not counted |
 | `arrow_streams_ended_asked` | Arrow streams that were asked to end: for another stream's place or dictionary room, and because their token was removed |
 | `operator_lines_dropped` | lines dropped because 256 were waiting |
 | `max_series` | the cap in force, 0 for none |
@@ -353,6 +402,13 @@ the lines that are left.
   who reaches the SQL port can do it. `--pg-addr ""` turns SQL off.
 - A `read` token can also hold all eight statement slots for minutes and take CPU
   from ingest.
+- **There is no limit for one token.** One `ingest` token can hold all 1,024
+  connections or all 256 call slots of the OTLP port, fill the series cap and write
+  as much as the disk takes. One `read` token can hold all 64 SQL sessions. Give a
+  token only to a sender that you would let do that, and one token to each, so that
+  it can be removed.
+- **Whoever watches the server can read everything**: `/api/v1/stats` needs a token
+  with the `read` right. Only `/healthz` needs none.
 - The SQL password is sent as it is and not by SCRAM. Without TLS everybody who
   can read the network can read it, like every other token and the data.
 - One certificate and one set of credentials serve all three listeners. A place
@@ -374,8 +430,8 @@ the lines that are left.
   JSON error that names `--api-allowed-hosts`. The one exception is
   `/healthz`, which answers for any `Host` and for none (a health check that
   sends the name of its upstream, or, like HAProxy's default one, HTTP/1.0
-  without a `Host`, must not get a 421; it returns `ok` or the fatal error
-  text and nothing a rebinding page could use). `/api/v1/stats` is behind the
+  without a `Host`, must not get a 421; it returns `ok` or, with 503, a fixed
+  sentence, and nothing a rebinding page could use). `/api/v1/stats` is behind the
   check like the rest. Allowed without any configuration: `localhost` and an
   IP address literal (IPv4, or IPv6 in brackets), each with or without a
   port. A rebinding attack needs a DNS name in `Host`, and a literal or
@@ -425,7 +481,9 @@ the lines that are left.
   ports on the loopback address only: `-p 127.0.0.1:4317:4317 -p
   127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322`. `-p 4320:4320` publishes to every interface of the
   host, and anything that can reach it can then read and write; a network
-  firewall or `-p 127.0.0.1:...` is what stops that.
+  firewall or `-p 127.0.0.1:...` is what stops that. Neither stops the other
+  containers on the same Docker network: they reach the three ports directly,
+  whatever `-p` says.
   The host check is on in the container too, so a web page in the user's own
   browser cannot reach a port published on the loopback address through a
   rebound name; reached by the address or `localhost` it works as before. A
@@ -461,7 +519,8 @@ docker run -d --name nwdb \
 ```
 
 `NWDB_NO_AUTH=1` is for trying it on one machine: the server serves everybody
-who can reach the published ports, here this machine only. Without it and
+who can reach the published ports, here this machine only, and every other
+container on the same Docker network. Without the variable and
 without credentials the image does not start (see When the server starts).
 
 The image runs as a non-root user and keeps its data in the volume
@@ -472,7 +531,9 @@ against generated traces, including a `kill -9`.
 Point an OpenTelemetry Collector at it with the `otlp` exporter, endpoint
 `127.0.0.1:4317`, `tls: insecure: true`. gzip is the exporter's default and is
 accepted, as is zstd. For a server with tokens and TLS the exporter needs the
-header and the certificate authority instead:
+header and the certificate authority instead (this is the exporter only, without the
+receiver and the pipeline; the Collector 0.166.0 warns that the name `otlp` is
+deprecated and to use `otlp_grpc` instead):
 
 ```yaml
 exporters:
@@ -500,7 +561,9 @@ is not built yet.
 ## Configuration
 
 Each setting is a flag, with an environment variable as fallback. A flag wins.
-Both `--flag value` and `--flag=value` work.
+Both `--flag value` and `--flag=value` work. A variable that is set and empty counts
+as not set, the credentials and TLS included (see When the server starts); only an
+empty `NWDB_PG_ADDR` means something, SQL off.
 
 | Flag | Environment | Default |
 |---|---|---|
@@ -808,7 +871,7 @@ headers and no body:
 | No valid token, on a server with credentials; checked first, whatever the path | `UNAUTHENTICATED` | not retry until its token is changed |
 | A valid token without the right `ingest` | `PERMISSION_DENIED` | not retry until its token is changed |
 | The connection is being closed (as one without an accepted call, or because its tokens were removed) | `UNAVAILABLE` | retry; nothing was stored |
-| Not one of the three `Export` methods, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
+| Not one of the four `Export` methods, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
 | Request does not decode; bad framing; second message; bad or mismatched compressed data | `INVALID_ARGUMENT` | not retry |
 | Message, or its decompressed size, above the limit | `RESOURCE_EXHAUSTED` | not retry: it can never succeed |
 | Sender silent for too long (`stall_timeout`), or the whole message not delivered in time (`receive_timeout`) | `DEADLINE_EXCEEDED` | retry |
@@ -1270,7 +1333,7 @@ from a file that holds `Authorization: Bearer <token>`, so that it is not in the
 list of processes:
 
 ```sh
-curl --cacert ca.crt -H @read.header https://nwdb.example.com:4320/api/v1/stats
+curl --cacert ca.crt -H @reader.header https://nwdb.example.com:4320/api/v1/stats
 ```
 
 **`GET /api/v1/traces/{trace_id}`** (32 hex digits) returns all spans of the

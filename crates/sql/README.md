@@ -684,7 +684,7 @@ the message is read. An array parameter has one dimension.
 ### Passwords and TLS
 
 With credentials the server asks for a password in clear text, after the
-start-up packet and before it looks at the parameters or takes a session. The
+start-up packet and before it uses a parameter or takes a session. The
 password is a token with the `read` right. The user name is not used and may be
 anything. Under TLS nobody else on the network sees the password; without a
 certificate everybody there can read it.
@@ -719,8 +719,9 @@ A refusal is a `FATAL` message, and the connection ends:
 verify failed` when the certificate is not from its authority.
 
 **A token that was removed** ends its sessions, once the server has read the
-file again (every 30 s). The token is checked before each statement, before any
-of its text is looked at, and every 30 s (`recheck`) while the session waits for
+file again (every 30 s). A file that is emptied or deleted removes no token (see
+the server README, "A token that was removed"). The token is checked before each
+statement, before any of its text is looked at, and every 30 s (`recheck`) while the session waits for
 its client or writes an answer; closing takes up to about 2 s more. A statement
 that is running is not cut: its rows go on to their end or to the statement's
 deadline of 60 s. There are two exceptions. The session of a client that took
@@ -733,7 +734,7 @@ stays until that is done.
 
 | Limit | Default | At the limit |
 |---|---|---|
-| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them (144) are open, those that are being refused included. When a newer one arrives, the oldest of them that has sent nothing is closed (without a message), or the oldest of all when every one has sent something, so a flood of silent sockets cannot close a client in the middle of its start-up |
+| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them (144) are open, those that are being refused included. When a newer one arrives, the oldest of them that has sent nothing is closed (without a message), or the oldest of all when every one has sent something, so a flood of silent sockets cannot close a client in the middle of its start-up. A flood of sockets that each send a byte, or one that is fast enough, still closes a new client before its start-up is read |
 | `max_message_bytes` | 4 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
 | `max_statement_bytes` | 256 KiB | the text of a `Query` or `Parse` message over it is refused with 54000 (the session goes on; after a `Parse` the messages up to `Sync` are skipped), before the text is decoded, tokenized or copied |
 | `max_stored_bytes` | 64 MiB for the whole server | each connection has an equal share, `max_stored_bytes / max_connections` (1 MiB at the defaults), that no other connection can take. Its prepared statements and bound portals are charged to it: a statement its name, its text, 2 KiB and 128 bytes per result column and parameter (an empty statement too); a portal its name, 2 KiB, and 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
