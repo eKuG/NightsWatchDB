@@ -174,7 +174,7 @@ docker volume create "$NAME" >/dev/null
 start_server() { # first start; the settings stay for every restart
   docker run -d --name "$SERVER" --network "$NAME" --cpus "$CPUS" --memory "$MEM" --memory-swap "$MEM" \
     -e NWDB_COMPACTION_QUIET="$QUIET" -e NWDB_NO_COMPACTION="$NO_COMPACTION" \
-    -e NWDB_API_ALLOWED_HOSTS="$SERVER" \
+    -e NWDB_API_ALLOWED_HOSTS="$SERVER" -e NWDB_NO_AUTH=1 \
     -v "$NAME":/var/lib/nightswatchdb -p 127.0.0.1::4320 "$SERVER_IMG" >/dev/null
   wait_ready
 }

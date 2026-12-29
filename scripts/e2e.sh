@@ -47,7 +47,7 @@ fail() {
 }
 
 start_server() {
-  docker run -d --name "$SERVER" --network "$NAME" --cpus 2 --memory 1g \
+  docker run -d --name "$SERVER" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
     -v "$NAME":/var/lib/nightswatchdb -p 127.0.0.1::4320 "$SERVER_IMAGE" >/dev/null
   API=$(docker port "$SERVER" 4320/tcp | head -n 1)
   i=0

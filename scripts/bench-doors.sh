@@ -136,7 +136,7 @@ run_body() { # DOOR REP
   docker network create "$P-net" >/dev/null
   docker volume create "$P-data" >/dev/null
   docker run -d --name "$P-server" --network "$P-net" --cpus "$CPUS" --memory "$MEM" --memory-swap "$MEM" \
-    -e NWDB_COMPACTION_QUIET="$QUIET" -e NWDB_API_ALLOWED_HOSTS="$P-server" \
+    -e NWDB_COMPACTION_QUIET="$QUIET" -e NWDB_API_ALLOWED_HOSTS="$P-server" -e NWDB_NO_AUTH=1 \
     -v "$P-data":/var/lib/nightswatchdb -p 127.0.0.1::4320 "$SERVER_IMG" >/dev/null
   API=$(docker port "$P-server" 4320/tcp | head -n 1)
   i=0

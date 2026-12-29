@@ -6,6 +6,18 @@ the log and metric kinds, the records the replies held (`results`). Requests go
 one after the other unless `-concurrency` says otherwise; `-warmup` requests per
 kind are not timed.
 
+## A server with tokens or TLS
+
+| Flag | Meaning |
+|---|---|
+| `-token-env NAME` | send the token in the environment variable `NAME` as `Authorization: Bearer <token>` with every request; a variable that is not set or empty is an error |
+| `-ca-file PATH` | ask `https://` instead of `http://` and trust only the certificate authority in this PEM file |
+
+The token needs the right `read`, and also `ingest` for the annotation kinds,
+which write (`-annotate=false` skips them). There is no flag for the token
+itself, because everybody on the machine can read the arguments of a process.
+`-wait` takes a whole URL and uses neither flag.
+
 ## Metrics mode: `-metrics`
 
 `-metrics` adds six kinds, beside `-logs`. `-metrics-only` skips the trace kinds

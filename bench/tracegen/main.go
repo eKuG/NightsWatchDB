@@ -566,7 +566,7 @@ func realMain() error {
 	var byteLimit, corpusMax, ctxCap, maxPayload, batchBytes sizeFlag
 	corpusMax, ctxCap, maxPayload, batchBytes = 1<<30, 500_000, 1<<20, 3<<20
 	mix := "simple=0.50,chat=0.25,task=0.17,coding=0.08"
-	var startStr, outFile, endpoint, compression, logsOut, metricsOut, temporality string
+	var startStr, outFile, endpoint, tokenEnv, caFile, compression, logsOut, metricsOut, temporality string
 	flag.Uint64Var(&c.seed, "seed", 1, "seed for all randomness")
 	flag.IntVar(&traces, "traces", 0, "stop after N traces")
 	flag.Uint64Var(&c.spans, "spans", 0, "stop at the first trace boundary at or after N spans")
@@ -585,7 +585,9 @@ func realMain() error {
 	flag.Var(&batchBytes, "batch-bytes", "max encoded span bytes per batch")
 	flag.Float64Var(&c.rate, "rate", 0, "gRPC spans per second (0 = unlimited)")
 	flag.StringVar(&outFile, "out-file", "", "write length-prefixed OTLP requests to PATH")
-	flag.StringVar(&endpoint, "otlp-endpoint", "", "send batches to HOST:PORT over OTLP gRPC (insecure)")
+	flag.StringVar(&endpoint, "otlp-endpoint", "", "send batches to HOST:PORT over OTLP gRPC (without TLS unless --otlp-ca-file is given)")
+	flag.StringVar(&tokenEnv, "otlp-token-env", "", "send the token in the environment variable NAME as a bearer token with every OTLP request")
+	flag.StringVar(&caFile, "otlp-ca-file", "", "use TLS for --otlp-endpoint and trust only the certificate authority in this PEM file")
 	flag.IntVar(&c.logsPerSpan, "logs-per-span", 0, "log records emitted for every span (ERROR severity on spans with error status)")
 	flag.IntVar(&c.serviceLogs, "service-logs", 0, "plain service log records without trace ids, spread over --window")
 	flag.IntVar(&c.batchLogs, "batch-logs", 2000, "max log records per request")
@@ -657,6 +659,13 @@ func realMain() error {
 	if c.logsPerSpan < 0 || c.serviceLogs < 0 || c.batchLogs < 1 {
 		return errors.New("--logs-per-span and --service-logs must be >= 0 and --batch-logs >= 1")
 	}
+	if endpoint == "" && (tokenEnv != "" || caFile != "") {
+		return errors.New("--otlp-token-env and --otlp-ca-file need --otlp-endpoint")
+	}
+	access, err := accessOptions(tokenEnv, caFile)
+	if err != nil {
+		return err
+	}
 	if logsOut != "" && c.logsPerSpan == 0 && c.serviceLogs == 0 {
 		return errors.New("--logs-out-file needs --logs-per-span or --service-logs")
 	}
@@ -677,7 +686,6 @@ func realMain() error {
 	if maxPayload < 4096 || c.batchSpans < 1 || c.tracesPerSession < 1 || batchBytes < 1<<16 {
 		return errors.New("--max-payload-bytes >= 4096, --batch-spans >= 1, --batch-bytes >= 64KiB, --traces-per-session >= 1 required")
 	}
-	var err error
 	if c.start, err = time.Parse(time.RFC3339, startStr); err != nil {
 		return fmt.Errorf("--start: %w", err)
 	}
@@ -711,7 +719,7 @@ func realMain() error {
 	var gs, lgs, mgs *grpcSink
 	var pgs *profilesSink
 	if endpoint != "" {
-		if gs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
+		if gs, err = newGRPCSink(endpoint, c.rate, compression, access...); err != nil {
 			return err
 		}
 		if profilesMode {
@@ -721,14 +729,14 @@ func realMain() error {
 			c.sinks = append(c.sinks, gs)
 		}
 		if c.logsPerSpan > 0 || c.serviceLogs > 0 {
-			if lgs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
+			if lgs, err = newGRPCSink(endpoint, c.rate, compression, access...); err != nil {
 				return err
 			}
 			lgs.logs = true
 			c.logSinks = append(c.logSinks, lgs)
 		}
 		if c.metrics {
-			if mgs, err = newGRPCSink(endpoint, c.rate, compression); err != nil {
+			if mgs, err = newGRPCSink(endpoint, c.rate, compression, access...); err != nil {
 				return err
 			}
 			mgs.metrics = true

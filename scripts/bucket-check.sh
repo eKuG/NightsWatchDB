@@ -132,7 +132,7 @@ up() {
   cn=$1
   vol=$2
   shift 2
-  docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g \
+  docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
     -e AZURE_STORAGE_USE_EMULATOR=true -e "AZURITE_BLOB_STORAGE_URL=http://$AZ:10000" \
     -v "$vol":$DATA -p 127.0.0.1::4320 "$SERVER_IMAGE" \
     $COMPACT_FLAGS "$@" >/dev/null
@@ -530,7 +530,7 @@ echo "== a bucket-mode disk started in local mode (must be refused; needs the no
 docker volume create "$NAME-v6" >/dev/null
 docker run --rm --user 0 --entrypoint sh -v "$NAME-v3":/from:ro -v "$NAME-v6":/to "$SERVER_IMAGE" -c 'cp -a /from/. /to/'
 S6=$NAME-server6
-docker run -d --name "$S6" --network "$NAME" --cpus 2 --memory 1g -v "$NAME-v6":$DATA -p 127.0.0.1::4320 \
+docker run -d --name "$S6" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 -v "$NAME-v6":$DATA -p 127.0.0.1::4320 \
   "$SERVER_IMAGE" --no-compaction >/dev/null
 if wait_exit "$S6" 30; then
   check "[expects a refusal] the local-mode server exits with a non-zero code" "$([ "$(exit_code "$S6")" != 0 ] && echo yes || echo no)" yes
@@ -586,7 +586,7 @@ docker stop -t 60 "$S7" >/dev/null
 docker rm "$S7" >/dev/null
 S8=$NAME-server8
 # The disk of the newer server again, now with a bound that no part fits in.
-docker run -d --name "$S8" --network "$NAME" --cpus 2 --memory 1g \
+docker run -d --name "$S8" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
   -e AZURE_STORAGE_USE_EMULATOR=true -e "AZURITE_BLOB_STORAGE_URL=http://$AZ:10000" \
   -v "$NAME-v7":$DATA -p 127.0.0.1::4320 "$SERVER_IMAGE" --no-compaction $BUCKET_ARGS --local-bytes 1 >/dev/null
 ready "$S8"
@@ -612,7 +612,7 @@ echo "== --discard-local-log from the environment does nothing"
 # The disk of the first takeover server (S3, node $NODE3) was replaced by the
 # newer server, so its manifest writer is another node.
 S9=$NAME-server9
-docker run -d --name "$S9" --network "$NAME" --cpus 2 --memory 1g \
+docker run -d --name "$S9" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
   -e AZURE_STORAGE_USE_EMULATOR=true -e "AZURITE_BLOB_STORAGE_URL=http://$AZ:10000" \
   -e NWDB_DISCARD_LOCAL_LOG=1 -e DISCARD_LOCAL_LOG=1 \
   -v "$NAME-v3":$DATA -p 127.0.0.1::4320 "$SERVER_IMAGE" --no-compaction $BUCKET_ARGS >/dev/null

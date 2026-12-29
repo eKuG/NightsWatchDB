@@ -5,6 +5,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -96,6 +98,48 @@ func percentile(sorted []float64, p float64) float64 {
 type client struct {
 	base string
 	http *http.Client
+}
+
+// newClient makes the client for the server at addr, which keeps up to conc
+// idle connections. tokenEnv is the name of the environment variable that
+// holds a token to send with every request; caFile turns TLS on and is the only
+// certificate authority to trust. An empty one adds nothing.
+func newClient(addr string, conc int, tokenEnv, caFile string) (*client, error) {
+	c := &client{base: "http://" + addr, http: &http.Client{Timeout: 5 * time.Minute}}
+	tr := &http.Transport{MaxIdleConnsPerHost: conc}
+	c.http.Transport = tr
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("-ca-file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("-ca-file: no certificate in %s", caFile)
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+		c.base = "https://" + addr
+	}
+	if tokenEnv != "" {
+		token := os.Getenv(tokenEnv)
+		if token == "" {
+			return nil, fmt.Errorf("-token-env: the environment variable %s is not set or empty", tokenEnv)
+		}
+		c.http.Transport = &bearer{token: token, next: tr}
+	}
+	return c, nil
+}
+
+// bearer sends a token with every request.
+type bearer struct {
+	token string
+	next  http.RoundTripper
+}
+
+func (b *bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context()) // a RoundTripper must not change the caller's request
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return b.next.RoundTrip(r)
 }
 
 func (c *client) get(path string, q url.Values) ([]byte, error) {
@@ -631,6 +675,8 @@ func realMain() error {
 	const start = 1767225600000000000 // the generator's default start, 2026-01-01
 	const hourNs = 3600 * 1000000000
 	addr := flag.String("addr", "127.0.0.1:4320", "server HTTP API address")
+	tokenEnv := flag.String("token-env", "", "send the token in the environment variable NAME as a bearer token with every request (not with -wait)")
+	caFile := flag.String("ca-file", "", "use TLS and trust only the certificate authority in this PEM file (not with -wait)")
 	from := flag.Int64("from-ns", start, "start of the dataset's time range, Unix ns")
 	// The generator spreads 24 hours of traces with jitter, so a little more.
 	to := flag.Int64("to-ns", start+25*hourNs, "end of the range (exclusive), Unix ns")
@@ -671,10 +717,10 @@ func realMain() error {
 	if *n < 1 || *conc < 1 || *warm < 0 {
 		return fmt.Errorf("n and concurrency must be at least 1, warmup at least 0")
 	}
-	c := &client{base: "http://" + *addr, http: &http.Client{
-		Timeout:   5 * time.Minute,
-		Transport: &http.Transport{MaxIdleConnsPerHost: *conc},
-	}}
+	c, err := newClient(*addr, *conc, *tokenEnv, *caFile)
+	if err != nil {
+		return err
+	}
 	t0 := time.Now()
 	disc, err := c.discover(*from, *to)
 	if err != nil {

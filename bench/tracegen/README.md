@@ -34,7 +34,9 @@ Memory use is the loaded corpus (up to `--corpus-max-bytes`) plus roughly 100 MB
 | `--corpus DIR` | required | See above |
 | `--corpus-max-bytes` | 1GiB | Cap on corpus bytes loaded |
 | `--out-file PATH` | | Write framed OTLP requests (format below) |
-| `--otlp-endpoint HOST:PORT` | | Send the same batches over OTLP gRPC, insecure. Any export error or rejected span aborts the run |
+| `--otlp-endpoint HOST:PORT` | | Send the same batches over OTLP gRPC, without TLS unless `--otlp-ca-file` is given. Any export error or rejected span aborts the run |
+| `--otlp-token-env NAME` | | Send the token in the environment variable `NAME` as `authorization: Bearer <token>` with every request of every signal, with or without TLS. A variable that is not set or empty is an error. There is no flag for the token itself, because everybody on the machine can read the arguments of a process |
+| `--otlp-ca-file PATH` | | Use TLS for `--otlp-endpoint` and trust only the certificate authority in this PEM file |
 | `--compression` | none | Compression of the gRPC requests: `none` or `gzip` |
 | `--rate` | 0 | gRPC spans per second, 0 = unlimited |
 | `--seed` | 1 | Seed for everything |
@@ -293,8 +295,8 @@ Present with `--metrics`:
 ## Topology profile
 
 `--topology` replaces the random agent profiles with a fixed, seeded world and sends traces that cross it, so
-the calls, agents and resources a store should derive are known. It needs no corpus. `--out-file`,
-`--otlp-endpoint`, `--compression`, `--batch-spans`, `--batch-bytes`, `--seed` and `--start` work as before;
+the calls, agents and resources a store should derive are known. It needs no corpus. `--out-file`, the `--otlp-*`
+flags, `--compression`, `--batch-spans`, `--batch-bytes`, `--seed` and `--start` work as before;
 `--bytes`, `--spans`, `--mix`, logs and metrics flags do not apply.
 
 | Flag | Default | Meaning |
@@ -397,7 +399,7 @@ Paced, 20 traces a second for 10 minutes, to a server:
     tracegen --profiles --otlp-endpoint 127.0.0.1:4317 --profiles-truth-file truth.json
 
 Sends `ExportProfilesServiceRequest` messages of a small fixed world. It needs no corpus and does not combine with the
-trace, topology, log or metric flags. `--seed`, `--start`, `--compression`, `--out-file` and `--otlp-endpoint` work as
+trace, topology, log or metric flags. `--seed`, `--start`, `--compression`, `--out-file` and the `--otlp-*` flags work as
 usual; `--rate` is samples per second here. A rejected count other than the expected one ends the run with an error.
 
 | Flag | Default | Meaning |

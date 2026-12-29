@@ -101,7 +101,7 @@ up() {
   cn=$1
   vol=$2
   shift 2
-  docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g \
+  docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
     -e AZURE_STORAGE_USE_EMULATOR=true -e "AZURITE_BLOB_STORAGE_URL=http://$AZ:10000" \
     -v "$vol":$DATA -p 127.0.0.1::4320 "$SERVER_IMAGE" "$@" >/dev/null
   i=0

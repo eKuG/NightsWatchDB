@@ -111,3 +111,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sh scripts/profiles-check.sh
+
+  # Builds the container image and checks tokens and TLS with a Collector, curl,
+  # psql and the load generator: what gets in, what is refused, and that no span
+  # is lost while the tokens and the certificate are replaced.
+  access:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh scripts/access-check.sh

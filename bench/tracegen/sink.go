@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/mem"
@@ -46,8 +47,40 @@ type grpcSink struct {
 	rejected uint64
 }
 
-// newGRPCSink connects lazily. compression is "none" or "gzip".
-func newGRPCSink(endpoint string, rate float64, compression string) (*grpcSink, error) {
+// bearer is a token that goes with every call. It is sent without TLS too:
+// whether the connection is encrypted is the choice of --otlp-ca-file.
+type bearer string
+
+func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"authorization": "Bearer " + string(b)}, nil
+}
+func (bearer) RequireTransportSecurity() bool { return false }
+
+// accessOptions are the dial options of --otlp-token-env and --otlp-ca-file:
+// the name of the environment variable that holds the token, and the only
+// certificate authority to trust. An empty one adds nothing.
+func accessOptions(tokenEnv, caFile string) ([]grpc.DialOption, error) {
+	var opts []grpc.DialOption
+	if tokenEnv != "" {
+		token := os.Getenv(tokenEnv)
+		if token == "" {
+			return nil, fmt.Errorf("--otlp-token-env: the environment variable %s is not set or empty", tokenEnv)
+		}
+		opts = append(opts, grpc.WithPerRPCCredentials(bearer(token)))
+	}
+	if caFile != "" {
+		creds, err := credentials.NewClientTLSFromFile(caFile, "")
+		if err != nil {
+			return nil, fmt.Errorf("--otlp-ca-file: %w", err)
+		}
+		opts = append(opts, grpc.WithTransportCredentials(creds))
+	}
+	return opts, nil
+}
+
+// newGRPCSink connects lazily. compression is "none" or "gzip". Without the
+// options of accessOptions it uses neither TLS nor a token.
+func newGRPCSink(endpoint string, rate float64, compression string, access ...grpc.DialOption) (*grpcSink, error) {
 	calls := []grpc.CallOption{grpc.MaxCallSendMsgSize(64 << 20)}
 	switch compression {
 	case "none":
@@ -56,8 +89,10 @@ func newGRPCSink(endpoint string, rate float64, compression string) (*grpcSink, 
 	default:
 		return nil, fmt.Errorf("--compression must be none or gzip, not %q", compression)
 	}
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(calls...))
+	// Of two transport credentials the later one counts.
+	opts := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(calls...)}, access...)
+	conn, err := grpc.NewClient(endpoint, opts...)
 	if err != nil {
 		return nil, err
 	}

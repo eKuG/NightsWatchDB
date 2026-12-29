@@ -23,13 +23,20 @@ COPY --from=build /src/target/release/nightswatchdb /usr/local/bin/nightswatchdb
 USER nwdb
 VOLUME /var/lib/nightswatchdb
 EXPOSE 4317 4320 4322
-# The binary listens on loopback by default because it has no authentication
-# or TLS. In a container the published ports are the access control, so it
-# listens on every interface here. The API's Host check is on all the same: a
-# client that reaches it by a name (a container name on a Docker network) needs
-# NWDB_API_ALLOWED_HOSTS; an IP address or localhost always works. The SQL
-# port (PostgreSQL protocol) has no such check: whoever reaches it reads
-# everything.
+# The server listens on every interface here, because a published port does not
+# reach loopback inside a container. On such an address it does not start
+# without credentials (exit code 2) unless it is told to serve everybody. Three
+# ways to configure it, none of them set in this image:
+#   NWDB_TOKEN         one token with every right
+#   NWDB_AUTH_FILE     a mounted file of tokens with their rights, which the
+#                      user 10001 can read
+#   NWDB_NO_AUTH=1     no credentials: whoever reaches a port may use it
+# NWDB_TLS_CERT and NWDB_TLS_KEY turn TLS on for all three ports; without them
+# tokens and data can be read on the network. The API's Host check is on all
+# the same: a client that reaches it by a name (a container name on a Docker
+# network) needs NWDB_API_ALLOWED_HOSTS; an IP address or localhost always
+# works. The SQL port (PostgreSQL protocol) has no such check; its password is
+# a token with the `read` right.
 ENTRYPOINT ["nightswatchdb", \
     "--data-dir", "/var/lib/nightswatchdb", \
     "--otlp-grpc-addr", "0.0.0.0:4317", \

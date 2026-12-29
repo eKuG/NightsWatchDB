@@ -70,7 +70,7 @@ fi
 # start_server NAME: a server on the network with its own volume; sets the
 # published HTTP address in the variable API_<name>.
 start_server() {
-  docker run -d --name "$1" --network "$NET" --cpus 2 --memory 2g \
+  docker run -d --name "$1" --network "$NET" --cpus 2 --memory 2g -e NWDB_NO_AUTH=1 \
     -v "$1":/var/lib/nightswatchdb -p 127.0.0.1::4320 "$SERVER_IMAGE" >/dev/null
   addr=$(docker port "$1" 4320/tcp | head -n 1)
   i=0

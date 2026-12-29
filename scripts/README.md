@@ -1,5 +1,9 @@
 # scripts
 
+The scripts that start a server set `NWDB_NO_AUTH=1` for it: it is open on
+purpose, because they check or measure other things, and its ports are published
+on the loopback address of this machine only. `access-check.sh` is the exception.
+
 ## test.sh
 
 Runs the checks that count, in one `rust:1.100.0-bookworm` container, failing
@@ -367,6 +371,74 @@ after the images are built. Clean-up and the last line are as for
 
 ```sh
 scripts/profiles-check.sh
+```
+
+## access-check.sh
+
+Checks tokens and TLS end to end with the clients people use: an OpenTelemetry
+Collector (`otel/opentelemetry-collector-contrib:0.166.0`), `curl`, `psql` 17 and
+the load generator, against the server image. It builds the images
+`nightswatchdb:e2e` and `nwdb-tracegen:e2e` as `e2e.sh` does it, and needs Docker,
+`curl` and `openssl` (OpenSSL or LibreSSL).
+
+For each run it makes four tokens in a temporary directory: one that may only
+send, one that may only read and two that may do both. It also makes a certificate
+authority, two certificates from it for the server's names (the container's name,
+`localhost` and `127.0.0.1`), and a second authority that signed neither. The
+credentials file, the certificate and the key are in one directory, and that
+directory is mounted, not the files: only then does the container see a file that
+was renamed over another one on the host. No token is printed, and none is an
+argument of a command, because everybody on a machine can list those: `curl` reads
+it from a file (`-H @file`, `-K file`), the other clients from the environment.
+
+The parts, by the letter in the output:
+
+- **A**, the start. The image without settings exits with code 2 and names
+  `NWDB_TOKEN`, `--auth-file` and `--no-auth`. A credentials file without a
+  credential, a token that is too short and the key of another certificate end the
+  start with code 2 as well. With `NWDB_NO_AUTH=1` the server answers and says that
+  it serves everybody; with `NWDB_TOKEN` and no certificate it says that there is
+  no TLS.
+- **B**, the HTTP API over TLS. `/healthz` needs no token. `/api/v1/stats` is 401
+  without one, 403 with the token that may only send, and 200 with the one that may
+  read, as a bearer token and as the password of Basic. `http://` gets no answer in
+  HTTP. The server warns that others can read its credentials and its key, which
+  is so on purpose here: the user of the image has to be able to read them.
+- **C**, a Collector with `scripts/access-check/collector.yaml`. The spans that
+  the generator sends through the `otlp` exporter, and then through the `otelarrow`
+  exporter, are all at the API.
+- **D**, the same Collector with a wrong token. Nothing arrives,
+  `auth_refused_otlp` counts, and the refusal is in the Collector's log. The `otlp`
+  exporter writes `code = Unauthenticated` and drops the data. The `otelarrow`
+  exporter writes `"code": 16`, the number of that status, keeps the data and opens
+  its streams again without a pause, so the script gives the Collector one CPU.
+- **E**, `psql` with `sslmode=verify-full`. A count equals the spans that were
+  sent. No password, the token that may only send, a wrong token,
+  `sslmode=disable` and the second authority are each refused with a message of
+  their own.
+- **F**, rotation under load. A generator sends in real time with token 1. After
+  10 s the credentials file is replaced by one with tokens 1 and 2; once token 2
+  is accepted, a second generator starts with it. Then the certificate is replaced,
+  and its key 5 s later: in between the server goes on with the old pair, and
+  afterwards the API and the OTLP port show the new certificate. When both
+  generators have ended, every span they sent is at the API. At last token 1 is
+  taken out while a third generator sends with it and a session of `psql` that was
+  opened with it is idle. The API refuses the token, the generator fails with
+  `Unauthenticated`, the server closes the session, and a new session with token 2
+  works. The server reads the files every 30 s; the script allows 45 s for a change
+  and 90 s for the idle session.
+- **G**, leaks. None of the four tokens is in the log of a server or in the
+  arguments of the server's container.
+
+The run takes about 6 minutes after the images are built, most of it in part F,
+which waits for the generators to end. The output has one line per check,
+`ok: [part] ...` or `FAIL: [part] ...`; a wrong answer does not stop the run, and
+the script exits non-zero if any check failed. It ends with `OK: N checks`. On
+exit, also after an interrupt, it removes its containers, its network and its
+directory; the images stay.
+
+```sh
+scripts/access-check.sh
 ```
 
 ## bench.sh

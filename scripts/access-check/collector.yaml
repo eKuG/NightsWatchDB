@@ -1,0 +1,37 @@
+# Collector for scripts/access-check.sh: what a sender sets for a server with
+# tokens and TLS, once for each exporter that can reach it. Each exporter has a
+# receiver of its own, so the script chooses the way by the port it sends to.
+# The server's name and the token come from the environment (AC_SERVER,
+# AC_TOKEN); the certificate authority is mounted at /access/ca.crt.
+receivers:
+  otlp/plain:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+  otlp/arrow:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  otlp:
+    endpoint: ${env:AC_SERVER}:4317
+    headers:
+      authorization: "Bearer ${env:AC_TOKEN}"
+    tls:
+      ca_file: /access/ca.crt
+  # disable_downgrade keeps the exporter from falling back to plain OTLP, which
+  # would say nothing about the Arrow service.
+  otelarrow:
+    endpoint: ${env:AC_SERVER}:4317
+    headers:
+      authorization: "Bearer ${env:AC_TOKEN}"
+    tls:
+      ca_file: /access/ca.crt
+    arrow:
+      disable_downgrade: true
+
+service:
+  pipelines:
+    traces/plain: {receivers: [otlp/plain], exporters: [otlp]}
+    traces/arrow: {receivers: [otlp/arrow], exporters: [otelarrow]}
