@@ -269,11 +269,14 @@ offset  size   field
 The version is the first thing checked when a part is opened, before the
 lengths, the checksum or the Parquet schema. An index with any other version
 is refused with an error that gives the version the part has and the one this
-build reads, and says that parts from development versions cannot be read.
+build reads. For a higher version it says that a newer release wrote the part
+and that there is no migration back to an older release; for a lower one, that
+parts of development versions before release 0.1.0 cannot be read.
 Versions 2 and 3 had shorter headers, version 4 ropes have no checksum,
 version 5 ropes have no length and version 5 parts no text files, and version 6
 parts have no footer checksums for the text files and no checksum per group in
-`text.rows`; there is no migration, since the project has had no release.
+`text.rows`. Release 0.1.0 writes version 7, and later releases go on reading
+it.
 
 Parquet 60.2.0 writes no page checksums and zstd's frame checksum is off, so
 damage that leaves the file structure intact would otherwise be returned as

@@ -1,0 +1,1 @@
+{"searched_through_lsn":5,"spans":[{"end_ns":1767225601000112500,"name":"checkout-chat","operation":"chat","request_model":"model-maple","service_name":"checkout","span_id":"0000000000000070","start_ns":1767225601000112000,"trace_id":"0000000000000000000000000000000b"}]}

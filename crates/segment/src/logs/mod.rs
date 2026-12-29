@@ -43,15 +43,16 @@ pub(crate) const RECORD_BYTES: usize = 20;
 // the tail of `logs.parquet` (offset u64, checksum u32) and the footer's own checksum.
 const _: () = assert!(80 + 5 * 12 + 3 * 4 + 12 + 4 == FOOTER_BYTES);
 
-/// Refuses a part written with another format version, saying so plainly.
-/// There is no migration.
+/// Refuses a part written with another format version, saying so plainly. A
+/// release that changes the format goes on reading this version.
 pub fn check_log_format_version(found: u32) -> Result<()> {
     if found == LOG_FORMAT_VERSION {
         return Ok(());
     }
     Err(Error::corrupt(format!(
         "the log part has format version {found} but this build reads version \
-         {LOG_FORMAT_VERSION}; there is no migration"
+         {LOG_FORMAT_VERSION}; {}",
+        crate::writer::unread_version(found, LOG_FORMAT_VERSION)
     )))
 }
 

@@ -47,15 +47,16 @@ pub(crate) const MAX_RECORD_BYTES: usize =
 // two tails of 12 bytes and the footer's own checksum.
 const _: () = assert!(80 + 2 * 12 + 4 + 2 * 12 + 4 == FOOTER_BYTES);
 
-/// Refuses a part written with another format version, saying so plainly.
-/// There is no migration.
+/// Refuses a part written with another format version, saying so plainly. A
+/// release that changes the format goes on reading this version.
 pub fn check_metric_format_version(found: u32) -> Result<()> {
     if found == METRIC_FORMAT_VERSION {
         return Ok(());
     }
     Err(Error::corrupt(format!(
         "the metric part has format version {found} but this build reads version \
-         {METRIC_FORMAT_VERSION}; there is no migration"
+         {METRIC_FORMAT_VERSION}; {}",
+        crate::writer::unread_version(found, METRIC_FORMAT_VERSION)
     )))
 }
 

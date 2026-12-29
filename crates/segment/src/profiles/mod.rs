@@ -300,15 +300,16 @@ pub fn profile_frame_at(batch: &RecordBatch, row: usize) -> Frame<'_> {
     }
 }
 
-/// Refuses a part written with another format version, saying so plainly.
-/// There is no migration.
+/// Refuses a part written with another format version, saying so plainly. A
+/// release that changes the format goes on reading this version.
 pub fn check_profile_format_version(found: u32) -> Result<()> {
     if found == PROFILE_FORMAT_VERSION {
         return Ok(());
     }
     Err(Error::corrupt(format!(
         "the profile part has format version {found} but this build reads version \
-         {PROFILE_FORMAT_VERSION}; there is no migration"
+         {PROFILE_FORMAT_VERSION}; {}",
+        crate::writer::unread_version(found, PROFILE_FORMAT_VERSION)
     )))
 }
 

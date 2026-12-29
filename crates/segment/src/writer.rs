@@ -48,18 +48,32 @@ pub const DEFAULT_MIN_PIECE_BYTES: usize = 8;
 /// The default for [`WriterOptions::max_pieces`]: 16,777,216.
 pub const DEFAULT_MAX_PIECES: usize = 1 << 24;
 
-/// Refuses a part written with another format version, saying so plainly.
-/// There is no migration: the project has had no release, so parts written by
-/// development versions cannot be read.
+/// Refuses a part written with another format version, saying so plainly. A
+/// higher version was written by a newer release, and going back to an older
+/// release is not supported; a lower one was written by a development version
+/// before release 0.1.0. Release 0.1.0 writes version 7: a release that
+/// changes the format goes on reading it, so this comparison then accepts
+/// every version the build has a reader for, and no part is rewritten at the
+/// start.
 pub fn check_format_version(found: u32) -> nwdb_core::Result<()> {
     if found == FORMAT_VERSION {
         return Ok(());
     }
     Err(nwdb_core::Error::corrupt(format!(
-        "the part has format version {found} but this build reads version {FORMAT_VERSION}; \
-         parts written by development versions before this one cannot be read, and there is \
-         no migration"
+        "the part has format version {found} but this build reads version {FORMAT_VERSION}; {}",
+        unread_version(found, FORMAT_VERSION)
     )))
+}
+
+/// The end of the message that refuses a part, of any kind, of format version
+/// `found` when this build reads version `reads`.
+pub(crate) fn unread_version(found: u32, reads: u32) -> &'static str {
+    if found > reads {
+        "a newer release wrote it, and there is no migration back to an older release"
+    } else {
+        "parts of development versions before release 0.1.0 cannot be read, and there is no \
+         migration"
+    }
 }
 
 /// Rows per batch handed to the summary writer.

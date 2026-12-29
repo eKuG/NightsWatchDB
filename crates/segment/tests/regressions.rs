@@ -272,6 +272,7 @@ fn a_part_with_an_older_format_version_is_refused_plainly() {
                     "format version {old} but this build reads version {}",
                     nwdb_segment::FORMAT_VERSION
                 )) && msg.contains("development versions")
+                    && msg.contains("before release 0.1.0")
                     && msg.contains("no migration"),
                 "{msg}"
             ),

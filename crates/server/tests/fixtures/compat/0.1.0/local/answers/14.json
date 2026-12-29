@@ -1,0 +1,1 @@
+{"name":"compat.requests","kind":"sum","unit":"{request}","temporality":"cumulative","monotonic":true,"fn":"last","step":300000000000,"from":1767225600000000000,"to":1767225900000000000,"by":["host"],"groups":[{"key":{"host":"a"},"series":1,"values":[25],"incompatible":[]},{"key":{"host":"b"},"series":1,"values":[22],"incompatible":[]}],"points_read":8}

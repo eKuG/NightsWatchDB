@@ -163,7 +163,9 @@ fn another_kind_version_or_part_is_refused() {
     assert!(open(&meta).contains("not a profile part"));
     let mut meta = f.meta.clone();
     meta.format_version = 2;
-    assert!(open(&meta).contains("there is no migration"));
+    let msg = open(&meta);
+    assert!(msg.contains("there is no migration"));
+    assert!(msg.contains("a newer release wrote it"), "{msg}");
     assert!(check_profile_format_version(1).is_ok());
     for edit in [
         (|m: &mut PartMeta| m.part_id = 9) as fn(&mut PartMeta),

@@ -1,0 +1,1 @@
+{"metrics":[{"name":"compat.requests","kind":"sum","temporality":"cumulative","monotonic":true,"unit":"{request}","points":8,"series_max":2},{"name":"compat.temperature","kind":"gauge","unit":"Cel","points":2,"series_max":1}]}

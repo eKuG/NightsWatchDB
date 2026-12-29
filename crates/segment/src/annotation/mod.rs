@@ -134,13 +134,15 @@ impl Annotation {
 }
 
 /// `Ok` for [`ANNOTATION_FORMAT_VERSION`]; otherwise an error naming the
-/// version found and the one understood.
+/// version found and the one understood. A release that changes the format
+/// goes on reading this version.
 pub fn check_annotation_format_version(found: u32) -> Result<()> {
     if found == ANNOTATION_FORMAT_VERSION {
         return Ok(());
     }
     Err(Error::corrupt(format!(
         "the annotation part has format version {found} but this build reads version \
-         {ANNOTATION_FORMAT_VERSION}; there is no migration"
+         {ANNOTATION_FORMAT_VERSION}; {}",
+        crate::writer::unread_version(found, ANNOTATION_FORMAT_VERSION)
     )))
 }
