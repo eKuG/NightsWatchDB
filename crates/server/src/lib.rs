@@ -154,6 +154,15 @@ pub struct ServerOptions {
     /// How long a connection may be open before its first accepted request.
     /// Only with credentials. Default 10 s.
     pub first_request_timeout: Duration,
+    /// How often a connection of the OTLP door looks whether the token of its
+    /// last accepted call is still valid; when it is not, the connection ends.
+    /// Only with credentials. Default 30 s. Not a flag; tests shorten it.
+    #[doc(hidden)]
+    pub otlp_recheck: Duration,
+    /// How long such a connection waits for its open calls before it is
+    /// dropped. Default 30 s. Not a flag; tests shorten it.
+    #[doc(hidden)]
+    pub otlp_recheck_grace: Duration,
     /// The most metric series that are stored; 0 is no cap. Default
     /// 1,000,000.
     pub max_series: u64,
@@ -202,6 +211,8 @@ impl ServerOptions {
             otlp_max_unaccepted: 256,
             api_max_unaccepted: 64,
             first_request_timeout: Duration::from_secs(10),
+            otlp_recheck: Duration::from_secs(30),
+            otlp_recheck_grace: Duration::from_secs(30),
             max_series: series::MAX_SERIES,
             max_series_per_metric: None,
             series_clock: Arc::new(std::time::SystemTime::now),
@@ -326,6 +337,7 @@ impl Server {
         };
         let h2 = serve::h2_builder();
         let access = options.access.clone();
+        let (recheck, grace) = (options.otlp_recheck, options.otlp_recheck_grace);
         let grpc = tokio::spawn(serve::run(
             listener,
             options.otlp_max_connections,
@@ -339,10 +351,13 @@ impl Server {
                     let Ok(io) = access.accept(sock, Listener::Otlp, shutdown).await else {
                         return;
                     };
-                    let service =
-                        service_fn(move |req| door::handle(shared.clone(), peer.clone(), req));
+                    let revoked = async {
+                        peer.revoked(&access, recheck).await;
+                        grace
+                    };
+                    let service = service_fn(|req| door::handle(shared.clone(), peer.clone(), req));
                     let conn = h2.serve_connection(TokioIo::new(io), service);
-                    serve::drive(conn, stop, |c| c.graceful_shutdown()).await;
+                    serve::drive(conn, stop, revoked, |c| c.graceful_shutdown()).await;
                 }
             },
         ));
@@ -401,7 +416,10 @@ impl Server {
                         service.call(req)
                     });
                     let conn = h1.serve_connection(io, service);
-                    serve::drive(conn, stop, |c| c.graceful_shutdown()).await;
+                    // No token is looked at again: the answer to a refused
+                    // request ends the connection, and so does being idle.
+                    let revoked = std::future::pending();
+                    serve::drive(conn, stop, revoked, |c| c.graceful_shutdown()).await;
                 }
             },
         ));

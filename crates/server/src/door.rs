@@ -779,24 +779,31 @@ pub(crate) async fn handle(
 ) -> Result<Response<Reply>, Infallible> {
     // Before everything else, for every path: a refused call takes no slot, no
     // stream place and no charge, and its body is not read.
-    let token = serve::token(req.headers(), false);
-    let check = shared
-        .access
-        .check(token.as_deref(), Right::Ingest, Listener::Otlp, peer.addr);
-    if let Err(why) = check {
-        let fail = match why {
-            Refused::Unknown => Fail::new(
-                UNAUTHENTICATED,
-                "no valid credential: send the header authorization: Bearer <token>",
-            ),
-            Refused::NoRight => Fail::new(
-                PERMISSION_DENIED,
-                "the credential does not have the ingest right",
-            ),
-        };
-        return Ok(reply(Err(fail)));
+    let access = &shared.access;
+    let token = serve::token(access, req.headers(), false);
+    let pass = match access.check(token.as_deref(), Right::Ingest, Listener::Otlp, peer.addr) {
+        Ok(pass) => pass,
+        Err(why) => {
+            let fail = match why {
+                Refused::Unknown => Fail::new(
+                    UNAUTHENTICATED,
+                    "no valid credential: send the header authorization: Bearer <token>",
+                ),
+                Refused::NoRight => Fail::new(
+                    PERMISSION_DENIED,
+                    "the credential does not have the ingest right",
+                ),
+            };
+            return Ok(reply(Err(fail)));
+        }
+    };
+    if !peer.accepted() {
+        let why = "the connection is being closed: it had no accepted call in time; retry";
+        return Ok(reply(Err(Fail::new(UNAVAILABLE, why))));
     }
-    peer.accepted();
+    if access.required() {
+        peer.keep(pass);
+    }
     if let Some(signal) = arrow::route(&shared, &req) {
         return Ok(arrow::serve(shared, req, signal).await);
     }

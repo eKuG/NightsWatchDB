@@ -206,8 +206,9 @@ async fn guard(
     // upstream, or none at all, must not get a 421. It needs no token either.
     if req.uri().path() == "/healthz" {
         let mut response = next.run(req).await;
-        // The header timer starts again with each request, so a client
-        // without a token could otherwise keep its connection for ever.
+        // Frees the connection's place sooner, no more. What bounds a client
+        // that asks again and again is that its connection stays new, so that
+        // it ends at the limit for the first request.
         if g.access.required() {
             close(&mut response);
         }
@@ -222,7 +223,7 @@ async fn guard(
     }
     let post = req.method() == Method::POST;
     let right = if post { Right::Ingest } else { Right::Read };
-    let token = serve::token(req.headers(), true);
+    let token = serve::token(&g.access, req.headers(), true);
     let check = g
         .access
         .check(token.as_deref(), right, Listener::Api, peer.addr);
@@ -231,7 +232,15 @@ async fn guard(
     }
     // Before the slot is awaited: the wait does not count against the
     // connection.
-    peer.accepted();
+    if !peer.accepted() {
+        let mut response = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the connection is being closed: it had no accepted request in time; retry",
+        )
+        .into_response();
+        close(&mut response);
+        return response;
+    }
     // This answers from memory. It is what an operator looks at when every
     // slot is taken, so it never waits for one.
     if req.uri().path() == "/api/v1/stats" {
