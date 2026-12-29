@@ -7,12 +7,14 @@
 pub(crate) mod arrow;
 
 use crate::series::SeriesCap;
+use crate::serve::{self, Peer};
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, Request, Response};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
+use nwdb_access::{Access, Listener, Refused, Right};
 use nwdb_core::Error;
 use nwdb_engine::Engine;
 use nwdb_otlp::{
@@ -109,10 +111,12 @@ pub const MAX_MESSAGE: usize = if 64 << 20 < nwdb_wal::MAX_RECORD_BYTES - 1 {
 // gRPC status codes.
 const INVALID_ARGUMENT: u8 = 3;
 const DEADLINE_EXCEEDED: u8 = 4;
+const PERMISSION_DENIED: u8 = 7;
 const RESOURCE_EXHAUSTED: u8 = 8;
 const UNIMPLEMENTED: u8 = 12;
 const INTERNAL: u8 = 13;
 const UNAVAILABLE: u8 = 14;
+const UNAUTHENTICATED: u8 = 16;
 
 /// The signal of a call, chosen by its path: how its request is decoded and
 /// the format tag of its record. Everything else about a call is the same.
@@ -221,6 +225,8 @@ pub(crate) struct Shared {
     pub arrow: arrow::Streams,
     /// The cap on metric series, shared with the API.
     pub series: Arc<SeriesCap>,
+    /// Who may send.
+    pub access: Arc<Access>,
 }
 
 /// A gRPC error: status code and message.
@@ -768,8 +774,29 @@ fn reply(result: Result<Vec<u8>, Fail>) -> Response<Reply> {
 /// Handles one HTTP/2 request.
 pub(crate) async fn handle(
     shared: Arc<Shared>,
+    peer: Arc<Peer>,
     req: Request<Incoming>,
 ) -> Result<Response<Reply>, Infallible> {
+    // Before everything else, for every path: a refused call takes no slot, no
+    // stream place and no charge, and its body is not read.
+    let token = serve::token(req.headers(), false);
+    let check = shared
+        .access
+        .check(token.as_deref(), Right::Ingest, Listener::Otlp, peer.addr);
+    if let Err(why) = check {
+        let fail = match why {
+            Refused::Unknown => Fail::new(
+                UNAUTHENTICATED,
+                "no valid credential: send the header authorization: Bearer <token>",
+            ),
+            Refused::NoRight => Fail::new(
+                PERMISSION_DENIED,
+                "the credential does not have the ingest right",
+            ),
+        };
+        return Ok(reply(Err(fail)));
+    }
+    peer.accepted();
     if let Some(signal) = arrow::route(&shared, &req) {
         return Ok(arrow::serve(shared, req, signal).await);
     }

@@ -37,7 +37,7 @@ impl FromRequest<Api> for JsonBody {
 
     async fn from_request(req: Request, api: &Api) -> Result<Self, ApiError> {
         let (parts, body) = req.into_parts();
-        check_headers(&parts.headers)?;
+        check_headers(&parts.headers, api.access.tls())?;
         let limits = api.body;
         let declared = match parts.headers.get(CONTENT_LENGTH) {
             None => None,
@@ -80,10 +80,10 @@ fn unsupported(msg: &str) -> ApiError {
     ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
 }
 
-fn check_headers(h: &HeaderMap) -> Result<(), ApiError> {
+fn check_headers(h: &HeaderMap, tls: bool) -> Result<(), ApiError> {
     let mut origins = h.get_all(ORIGIN).iter();
     if let Some(origin) = origins.next()
-        && (origins.next().is_some() || !same_origin(origin, h.get(HOST)))
+        && (origins.next().is_some() || !same_origin(origin, h.get(HOST), tls))
     {
         return Err(forbidden(
             "the Origin header is not the origin of this server",
@@ -109,15 +109,20 @@ fn check_headers(h: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Whether `origin` is `http://` and the `Host` of the request itself. The
-/// default port may be left out on either side.
-fn same_origin(origin: &HeaderValue, host: Option<&HeaderValue>) -> bool {
+/// Whether `origin` is the scheme this server speaks, `https://` with `tls` and
+/// `http://` without, and the `Host` of the request itself. The default port of
+/// the scheme may be left out on either side.
+fn same_origin(origin: &HeaderValue, host: Option<&HeaderValue>, tls: bool) -> bool {
     let (Ok(origin), Some(Ok(host))) = (origin.to_str(), host.map(HeaderValue::to_str)) else {
         return false;
     };
-    let bare = |s: &str| s.strip_suffix(":80").unwrap_or(s).to_ascii_lowercase();
+    let (scheme, port) = match tls {
+        true => ("https://", ":443"),
+        false => ("http://", ":80"),
+    };
+    let bare = |s: &str| s.strip_suffix(port).unwrap_or(s).to_ascii_lowercase();
     let origin = origin.to_ascii_lowercase();
-    let Some(origin) = origin.strip_prefix("http://") else {
+    let Some(origin) = origin.strip_prefix(scheme) else {
         return false;
     };
     !origin.is_empty() && bare(origin) == bare(host)

@@ -6,7 +6,9 @@
 //! Every response read here is checked for an `access-control-` header.
 
 use super::super::MAX_CONCURRENT;
+use super::same_origin;
 use crate::{Server, ServerOptions};
+use axum::http::HeaderValue;
 use nwdb_testkit::alloc::{Counting, live, peak, reset_peak};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -508,4 +510,22 @@ async fn concurrent_maximum_size_bodies_stay_within_the_limit_times_the_slots() 
         assert!(grown > bound / 2, "grew by only {grown}");
     }
     server.shutdown().await.unwrap();
+}
+
+#[test]
+fn the_origin_has_the_scheme_of_the_server_and_its_default_port_may_be_left_out() {
+    let same = |origin: &str, host: &str, tls| {
+        let value = |s: &str| HeaderValue::from_str(s).unwrap();
+        same_origin(&value(origin), Some(&value(host)), tls)
+    };
+    for tls in [false, true] {
+        assert_eq!(same("https://h", "h", tls), tls);
+        assert_eq!(same("https://h:443", "h", tls), tls);
+        assert_eq!(same("https://h", "h:443", tls), tls);
+        assert_eq!(same("http://h", "h", tls), !tls);
+        assert_eq!(same("http://h:80", "h", tls), !tls);
+        // The default port of the other scheme is a port like any other.
+        assert!(!same("https://h:80", "h", tls));
+        assert!(!same("http://h:443", "h", tls));
+    }
 }

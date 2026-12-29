@@ -3,16 +3,17 @@
 //! runs on the blocking pool.
 
 use crate::series::SeriesCap;
+use crate::serve::{self, Peer};
 use axum::Router;
 use axum::extract::{Extension, RawQuery, Request, State};
-use axum::http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST};
+use axum::http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use hyper::body::{Body as HttpBody, Frame};
-use nwdb_access::{Access, Listener};
+use nwdb_access::{Access, Listener, Refused, Right};
 use nwdb_core::{
     Error, LogColumns, LogRecord, Origin, SpanColumns, SpanRecord, TraceId, TraceSummary,
 };
@@ -161,6 +162,7 @@ fn host_name(h: &str) -> &str {
 struct Guard {
     hosts: HostCheck,
     slots: Arc<Semaphore>,
+    access: Arc<Access>,
 }
 
 /// A request's concurrency slot. Whoever works for the request holds a copy:
@@ -193,12 +195,23 @@ impl HttpBody for Held {
     }
 }
 
-async fn guard(State(g): State<Arc<Guard>>, mut req: Request, next: Next) -> Response {
-    // Answers `ok` or the fatal error text and nothing else, so a request for
-    // any `Host`, or none, may have it: a health check that sends the name of
-    // its upstream, or none at all, must not get a 421.
+async fn guard(
+    State(g): State<Arc<Guard>>,
+    Extension(peer): Extension<Arc<Peer>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    // Answers `ok` or a fixed sentence and nothing else, so a request for any
+    // `Host`, or none, may have it: a health check that sends the name of its
+    // upstream, or none at all, must not get a 421. It needs no token either.
     if req.uri().path() == "/healthz" {
-        return next.run(req).await;
+        let mut response = next.run(req).await;
+        // The header timer starts again with each request, so a client
+        // without a token could otherwise keep its connection for ever.
+        if g.access.required() {
+            close(&mut response);
+        }
+        return response;
     }
     if !g.hosts.allows(req.headers().get(HOST)) {
         return ApiError::new(
@@ -207,6 +220,18 @@ async fn guard(State(g): State<Arc<Guard>>, mut req: Request, next: Next) -> Res
         )
         .into_response();
     }
+    let post = req.method() == Method::POST;
+    let right = if post { Right::Ingest } else { Right::Read };
+    let token = serve::token(req.headers(), true);
+    let check = g
+        .access
+        .check(token.as_deref(), right, Listener::Api, peer.addr);
+    if let Err(why) = check {
+        return refused(why, right, post);
+    }
+    // Before the slot is awaited: the wait does not count against the
+    // connection.
+    peer.accepted();
     // This answers from memory. It is what an operator looks at when every
     // slot is taken, so it never waits for one.
     if req.uri().path() == "/api/v1/stats" {
@@ -226,6 +251,50 @@ async fn guard(State(g): State<Arc<Guard>>, mut req: Request, next: Next) -> Res
             _slot: slot,
         }),
     )
+}
+
+/// The answer to a request without a valid token or without the right. Its
+/// body is not read.
+fn refused(why: Refused, right: Right, post: bool) -> Response {
+    match why {
+        Refused::Unknown => {
+            let mut response = ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "no valid credential: send Authorization: Bearer <token>, or Basic with the \
+                 token as the password",
+            )
+            .into_response();
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"nightswatchdb\", charset=\"UTF-8\""),
+            );
+            close(&mut response);
+            response
+        }
+        Refused::NoRight => {
+            let right = match right {
+                Right::Ingest => "ingest",
+                Right::Read => "read",
+            };
+            let mut response = ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("the credential does not have the {right} right"),
+            )
+            .into_response();
+            // As for 413: what may be left of a body is not read as a request.
+            if post {
+                close(&mut response);
+            }
+            response
+        }
+    }
+}
+
+/// Ends the connection after this response.
+fn close(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
 }
 
 /// `get` routes HEAD to the handler of a GET and runs the whole query. The API
@@ -259,6 +328,7 @@ pub(crate) fn router(engine: Engine, fatal: Arc<Notify>, settings: ApiSettings) 
     let guard_state = Arc::new(Guard {
         hosts,
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+        access: access.clone(),
     });
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -331,17 +401,15 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let close = matches!(
+        let cut_off = matches!(
             self.0,
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_TIMEOUT
         );
         let mut response = json_response(self.0, &json!({ "error": self.1 }));
         // The sender is cut off: what is left of its body is not read as a
         // request, and the connection ends after this response.
-        if close {
-            response
-                .headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static("close"));
+        if cut_off {
+            close(&mut response);
         }
         response
     }

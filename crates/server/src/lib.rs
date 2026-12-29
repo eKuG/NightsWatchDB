@@ -36,6 +36,7 @@ pub use door::{
 };
 pub use series::Clock as SeriesClock;
 
+use nwdb_access::Listener;
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};
 use nwdb_otlp::{
@@ -45,7 +46,8 @@ use nwdb_otlp::{
 use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 
-use hyper::service::service_fn;
+use hyper::body::Incoming;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use std::sync::Arc;
@@ -311,19 +313,37 @@ impl Server {
             batch_bytes: options.arrow_batch_bytes,
             arrow: Default::default(),
             series: series.clone(),
+            access: options.access.clone(),
         });
         let door_state = shared.clone();
         let arrow_counts = shared.arrow.counts.clone();
-        let service = service_fn(move |req| door::handle(shared.clone(), req));
+        // New connections are limited only when a token is needed.
+        let first = |places| {
+            options.access.required().then_some(serve::FirstRequest {
+                places,
+                limit: options.first_request_timeout,
+            })
+        };
         let h2 = serve::h2_builder();
+        let access = options.access.clone();
         let grpc = tokio::spawn(serve::run(
             listener,
             options.otlp_max_connections,
+            first(options.otlp_max_unaccepted),
             stopped.clone(),
             drain,
-            move |sock, stop| {
-                let conn = h2.serve_connection(TokioIo::new(sock), service.clone());
-                serve::drive(conn, stop, |c| c.graceful_shutdown())
+            move |sock, peer, mut stop| {
+                let (h2, access, shared) = (h2.clone(), access.clone(), shared.clone());
+                async move {
+                    let shutdown = serve::stopped(&mut stop);
+                    let Ok(io) = access.accept(sock, Listener::Otlp, shutdown).await else {
+                        return;
+                    };
+                    let service =
+                        service_fn(move |req| door::handle(shared.clone(), peer.clone(), req));
+                    let conn = h2.serve_connection(TokioIo::new(io), service);
+                    serve::drive(conn, stop, |c| c.graceful_shutdown()).await;
+                }
             },
         ));
 
@@ -361,15 +381,28 @@ impl Server {
         ));
         let h1 = serve::h1_builder();
         let write_timeout = options.api_write_timeout;
+        let access = options.access.clone();
         let api = tokio::spawn(serve::run(
             listener,
             options.api_max_connections,
+            first(options.api_max_unaccepted),
             stopped,
             drain,
-            move |sock, stop| {
-                let io = serve::TimedWrite::new(TokioIo::new(sock), write_timeout);
-                let conn = h1.serve_connection(io, service.clone());
-                serve::drive(conn, stop, |c| c.graceful_shutdown())
+            move |sock, peer, mut stop| {
+                let (h1, access, service) = (h1.clone(), access.clone(), service.clone());
+                async move {
+                    let shutdown = serve::stopped(&mut stop);
+                    let Ok(io) = access.accept(sock, Listener::Api, shutdown).await else {
+                        return;
+                    };
+                    let io = serve::TimedWrite::new(TokioIo::new(io), write_timeout);
+                    let service = service_fn(move |mut req: http::Request<Incoming>| {
+                        req.extensions_mut().insert(peer.clone());
+                        service.call(req)
+                    });
+                    let conn = h1.serve_connection(io, service);
+                    serve::drive(conn, stop, |c| c.graceful_shutdown()).await;
+                }
             },
         ));
 
