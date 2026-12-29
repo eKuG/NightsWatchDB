@@ -56,6 +56,9 @@ Layer 0 of NightsWatchDB: the types every other crate shares.
   (see `nwdb-payload`). The writer checks the ranges and stores a value whole if
   they break the contract.
 
+- `say!`, `operator_lines` and `LineQueue`: the lines a server process writes for
+  its operator (see "Lines for the operator" below).
+
 ## The log table
 
 One row per OTLP log record. `log_schema()` has these columns, in this order:
@@ -99,7 +102,9 @@ the origin goes in as `Origin` or `OriginKeys` and comes out of
 log table (wrong column count, name or type, nulls in a required column, a
 dictionary key outside its dictionary), a span batch included.
 
-No file or network I/O, no async, no protobuf. See the crate docs
+No network I/O, no async, no protobuf, and no file I/O and no threads with two
+exceptions: `DirFiles` and the `ReadAt` of `std::fs::File` read the files of a
+part, and `LineQueue` has a thread that writes. See the crate docs
 (`cargo doc -p nwdb-core --open`) for the encoding of the raw columns.
 
 ## Metrics
@@ -190,3 +195,20 @@ in it. On generated data exported every 60 seconds (`experiments/expE`), a
 15-minute window stores 25.6% more bytes in all than 2 hours (15.4% with delta
 temporality), because its series tables take 19 MB of 75 MB against 2.6 MB of
 56 MB.
+
+## Lines for the operator
+
+`eprintln!` ends the thread that calls it when the write fails, and holds it for
+good when standard error is a full pipe that nobody reads. `say!` takes the same
+arguments and does neither: the line goes into one queue for the process
+(`operator_lines()`), and a thread of its own, `nwdb-lines`, writes it.
+
+- At most 256 lines wait. One more is dropped and counted: `dropped()` gives the
+  number, and the next line that can be written is followed by one that tells how
+  many were lost.
+- A line is cut at 8 KiB (`MAX_LINE`), at a character boundary.
+- A line whose write fails is lost and not counted.
+- `flush` waits for the lines that are left, at most the time it is given. It is
+  for the end of a process.
+- The queue does not know what a line holds. Whoever gives one must not put a
+  token into it.

@@ -15,11 +15,21 @@ default). It adds 105,382,624 bytes to the release binary (115.1 MiB against
 
 Start the server and connect with any PostgreSQL client. The endpoint is on
 `127.0.0.1:4322` by default (`--pg-addr`, or `NWDB_PG_ADDR`; an empty value
-turns it off). Any user and database name are accepted, and no password is
-asked for:
+turns it off). Any user and database name are accepted. A server without
+credentials asks for no password:
 
 ```sh
 psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
+```
+
+A server with credentials asks for one, which is a token with the `read` right,
+and a server with a certificate accepts encrypted connections only (see
+[Passwords and TLS](#passwords-and-tls)):
+
+```sh
+PGPASSWORD="$(cat reader.token)" psql \
+  "host=nwdb.example.com port=4322 user=any dbname=nwdb sslmode=verify-full sslrootcert=ca.crt" \
+  -c 'select count(*) from spans'
 ```
 
 Seven tables: `spans`, `traces`, `logs`, `metric_series`, `metric_points`,
@@ -41,10 +51,11 @@ order by start_time desc limit 10;
 
 What to know before pointing it at anything:
 
-- **No authentication and no TLS.** Anyone who can reach the address can read
-  everything stored and can load the server with statements. It binds to
-  loopback by default. Use it only for clients you trust, on a network you
-  trust.
+- **Whoever may use it can read everything stored and can load the server with
+  statements**, and may be able to end the server process (see Memory and Known
+  gaps). Without credentials that is everybody who can reach the address, which is
+  on loopback by default; with them it is every holder of a `read` token. Give
+  those to clients you trust.
 - **Read-only.** No statement can write, create, copy or read a file (see
   Read-only).
 - **Every statement is bounded**: memory, time, number running at once,
@@ -65,8 +76,8 @@ What to know before pointing it at anything:
 - [Catalog and clients](#catalog-and-clients): what `psql`, DBeaver and Grafana
   see, and the recorded statements
 - [Read-only](#read-only)
-- [Wire protocol](#wire-protocol): supported messages, connection limits,
-  memory, transactions
+- [Wire protocol](#wire-protocol): supported messages, passwords and TLS,
+  connection limits, memory, transactions
 - [Engine API](#engine-api): the Rust API, statement text and depth, where
   statements run, bounded functions, limits, errors
 - [The table interface](#the-table-interface): what a storage table
@@ -599,14 +610,18 @@ is stopped by the deadline; as functions that return a list they are capped
 
 `wire::serve(listener, WireConfig, stop)` accepts PostgreSQL protocol 3.0
 connections on a listener the caller binds, and returns once `stop` resolves
-and every connection is down. `WireConfig::new(sql)` has the defaults below.
+and every connection is down. `WireConfig::new(sql)` has the defaults below; its
+field `access` holds the credentials and the certificate (crate `nwdb-access`),
+and by default there are none.
 The messages are `pgwire` 0.43's (message types only); the connection loop is
 this crate's. No type of the SQL library is in the public API.
 
 ### Supported
 
-- Start-up: `SSLRequest` and `GSSENCRequest` get the single byte `N`. Trust
-  authentication: any user and database are accepted. The server sends
+- Start-up: `GSSENCRequest` gets the single byte `N`, and so does `SSLRequest`
+  on a server without a certificate; with one it gets `S` and the TLS handshake
+  follows. Any user and database are accepted, with a password if the server has
+  credentials (see Passwords and TLS). The server sends
   `server_version` (`SERVER_VERSION`), `client_encoding` UTF8, `DateStyle`
   `ISO, MDY`, `TimeZone` UTC, `integer_datetimes` on,
   `standard_conforming_strings` on, `server_encoding` UTF8 and
@@ -638,7 +653,9 @@ this crate's. No type of the SQL library is in the public API.
   and a few KiB), so the close is seen also when the client sent more bytes
   before it, a `Terminate` for one. A client that has sent more than that
   buffer holds and then closes is not seen until the statement asks for more
-  input.
+  input. A `CancelRequest` is accepted without a password, and with and without
+  TLS also on a server with a certificate: the key is its proof, and it carries no
+  data.
 - Types, in text and in binary: `bool`, `int2`, `int4`, `int8`, `float4`,
   `float8`, `text` and `varchar`, `timestamptz` and `timestamp` (microseconds;
   a parameter declared with either type carries 0001-01-01 to 9999-12-31 in
@@ -664,11 +681,59 @@ cannot hold one); a text parameter with a NUL or invalid UTF-8 is 22021 at
 `Bind`, and the text of a `Query` or `Parse` that is not UTF-8 is 22021 when
 the message is read. An array parameter has one dimension.
 
+### Passwords and TLS
+
+With credentials the server asks for a password in clear text, after the
+start-up packet and before it looks at the parameters or takes a session. The
+password is a token with the `read` right. The user name is not used and may be
+anything. Under TLS nobody else on the network sees the password; without a
+certificate everybody there can read it.
+
+- The credentials and the certificate are those of the whole server, and it
+  reads their files again while it runs (see the server README, "Changing tokens
+  and certificates").
+- With a certificate a connection has to ask for TLS (`SSLRequest`). One that
+  does not is refused before the password. Direct TLS, which `libpq` 17 has as
+  `sslnegotiation=direct`, is not supported: the handshake fails and `psql` prints
+  `SSL error: wrong version number`. The default, `sslnegotiation=postgres`,
+  works.
+- `sslmode=verify-full` with `sslrootcert` is the setting that checks whom the
+  client talks to. `sslmode=require` encrypts and checks nothing.
+- A password ends at its first zero byte, and the message that carries it has at
+  most 10,000 bytes. The front end overwrites the token in its buffer after the
+  check and keeps only a hash of it. The TLS library keeps the bytes in a buffer
+  of its own until a later message overwrites them.
+
+A refusal is a `FATAL` message, and the connection ends:
+
+| Situation | SQLSTATE | Message |
+|---|---|---|
+| A certificate is set and the client does not use TLS | 28000 | `this server accepts encrypted connections only: use sslmode=verify-full with its certificate authority, or at least sslmode=require` |
+| A password that is not a valid token, an empty one included | 28P01 | `password authentication failed: the password is a token with the read right, the user name is not used` |
+| A valid token without the `read` right | 42501 | `the credential does not have the read right` |
+| The token of an open session was removed | 28P01 | `the credential of this session is no longer valid` |
+| Bytes sent in clear behind the `SSLRequest` | 08P01 | `unexpected data after the SSL request` |
+| A second `SSLRequest` inside TLS | 08P01 | `the connection is encrypted already` |
+
+`psql` without a password says `no password supplied` itself, and `certificate
+verify failed` when the certificate is not from its authority.
+
+**A token that was removed** ends its sessions, once the server has read the
+file again (every 30 s). The token is checked before each statement, before any
+of its text is looked at, and every 30 s (`recheck`) while the session waits for
+its client or writes an answer; closing takes up to about 2 s more. A statement
+that is running is not cut: its rows go on to their end or to the statement's
+deadline of 60 s. There are two exceptions. The session of a client that took
+nothing between two checks ends at the second one, and over TLS a client that
+reads very slowly can count as such a one, because the TLS library takes the bytes
+at once. And planning has no time limit of its own, so a session that is planning
+stays until that is done.
+
 ### Connection limits
 
 | Limit | Default | At the limit |
 |---|---|---|
-| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them are open. When a newer one arrives, the oldest of them that has sent nothing is closed (without a message), or the oldest of all when every one has sent something, so a flood of silent sockets cannot close a client in the middle of its start-up |
+| `max_connections` | 64 sessions | a client that sends its start-up packet when all are in use gets FATAL 53300 and is closed. Sockets that have not finished start-up hold no session; at most `2 * max_connections + 16` of them (144) are open, those that are being refused included. When a newer one arrives, the oldest of them that has sent nothing is closed (without a message), or the oldest of all when every one has sent something, so a flood of silent sockets cannot close a client in the middle of its start-up |
 | `max_message_bytes` | 4 MiB | a message whose declared length is over it closes the connection with FATAL 08P01, before any of it is read or allocated; a start-up packet is also capped at 10,000 bytes |
 | `max_statement_bytes` | 256 KiB | the text of a `Query` or `Parse` message over it is refused with 54000 (the session goes on; after a `Parse` the messages up to `Sync` are skipped), before the text is decoded, tokenized or copied |
 | `max_stored_bytes` | 64 MiB for the whole server | each connection has an equal share, `max_stored_bytes / max_connections` (1 MiB at the defaults), that no other connection can take. Its prepared statements and bound portals are charged to it: a statement its name, its text, 2 KiB and 128 bytes per result column and parameter (an empty statement too); a portal its name, 2 KiB, and 128 bytes and the length of each parameter value. A `Parse` or `Bind` that does not fit fails with 53200. The charge goes back on `Close`, when a statement or portal is replaced and when the connection ends |
@@ -677,7 +742,8 @@ the message is read. An array parameter has one dimension.
 | result columns | 1,664 per statement | a statement with more fails at `Parse` with 54011 (the count in a RowDescription is 16 bits) |
 | parameters | 65,535 per statement | a statement that uses a parameter number over it fails at `Parse` with 54001 |
 | statement size | 512 levels, 64 relations, weight 600,000, 100 set operations, 64 wildcards in a select list, a plan of 70,000 nodes (CTE references expanded) | 54001 (see Statement text and depth) |
-| `startup_timeout` | 10 s | a client that has not finished start-up is closed |
+| `startup_timeout` | 10 s | a client that has not finished start-up is closed; the TLS handshake, the password and the parameters share this time |
+| `recheck` | 30 s | the time between two looks at the token of an open session (see Passwords and TLS); only with credentials |
 | `drain` | 5 s | after `stop`: no new connections, running statements are cancelled and connections told (57P01); what is still open after the drain is dropped |
 | statements per connection | 256 named, plus the unnamed one | `Parse` fails with 53400 |
 | portals per connection | 128 named, plus the unnamed one | `Bind` fails with 53400 |
@@ -707,7 +773,9 @@ socket before more rows are taken; one batch of the result being encoded; and
 its statements and portals (charged to its share of `max_stored_bytes`). The scans
 behind a statement keep what the engine documents (two batches each, plus the
 one being built). So a result of any size streams in a fixed amount of memory,
-as fast as the client reads.
+as fast as the client reads. With TLS a connection also holds the buffers of the
+TLS library: about 64 KiB of encrypted output, about 16 KiB of decrypted input
+and the record that is arriving. The table below does not have them.
 
 A client that stops reading blocks the socket write, so the server takes no
 more rows. While the write is blocked the statement's deadline still runs:
@@ -790,9 +858,11 @@ transaction does not hold a snapshot between statements.
 
 ### Not there
 
-TLS (`sslmode=require` is refused by the client after the `N`), passwords and
-SCRAM, `COPY`, writes of any kind, `LISTEN` and `NOTIFY`, and multi-dimensional
-array parameters.
+TLS without an `SSLRequest` (`sslnegotiation=direct`), client certificates,
+SCRAM (the password is asked for in clear text), users and rights for one table
+(a token that may read reads all of them), `COPY`, writes of any kind, `LISTEN`
+and `NOTIFY`, and multi-dimensional array parameters. On a server without a
+certificate `sslmode=require` is refused by the client after the `N`.
 
 ## Engine API
 
@@ -1172,6 +1242,13 @@ Limits).
 
 ## Known gaps
 
+- Every holder of a `read` token can end the server process with a statement,
+  because SQL runs inside it and not every allocation is bounded (the next point,
+  and Memory). On a server without credentials that is everybody who can reach the
+  port. A process of its own for SQL is not built.
+- A client that begins TLS without an `SSLRequest` is not understood, and a TLS
+  handshake that runs into `startup_timeout` is not counted in the server's
+  `tls_handshakes_failed`.
 - The memory pool does not count everything (see Limits and Bounded
   functions): the batches in the channels and the values of capped functions
   are outside it. The caps and the deadline bound the rest, except what

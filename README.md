@@ -25,8 +25,12 @@ store.
 > and who calls whom; they are derived from the stored spans on each request
 > (checkpoint 14). Profiles (the development version of OTLP profiles) are read
 > as sample types, flame graphs (also of one trace or span) and a SQL table
-> (checkpoint 15). It is not ready for production: there is no
-> authentication or TLS on any listener, and no PromQL (metrics are queried
+> (checkpoint 15). Clients show who they are with tokens that may write, read or
+> both, and all three listeners speak TLS when a certificate is given. On an
+> address that other machines can reach the server does not start without
+> credentials, unless it is told to serve everybody. It is not ready for
+> production: whoever may use SQL may be able to end the server process, and
+> there is no PromQL (metrics are queried
 > through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
 
 ## Why another database
@@ -261,25 +265,37 @@ to start it, run `xattr -d com.apple.quarantine` on the file.
 
 ```sh
 docker run -d --name nwdb \
+  -e NWDB_NO_AUTH=1 \
   -v nwdb-data:/var/lib/nightswatchdb \
   -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   ghcr.io/ekug/nightswatchdb:0.1.0
 ```
 
 4317 takes OTLP, 4320 is the HTTP API and 4322 is SQL. The data is in the
-volume.
+volume. 0.1.0 has no tokens and no TLS and does not look at `NWDB_NO_AUTH`. An
+image built from this tree does not start without it or credentials (see
+[Tokens and TLS](#tokens-and-tls)).
 
 **From source**, see below.
 
 ## Running it
 
+Open, for this machine only:
+
 ```sh
 docker build -t nightswatchdb .
 docker run -d --name nwdb \
+  -e NWDB_NO_AUTH=1 \
   -v nwdb-data:/var/lib/nightswatchdb \
   -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   nightswatchdb
 ```
+
+`NWDB_NO_AUTH=1` lets the server serve everybody who can reach its ports, and
+`-p 127.0.0.1:...` makes that this machine. The server in the container cannot
+see how its ports are published, so without the variable and without credentials
+it does not start. The binary listens on `127.0.0.1` by default and needs
+neither. For other machines, see [Tokens and TLS](#tokens-and-tls).
 
 Send traces, logs, metrics and profiles to `127.0.0.1:4317` with any OTLP gRPC exporter (all four go to the same port), then:
 
@@ -306,6 +322,123 @@ curl 'http://127.0.0.1:4320/api/v1/profiles/types'
 curl 'http://127.0.0.1:4320/api/v1/profiles/flamegraph?type=cpu'
 ```
 
+### Tokens and TLS
+
+A client shows who it is with a token. A token may write (`ingest`), read
+(`read`) or do both. With a certificate all three ports speak TLS and nothing
+else. This example runs the image built above for other machines, with one token
+for a Collector and one for a person who reads. It needs `openssl`. If the open
+server is still running, stop it first: `docker stop nwdb && docker rm nwdb`.
+
+First two tokens, and the credentials file with a name, the rights and the token
+on each line. Everything is in a directory that other users of this machine
+cannot enter. The directory `server` in it is what the container sees; the server
+runs there as a user of its own, so the files in it have to be readable by
+others.
+
+```sh
+mkdir -m 700 ~/nwdb && cd ~/nwdb && mkdir server
+openssl rand -hex 32 > collector.token
+openssl rand -hex 32 > reader.token
+{
+  echo "collector ingest $(cat collector.token)"
+  echo "reader read $(cat reader.token)"
+} > server/credentials
+```
+
+Then a certificate for the names and addresses that clients use, here
+`nwdb.example.com`. If you have one, copy it with its chain to
+`server/server.crt` and its key to `server/server.key`. Otherwise make an
+authority of your own and a certificate from it:
+
+```sh
+cat > openssl.cnf <<'EOF'
+[req]
+distinguished_name = name
+[name]
+[authority]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+[server]
+basicConstraints = critical,CA:FALSE
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:nwdb.example.com,DNS:localhost,IP:127.0.0.1
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -config openssl.cnf \
+  -extensions authority -subj "/CN=nwdb authority" -keyout ca.key -out ca.crt
+openssl req -newkey rsa:2048 -nodes -config openssl.cnf \
+  -subj "/CN=nwdb.example.com" -keyout server/server.key -out server.csr
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -set_serial 1 -days 365 \
+  -extfile openssl.cnf -extensions server -out server/server.crt
+```
+
+The server. The directory is mounted and not the files, because only then does
+the container see a file that is replaced later:
+
+```sh
+chmod 755 server && chmod 644 server/*
+docker run -d --name nwdb \
+  -v nwdb-data:/var/lib/nightswatchdb -v "$PWD/server":/access:ro \
+  -e NWDB_AUTH_FILE=/access/credentials \
+  -e NWDB_TLS_CERT=/access/server.crt -e NWDB_TLS_KEY=/access/server.key \
+  -e NWDB_API_ALLOWED_HOSTS=nwdb.example.com \
+  -p 4317:4317 -p 4320:4320 -p 4322:4322 \
+  nightswatchdb
+docker logs nwdb
+```
+
+The log says `authentication on (2 credentials: collector, reader), TLS on`. It
+also warns that other users can read the credentials and the key: the server
+cannot see that the directory above them keeps the others out.
+
+Each client needs `ca.crt` and its token. A Collector:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: nwdb.example.com:4317
+    headers:
+      authorization: "Bearer ${env:COLLECTOR_TOKEN}"
+    tls:
+      ca_file: /etc/otelcol/ca.crt
+```
+
+The HTTP API, with the token in a file so that it is not in the list of
+processes, and SQL, where the token is the password and the user name is not
+used:
+
+```sh
+echo "Authorization: Bearer $(cat reader.token)" > reader.header
+curl --cacert ca.crt -H @reader.header 'https://nwdb.example.com:4320/api/v1/traces?limit=10'
+PGPASSWORD="$(cat reader.token)" psql \
+  "host=nwdb.example.com port=4322 user=any dbname=nwdb sslmode=verify-full sslrootcert=ca.crt" \
+  -c 'select count(*) from spans'
+```
+
+To try the last two on the same machine, use `localhost` in place of
+`nwdb.example.com`: the certificate has that name too.
+
+- **One token without a file.** `-e NWDB_TOKEN` passes a single token that may do
+  everything from your environment to the container. Everybody who may use Docker
+  can read it there with `docker inspect`. With credentials and without a
+  certificate the server starts too, and warns that tokens and data can be read on
+  the network: that is for a proxy in front that ends TLS.
+- **To change a token**, write a new file beside the old one that has the new token
+  on a line of its own, rename it over the old one (`mv`), change the clients, then
+  take the old line out in the same way. The server reads the files every 30 s. A
+  certificate and its key are replaced in the same way.
+- **A refused token can cost data.** The Collector's `otlp` exporter drops what it
+  sends with a wrong token at once. Its `otelarrow` exporter keeps the data and
+  tries again without a pause.
+- **A `read` token reads everything that is stored**, prompts included, and its
+  holder may be able to end the server with a SQL statement. `--pg-addr ''` after
+  the name of the image turns SQL off.
+
+The rules, what a refused client sees, how long a removed token lives on, the
+limits and what is not protected are in the
+[server README](crates/server/README.md#security-read-this-first).
+`scripts/access-check.sh` runs these settings with a Collector, `curl` and `psql`.
+
 ### Keeping the data in a bucket
 
 With `--object-store` the manifest and a copy of every part are kept in an
@@ -315,6 +448,7 @@ through a memory cache (`--store-cache-bytes`, 256 MiB by default).
 
 ```sh
 docker run -d --name nwdb \
+  -e NWDB_NO_AUTH=1 \
   -e AZURE_STORAGE_ACCOUNT_NAME=<account> -e AZURE_STORAGE_ACCOUNT_KEY=<key> \
   -v nwdb-data:/var/lib/nightswatchdb \
   -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
@@ -376,16 +510,18 @@ original. The details and the limits are in
 
 A log listing and every metric route show the last hour unless `from` is given, and a search with `q` covers flushed logs only. A metric query names one stream: if a name has several (two kinds or units), the reply says which parameters tell them apart.
 
-The ports are published on the loopback address on purpose: there is no
-authentication yet. The API answers requests addressed to an IP address or to
+The examples with `NWDB_NO_AUTH=1` publish the ports on the loopback address on
+purpose: that server serves everybody who can reach it. The API answers requests
+addressed to an IP address or to
 `localhost`; to reach it by another name, list the name in
 `--api-allowed-hosts`. Configuration, the API and the limits are described in
 the [server README](crates/server/README.md).
 
-The SQL library costs size: the release binary is 115.1 MiB (120,678,144 bytes)
-and the image 279.1 MiB; `cargo build --release --no-default-features -p
-nightswatchdb` builds a server without it, 14.6 MiB. A clean release build takes
-234 s with SQL and 47 s without, on 4 CPUs.
+The SQL library costs size. At checkpoint 10 the release binary was 115.1 MiB
+(120,678,144 bytes) and the image 279.1 MiB; `cargo build --release
+--no-default-features -p nightswatchdb` builds a server without it, 14.6 MiB at
+that checkpoint. A clean release build took 234 s with SQL and 47 s without, on 4
+CPUs.
 
 ### Who calls whom
 
@@ -469,7 +605,9 @@ The full reference is the "Profiles" section of the
 ## SQL
 
 The server listens for PostgreSQL clients on `127.0.0.1:4322` (`--pg-addr`;
-an empty value turns it off). Any user and database name are accepted:
+an empty value turns it off). Any user and database name are accepted. A server
+with credentials asks for a password, which is a token with the right `read` (see
+[Tokens and TLS](#tokens-and-tls)); one without asks for none:
 
 ```sh
 psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
@@ -511,10 +649,11 @@ PostgreSQL data source works. A filter on time, and `trace_id = '...'` on
 spans, are passed to the storage, which reads only what they need; any other
 filter reads every row of the table.
 
-**There is no authentication and no TLS on this endpoint.** It is on loopback
-by default. Anyone who can reach the address can read everything stored and can
-load the server with statements, and a client that can reach the port may be
-able to end the server process. Keep it on loopback or a trusted network. The
+**Whoever may use this endpoint can read everything stored, can load the server
+with statements, and may be able to end the server process.** Without credentials
+that is everybody who can reach the address, which is on loopback by default; with
+them it is every holder of a `read` token. Give those to people and programs you
+trust, or turn the endpoint off. The
 endpoint is read-only: nothing can be written through it. Limits, differences from the HTTP API and known gaps are in
 [the SQL README](crates/sql/README.md).
 
@@ -529,7 +668,13 @@ scripts/e2e.sh     # build the image, load traces, kill -9, check the data
 scripts/bench.sh   # measure a dataset on a fixed resource profile
 scripts/graph-check.sh   # check the graph routes against the generator's truth file
 scripts/profiles-check.sh   # check profiles against the generator's truth file
+scripts/access-check.sh   # check tokens and TLS with a Collector, curl and psql
 ```
+
+## Security
+
+[SECURITY.md](SECURITY.md) says how to report a vulnerability and what counts as
+one.
 
 ## Licence
 

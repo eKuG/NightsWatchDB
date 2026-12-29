@@ -91,6 +91,14 @@ the end of the profile's collection, in the same manifest edit as the other
 parts; the compactor merges them as log parts, with no de-duplication, and
 retention removes them with the rest.
 
+**Access.** The three listeners share one object that knows the credentials and
+the certificate (`nwdb-access`). A credential is a token with the right to write,
+to read or both, and it is checked before anything else is done for a call, a
+request or a statement. With a certificate all three listeners speak TLS. The
+files are read again while the server runs. Without credentials the server serves
+everybody, and then it starts only on loopback addresses, unless it is told to
+serve everybody elsewhere too (decisions 81 to 96).
+
 **Two query paths.** The product's own queries (open a trace, list traces,
 aggregate, search) run on a small purpose-built executor. Ad-hoc SQL runs on an
 embedded SQL engine (`nwdb-sql`, on DataFusion) that sees the storage only as
@@ -174,7 +182,7 @@ windows.
 | 25 | SQL is for ad-hoc reads, on an embedded engine (DataFusion, pinned to one exact version) that sees storage only through a table interface; the engine crate has no SQL library in it and offers one scan for each of seven tables (spans, traces, logs, metric series, metric points, annotations, profile samples). A statement takes one snapshot. A scan returns Arrow batches with the columns asked for; a time range is a hint, and SQL filters again whatever a scan returns | The product queries stay as they are and SQL cannot slow or break them. A hint that may be wide cannot make an answer wrong, so a table that ignores hints is correct and only slower. Each scan follows the rule the product already has for its kind (a span: the copy that arrived first, as the trace view shows it; a metric point: the first copy per series and time; an annotation: the newest of its identity, with no pruning by time because a newer record replaces an older one whatever its time; a trace: the list's summary, which counts copies until a merge). A scan is blocking and bounded by a state limit and a stop flag. DataFusion's table and plan interfaces changed in each of four releases, so the adapter is small and the version is exact. Cost: for spans, SQL and the trace list can differ until a merge (the README of `nwdb-sql` lists the differences). |
 | 26 | One crate, `nwdb-sql`, holds the SQL library and the wire front end. The server library does not link it: the binary composes the endpoint, behind the Cargo feature `sql`, on by default | A spike measured the cost of the dependency: the release binary and the container image grow considerably, the dependency tree doubles in packages, and one test binary that links it is about 0.5 GB. Measured on the finished checkpoint (one clean build each, 4 CPUs and 8 GB): the release binary is 120,678,144 bytes with the feature and 15,295,520 without (7.9 times as large), a clean release build takes 234 s against 47 s, and the container image is 292,696,665 bytes (279.1 MiB). The server has 44 test binaries; had the library linked the SQL crate each would have carried it. With the feature off the server has no SQL library in its tree. The wire front end needs the planner's types, which is why it is in the same crate. The tests of the crate are one binary for the same reason. |
 | 27 | The endpoint listens on `127.0.0.1:4322` by default, set by `--pg-addr` or `NWDB_PG_ADDR`; empty turns it off | 5432 is PostgreSQL's own port, and a server that finds it taken by a local PostgreSQL would fail to start. Loopback by default is the stance of the other two listeners. |
-| 28 | Trust authentication and no TLS: any user and database are accepted, and a request for TLS is answered with a refusal | Same stance as the HTTP API and the OTLP door. Whoever can reach the address can read everything and can load the server with statements, which the documentation says first. Because one statement can still end the whole process (see the open items), the endpoint is for trusted clients on a trusted network. |
+| 28 | Trust authentication and no TLS: any user and database are accepted, and a request for TLS is answered with a refusal | Same stance as the HTTP API and the OTLP door. Whoever can reach the address can read everything and can load the server with statements, which the documentation says first. Because one statement can still end the whole process (see the open items), the endpoint is for trusted clients on a trusted network. This holds for a server without credentials and without a certificate; decisions 82 to 92 say what applies with them. |
 | 29 | The endpoint is read-only, enforced in three layers: the parsed statement is sorted before planning, every plan is checked with the library's own options, and the session has no disk manager and no file tables. The library's plain entry point is never called | The library accepts `CREATE TABLE` on its plain entry point and compiles in file formats that can read local files. There is no write path from SQL to the log, and a read cannot reach a file. Every form was tried by a test (DDL, DML, `COPY`, paths and URLs as table names, file-reading functions, engine options, several statements). |
 | 30 | Each running statement runs on a thread of the crate's own, with a large stack and a runtime of its own; parsing and cutting a text run on a few planning threads with larger stacks. The caller is answered at its deadline or cancel at once, and the statement's slot is released when its thread really ends | The library has no statement timeout and cannot stop a call that has begun. Statements that recursed on a runtime's thread ended the process in three examinations. A slot held until the thread ends keeps the number of threads fixed however many statements are abandoned. Cost: a call that cannot be interrupted keeps its slot and its CPU until it returns. |
 | 31 | A statement is bounded by what recurses or grows, not by its length: levels, relations and weight measured on the parsed tree with every reference to a CTE expanded, in one walk; tokens that open a level, set operations and wildcards counted before and around it; the nodes, depth and weight of the logical plan counted before it is optimized; scans per statement; sizes of the values the functions and the `||` operator can build; the nesting of a type (at most 32 levels) and the grouping sets of a GROUP BY (at most 4,096), both counted on the text before anything is built from it. Every operator of a running statement also looks at the stop signal and the deadline before each batch | Two fix rounds that bounded the spelling (levels of brackets, tables in one FROM, the text's length) were followed by examinations that found deeper shapes that ended the process or kept every thread busy: a chain of CTEs, derived tables nested, a CTE read twice by the next. The bounds were then set from measurement on the stacks the crate owns: with the bounds lifted and each shape doubled, no shape ended the process, and time bound before the stack did. Each bound is a quarter or less of the largest size that ran. A last examination then found four inputs inside every bound that ended the process or held a slot for ever: a type nested by `[]` suffixes (a stack overflow), `GROUP BY CUBE` of 30 columns (2^30 grouping sets), text doubled with `||` (an operator, which the function caps did not cover) and a cross join of two series of 10^8 rows under `count(*)` (a batch with no columns is never charged, and the stop signal was looked at only between polls). Each got its own bound, or the per-batch stop check. Bounds on the shapes that are known do not close the class (see the open items). Cost: a very large generated statement is refused; the slowest accepted take about 2 s to plan in a debug build. |
@@ -227,6 +235,22 @@ windows.
 | 78 | Totals are summed in 128 bits; a total that does not fit 64 bits is an error | Values come from the sender and a sum of them can pass 64 bits. No total is ever cut or wrapped. |
 | 79 | A node of the flame graph is keyed by a 128-bit hash of the frame key | The key of an address-only frame holds its mapping's attributes, up to 64 KiB, and tens of thousands of such keys held gigabytes. |
 | 80 | Everything a profile query holds or writes is bounded: stacks and frames are read 64 rows at a time, the walk holds at most 256 MiB of state, a reply is at most 64 MiB of text, two queries run at a time, and a statement that reads a frame list runs in batches of 256 rows | A small stored datum can be repeated many times on the way out: one attribute set per frame row, one stack per sample, six characters of JSON per control character. Over a bound the answer is an error, never a part of the result. Cost: `unnest` over frame lists is slower. |
+| 81 | One crate, `nwdb-access`, holds the credentials, the TLS configuration, the reading of their files again, and the stream type that is either plain TCP or TLS. The server library and `nwdb-sql` use it. It depends on `nwdb-core` only, for the lines to the operator | Three listeners in two crates need the same rules, and `nwdb-sql` cannot depend on the server. Written twice, one copy would be the weaker one. |
+| 82 | A credential is a static token with a name and rights: `ingest`, `read` or both. `ingest` allows the four exports, the Arrow streams and `POST /api/v1/annotations`; `read` allows every other API route and SQL | A collector must not be able to read prompts, and a dashboard must not be able to write. More rights have no user yet. Cost: a `read` token reads everything. |
+| 83 | Tokens come from a file (`--auth-file`, `NWDB_AUTH_FILE`): one line each with name, rights and token, at most 1,000. For a small deployment `NWDB_TOKEN` holds one token with both rights. Giving both is an error. No flag takes a token | A command line is visible in the list of processes. The environment is where the credentials of the bucket already are, and it lets a container start with one setting. |
+| 84 | A token has 32 to 512 printable ASCII characters without a space. A shorter one ends the start, and the message says `openssl rand -hex 32` | At that length guessing is hopeless, so no lock-out, no slow hash and no limit on the rate of requests is needed for it. |
+| 85 | The token presented is hashed with SHA-256 and compared with the hash of every stored token in constant time, without stopping at the first match. Only hashes are kept, also in an open connection or session. A message never quotes a line of the credentials file, nor a value that may be a token in the wrong place | Equal lengths and no early exit leave nothing to time. A fast hash is enough for random tokens. The buffers of the HTTP and TLS libraries hold the bytes of a token until they are used again; that is not in the crate's hands. |
+| 86 | The check comes before anything is paid for. Door: before the path, a call slot, the body or a charge. API: after the host check, before the route and the slot; `POST` needs `ingest`, everything else `read`. SQL: after the start-up packet, before the parameters and the session's place, and again before each statement. The door and the API look again every 30 s at the tokens of the open calls and of the last accepted one, and SQL at that of a session that waits or writes: what has no valid token left is asked to end, and ended about a minute later | A refused call costs a hash and what its connection holds, and the decoding pool never sees it. The second look is what makes the removal of a token reach a stream, a session or a connection that stays open. Cost: a call or a statement that is running when its token is removed may finish. |
+| 87 | Refusals: door, `UNAUTHENTICATED` (16) or, for a valid token without the right, `PERMISSION_DENIED` (7), before any message. API: 401 with `WWW-Authenticate: Basic`, or 403. SQL: `FATAL` 28P01, or 42501. An Arrow stream whose token was removed gets the statuses it is owed and then `UNAVAILABLE` (14). No message says whether a token exists | They are the codes clients know. The Collector's `otlp` exporter does not try again after 16, so a wrong token drops data and a change of tokens must overlap (decision 89). After 14 it opens a new stream, which gets 16 if its token is not valid. |
+| 88 | With credentials, a connection to the door or the API that has had no accepted request is new. It is closed after 10 s; at most 256 (door) or 64 (API) may be new, and never more than half of the connection limit. One more, or a connection that arrives when no place is free, closes the oldest new one. Answers that need no token (`/healthz`, 401, 421) end their connection. The SQL port has its limit on sockets without a session | Otherwise connections without a token take all 1,024 or 256 places and keep every collector out. Closing the oldest instead of refusing the newest lets an honest client in while silent ones fill the places. Cost: a flood that is fast enough still closes an honest connection before its first request. |
+| 89 | The credentials file, the certificate and the key are read again every 30 s. New content is used only when two readings a second apart agree and it is valid: the credentials by themselves, the certificate and the key together. Otherwise the old stays in use and one line says why. A file without a credential is an error, at the start too. No signal | Secret mounts and certificate tools replace files and send no signal. A file that is cut at the end of a line is valid by itself, and the tokens missing from it would be refused, so a file is replaced by renaming a new one over it. A broken certificate must not keep a removed token valid, so the two parts do not wait for each other. `NWDB_TOKEN` needs a restart. |
+| 90 | TLS is `rustls` through `tokio-rustls`, with the `aws-lc-rs` provider named explicitly. `--tls-cert` and `--tls-key` turn it on for all three listeners. TLS 1.2 is the lowest version. The protocol offered is `h2` on the door and `http/1.1` on the API, and the door closes a client that offers none. A handshake has 10 s and ends when the server stops; on the SQL port it is part of the time for the start-up. No client certificates, no direct TLS for PostgreSQL clients, and the dates of the certificate are not looked at | gRPC clients require `h2`. Tokens already say who a client is; client certificates would add an authority, a mapping to rights and revocation. |
+| 91 | The binary starts without credentials only when all its addresses are on loopback, or with `--no-auth` (`NWDB_NO_AUTH=1`). A certificate alone does not count as protection. Credentials without a certificate on another address start with a warning. The rule is in the binary and not in the library | Trying the database on a laptop stays one command, and nobody serves a network by accident. The server cannot see how a container's ports are published, so the image refuses an open start too. Cost: every `docker run` without a setting ends with exit code 2. A warning is enough where a proxy ends TLS, which the server cannot see either. |
+| 92 | SQL stays in the server process and on by default, in the image too | The process boundary is decision 96. Until then the documents say that a `read` token can end the server and how to turn SQL off. |
+| 93 | A cap on metric series, applied after decoding, on the blocking pool, and before the log. The server remembers the series of the running two hours and of the two hours before, on a steady clock: at most `--max-series` (default 1,000,000), of which one metric name may have a quarter (`--max-series-per-metric`). A point of a remembered series is always accepted. A point of a new one over the cap is dropped, counted in `rejected_data_points`, and the reason names the flag | It is how the door answers every other limit on single records. Remembering the period before keeps a flood of new series from pushing out those in steady use. The share keeps one bad metric from closing the door to the rest: 250,000 is also under the roughly 380,000 series at which one metric query reaches its 64 MiB budget. A series is remembered by 8 bytes of its id, which has no secret in it: the cap stops a faulty sender and not one who builds series that collide. |
+| 94 | Refusals are counted for each listener, and failed handshakes, in `nwdb-access`, and `/api/v1/stats` prints them (`auth_refused_otlp`, `auth_refused_api`, `auth_refused_sql`, `tls_handshakes_failed`). At most one line a minute tells of refusals, with the last address. Every line to the operator goes through one queue of 256 lines with a thread of its own (`nwdb-core`); a line that finds it full is dropped and counted (`operator_lines_dropped`) | A write to standard error blocks when nobody reads the pipe, and a request, or the thread that reads the files again, must not wait for it. Cost: a line can be lost. |
+| 95 | The cap is not applied when the log is replayed | A replay that refused a point would lose acknowledged data. Cost: after a crash, points can appear that were refused in a request of which other points were stored. |
+| 96 | **Not built.** SQL runs in a child process of the same binary, started and restarted by the server. The child has the connections of the PostgreSQL clients, the parser, the planner and the operators, under a limit on its memory. The server keeps the engine and hands out snapshots and scans over a local socket | Only a process boundary closes the class of statements that end the server (see the open items). The interface `Source` / `Table` names no type of the SQL library and is already the only thing SQL reads through. |
 
 ## Crate layers
 
@@ -239,7 +263,7 @@ A crate may depend only on crates in lower layers.
 | 4 | `nwdb-engine` |
 | 3 | `nwdb-store` (the bucket; the cloud clients are behind a feature), `nwdb-otlp`, `nwdb-otap` |
 | 2 | `nwdb-manifest` |
-| 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex` |
+| 1 | `nwdb-wal`, `nwdb-segment`, `nwdb-payload`, `nwdb-textindex`, `nwdb-access` |
 | 0 | `nwdb-core`, `nwdb-semconv` |
 
 Crates are added when their feature is built. Metrics added none: the metric
@@ -264,6 +288,10 @@ Profiles added no crate: the table and the identity of frames and stacks are in
 `nwdb-core`, the decoder in `nwdb-otlp`, the part and its merge in
 `nwdb-segment`, the buffer, flush and reads in `nwdb-engine`, the table in
 `nwdb-sql`, and the door and the routes in the binary.
+Access control added `nwdb-access`: credentials, TLS and the reading of their
+files again. `nwdb-sql` and the binary use it (decision 81). The cap on metric
+series is in the binary, and the queue for the lines to the operator is in
+`nwdb-core`.
 
 ## Open items
 
@@ -305,9 +333,10 @@ Profiles added no crate: the table and the identity of frames and stacks are in
   their own four routes and through SQL.
 - No rollups: a long range reads raw points, and a query reads the whole
   2-hour window of each part it touches.
-- No cap on series: a sender with unbounded attribute values makes a series
-  per value, and each costs a series row (16 bytes of id alone) in every part
-  of its window.
+- The cap on series (decision 93) counts series and not bytes, is not applied at
+  replay and guards against a faulty sender only. Up to the cap a sender with
+  unbounded attribute values makes a series per value, and each costs a series
+  row (16 bytes of id alone) in every part of its window.
 - Open files grow with live parts: about 3 per metric part, 8 per log part and
   9 per span part; one sender for 30 days with everything kept needs about
   1,100 for metrics and 49,000 for logs and spans. The server raises its soft
@@ -323,10 +352,14 @@ Profiles added no crate: the table and the identity of frames and stacks are in
   4,097 points of 11 bytes). That is what sets the door factor of 43.
 - Summary points are stored as sent and cannot be queried over HTTP; SQL reads
   them.
-- The SQL endpoint has no authentication and no TLS, and one statement can
-  still take much memory or keep a slot for minutes (decisions 28 and 31; the
-  list is in the README of `nwdb-sql`).
-- A client that can reach the SQL port may be able to end the server process,
+- One SQL statement can still take much memory or keep a slot for minutes
+  (decision 31; the list is in the README of `nwdb-sql`).
+- Access has two rights and no more: no rights for one service or table, no
+  users, no record of who read what, no limit on the rate of requests or of
+  connections, and no client certificates. What is stored is not encrypted. The
+  list is in the README of the server.
+- A client that may use SQL, which without credentials is every client that can
+  reach its port, may be able to end the server process,
   and ingest ends with it. Four rounds of examination each found an input that
   did, and the last found four more within every bound of the one before. The
   SQL library allocates outside any limit the crate can set, and an allocation
@@ -335,7 +368,7 @@ Profiles added no crate: the table and the identity of frames and stacks are in
   network (loopback by default; `--pg-addr ''` turns it off and
   `--no-default-features` builds a server without it). The containment that
   would close the class is a process boundary: SQL in a process of its own with
-  its own memory limit. It is not built.
+  its own memory limit. It is not built (decision 96).
 - Names that mean the same: the table is fixed at one upstream tag (v1.46.0). A
   range that holds points under both names of a metric is answered from the
   name asked only. Metric renames whose unit or instrument changed or is not

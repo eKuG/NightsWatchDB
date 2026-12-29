@@ -13,9 +13,358 @@ ephemeral ports) plus the binary `nightswatchdb`.
 
 ## Security: read this first
 
-There is **no authentication and no TLS**. Trace content includes prompts and
-model output. For that reason all listeners default to the loopback address
-`127.0.0.1`.
+Stored telemetry includes prompts and model output. Who may read it, and who may
+add to it, is decided by three things:
+
+- **The address.** All listeners default to the loopback address `127.0.0.1`,
+  without credentials and without TLS. There, everybody on the machine can read
+  everything and can write. On any other address the server does not start
+  without credentials, unless it is told to serve everybody.
+- **Tokens.** With credentials, every request needs a token that has the right
+  to do what it asks: `ingest` or `read`. Two things need none: `/healthz`, and
+  the request of PostgreSQL clients that cancels a running statement, which
+  carries the random key of its session.
+- **TLS.** With a certificate, all three listeners speak TLS and nothing else.
+
+A server for other machines, in short (each part is explained below):
+
+```sh
+openssl rand -hex 32      # one token for each client; put them into the credentials file
+nightswatchdb --data-dir ./data \
+  --otlp-grpc-addr 0.0.0.0:4317 --api-addr 0.0.0.0:4320 --pg-addr 0.0.0.0:4322 \
+  --auth-file /etc/nightswatchdb/credentials \
+  --tls-cert /etc/nightswatchdb/server.crt --tls-key /etc/nightswatchdb/server.key
+```
+
+The complete example for Docker, with the certificate and three clients, is in
+the [README of the repository](../../README.md#tokens-and-tls).
+`scripts/access-check.sh` runs the same settings with a Collector, `curl` and
+`psql`.
+
+### When the server starts
+
+| Listeners | Credentials | Certificate | `--no-auth` | What the server does |
+|---|---|---|---|---|
+| all on loopback | none | with or without | with or without | starts and serves everybody on the machine |
+| all on loopback | given | with or without | no | starts and asks for a token |
+| one or more elsewhere | none | with or without | no | does not start, exit code 2 |
+| one or more elsewhere | none | with or without | yes | starts, with a warning that names the addresses |
+| one or more elsewhere | given | none | no | starts, with a warning that tokens, SQL passwords and data can be read on the network |
+| one or more elsewhere | given | given | no | starts without a warning |
+| any | given | any | yes | does not start, exit code 2: the two contradict each other |
+
+- Loopback is `127.0.0.0/8` and `::1`. `0.0.0.0`, `::` and an IPv4 address
+  written as IPv6 (`::ffff:127.0.0.1`) are not.
+- All three addresses count, the SQL address as long as the endpoint is on.
+- A certificate alone is not a protection of the data: it does not take the
+  place of credentials.
+- The server knows the address it listens on and not what a firewall, Docker or
+  a proxy does with it. That is why the container image, which listens on
+  `0.0.0.0`, needs credentials or `NWDB_NO_AUTH=1` also when its ports are
+  published on the loopback address only.
+
+The refusal names the addresses and the ways out:
+
+```
+nightswatchdb: 0.0.0.0:4317, 0.0.0.0:4320, 0.0.0.0:4322 can be reached from other machines and there are no credentials. Set NWDB_TOKEN or --auth-file, or pass --no-auth (NWDB_NO_AUTH=1) to serve everybody.
+```
+
+One line of every start tells what is in force, for example `nightswatchdb:
+authentication on (2 credentials: collector, grafana), TLS on`. It has the names
+only when there are at most 10 credentials.
+
+The rule is in the binary. A program that embeds the library decides for itself:
+the default of `ServerOptions::access` serves everybody.
+
+### Credentials
+
+The credentials file (`--auth-file`, or `NWDB_AUTH_FILE`) has one credential on
+each line:
+
+```
+# name     rights       token
+collector  ingest       <a token>
+grafana    read         <another token>
+eval-job   ingest,read  <a third token>
+```
+
+- **Name**: 1 to 64 letters, digits, `_`, `.` or `-`. It is only for people: the
+  server prints it at the start. Several lines may have one name. A name of 32
+  characters or more is counted and not printed, because it may be a token in
+  the wrong column.
+- **Rights**: `ingest`, `read` or `ingest,read`. `ingest` allows the exports of
+  all four signals, the OpenTelemetry Arrow streams and `POST
+  /api/v1/annotations`. `read` allows every other route of the API and SQL.
+- **Token**: 32 to 512 printable ASCII characters without a space. `openssl rand
+  -hex 32` makes one. The same token on two lines is an error.
+- Spaces or tabs separate the three. Empty lines are skipped, and so are lines
+  that begin with `#`; a `#` after a credential is an error, not a comment. A
+  file has at most 1,000 credentials and 1 MiB, is UTF-8 without a byte order
+  mark, and has at least one credential: an empty one is an error, at the start
+  and later.
+
+A mistake ends the start with exit code 2 and a message that names the line and
+quotes none of it. Everybody who can read the file has the tokens: it holds them
+as they are. When other users of the machine can read it (or the key of the
+certificate), the server says so in a warning and starts, because secret mounts
+often look like that.
+
+**One token without a file.** `NWDB_TOKEN` holds a single token with both
+rights. It cannot be given together with a file, and it changes only with a
+restart. There is no flag that takes a token, because everybody on a machine can
+list the arguments of a process. In case a token gets there by mistake, a
+message does not repeat an argument that is not a flag, a wrong value of 32
+characters or more, or a path that cannot be opened as a regular file. Docker
+keeps the environment of a container in its configuration, so everybody who may
+use Docker can read `NWDB_TOKEN` with `docker inspect`; a mounted file is not
+shown there.
+
+**What the server does with a token.** It hashes the tokens of the file with
+SHA-256 when it reads it and keeps the hashes. A token that a client sends is
+hashed too, and the hash is compared with every stored one in constant time. No
+line and no answer holds a token, and no answer says whether a token exists. The
+bytes of a token do pass through memory that is not cleared: the buffers of the
+HTTP and TLS libraries hold them until they are used again, for an idle SQL
+session under TLS as long as it is idle.
+
+How a client sends it:
+
+| Listener | How |
+|---|---|
+| OTLP and Arrow | the header `authorization: Bearer <token>` in every call |
+| HTTP API | `Authorization: Bearer <token>`, or HTTP Basic with any user name and the token as the password, which is what a browser asks for |
+| SQL | the password; the user name is not used |
+
+### TLS
+
+`--tls-cert` and `--tls-key` (`NWDB_TLS_CERT`, `NWDB_TLS_KEY`) name two PEM
+files: the certificate with its chain, and its private key. They are needed
+together, and a key that does not belong to the certificate ends the start with
+exit code 2. The one certificate is used by all three listeners, so it has to
+carry every name and address that clients connect to.
+
+TLS 1.3 and 1.2 are spoken. The OTLP port needs a client that offers `h2`, as
+gRPC clients do (one that offers no protocol is closed after the handshake); the
+API offers `http/1.1`. A handshake has 10 s. A client that does not speak TLS
+gets no answer it understands on the OTLP port and the API; the SQL port tells it
+to turn TLS on.
+
+The server does not look at the dates of the certificate: an expired one is
+served, and only clients that verify it refuse it. It does not ask clients for certificates.
+
+### Changing tokens and certificates
+
+The server reads the three files again every 30 s; no signal and no restart is
+needed. New content is used when two readings one second apart agree and it is
+valid. Otherwise what was read before stays in use, and one line says why, for
+example `key /etc/nightswatchdb/server.key: keys may not be consistent:
+KeyMismatch; what was read before stays in use`. The credentials file is taken
+or refused by itself, the certificate and its key together.
+
+- **Replace a file by renaming a new one over it**: write it beside the old one,
+  then `mv`. A file that is written in place can be read when it is half
+  written. If it stays like that for the second between the two readings, and
+  what is there is a valid file, it is used, and the credentials that are missing
+  from it are refused: honest sessions end, and the Collector's `otlp` exporter
+  drops what it sends.
+- **To change a token**, add the new one on a line of its own, wait until the
+  line `read the credentials file again: ...` is written, move the clients to
+  it, then remove the old line. A token that is refused can cost data (see What
+  a refused client sees), so the two have to overlap.
+- **To change the certificate**, rename the new certificate and the new key, in
+  any order. While they do not fit each other the server goes on with the old
+  pair. Open connections keep the certificate they began with.
+- **In a container**, mount the directory of the files and not the files: a file
+  that was renamed over another one is not seen through a mount of the file.
+- A file system that does not answer (a network mount that hangs) stops the
+  reading, and no line says so: what was read last stays in use, removed tokens
+  included, until it answers. A file that is different at every reading is not
+  used either; after three passes a line says that it keeps changing.
+
+`scripts/access-check.sh` replaces all three files while a generator sends and
+checks that no span is lost.
+
+### What a refused client sees
+
+| Listener | No valid token | A valid token without the right |
+|---|---|---|
+| OTLP and Arrow | `UNAUTHENTICATED` (16), `no valid credential: send the header authorization: Bearer <token>` | `PERMISSION_DENIED` (7), `the credential does not have the ingest right` |
+| HTTP API | 401 with `WWW-Authenticate: Basic`, `no valid credential: send Authorization: Bearer <token>, or Basic with the token as the password` | 403, `the credential does not have the read right` (or `ingest`) |
+| SQL | `FATAL` 28P01, `password authentication failed: the password is a token with the read right, the user name is not used` | `FATAL` 42501, `the credential does not have the read right` |
+
+The check comes before anything is done for the request: before its body is read,
+before it takes a slot and before a statement is looked at. The API checks the
+`Host` header first (421), then the token, then the path and the method, so
+without a token every path but `/healthz` is 401, one that does not exist and an
+`OPTIONS` request included. A `POST` needs `ingest`, every other method `read`.
+With credentials a 401, a 421, a 403 to a `POST` and every answer of `/healthz`
+end their connection, so a health check that keeps its connection has to connect
+again for each probe.
+
+What the clients make of it, as seen with the Collector 0.166.0 and `psql` 17:
+
+- The Collector's **`otlp`** exporter does not try again: it logs `not retryable
+  error: Permanent error: rpc error: code = Unauthenticated desc = no valid
+  credential: ...` and **drops the data at once**.
+- Its **`otelarrow`** exporter logs the status as `"code": 16` and keeps the
+  data, but opens its streams again **without a pause**. In a trial by hand on a
+  laptop it made about 13,700 calls a second that were refused, with the
+  Collector at about 700% CPU and the server at about 40% of one CPU. Limit the
+  CPUs of such a Collector, and watch `auth_refused_otlp` after a token was
+  changed.
+- `psql` prints the message of the table. Without a password it says `no password
+  supplied`. With `sslmode=disable` against a server with TLS it prints `this
+  server accepts encrypted connections only: use sslmode=verify-full with its
+  certificate authority, or at least sslmode=require`. A certificate from another
+  authority is `certificate verify failed`. With `sslnegotiation=direct`, which
+  this server does not support, it prints `SSL error: wrong version number`.
+- DBeaver and Grafana were tried without a password only.
+
+At most once a minute a line on standard error says how many requests were
+refused, on which listener the last one was and from which address: `nightswatchdb:
+refused 12 requests without a valid credential since the last such line; the last
+was on the OTLP listener from 192.0.2.7:51234`. Nothing records which token read
+or wrote what.
+
+### A token that was removed
+
+A change of the credentials file is known to the server about 31 s later at the
+latest (it reads every 30 s and waits one second for the second reading). From
+then on the token is refused for everything new. What was open ends later:
+
+| What was open | When it ends |
+|---|---|
+| An OpenTelemetry Arrow stream | The server looks every 30 s at the token of each open call, so within about a minute of the change. Every batch that was read whole gets its status first; then the stream ends with `UNAVAILABLE` (14) and `the token of this stream is no longer valid; open a new one with a valid token and send the batches without a status again`. |
+| An export call (OTLP), or an answer of the API that its client reads slowly | It may finish. When a connection has no valid token left it is asked to end, and dropped if it is still there about a minute later: about two minutes after the change at the longest. |
+| An export call on a connection that a valid token of another sender keeps open (a proxy in between) | Nothing ends it but its own limits, which add up to about 150 s after it was accepted. |
+| A SQL session that is idle | At the next look, every 30 s, and about 2 s for the closing. It is told `the credential of this session is no longer valid`. |
+| A SQL statement that runs | Its rows go on to the end or to the statement's deadline of 60 s, but the session ends sooner when its client has taken nothing between two looks; over TLS a client that reads very slowly can count as one that takes nothing. The planning of a statement has no limit of its own. The next statement is refused. |
+
+The times are the server's settings added up, not measurements; the script
+allows 45 s for a changed file and 90 s for an idle session.
+
+- A connection is looked at by the tokens of its open calls and of the last call
+  that was accepted. On a connection that several senders share, the others may
+  have to connect again once, when the removed token made the last call. Nothing
+  is lost by that.
+- A request with a valid token can arrive while such a connection is being
+  closed. It is not carried out: the answer is `UNAVAILABLE` or 503 with `the
+  connection is being closed; retry`, or the connection ends without one.
+- An export call that is being stored when its connection is dropped is stored
+  and not answered. Its sender sends it again with its new token, and it is
+  stored twice.
+
+### Connections without an accepted request
+
+With credentials, a connection to the OTLP port or the API counts as new until a
+request on it was accepted. A new connection is closed after 10 s, the TLS
+handshake included. At most 256 may be new on the OTLP port and 64 on the API;
+when one more arrives, or when no connection place is free, the oldest new one
+is closed. So connections without a token hold at most a quarter of the 1,024
+and 256 places. The three numbers are fields of `ServerOptions` and not flags.
+The SQL port has the same kind of limit with and without credentials (see
+`crates/sql/README.md`, "Connection limits").
+
+- On a server without credentials nothing of this applies, also with TLS:
+  connections that send nothing can take every place.
+- These limits hold against slow and silent clients. A fast flood still keeps new
+  clients out, because the oldest connection is closed before its first request
+  arrives; clients that are already accepted go on. For a client 30 ms away that
+  takes about 2,800 connections a second at the OTLP port and 700 at the API. When
+  nearly every place is held by accepted connections it takes far fewer: with one
+  place left and a client 40 ms away, 25 a second. These numbers are calculated,
+  not measured. Where such senders can reach the ports, put something in front
+  that limits the rate of connections.
+- There is no limit on the rate of requests and no lock-out: a wrong token costs a
+  hash each time, and at the length a token must have, guessing one is hopeless.
+
+### The cap on metric series
+
+A sender with an attribute that never repeats (a request id, a timestamp) makes a
+new metric series for every value, and each costs a row in every part of its
+window. The server therefore stores the points of at most `--max-series` series
+(1,000,000 by default; 0 turns the cap off), counted over the running period of
+two hours and the one before, and of at most a quarter of them for one metric
+name (`--max-series-per-metric`).
+
+- A point of a series that was seen in one of the two periods is always stored.
+  A point of a new series above the cap is not. The sender gets the number in
+  `rejected_data_points` of the partial success and a reason: `metric
+  http.requests has 250000 series, the most one metric may have
+  (--max-series-per-metric); points of further new series are not stored`, or
+  `the server has 1000000 metric series, the most it accepts (--max-series);
+  ...`. An Arrow batch carries it in its status message. The first refusal of a
+  period prints the same as a line.
+- When the cap was filled, new series of honest senders are refused too, up to
+  four hours after the flood ended. Series in steady use are not touched.
+- The sets are in memory. They are empty after a restart, and the replay of the
+  log is not capped: after a crash, points can appear that were refused in a
+  request of which other points were stored. The periods are counted from the
+  clock at the start and at an even pace, so setting the system's clock changes
+  nothing.
+- A series is known by the last 8 bytes of its id, which come from a hash without
+  a secret. That two of a million series share them by chance is very unlikely
+  (about 3 in 100 million, calculated), but a sender who means to can look for
+  such series and pass the cap. It is a guard against a faulty sender only.
+- It bounds series, not bytes: one series that is sent with old times makes a row
+  in each two-hour window it touches. A series takes its place also when the
+  engine then refuses the request with `UNAVAILABLE`. There is no cap for one
+  resource. A batch of which only some rows are refused keeps the resources of
+  all of them in memory until the next flush.
+- Memory, calculated from the layout of the tables: 37.7 MB when both sets have
+  once held a million series, and up to 127 MB for a moment when every series
+  also has a metric name of its own. It is not given back before the process
+  ends. When points are taken out of a batch the rest is copied, which the
+  memory charge of the request (see What the budget bounds) does not count: by
+  calculation up to about half a megabyte for one request.
+
+### Lines to the operator
+
+Everything the server tells its operator is a line on standard error. A line is
+put into a queue of 256 lines and written by a thread of its own, so a reader that
+stops (a full pipe, a terminal that is paused) never holds a request or the
+reading of the files. When the queue is full further lines are dropped and counted; the next
+line that can be written is followed by `nightswatchdb: dropped 3 lines that could
+not be written in time`, and `operator_lines_dropped` in `/api/v1/stats` counts
+them. A line whose write fails (the reader is gone, its disk is full) is lost and
+not counted. A line is cut at 8 KiB. At its end the process waits at most 2 s for
+the lines that are left.
+
+### What `/api/v1/stats` says about it
+
+| Name | Meaning, since the start unless it says otherwise |
+|---|---|
+| `auth_refused_otlp`, `auth_refused_api`, `auth_refused_sql` | requests of that listener without a valid token or without the right, and open connections, calls and sessions whose token was found removed. The first request of a browser, which it sends before it asks for the password, counts too |
+| `tls_handshakes_failed` | TLS handshakes that failed or took longer than 10 s, all listeners together. A probe that opens a port and closes it counts each time. A SQL client that runs into the time limit of the start-up does not |
+| `arrow_streams_ended_asked` | Arrow streams that were asked to end: for another stream's place or dictionary room, and because their token was removed |
+| `operator_lines_dropped` | lines dropped because 256 were waiting |
+| `max_series` | the cap in force, 0 for none |
+| `series_counted` | the series of the running period and the one before, now |
+| `metric_points_over_series_cap` | points refused by the cap; a request that is sent again counts again |
+
+### Known limits of access
+
+- **A `read` token reads everything**: every signal, every service, prompts
+  included. There are no users, no roles, no rights for one service or table, and
+  no OpenID Connect.
+- **A `read` token can end the server.** SQL runs in the server's process, and
+  known statements take more memory than the machine may have (see
+  `crates/sql/README.md`, "Memory" and "Known gaps"). On an open server everybody
+  who reaches the SQL port can do it. `--pg-addr ""` turns SQL off.
+- A `read` token can also hold all eight statement slots for minutes and take CPU
+  from ingest.
+- The SQL password is sent as it is and not by SCRAM. Without TLS everybody who
+  can read the network can read it, like every other token and the data.
+- One certificate and one set of credentials serve all three listeners. A place
+  that asks for client certificates needs a proxy in front.
+- Behind a proxy that ends TLS, writes from a browser are refused (see Browsers
+  and write requests).
+- What is stored is not encrypted, on the disk or in the bucket: the disk or the
+  bucket has to do it.
+- The process has no memory limit of its own as a whole. The OTLP port and each
+  query have theirs.
+
+### Browsers and write requests
 
 - **Host check.** A web page can make a browser send requests to
   `127.0.0.1` under the page's own host name (DNS rebinding) and read the
@@ -39,43 +388,55 @@ model output. For that reason all listeners default to the loopback address
   API by a name has to list it: a container reached by its name on a Docker
   network (`http://nwdb:4320`) needs `--api-allowed-hosts nwdb`.
 - **The write endpoint.** `POST /api/v1/annotations` is the only way to write
-  through the API. With no authentication, any local client that passes the
-  rules below can attach annotations (scores, labels, comments) to traces that
+  through the API. It needs a token with the `ingest` right. On a server without
+  credentials, any client that can reach the port and passes the rules below can
+  attach annotations (scores, labels, comments) to traces that
   exist, overwrite or delete annotations, and so change what the trace view and
   the list show. It cannot create, change or delete traces or spans, and it
   cannot annotate a trace the server does not hold.
 - **Cross-site requests to write endpoints.** Write endpoints take a POST with
   a JSON body. A web page of another site can make a browser send a POST to
   `127.0.0.1:4320` itself, which carries a `Host` the check allows, so the host
-  check does not stop it. The defence is to refuse
+  check does not stop it, and a browser that knows the token as the password of
+  Basic attaches it. The defence is to refuse
   every request a page can send across sites without a CORS preflight, and to
   never answer a preflight with permission: no response of the API carries an
-  `Access-Control-*` header, and an `OPTIONS` request is answered 405 (404 on
+  `Access-Control-*` header, and an `OPTIONS` request, which a browser sends
+  without the token, is answered 401 with credentials and 405 without (404 on
   a path that does not exist). A write request is refused with 415 unless its
   `Content-Type` is `application/json` (any case, optional parameters, and
   `charset` only `utf-8`): `text/plain`, `application/x-www-form-urlencoded`
   and `multipart/form-data` are the only types a page can send without a
-  preflight. It is refused with 403 if it has an `Origin` that is not
-  `http://` plus its own `Host` (so `Origin: null` is refused too), or a
-  `Sec-Fetch-Site` other than `same-origin` or `none`. A request with no
-  `Origin`, such as one from curl or an SDK, is accepted. Because there is no
-  authentication, anything on the machine that can reach the port can still
-  write.
+  preflight. It is refused with 403 if it has an `Origin` that is not the scheme
+  this server speaks (`https://` with a certificate, `http://` without) plus its
+  own `Host` (so `Origin: null` is refused too), or a
+  `Sec-Fetch-Site` other than `same-origin` or `none`. Behind a proxy that ends
+  TLS a page has an `https://` origin and the server speaks `http://`, so writes
+  from a browser are refused there. A request with no
+  `Origin`, such as one from curl or an SDK, is accepted. Without credentials,
+  anything on the machine that can reach the port can still write.
+
+### Docker, SQL and files
+
 - **Docker.** The container image listens on `0.0.0.0` inside the container,
-  so the published port is the access control for other machines. Publish the
+  because a published port does not reach loopback there. So it does not start
+  without credentials unless `NWDB_NO_AUTH=1` is set. With that, the published
+  port is the access control for other machines. Publish the
   ports on the loopback address only: `-p 127.0.0.1:4317:4317 -p
   127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322`. `-p 4320:4320` publishes to every interface of the
-  host, and anything that can reach it can read and write (there is no
-  authentication); a network firewall or `-p 127.0.0.1:...` is what stops that.
+  host, and anything that can reach it can then read and write; a network
+  firewall or `-p 127.0.0.1:...` is what stops that.
   The host check is on in the container too, so a web page in the user's own
   browser cannot reach a port published on the loopback address through a
   rebound name; reached by the address or `localhost` it works as before. A
   client that uses another name sets `NWDB_API_ALLOWED_HOSTS` (see the Docker
-  network case above).
-- **The SQL endpoint.** `--pg-addr` has no authentication and no TLS either, and
-  no host check: any client that can reach the port can read every stored value
-  and can load the server with statements, and it may be able to end the server
-  process, and ingest with it (see SQL endpoint). It is read-only.
+  network case above). The server runs as the user 10001, who has to be able to
+  read the credentials file, the certificate and the key.
+- **The SQL endpoint.** Its password is a token with the `read` right, and it
+  has no host check. A client that may use it can read every stored value and can
+  load the server with statements, and it may be able to end the server
+  process, and ingest with it (see SQL endpoint). On a server without credentials
+  that is every client that can reach the port. It is read-only.
 - **Files.** A data directory that the server creates has mode 0700. An
   existing directory is not changed.
 
@@ -93,10 +454,15 @@ Container (build from the repository root):
 ```sh
 docker build -t nightswatchdb .
 docker run -d --name nwdb \
+  -e NWDB_NO_AUTH=1 \
   -v nwdb-data:/var/lib/nightswatchdb \
   -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
   nightswatchdb
 ```
+
+`NWDB_NO_AUTH=1` is for trying it on one machine: the server serves everybody
+who can reach the published ports, here this machine only. Without it and
+without credentials the image does not start (see When the server starts).
 
 The image runs as a non-root user and keeps its data in the volume
 `/var/lib/nightswatchdb`. Stop it with `docker stop`: SIGTERM flushes the
@@ -105,7 +471,18 @@ against generated traces, including a `kill -9`.
 
 Point an OpenTelemetry Collector at it with the `otlp` exporter, endpoint
 `127.0.0.1:4317`, `tls: insecure: true`. gzip is the exporter's default and is
-accepted, as is zstd.
+accepted, as is zstd. For a server with tokens and TLS the exporter needs the
+header and the certificate authority instead:
+
+```yaml
+exporters:
+  otlp:
+    endpoint: nwdb.example.com:4317
+    headers:
+      authorization: "Bearer ${env:COLLECTOR_TOKEN}"
+    tls:
+      ca_file: /etc/otelcol/ca.crt
+```
 
 **Open files.** Every live part keeps its files open: about 3 per metric part,
 8 per log part and 9 per span part. The number of open files therefore grows
@@ -142,6 +519,13 @@ Both `--flag value` and `--flag=value` work.
 | `--graph-max-spans` | `NWDB_GRAPH_MAX_SPANS` | `20000000`; a whole number; the most spans one graph or entities query walks (see Entity graph) |
 | `--take-over` | `NWDB_TAKE_OVER` | off; a switch like `--accept-lost-log`; bucket mode only |
 | `--discard-local-log` | none | off; a switch; bucket mode only; the command line only |
+| `--auth-file` | `NWDB_AUTH_FILE` | none; the path of the credentials file (see Credentials) |
+| none | `NWDB_TOKEN` | none; one token with both rights, in place of a file; the environment only |
+| `--tls-cert` | `NWDB_TLS_CERT` | none; the path of the certificate with its chain (PEM); needs `--tls-key` (see TLS) |
+| `--tls-key` | `NWDB_TLS_KEY` | none; the path of its private key (PEM) |
+| `--no-auth` | `NWDB_NO_AUTH` | off; a switch like `--accept-lost-log`: serve everybody, also on an address that other machines can reach (see When the server starts) |
+| `--max-series` | `NWDB_MAX_SERIES` | `1000000`; a whole number; `0` turns the cap off (see The cap on metric series) |
+| `--max-series-per-metric` | `NWDB_MAX_SERIES_PER_METRIC` | a quarter of `--max-series`; a whole number, at least 1 |
 | `--help` | | print the options |
 | `--version` | | print the version |
 
@@ -211,14 +595,24 @@ bound is in the `listening:` line on standard error, after `PostgreSQL on`.
 psql -h 127.0.0.1 -p 4322 -U any -d nwdb -c 'select count(*) from spans'
 ```
 
-Any user name and database name are accepted and no password is asked for.
+Any user name and database name are accepted. A server without credentials asks
+for no password. One with credentials asks for a token with the `read` right as
+the password, and one with a certificate accepts encrypted connections only:
 
-**There is no authentication and no TLS on this endpoint, as on the HTTP API.
-Anyone who can reach the address can read all stored data and can load the
-server with statements, and may be able to end the server process, so a bind
-address other than loopback needs a network you trust.** The endpoint is read-only: nothing can be written through it. The container image binds it
-on every interface (as it does the other two ports), so publish `4322` on the
-loopback address only: `-p 127.0.0.1:4322:4322`.
+```sh
+PGPASSWORD="$(cat reader.token)" psql \
+  "host=nwdb.example.com port=4322 user=any dbname=nwdb sslmode=verify-full sslrootcert=ca.crt" \
+  -c 'select count(*) from spans'
+```
+
+**Whoever may use this endpoint can read all stored data and can load the
+server with statements, and may be able to end the server process. With
+credentials that is every holder of a `read` token, without them everybody who
+can reach the address.** The endpoint is read-only: nothing can be written
+through it. The container image binds it on every interface (as it does the other
+two ports). Publish `4322` only where it is used, and turn the endpoint off where
+it is not, with `--pg-addr ''` after the name of the image: the image passes its
+addresses as flags, and a flag wins over `NWDB_PG_ADDR`.
 
 The endpoint is the Cargo feature `sql`, on by default. Only the binary uses
 it; the library crate does not link the SQL library. It costs size: the release
@@ -298,13 +692,15 @@ records is acceptable: the server then starts a new log above the position and
 carries on with the parts that exist. A new database is never refused.
 
 Logs are plain lines on standard error: the addresses, a recovery summary,
-shutdown and errors. Nothing is logged per request.
+shutdown, errors, warnings and what was read again. Nothing is logged for each
+request. A line can be lost when nobody reads them (see Lines to the operator).
 
 ## The OTLP door
 
-The door is a small HTTP/2 server of its own (no TLS, prior knowledge only),
-not a gRPC library: it reads the call itself so that every byte is counted
-before it is held. Four services are served, each with the method `Export`, on
+The door is a small HTTP/2 server of its own (with TLS when a certificate is
+given, else prior knowledge only), not a gRPC library: it reads the call itself
+so that every byte is counted before it is held. With credentials, the token of a
+call is checked before anything else (see Security). Four services are served, each with the method `Export`, on
 the same port and by the same code:
 
 - `opentelemetry.proto.collector.trace.v1.TraceService`,
@@ -328,7 +724,8 @@ defaults and has no flags for them.
 
 | Limit | Default |
 |---|---|
-| Open connections (`otlp_max_connections`) | 1024; more wait in the accept queue |
+| Open connections (`otlp_max_connections`) | 1024; more wait in the accept queue. With credentials one more is accepted and waits for a place, and the oldest connection that has had no accepted call makes room for it |
+| Connections without an accepted call, with credentials (`otlp_max_unaccepted`, `first_request_timeout`) | 256, each for at most 10 s (see Connections without an accepted request) |
 | Concurrent streams per connection | 64; a 65th is refused with `REFUSED_STREAM` |
 | Export calls in progress (`max_calls`) | 256, counted from before the first byte of the body is read |
 | Header list size | 16 KiB |
@@ -408,6 +805,9 @@ headers and no body:
 
 | Situation | gRPC status | Sender should |
 |---|---|---|
+| No valid token, on a server with credentials; checked first, whatever the path | `UNAUTHENTICATED` | not retry until its token is changed |
+| A valid token without the right `ingest` | `PERMISSION_DENIED` | not retry until its token is changed |
+| The connection is being closed (as one without an accepted call, or because its tokens were removed) | `UNAVAILABLE` | retry; nothing was stored |
 | Not one of the three `Export` methods, not `application/grpc`, unknown `grpc-encoding` | `UNIMPLEMENTED` | not retry |
 | Request does not decode; bad framing; second message; bad or mismatched compressed data | `INVALID_ARGUMENT` | not retry |
 | Message, or its decompressed size, above the limit | `RESOURCE_EXHAUSTED` | not retry: it can never succeed |
@@ -641,6 +1041,7 @@ request the door cut itself is never run alone with the whole pool.
 | Below the protocol: bad framing, unknown `grpc-encoding`, zstd window, a message over the limit or over the bytes-read pool, `stall_timeout`, `receive_timeout` | the code `Export` gives for it, after the statuses owed; no status for that message |
 | The sender half-closes; no message within `arrow_idle_timeout`; the stream is older than `arrow_max_age` | the statuses owed, then `grpc-status: 0` |
 | Shutdown | the stream stops reading; a batch stops between two requests without a status; the statuses owed are sent as their batches become durable, then `grpc-status: 14` |
+| The token of the stream was removed (looked at every 30 s) | the stream stops reading, sends the statuses owed as their batches become durable, then `grpc-status: 14` with a text that says to open a new stream with a valid token |
 | Asked to end, for another stream's place or dictionary room | the stream stops reading, sends the statuses owed as their batches become durable (a batch being stored is finished), then `grpc-status: 14`; the exporter opens a new stream |
 | `max_arrow_streams` streams open | the open stream that has owed no status for the longest is asked to end (a stream that owes none comes before every stream that owes one, and a stream that has not read a whole message yet comes last, and is not asked at all for half of `budget_wait` after it got its place; while there is nobody to ask, the new stream looks again every 50 ms); the new stream waits for its place up to `budget_wait`, first come first served, else it is refused with `UNAVAILABLE` |
 
@@ -722,8 +1123,10 @@ between messages the rest of the last DATA frame it read (less than 16 KiB).
 
 ## The HTTP API
 
-The API speaks HTTP/1.1 only. It serves at most 256 connections at once (more
-wait in the accept queue), gives a client 10 s to send the request headers,
+The API speaks HTTP/1.1 only, with TLS when a certificate is given. It serves at
+most 256 connections at once (more wait in the accept queue; with credentials the
+oldest one without an accepted request makes room for a new one), gives a client
+10 s to send the request headers, which may have at most 128 KiB (431 above it),
 and runs at most 64 requests at once (more wait), except `/healthz` and
 `/api/v1/stats`, which answer from memory and never wait for a slot (`/healthz`
 answers for any `Host`; `/api/v1/stats` passes the `Host` check like every
@@ -737,13 +1140,17 @@ A client that does not read its response cannot hold a slot for ever: a
 response that makes no progress on the socket for `api_write_timeout` (30 s by
 default, a field of `ServerOptions`) is aborted. The connection is closed, the
 task that renders the response ends, and its rows and its slot are freed. A
-client that reads slowly but steadily is not cut off.
+client that reads slowly but steadily is not cut off, unless the token it used
+was removed. With credentials the server looks every 30 s whether the token of the
+last accepted request of a connection is still valid, and ends the connection if
+it is not (see A token that was removed).
 
 **Write requests.** `/api/v1/annotations` takes a POST and every other route a
 GET. A path that takes a POST answers 405 to a GET; a path of the API that
 takes only GET answers 405 to a POST, and 405 to every other method, `HEAD`
 included (`/healthz` too: a health check sends a GET); a path that does not
-exist answers 404 whatever the method. A handler of a write path receives the body through
+exist answers 404 whatever the method. On a server with credentials all of this
+is for a request with a valid token: without one the answer is 401. A handler of a write path receives the body through
 `JsonBody` (in `src/api/body.rs`), which applies these rules after the `Host`
 check and after the request has its concurrency slot, so the bodies held in
 memory at one time are at most the limit x 64 slots. The body is handed over as
@@ -780,10 +1187,12 @@ unknown parameter). 400 for bad input (including an
 unknown parameter name and percent-encoding that is wrong or not UTF-8), 404
 for a missing trace or path, 405 for a method the path does not take, 408, 413
 and 415 for write requests (above), 421 for a `Host`
-that is not allowed (see Security), 403 for a cross-site write request, 503 for an engine that is
+that is not allowed (see Security), 401 without a valid token and 403 without the
+right on a server with credentials, 403 for a cross-site write request, 503 for an engine that is
 unavailable or fatal, 500 otherwise. The one exception is a request that the HTTP library
-cannot parse at all (for example a header line without a colon): the library
-answers it itself with status 400 and no body, before any of this code runs.
+cannot parse at all (for example a header line without a colon) or whose head is
+too large: the library
+answers it itself with status 400, 414 or 431 and no body, before any of this code runs.
 Fields that are null are left out. In percent-encoding `%` must be followed by
 exactly two hex digits.
 
@@ -852,6 +1261,16 @@ failed, or null.
 
 ```sh
 curl http://127.0.0.1:4320/api/v1/stats
+```
+
+It also has the counters of refused tokens, failed TLS handshakes, dropped lines
+and the series cap: see "What `/api/v1/stats` says about it" under Security. On a
+server with tokens and TLS the request needs a token with the `read` right, here
+from a file that holds `Authorization: Bearer <token>`, so that it is not in the
+list of processes:
+
+```sh
+curl --cacert ca.crt -H @read.header https://nwdb.example.com:4320/api/v1/stats
 ```
 
 **`GET /api/v1/traces/{trace_id}`** (32 hex digits) returns all spans of the
@@ -1911,7 +2330,8 @@ acknowledged, and their senders retry.
 ## What is missing
 
 - OTLP over HTTP (traces, logs and metrics go over gRPC only).
-- Authentication and TLS, on all three listeners.
+- Client certificates, users and roles, a record of who read what, and a limit on
+  the rate of requests (see Known limits of access).
 - Writing spans or traces through the API (it takes annotations only), and
   annotating a trace before its spans have arrived.
 - Searching or aggregating by annotation beyond the list filter.

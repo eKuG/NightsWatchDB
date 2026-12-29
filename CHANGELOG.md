@@ -3,6 +3,23 @@
 What changes from one release of NightsWatchDB to the next. Versions follow
 semantic versioning. Before 1.0, a minor version may change formats and flags.
 
+## Unreleased
+
+What an existing deployment notices:
+
+- **The container image does not start without credentials.** It listens on every interface of the container, so every `docker run` of the documents of 0.1.0 now ends with exit code 2. Set `NWDB_NO_AUTH=1` to serve everybody as before, or give credentials (`NWDB_AUTH_FILE` or `NWDB_TOKEN`). The same holds for the binary with an address that is not on loopback; `--no-auth` is the flag. The binary with its default addresses starts as before.
+- **The cap on metric series is on by default.** The server stores the points of at most 1,000,000 series over two periods of two hours, and of at most a quarter of them for one metric name. Points of further new series are not stored; the sender is told with a partial success, and `metric_points_over_series_cap` in `/api/v1/stats` counts them. `--max-series 0` turns the cap off.
+- **The head of an API request has at most 128 KiB.** A larger one is answered with 431. Before, the limit was about 408 KiB.
+- **Lines on standard error can be lost.** They go through a queue of 256 lines, so that nobody who is slow to read them holds the server. Lost lines are counted (`operator_lines_dropped`). A line is cut at 8 KiB.
+
+New:
+
+- **Tokens.** A credentials file (`--auth-file`) with a name, rights (`ingest`, `read` or both) and a token for each client, or one token in `NWDB_TOKEN`. They are checked on all three listeners: OTLP and OpenTelemetry Arrow, the HTTP API (as a bearer token or as the password of HTTP Basic) and SQL (as the password). Refusals are counted for each listener.
+- **TLS** on all three listeners with one certificate (`--tls-cert`, `--tls-key`).
+- **Changes without a restart.** The credentials file, the certificate and the key are read again every 30 seconds. A removed token ends open streams, sessions and connections as well; the README of the server gives the times.
+- **Limits for connections without a valid token.** With credentials, a connection to the OTLP port or the API is closed after 10 seconds without an accepted request, and only a part of the places can be taken by such connections.
+- **Limits known.** A `read` token reads everything that is stored and may be able to end the server process with a SQL statement. No users, no rights for one service or table, no client certificates, no SCRAM, and no encryption of what is stored.
+
 ## 0.1.0
 
 The first release. NightsWatchDB is in early development and is not ready for

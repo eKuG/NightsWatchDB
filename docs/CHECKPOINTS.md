@@ -1064,9 +1064,9 @@ Known limits at this checkpoint:
   first point in range.
 - A query reads the whole 2-hour window of each part it touches, up to 24 times
   the points of a 5-minute range.
-- There is no cap on series: a sender whose attribute values are unbounded
-  makes a series for each value, and each costs a series row in every part of
-  its window.
+- A sender whose attribute values are unbounded makes a series for each value,
+  and each costs a series row in every part of its window. The cap on series
+  (`--max-series`, 1,000,000 by default) was added after checkpoint 15.
 - A query's carry map is not pruned: about 380,000 series seen in one query
   reach its budget of 64 MiB.
 - A buffered metric point costs about 200 bytes of heap, about 400 at the peak
@@ -3224,6 +3224,7 @@ it uses the emulator's built-in account.
 
 ```sh
 docker run -d --name nwdb \
+  -e NWDB_NO_AUTH=1 \
   -e AZURE_STORAGE_USE_EMULATOR=true \
   -e AZURITE_BLOB_STORAGE_URL=http://<emulator host>:10000 \
   -v nwdb-data:/var/lib/nightswatchdb \
