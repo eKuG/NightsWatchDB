@@ -171,9 +171,10 @@ pub struct ServerOptions {
     #[doc(hidden)]
     pub otlp_recheck: Duration,
     /// How long such a connection waits for its open calls before it is
-    /// dropped. Default 45 s, at least 10 ms. A unary call may take as long:
-    /// `receive_timeout`, and `budget_wait` for its slot and for each of the
-    /// two pools. Not a flag; tests shorten it.
+    /// dropped. Default 60 s, at least 10 ms. It is longer than the waits of a
+    /// unary call, so that a lawful one is answered: `receive_timeout`, and
+    /// `budget_wait` for its slot, for the bytes-read pool and at most twice
+    /// for the decoding pool. Not a flag; tests shorten it.
     #[doc(hidden)]
     pub otlp_recheck_grace: Duration,
     /// The most metric series that are stored; 0 is no cap. Default
@@ -226,7 +227,7 @@ impl ServerOptions {
             api_max_unaccepted: 64,
             first_request_timeout: Duration::from_secs(10),
             otlp_recheck: Duration::from_secs(30),
-            otlp_recheck_grace: Duration::from_secs(45),
+            otlp_recheck_grace: Duration::from_secs(60),
             max_series: series::MAX_SERIES,
             max_series_per_metric: None,
             series_clock: series::steady(std::time::SystemTime::now()),

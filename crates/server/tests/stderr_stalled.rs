@@ -271,8 +271,8 @@ async fn a_second_signal_ends_a_server_whose_lines_are_read_late_or_never() {
     }
 }
 
-/// `false` when this process was held up for longer than the server waits, so
-/// that the attempt shows nothing.
+/// `false` when this process was held up for so long that the server may not
+/// have waited for it, so that the attempt shows nothing.
 async fn a_second_signal_ends_it(read: bool) -> bool {
     /// How long the server waits for its open calls, and for its last lines.
     const DRAIN: Duration = Duration::from_secs(5);
@@ -319,12 +319,15 @@ async fn a_second_signal_ends_it(read: bool) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
         enough.store(true, Ordering::Relaxed);
         let text = rest(reader);
+        // Decided by the delay of this process alone, before it is known what
+        // the server has written: a server that loses its last lines is not to
+        // look like a late reader.
+        if second.elapsed() >= LINES / 2 {
+            return false;
+        }
         assert_eq!(running.code(), Some(130));
         let text = text.join().unwrap();
         let last = "SIGTERM received, shutting down\nsecond SIGTERM received, exiting now\n";
-        if !text.ends_with(last) && second.elapsed() >= LINES {
-            return false;
-        }
         assert!(text.ends_with(last), "{text}");
     } else {
         assert_eq!(running.code(), Some(130));

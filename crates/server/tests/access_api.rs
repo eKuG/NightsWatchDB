@@ -312,11 +312,11 @@ async fn a_request_that_waits_for_a_slot_keeps_its_connection() {
     o.api_max_unaccepted = 128;
     // The writes hold their slots for as long as the test needs.
     o.api_body_timeout = Duration::from_secs(120);
-    o.first_request_timeout = Duration::from_secs(2);
+    o.first_request_timeout = Duration::from_secs(5);
     let server = Server::start(o).await.unwrap();
     let (mut writes, mut read) = hold_every_slot(server.api_addr(), 0).await;
     let mut byte = [0];
-    let early = tokio::time::timeout(Duration::from_secs(4), read.read(&mut byte)).await;
+    let early = tokio::time::timeout(Duration::from_secs(8), read.read(&mut byte)).await;
     assert!(early.is_err(), "closed or answered: {early:?}");
     // One write ends and gives its slot to the read.
     writes[0].write_all(ANNOTATION.as_bytes()).await.unwrap();
@@ -362,26 +362,42 @@ async fn silent_connections_do_not_keep_the_others_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_without_an_accepted_request_is_closed_in_time() {
+    const LIMIT: Duration = Duration::from_secs(2);
     let dir = tempfile::tempdir().unwrap();
     let mut o = protected(dir.path());
-    o.first_request_timeout = Duration::from_secs(2);
+    o.first_request_timeout = LIMIT;
     let server = Server::start(o).await.unwrap();
     let addr = server.api_addr();
 
-    let start = Instant::now();
-    let mut silent = TcpStream::connect(addr).unwrap();
-    let mut refused = Socket::connect(addr).await.unwrap();
-    let mut accepted = Socket::connect(addr).await.unwrap();
-    // Accepted at its head, and longer than the limit before its body ends.
-    let head = format!(
-        "POST {ANNOTATIONS} HTTP/1.1\r\nHost: localhost\r\n{JSON}{}Content-Length: {}\r\n\r\n",
-        bearer(INGEST),
-        ANNOTATION.len()
-    );
-    accepted.write_all(head.as_bytes()).await.unwrap();
-    // A refusal that keeps the connection: a read with a token for writes.
-    let r = on(&mut refused, "GET", STATS, &bearer(INGEST), "").await;
-    assert_eq!((r.status, r.closes()), (403, false));
+    // An attempt that takes half of the limit was held up and shows nothing.
+    // That is decided before its outcome is looked at.
+    let mut attempts = 0..5;
+    let (start, mut silent, mut refused, mut accepted) = loop {
+        assert!(attempts.next().is_some(), "held up in every attempt");
+        let start = Instant::now();
+        let begun = tokio::spawn(async move {
+            let silent = TcpStream::connect(addr).unwrap();
+            let mut refused = Socket::connect(addr).await.unwrap();
+            let mut accepted = Socket::connect(addr).await.unwrap();
+            // Accepted at its head, and longer than the limit before its body
+            // ends.
+            let head = format!(
+                "POST {ANNOTATIONS} HTTP/1.1\r\nHost: localhost\r\n{JSON}{}Content-Length: {}\r\n\r\n",
+                bearer(INGEST),
+                ANNOTATION.len()
+            );
+            accepted.write_all(head.as_bytes()).await.unwrap();
+            // A refusal that keeps the connection: a read with a token for
+            // writes.
+            let r = on(&mut refused, "GET", STATS, &bearer(INGEST), "").await;
+            assert_eq!((r.status, r.closes()), (403, false));
+            (start, silent, refused, accepted)
+        });
+        let begun = begun.await;
+        if start.elapsed() < LIMIT / 2 {
+            break begun.unwrap();
+        }
+    };
     let mut byte = [0];
     let end = tokio::time::timeout(Duration::from_secs(10), refused.read(&mut byte)).await;
     assert!(matches!(
@@ -568,16 +584,20 @@ async fn a_removed_token_is_refused_on_a_kept_connection() {
     let mut removing = pin!(replace_tokens(dir.path(), line, held));
     // The requests go on, so that the connection is never idle for the 10 s
     // after which the HTTP library ends it.
-    while tokio::time::timeout(Duration::from_millis(100), &mut removing)
-        .await
-        .is_err()
+    let mut status = 200;
+    while status == 200
+        && tokio::time::timeout(Duration::from_millis(100), &mut removing)
+            .await
+            .is_err()
     {
-        let r = on(&mut s, "GET", STATS, &token, "").await;
-        if r.status == 401 {
-            break;
-        }
-        assert_eq!(r.status, 200);
+        status = on(&mut s, "GET", STATS, &token, "").await.status;
     }
+    // The token is gone at the end of the removal, as a rule after the last of
+    // them. A refusal among them has ended the connection.
+    if status == 200 {
+        status = on(&mut s, "GET", STATS, &token, "").await.status;
+    }
+    assert_eq!(status, 401);
     server.shutdown().await.unwrap();
 }
 

@@ -3,7 +3,7 @@
 mod arrow_common;
 mod common;
 
-use arrow_common::{BatchStatus, Case, cases, grpc};
+use arrow_common::{BatchStatus, Case, cases, grpc, load, sync_gate};
 use bytes::{Buf, Bytes, BytesMut};
 use common::{Feed, connect, opts};
 use http::{Request, Response};
@@ -459,22 +459,36 @@ async fn silent_connections_do_not_keep_the_others_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_connection_without_an_accepted_call_is_closed_in_time() {
+    const LIMIT: Duration = Duration::from_secs(5);
     let dir = tempfile::tempdir().unwrap();
     let mut o = protected(dir.path());
     // The first calls below have to come within it.
-    o.first_request_timeout = Duration::from_secs(5);
+    o.first_request_timeout = LIMIT;
     let server = Server::start(o).await.unwrap();
     let addr = server.otlp_grpc_addr();
 
-    let start = Instant::now();
-    let mut silent = TcpStream::connect(addr).unwrap();
-    let mut refused = connect::<Feed>(addr).await;
-    let mut accepted = connect::<Feed>(addr).await;
-    // Accepted at its head, and longer than the limit before it ends.
-    let (tx, body) = feed(&[]);
-    accepted.ready().await.unwrap();
-    let long = tokio::spawn(accepted.send_request(request(PATHS[0], &[INGEST], body)));
-    assert_eq!(export(&mut refused, &[]).await, 16);
+    // An attempt that takes half of the limit was held up and shows nothing.
+    // That is decided before its outcome is looked at.
+    let mut attempts = 0..5;
+    let (start, mut silent, mut refused, mut accepted, tx, long) = loop {
+        assert!(attempts.next().is_some(), "held up in every attempt");
+        let start = Instant::now();
+        let begun = tokio::spawn(async move {
+            let silent = TcpStream::connect(addr).unwrap();
+            let mut refused = connect::<Feed>(addr).await;
+            let mut accepted = connect::<Feed>(addr).await;
+            // Accepted at its head, and longer than the limit before it ends.
+            let (tx, body) = feed(&[]);
+            accepted.ready().await.unwrap();
+            let long = tokio::spawn(accepted.send_request(request(PATHS[0], &[INGEST], body)));
+            assert_eq!(export(&mut refused, &[]).await, 16);
+            (start, silent, refused, accepted, tx, long)
+        });
+        let begun = begun.await;
+        if start.elapsed() < LIMIT / 2 {
+            break begun.unwrap();
+        }
+    };
     until_told_to_end(&mut refused, &[&[]]).await;
     until("the silent connection is open", || is_closed(&mut silent)).await;
 
@@ -707,20 +721,21 @@ async fn a_stream_with_a_valid_token_is_not_cut_with_another_one() {
 }
 
 /// The stream of a removed token ends although calls with a valid one keep its
-/// connection. It ends in order: each batch that is stored has its status, so
-/// its sender sends none of them again.
+/// connection. It ends in order: each batch that was read whole is stored and
+/// has its status, so its sender sends none of them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_stream_of_a_removed_token_ends_on_a_connection_that_stays() {
     let dir = tempfile::tempdir().unwrap();
-    let case = traces();
+    let case = load("traces-stream-dict-growth");
     let mut o = protected_twice(dir.path());
     o.otlp_recheck = Duration::from_millis(100);
     o.arrow_idle_timeout = Duration::from_secs(600);
+    let gate = sync_gate(&mut o);
     let held = o.access.clone();
     let server = Server::start(o).await.unwrap();
     let api = server.api_addr();
     let mut shared = connect::<Feed>(server.otlp_grpc_addr()).await;
-    let stream = Stream::open(&mut shared, INGEST, &case.messages[0]).await;
+    let mut stream = Stream::open(&mut shared, INGEST, &case.messages[0]).await;
     let done = Arc::new(AtomicBool::new(false));
     let calls = tokio::spawn({
         let done = done.clone();
@@ -732,20 +747,32 @@ async fn the_stream_of_a_removed_token_ends_on_a_connection_that_stays() {
             shared
         }
     });
-    // Its sender does not stop by itself.
-    let sending = tokio::spawn({
-        let (tx, messages) = (stream.tx.clone(), case.messages.clone());
-        async move {
-            for message in &messages[1..] {
-                let _ = tx.send(grpc(false, message));
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-            tx
-        }
-    });
-    replace_token(dir.path(), held).await;
-    let (stored, code, why) = stream.end().await;
-    assert_eq!((code, why.as_str()), (14, TOKEN_GONE));
+    // The server has read all of these, and none is durable, when it looks at
+    // the token.
+    let (late, in_hand) = case.messages[1..].split_last().unwrap();
+    let before = server.engine().stats().records_ingested;
+    gate.store(true, Ordering::SeqCst);
+    for message in in_hand {
+        stream.tx.send(grpc(false, message)).unwrap();
+    }
+    let in_hand = in_hand.len() as u64;
+    until("the batches are not read", || {
+        server.engine().stats().records_ingested == before + in_hand
+    })
+    .await;
+    replace_token(dir.path(), held.clone()).await;
+    until("the removed token is not looked at", || {
+        held.refused(Listener::Otlp) > 0
+    })
+    .await;
+    // The end waits for the batches.
+    let early = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
+    // Its sender does not stop by itself, but nothing more is read.
+    let _ = stream.tx.send(grpc(false, late));
+    gate.store(false, Ordering::SeqCst);
+    assert!(early.is_err(), "a status or the end: {early:?}");
+    let end = (in_hand, 14, TOKEN_GONE.to_owned());
+    assert_eq!(stream.end().await, end);
     done.store(true, Ordering::Relaxed);
     let mut shared = calls.await.unwrap();
     assert_eq!(export(&mut shared, &[NEXT]).await, 0);
@@ -753,10 +780,9 @@ async fn the_stream_of_a_removed_token_ends_on_a_connection_that_stays() {
     let token = format!("Authorization: Bearer {NEXT}\r\n");
     let s = common::http(api, "GET", "/api/v1/stats", &token).await;
     let s = s.json();
-    assert_eq!(s["arrow_batches_ok"], stored + 1, "{s}");
+    assert_eq!(s["arrow_batches_ok"], in_hand + 1, "{s}");
     assert_eq!(s["arrow_batches_without_status_partly_stored"], 0, "{s}");
     assert_eq!(s["arrow_streams_ended_asked"], 1, "{s}");
-    drop(sending);
     server.shutdown().await.unwrap();
 }
 
@@ -870,14 +896,15 @@ async fn a_connection_stays_as_long_as_its_token() {
 }
 
 /// Together with the 30 s between two readings of the credentials file, this is
-/// how soon a removed token stops. The grace covers the longest unary call.
+/// how soon a removed token stops. The grace is longer than all the waits of a
+/// unary call: for its slot, for the bytes-read pool, for its message and, at
+/// most twice, for the decoding pool. The rest is for decoding and the log.
 #[test]
-fn the_defaults_are_30_s_between_two_looks_and_45_s_for_open_calls() {
+fn the_defaults_are_30_s_between_two_looks_and_a_grace_longer_than_a_calls_waits() {
     let o = ServerOptions::new("unused");
     assert_eq!(o.otlp_recheck, Duration::from_secs(30));
-    assert_eq!(o.otlp_recheck_grace, Duration::from_secs(45));
-    let waits = 3 * o.budget_wait;
-    assert!(o.otlp_recheck_grace >= o.receive_timeout + waits);
+    let waits = o.receive_timeout + 4 * o.budget_wait;
+    assert!(o.otlp_recheck_grace > waits);
 }
 
 /// The only place is taken by a call that does not end, and a second client
