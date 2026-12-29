@@ -5,10 +5,11 @@
 //! memory, and mixing the two in one comparison made the test unstable.
 //!
 //! The peak is the kernel's high-water mark of a process's resident memory
-//! (`VmHWM`, read from `/proc`; a counting allocator needs `unsafe`, which the
-//! workspace forbids). The inputs are written by the test process; the merge
-//! runs in a child process (this test binary, filtered to this one test) so
-//! that the memory used to make the inputs is not in the measure.
+//! (`VmHWM`, read from `/proc`; a counting allocator would not see what the
+//! compression library allocates in C). The inputs are written by the test
+//! process; the merge runs in a child process (this test binary, filtered to
+//! this one test) so that the memory used to make the inputs is not in the
+//! measure.
 
 #![cfg(target_os = "linux")]
 
@@ -33,6 +34,10 @@ const WINDOW_NS: i64 = 900_000_000_000;
 const PARTS: u64 = 8;
 /// Rows per part, for the smaller and the larger set of inputs.
 const ROWS_PER_PART: [usize; 2] = [24, 48];
+/// Merges measured for each set of inputs; the smallest growth counts. What
+/// the allocator and the kernel add to a reading varies from run to run and
+/// does not follow the merge.
+const RUNS: usize = 3;
 /// Cut into pieces of 4 KiB: 192 KiB of text of its own, 4 KiB that every row
 /// of every part shares.
 const ATTRS: usize = 196 * 1024;
@@ -171,6 +176,21 @@ fn run_child(dir: &Path) -> usize {
     field("peak=") - field("before=")
 }
 
+/// The smallest growth of the resident peak over [`RUNS`] merges of the parts
+/// in `dir`, each in its own process. The last merged part is left in `dir`.
+fn smallest_growth(dir: &Path) -> usize {
+    let merged = dir.join(part_dir_name(99));
+    (0..RUNS)
+        .map(|_| {
+            if merged.exists() {
+                std::fs::remove_dir_all(&merged).unwrap();
+            }
+            run_child(dir)
+        })
+        .min()
+        .unwrap()
+}
+
 #[test]
 fn merge_memory_follows_the_chunk_not_the_inputs() {
     if let Some(dir) = std::env::var_os(CHILD) {
@@ -180,12 +200,12 @@ fn merge_memory_follows_the_chunk_not_the_inputs() {
     for one_trace in [false, true] {
         let small = tempfile::tempdir().unwrap();
         let large = tempfile::tempdir().unwrap();
-        write_inputs(small.path(), one_trace, ROWS_PER_PART[0]);
+        let small_bytes = write_inputs(small.path(), one_trace, ROWS_PER_PART[0]);
         let input_bytes = write_inputs(large.path(), one_trace, ROWS_PER_PART[1]);
         assert!(input_bytes as usize > 70 * MIB);
         // The same number of inputs, half the size and the full size.
-        let grew_half = run_child(small.path());
-        let grew = run_child(large.path());
+        let grew_half = smallest_growth(small.path());
+        let grew = smallest_growth(large.path());
         eprintln!(
             "one trace: {one_trace}; {} MiB of inputs on disk, chunk {} MiB, window {} MiB; the \
              merge raised the resident peak by {} MiB for inputs of half the size and {} MiB for \
@@ -205,9 +225,12 @@ fn merge_memory_follows_the_chunk_not_the_inputs() {
             input_bytes as usize / MIB,
             grew / MIB
         );
-        // Twice the size, the same memory.
+        // Twice the size, the same memory. A merge that held its inputs would
+        // grow by all that was added to them; a tenth of it is allowed, which
+        // is above what two readings of resident memory differ by.
+        let added = (input_bytes - small_bytes) as usize;
         assert!(
-            grew <= grew_half + 6 * MIB,
+            grew <= grew_half + added / 10,
             "{} MiB for inputs of half the size, {} MiB for all of it",
             grew_half / MIB,
             grew / MIB
