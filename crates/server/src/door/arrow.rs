@@ -734,8 +734,9 @@ impl Rest {
         mark: &mut Mark,
         gone: impl Fn() -> bool,
     ) -> Result<(), Refused> {
+        let series = shared.series.clone();
         let (request, decoded) = tokio::task::spawn_blocking(move || {
-            let decoded = signal.decode_with_stats(&request);
+            let decoded = signal.decode_with_stats(&request, &series);
             (request, decoded)
         })
         .await

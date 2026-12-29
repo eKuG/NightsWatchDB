@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nwdb_access::Access;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
@@ -27,6 +28,8 @@ use self::error::WireErr;
 pub struct WireConfig {
     /// The engine that answers statements, with its limits.
     pub sql: Sql,
+    /// The credentials and TLS of the server. Default: everybody is served, without TLS.
+    pub access: Arc<Access>,
     /// Sessions at once; one more is refused with error 53300. Default 64.
     pub max_connections: usize,
     /// The longest message a client may send, start-up packet included (a start-up packet is also
@@ -52,6 +55,7 @@ impl WireConfig {
     pub fn new(sql: Sql) -> Self {
         Self {
             sql,
+            access: Access::open_to_all(),
             max_connections: 64,
             max_message_bytes: 4 << 20,
             max_statement_bytes: 256 << 10,

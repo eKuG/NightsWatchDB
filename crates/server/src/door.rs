@@ -6,6 +6,7 @@
 
 pub(crate) mod arrow;
 
+use crate::series::SeriesCap;
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, Method, Request, Response};
@@ -151,14 +152,19 @@ impl Signal {
         }
     }
 
+    /// Decodes a request. Metric points of series over the cap are taken out
+    /// here, for both doors, while the memory charge is held.
     fn decode_with_stats(
         self,
         request: &[u8],
+        series: &SeriesCap,
     ) -> nwdb_core::Result<(Vec<arrow_array::RecordBatch>, DecodeStats)> {
         match self {
             Signal::Traces(d) => d.decode_with_stats(request),
             Signal::Logs(d) => d.decode_with_stats(request),
-            Signal::Metrics(d) => d.decode_with_stats(request),
+            Signal::Metrics(d) => d
+                .decode_with_stats(request)
+                .map(|(batches, mut stats)| (series.apply(batches, &mut stats), stats)),
             Signal::Profiles(d) => d.decode_with_stats(request),
         }
     }
@@ -213,6 +219,8 @@ pub(crate) struct Shared {
     pub batch_bytes: usize,
     /// The open Arrow streams, as each sees the others.
     pub arrow: arrow::Streams,
+    /// The cap on metric series, shared with the API.
+    pub series: Arc<SeriesCap>,
 }
 
 /// A gRPC error: status code and message.
@@ -661,14 +669,15 @@ fn expand_and_decode(
     input: Vec<u8>,
     claim: usize,
     exact: bool,
+    series: &SeriesCap,
 ) -> (Step, Vec<u8>) {
     if !compressed {
-        let decoded = decoder.decode_with_stats(&input);
+        let decoded = decoder.decode_with_stats(&input, series);
         return (Step::Decoded(input, decoded), Vec::new());
     }
     match decompress(enc, &input, claim, exact) {
         Ok(Some(out)) => {
-            let decoded = decoder.decode_with_stats(&out);
+            let decoded = decoder.decode_with_stats(&out, series);
             (Step::Decoded(out, decoded), input)
         }
         Ok(None) => (Step::Over, input),
@@ -836,8 +845,9 @@ async fn export(shared: &Shared, req: Request<Incoming>) -> Result<Vec<u8>, Fail
     // before.
     let mut input = data;
     let (data, decoded) = loop {
+        let series = shared.series.clone();
         let ((step, back), w, k) = tokio::task::spawn_blocking(move || {
-            let done = expand_and_decode(signal, enc, compressed, input, claim, exact);
+            let done = expand_and_decode(signal, enc, compressed, input, claim, exact, &series);
             (done, wire, work)
         })
         .await

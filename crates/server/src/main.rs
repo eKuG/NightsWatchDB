@@ -1,8 +1,11 @@
 //! The `nightswatchdb` binary. See the README of this crate.
 
+use nwdb_access::Access;
 use nwdb_server::config::{Command, Config, HELP};
 use nwdb_server::{Server, ServerOptions};
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
@@ -28,6 +31,21 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    match start_rule(&config) {
+        Ok(Some(warning)) => eprintln!("nightswatchdb: {warning}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("nightswatchdb: {e}");
+            return ExitCode::from(2);
+        }
+    }
+    let access = match Access::open(&config.access) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("nightswatchdb: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -38,7 +56,49 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(config))
+    runtime.block_on(run(config, access))
+}
+
+/// Who can reach the listeners, and what protects them. An error refuses the
+/// start, a text is a warning. The two answers a deployment may want to be
+/// different are here and nowhere else.
+fn start_rule(config: &Config) -> Result<Option<String>, String> {
+    let reachable: Vec<String> = [
+        Some(config.otlp_grpc_addr),
+        Some(config.api_addr),
+        config.pg_addr,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|a| !a.ip().is_loopback())
+    .map(|a: SocketAddr| a.to_string())
+    .collect();
+    if reachable.is_empty() {
+        return Ok(None);
+    }
+    let addresses = reachable.join(", ");
+    let credentials = config.access.auth_file.is_some() || config.access.token.is_some();
+    if !credentials {
+        // The answer to: may a server without credentials start here?
+        if !config.no_auth {
+            return Err(format!(
+                "{addresses} can be reached from other machines and there are no credentials. \
+                 Set NWDB_TOKEN or --auth-file, or pass --no-auth (NWDB_NO_AUTH=1) to serve \
+                 everybody."
+            ));
+        }
+        return Ok(Some(format!(
+            "serving everybody who can reach {addresses} (--no-auth)"
+        )));
+    }
+    // The answer to: may a server with credentials start here without TLS?
+    if config.access.tls.is_none() {
+        return Ok(Some(format!(
+            "{addresses} without TLS: tokens, SQL passwords and data can be read on the network. \
+             Set --tls-cert and --tls-key, or put a proxy that ends TLS in front."
+        )));
+    }
+    Ok(None)
 }
 
 /// The PostgreSQL wire endpoint. It lives here and not in the library so that
@@ -48,6 +108,7 @@ fn main() -> ExitCode {
 /// of the runtime that serves OTLP ingest and the HTTP API.
 #[cfg(feature = "sql")]
 mod pg {
+    use nwdb_access::Access;
     use nwdb_sql::wire::{WireConfig, serve};
     use nwdb_sql::{EngineSource, Limits, Sql};
     use std::net::SocketAddr;
@@ -63,7 +124,11 @@ mod pg {
         task: Option<JoinHandle<()>>,
     }
 
-    pub fn start(addr: SocketAddr, engine: nwdb_engine::Engine) -> std::io::Result<Endpoint> {
+    pub fn start(
+        addr: SocketAddr,
+        engine: nwdb_engine::Engine,
+        access: Arc<Access>,
+    ) -> std::io::Result<Endpoint> {
         let listener = std::net::TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -78,7 +143,9 @@ mod pg {
                 return;
             };
             let sql = Sql::new(Arc::new(EngineSource::new(engine)), Limits::default());
-            serve(listener, WireConfig::new(sql), async {
+            let mut config = WireConfig::new(sql);
+            config.access = access;
+            serve(listener, config, async {
                 let _ = stopped.await;
             })
             .await;
@@ -115,13 +182,19 @@ mod pg {
 /// Without the `sql` feature the endpoint does not exist.
 #[cfg(not(feature = "sql"))]
 mod pg {
+    use nwdb_access::Access;
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
     pub struct Endpoint {
         pub addr: SocketAddr,
     }
 
-    pub fn start(_: SocketAddr, _: nwdb_engine::Engine) -> std::io::Result<Endpoint> {
+    pub fn start(
+        _: SocketAddr,
+        _: nwdb_engine::Engine,
+        _: Arc<Access>,
+    ) -> std::io::Result<Endpoint> {
         Err(std::io::Error::other("built without the `sql` feature"))
     }
 
@@ -130,7 +203,7 @@ mod pg {
     }
 }
 
-async fn run(config: Config) -> ExitCode {
+async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     let (mut term, mut int) = match (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
@@ -144,6 +217,11 @@ async fn run(config: Config) -> ExitCode {
     let mut options = ServerOptions::new(&config.data_dir);
     options.otlp_grpc_addr = config.otlp_grpc_addr;
     options.api_addr = config.api_addr;
+    options.access = access.clone();
+    if let Some(n) = config.max_series {
+        options.max_series = n;
+    }
+    options.max_series_per_metric = config.max_series_per_metric;
     options.engine.store = match nwdb_server::store::store_options(&config) {
         Ok(s) => s,
         Err(e) => {
@@ -167,6 +245,7 @@ async fn run(config: Config) -> ExitCode {
         env!("CARGO_PKG_VERSION"),
         config.data_dir.display()
     );
+    eprintln!("nightswatchdb: {}", access.describe());
     if let (Some(url), Some(store)) = (&config.object_store, &options.engine.store) {
         eprintln!(
             "nightswatchdb: bucket mode on {}: at most {} bytes of parts on the local disk, \
@@ -235,7 +314,7 @@ async fn run(config: Config) -> ExitCode {
     );
     let endpoint = match config
         .pg_addr
-        .map(|a| pg::start(a, server.engine().clone()))
+        .map(|a| pg::start(a, server.engine().clone(), access.clone()))
     {
         Some(Err(e)) => {
             eprintln!("nightswatchdb: cannot start the PostgreSQL endpoint: {e}");
@@ -307,4 +386,84 @@ async fn run(config: Config) -> ExitCode {
 fn quit_now(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(130)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: (&str, &str) = ("NWDB_TOKEN", "0123456789abcdef0123456789abcdef");
+    const TLS: [(&str, &str); 2] = [("NWDB_TLS_CERT", "/c"), ("NWDB_TLS_KEY", "/k")];
+
+    /// The rule for the three listeners, in the order OTLP, API, SQL.
+    fn rule(addresses: [&str; 3], env: &[(&str, &str)]) -> Result<Option<String>, String> {
+        let flags = ["--otlp-grpc-addr", "--api-addr", "--pg-addr"];
+        let args = flags
+            .iter()
+            .zip(addresses)
+            .map(|(f, a)| format!("{f}={a}").into());
+        let env = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into());
+        match nwdb_server::config::parse(args, env) {
+            Ok(Command::Run(c)) => start_rule(&c),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn who_can_reach_the_listeners_and_what_protects_them() {
+        let local = "127.0.0.1:0";
+        let cases = [
+            ([local, local, local], None),
+            (["[::1]:0", "[::1]:1", "[::1]:2"], None),
+            ([local, "[::1]:1", ""], None),
+            (["0.0.0.0:0", local, local], Some("0.0.0.0:0")),
+            ([local, "[::]:0", local], Some("[::]:0")),
+            (
+                [local, "[::ffff:127.0.0.1]:0", local],
+                Some("[::ffff:127.0.0.1]:0"),
+            ),
+            // The SQL endpoint alone.
+            ([local, local, "0.0.0.0:1"], Some("0.0.0.0:1")),
+            (
+                ["0.0.0.0:1", "[::]:2", "10.0.0.7:3"],
+                Some("0.0.0.0:1, [::]:2, 10.0.0.7:3"),
+            ),
+        ];
+        let no_auth = ("NWDB_NO_AUTH", "1");
+        for (addresses, reachable) in cases {
+            for tls in [&[][..], &TLS] {
+                let with = |extra: &[(&str, &str)]| rule(addresses, &[tls, extra].concat());
+                let Some(reachable) = reachable else {
+                    for extra in [&[][..], &[no_auth], &[TOKEN]] {
+                        assert_eq!(with(extra), Ok(None), "{addresses:?}");
+                    }
+                    continue;
+                };
+                assert_eq!(
+                    with(&[]).unwrap_err(),
+                    format!(
+                        "{reachable} can be reached from other machines and there are no \
+                         credentials. Set NWDB_TOKEN or --auth-file, or pass --no-auth \
+                         (NWDB_NO_AUTH=1) to serve everybody."
+                    )
+                );
+                assert_eq!(
+                    with(&[no_auth]),
+                    Ok(Some(format!(
+                        "serving everybody who can reach {reachable} (--no-auth)"
+                    )))
+                );
+                for credentials in [TOKEN, ("NWDB_AUTH_FILE", "/a")] {
+                    let want = tls.is_empty().then(|| {
+                        format!(
+                            "{reachable} without TLS: tokens, SQL passwords and data can be read \
+                             on the network. Set --tls-cert and --tls-key, or put a proxy that \
+                             ends TLS in front."
+                        )
+                    });
+                    assert_eq!(with(&[credentials]), Ok(want));
+                }
+            }
+        }
+    }
 }

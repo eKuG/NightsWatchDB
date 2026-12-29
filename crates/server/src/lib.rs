@@ -8,6 +8,7 @@ mod api;
 pub mod config;
 mod door;
 pub mod limits;
+mod series;
 mod serve;
 pub mod store;
 
@@ -33,6 +34,7 @@ pub use door::{
     DECODE_FACTOR, DECODE_FIXED, LOGS_DECODE_FACTOR, MAX_MESSAGE, METRICS_DOOR_FACTOR,
     PROFILES_DOOR_FACTOR, ZSTD_DECODE_FIXED,
 };
+pub use series::Clock as SeriesClock;
 
 use nwdb_core::{Error, RecordDecoder, Result};
 use nwdb_engine::{Engine, EngineOptions};
@@ -138,6 +140,26 @@ pub struct ServerOptions {
     /// none.
     #[doc(hidden)]
     pub profile_hook: Option<ProfileHook>,
+    /// The credentials and TLS of the OTLP door and the API. Default:
+    /// everybody is served, without TLS.
+    pub access: Arc<nwdb_access::Access>,
+    /// Connections of the OTLP door that have had no accepted request yet.
+    /// Only with credentials. Default 256.
+    pub otlp_max_unaccepted: usize,
+    /// Connections of the API that have had no accepted request yet. Only
+    /// with credentials. Default 64.
+    pub api_max_unaccepted: usize,
+    /// How long a connection may be open before its first accepted request.
+    /// Only with credentials. Default 10 s.
+    pub first_request_timeout: Duration,
+    /// The most metric series that are stored; 0 is no cap. Default
+    /// 1,000,000.
+    pub max_series: u64,
+    /// The most series of one metric; `None` is a quarter of `max_series`.
+    pub max_series_per_metric: Option<u64>,
+    /// Tests only: the time the series cap reads. Default the system's.
+    #[doc(hidden)]
+    pub series_clock: series::Clock,
 }
 
 impl ServerOptions {
@@ -174,6 +196,13 @@ impl ServerOptions {
             graph_pause: Arc::default(),
             profile_deadline: Duration::from_secs(30),
             profile_hook: None,
+            access: nwdb_access::Access::open_to_all(),
+            otlp_max_unaccepted: 256,
+            api_max_unaccepted: 64,
+            first_request_timeout: Duration::from_secs(10),
+            max_series: series::MAX_SERIES,
+            max_series_per_metric: None,
+            series_clock: Arc::new(std::time::SystemTime::now),
         }
     }
 }
@@ -249,6 +278,11 @@ impl Server {
         let calls_cap = options.max_calls.max(1);
         let streams_cap = options.max_arrow_streams.max(1);
         let dicts_cap = options.arrow_dictionary_bytes.min(u32::MAX as usize);
+        let series = Arc::new(series::SeriesCap::new(
+            options.max_series,
+            options.max_series_per_metric,
+            options.series_clock.clone(),
+        ));
         let shared = Arc::new(door::Shared {
             engine: engine.clone(),
             traces,
@@ -276,6 +310,7 @@ impl Server {
             request_bytes: options.arrow_request_bytes.max(1),
             batch_bytes: options.arrow_batch_bytes,
             arrow: Default::default(),
+            series: series.clone(),
         });
         let door_state = shared.clone();
         let arrow_counts = shared.arrow.counts.clone();
@@ -300,24 +335,28 @@ impl Server {
         let service = TowerToHyperService::new(api::router(
             engine.clone(),
             fatal.clone(),
-            hosts,
-            api::BodyLimits {
-                max: options.api_max_body_bytes,
-                timeout: options.api_body_timeout,
-            },
-            arrow_counts,
-            api::GraphSettings {
-                max_spans: options.graph_max_spans,
-                deadline: options.graph_deadline,
-                pause: options.graph_pause.clone(),
-                shutdown: stop.subscribe(),
-                gate: graph_gate.clone(),
-            },
-            api::ProfileSettings {
-                deadline: options.profile_deadline,
-                hook: options.profile_hook.clone(),
-                shutdown: stop.subscribe(),
-                gate: profile_gate.clone(),
+            api::ApiSettings {
+                hosts,
+                body: api::BodyLimits {
+                    max: options.api_max_body_bytes,
+                    timeout: options.api_body_timeout,
+                },
+                arrow: arrow_counts,
+                graph: api::GraphSettings {
+                    max_spans: options.graph_max_spans,
+                    deadline: options.graph_deadline,
+                    pause: options.graph_pause.clone(),
+                    shutdown: stop.subscribe(),
+                    gate: graph_gate.clone(),
+                },
+                profiles: api::ProfileSettings {
+                    deadline: options.profile_deadline,
+                    hook: options.profile_hook.clone(),
+                    shutdown: stop.subscribe(),
+                    gate: profile_gate.clone(),
+                },
+                access: options.access.clone(),
+                series,
             },
         ));
         let h1 = serve::h1_builder();

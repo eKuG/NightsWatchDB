@@ -59,6 +59,16 @@ pub struct Config {
     /// Delete the local log and parts of a node that was replaced. Only ever
     /// set by the command line.
     pub discard_local_log: bool,
+    /// The credentials and TLS of the listeners (see the README).
+    pub access: nwdb_access::Settings,
+    /// Listen on addresses other machines reach although there are no
+    /// credentials.
+    pub no_auth: bool,
+    /// Most metric series that are stored; `None` is 1,000,000 and 0 is no
+    /// cap.
+    pub max_series: Option<u64>,
+    /// Most series of one metric; `None` is a quarter of the cap.
+    pub max_series_per_metric: Option<u64>,
 }
 
 /// The text printed by `--help`.
@@ -74,8 +84,9 @@ Options (each also reads an environment variable; a flag wins):
   --pg-addr IP:PORT        NWDB_PG_ADDR          [127.0.0.1:4322]
                            read-only SQL over the PostgreSQL wire protocol;
                            an empty value turns it off. Anyone who can reach
-                           this address can read all stored data. Needs the
-                           `sql` feature, which is on by default
+                           this address can read all stored data unless
+                           credentials are set. Needs the `sql` feature, which
+                           is on by default
   --api-allowed-hosts LIST NWDB_API_ALLOWED_HOSTS [none]
                            comma-separated host names the API answers to
                            besides localhost and the loopback addresses
@@ -121,11 +132,30 @@ Options (each also reads an environment variable; a flag wins):
                            deletes its local write-ahead log and local parts,
                            giving up the records it acknowledged after its
                            last flush, and takes the bucket back
+  --auth-file PATH         NWDB_AUTH_FILE        [none]
+                           the credentials file, one `name rights token` on
+                           each line, rights being ingest, read or
+                           ingest,read. NWDB_TOKEN holds a single token with
+                           both rights instead; no flag takes a token
+  --tls-cert PATH          NWDB_TLS_CERT         [none]
+                           the certificate (PEM, with its chain) of TLS on all
+                           listeners; needs --tls-key
+  --tls-key PATH           NWDB_TLS_KEY          [none]
+                           the private key (PEM) of --tls-cert
+  --no-auth                NWDB_NO_AUTH          [off]
+                           serve everybody, also on addresses that other
+                           machines can reach
+  --max-series N           NWDB_MAX_SERIES       [1000000]
+                           the most metric series that are stored; points of
+                           further series are rejected. 0 turns the cap off
+  --max-series-per-metric N NWDB_MAX_SERIES_PER_METRIC [a quarter of the cap]
+                           the most series of one metric
   --help                   print this text
   --version                print the version
 
-There is no authentication and no TLS. The defaults listen on the loopback
-interface only; listen on other addresses only on a network you trust.
+Without credentials the server serves everybody who can reach it, and starts
+only on loopback addresses unless --no-auth is given. The defaults listen on
+the loopback interface only.
 ";
 
 /// Parses the arguments (without the program name). `env` looks up an
@@ -150,6 +180,12 @@ pub fn parse(
     let mut local_bytes = None;
     let mut cache_bytes = None;
     let mut graph_spans = None;
+    let mut auth_file = None;
+    let mut tls_cert = None;
+    let mut tls_key = None;
+    let mut no_auth = false;
+    let mut series = None;
+    let mut series_per_metric = None;
     let mut args = args.into_iter().map(|a| {
         a.into_string()
             .map_err(|a| format!("argument {a:?} is not valid UTF-8"))
@@ -162,7 +198,11 @@ pub fn parse(
         };
         if matches!(
             name.as_str(),
-            "--accept-lost-log" | "--no-compaction" | "--take-over" | "--discard-local-log"
+            "--accept-lost-log"
+                | "--no-compaction"
+                | "--take-over"
+                | "--discard-local-log"
+                | "--no-auth"
         ) {
             if inline.is_some() {
                 return Err(format!("`{name}` takes no value"));
@@ -171,6 +211,7 @@ pub fn parse(
                 "--accept-lost-log" => accept_lost_log = true,
                 "--no-compaction" => no_compaction = true,
                 "--take-over" => take_over_flag = true,
+                "--no-auth" => no_auth = true,
                 _ => discard_local_log = true,
             }
             continue;
@@ -189,6 +230,11 @@ pub fn parse(
             "--local-bytes" => &mut local_bytes,
             "--store-cache-bytes" => &mut cache_bytes,
             "--graph-max-spans" => &mut graph_spans,
+            "--auth-file" => &mut auth_file,
+            "--tls-cert" => &mut tls_cert,
+            "--tls-key" => &mut tls_key,
+            "--max-series" => &mut series,
+            "--max-series-per-metric" => &mut series_per_metric,
             _ => return Err(format!("unknown argument `{name}`")),
         };
         let value = match inline {
@@ -301,7 +347,59 @@ pub fn parse(
             }
         }
     }
+    // A flag that is empty is an error; an empty variable is unset.
+    let path = |flag: Option<String>, name: &str, var: &str| -> Result<Option<PathBuf>, String> {
+        match flag {
+            Some(v) if v.is_empty() => Err(format!("`{name}` needs a path")),
+            Some(v) => Ok(Some(v.into())),
+            None => Ok(Some(pick(None, var, "")?)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)),
+        }
+    };
+    let auth_file = path(auth_file, "--auth-file", "NWDB_AUTH_FILE")?;
+    let token = Some(pick(None, "NWDB_TOKEN", "")?)
+        .filter(|t| !t.is_empty())
+        .map(nwdb_access::Secret::new);
+    let tls = match (
+        path(tls_cert, "--tls-cert", "NWDB_TLS_CERT")?,
+        path(tls_key, "--tls-key", "NWDB_TLS_KEY")?,
+    ) {
+        (Some(cert), Some(key)) => Some(nwdb_access::TlsFiles { cert, key }),
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key are needed together".to_owned()),
+    };
+    if auth_file.is_some() && token.is_some() {
+        return Err(
+            "give the credentials either as --auth-file (NWDB_AUTH_FILE) or as NWDB_TOKEN, \
+             not both"
+                .to_owned(),
+        );
+    }
+    let no_auth = switch(no_auth, "NWDB_NO_AUTH")?;
+    if no_auth && (auth_file.is_some() || token.is_some()) {
+        return Err(
+            "--no-auth (NWDB_NO_AUTH) contradicts the credentials that are given".to_owned(),
+        );
+    }
+    let max_series = bytes(series, "NWDB_MAX_SERIES", "max series")?;
+    let max_series_per_metric = bytes(
+        series_per_metric,
+        "NWDB_MAX_SERIES_PER_METRIC",
+        "max series per metric",
+    )?;
+    if max_series_per_metric == Some(0) {
+        return Err("max series per metric must be at least 1".to_owned());
+    }
     Ok(Command::Run(Config {
+        access: nwdb_access::Settings {
+            auth_file,
+            token,
+            tls,
+        },
+        no_auth,
+        max_series,
+        max_series_per_metric,
         object_store,
         local_bytes,
         store_cache_bytes,
@@ -674,5 +772,142 @@ mod tests {
         assert!(c.discard_local_log);
         // The variable alone, without a bucket, is not an error either.
         assert!(run(&[], &[("NWDB_DISCARD_LOCAL_LOG", "1")]).is_ok());
+    }
+
+    fn config(args: &[&str], env: &[(&str, &str)]) -> Result<Config, String> {
+        match run(args, env)? {
+            Command::Run(c) => Ok(c),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A path given as a flag, as `--flag=`, as a variable, as both and empty.
+    fn path_flag(
+        flag: &str,
+        var: &str,
+        other: &[(&str, &str)],
+        get: impl Fn(Config) -> Option<PathBuf>,
+    ) {
+        let read =
+            |args: &[&str], env: &[(&str, &str)]| config(args, &[other, env].concat()).map(&get);
+        let some = |s: &str| Ok(Some(PathBuf::from(s)));
+        assert_eq!(read(&[flag, "/a"], &[]), some("/a"));
+        assert_eq!(read(&[&format!("{flag}=/a")], &[(var, "/b")]), some("/a"));
+        assert_eq!(read(&[], &[(var, "/b")]), some("/b"));
+        let e = read(&[&format!("{flag}=")], &[(var, "/b")]).unwrap_err();
+        assert_eq!(e, format!("`{flag}` needs a path"));
+    }
+
+    #[test]
+    fn auth_file_flag_and_variable() {
+        path_flag("--auth-file", "NWDB_AUTH_FILE", &[], |c| c.access.auth_file);
+        let c = config(&[], &[("NWDB_AUTH_FILE", "")]).unwrap();
+        assert_eq!(c.access, nwdb_access::Settings::default());
+    }
+
+    #[test]
+    fn token_variable() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let c = config(&[], &[("NWDB_TOKEN", token)]).unwrap();
+        assert_eq!(c.access.token.as_ref().map(|t| t.expose()), Some(token));
+        assert!(!format!("{c:?}").contains(&token[..8]));
+        assert_eq!(
+            config(&[], &[("NWDB_TOKEN", "")]).unwrap().access.token,
+            None
+        );
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(b"secretvalue\xff".to_vec());
+        let e = parse([], |k| (k == "NWDB_TOKEN").then(|| bad.clone())).unwrap_err();
+        assert!(
+            e.contains("NWDB_TOKEN") && !e.contains("secretvalue"),
+            "{e}"
+        );
+        // There is no flag, and its value is not repeated.
+        for args in [&["--token", token][..], &[&format!("--token={token}")]] {
+            assert_eq!(config(args, &[]).unwrap_err(), "unknown argument `--token`");
+        }
+    }
+
+    #[test]
+    fn tls_flags_and_variables() {
+        path_flag(
+            "--tls-cert",
+            "NWDB_TLS_CERT",
+            &[("NWDB_TLS_KEY", "/k")],
+            |c| c.access.tls.map(|t| t.cert),
+        );
+        path_flag(
+            "--tls-key",
+            "NWDB_TLS_KEY",
+            &[("NWDB_TLS_CERT", "/c")],
+            |c| c.access.tls.map(|t| t.key),
+        );
+        let alone = "--tls-cert and --tls-key are needed together";
+        for args in [["--tls-cert", "/c"], ["--tls-key", "/k"]] {
+            assert_eq!(config(&args, &[]).unwrap_err(), alone);
+        }
+        let env = [("NWDB_TLS_CERT", "/c"), ("NWDB_TLS_KEY", "")];
+        assert_eq!(config(&[], &env).unwrap_err(), alone);
+    }
+
+    #[test]
+    fn no_auth_is_a_switch_that_contradicts_credentials() {
+        assert!(!config(&[], &[]).unwrap().no_auth);
+        assert!(config(&["--no-auth"], &[]).unwrap().no_auth);
+        assert!(config(&[], &[("NWDB_NO_AUTH", "1")]).unwrap().no_auth);
+        assert!(!config(&[], &[("NWDB_NO_AUTH", "0")]).unwrap().no_auth);
+        assert!(config(&["--no-auth=1"], &[]).is_err());
+        assert!(config(&[], &[("NWDB_NO_AUTH", "yes")]).is_err());
+        let token = ("NWDB_TOKEN", "0123456789abcdef0123456789abcdef");
+        for (args, env) in [
+            (&["--no-auth"][..], &[token][..]),
+            (&["--no-auth", "--auth-file=/a"], &[]),
+            (&[], &[("NWDB_NO_AUTH", "1"), ("NWDB_AUTH_FILE", "/a")]),
+        ] {
+            assert_eq!(
+                config(args, env).unwrap_err(),
+                "--no-auth (NWDB_NO_AUTH) contradicts the credentials that are given"
+            );
+        }
+        for args in [&["--auth-file=/a"][..], &[]] {
+            let env = [token, ("NWDB_AUTH_FILE", "/b")];
+            assert_eq!(
+                config(args, &env).unwrap_err(),
+                "give the credentials either as --auth-file (NWDB_AUTH_FILE) or as NWDB_TOKEN, \
+                 not both"
+            );
+        }
+    }
+
+    #[test]
+    fn series_caps_flags_and_variables() {
+        let get = |args: &[&str], env: &[(&str, &str)]| {
+            config(args, env).map(|c| (c.max_series, c.max_series_per_metric))
+        };
+        assert_eq!(get(&[], &[]), Ok((None, None)));
+        assert_eq!(get(&["--max-series", "0"], &[]), Ok((Some(0), None)));
+        assert_eq!(
+            get(
+                &["--max-series=9"],
+                &[
+                    ("NWDB_MAX_SERIES", "7"),
+                    ("NWDB_MAX_SERIES_PER_METRIC", "3")
+                ]
+            ),
+            Ok((Some(9), Some(3)))
+        );
+        assert_eq!(
+            get(&["--max-series-per-metric=5"], &[("NWDB_MAX_SERIES", "")]),
+            Ok((None, Some(5)))
+        );
+        assert_eq!(
+            get(&["--max-series=1k"], &[]).unwrap_err(),
+            "max series `1k` is not a whole number"
+        );
+        assert!(get(&[], &[("NWDB_MAX_SERIES_PER_METRIC", "-1")]).is_err());
+        assert_eq!(
+            get(&["--max-series-per-metric", "0"], &[]).unwrap_err(),
+            "max series per metric must be at least 1"
+        );
     }
 }

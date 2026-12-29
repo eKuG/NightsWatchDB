@@ -1,0 +1,23 @@
+[package]
+name = "nwdb-access"
+description = "Who may talk to the NightsWatchDB server: tokens, TLS and their files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+aws-lc-rs.workspace = true
+tokio = { workspace = true, features = ["net", "time", "macros", "io-util"] }
+
+[dev-dependencies]
+nwdb-testkit = { path = "../testkit" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -6,6 +6,7 @@ pub mod fs;
 pub mod mem;
 pub mod parts;
 pub mod proto;
+pub mod tls;
 mod wait;
 
 pub use wait::wait_for;

@@ -2267,6 +2267,7 @@ name = "nightswatchdb"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-select",
  "axum",
  "bytes",
  "flate2",
@@ -2274,6 +2275,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nwdb-access",
  "nwdb-core",
  "nwdb-engine",
  "nwdb-otap",
@@ -2290,6 +2292,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tonic",
  "zstd",
 ]
@@ -2352,6 +2355,18 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
+]
+
+[[package]]
+name = "nwdb-access"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nwdb-testkit",
+ "rustls-pki-types",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2476,10 +2491,12 @@ dependencies = [
  "bytes",
  "datafusion",
  "futures",
+ "nwdb-access",
  "nwdb-core",
  "nwdb-engine",
  "nwdb-otlp",
  "nwdb-semconv",
+ "nwdb-testkit",
  "nwdb-wal",
  "pgwire",
  "rand 0.9.5",
@@ -2488,6 +2505,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2515,6 +2533,9 @@ name = "nwdb-testkit"
 version = "0.1.0"
 dependencies = [
  "nwdb-core",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

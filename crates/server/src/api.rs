@@ -2,6 +2,7 @@
 //! protobuf form of a trace. Engine calls block and may read files, so each
 //! runs on the blocking pool.
 
+use crate::series::SeriesCap;
 use axum::Router;
 use axum::extract::{Extension, RawQuery, Request, State};
 use axum::http::header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST};
@@ -11,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use hyper::body::{Body as HttpBody, Frame};
+use nwdb_access::{Access, Listener};
 use nwdb_core::{
     Error, LogColumns, LogRecord, Origin, SpanColumns, SpanRecord, TraceId, TraceSummary,
 };
@@ -80,6 +82,21 @@ struct Api {
     graph: Arc<graph::GraphState>,
     /// The gate and limits of the profile routes.
     profiles: Arc<ProfileSettings>,
+    /// The credentials, and what was refused.
+    access: Arc<Access>,
+    /// The cap on metric series, shared with the door.
+    series: Arc<SeriesCap>,
+}
+
+/// What [`router`] needs besides the engine.
+pub(crate) struct ApiSettings {
+    pub(crate) hosts: HostCheck,
+    pub(crate) body: BodyLimits,
+    pub(crate) arrow: Arc<crate::door::arrow::Counts>,
+    pub(crate) graph: GraphSettings,
+    pub(crate) profiles: ProfileSettings,
+    pub(crate) access: Arc<Access>,
+    pub(crate) series: Arc<SeriesCap>,
 }
 
 /// Which `Host` headers the API answers to. A web page can make a browser send
@@ -229,15 +246,16 @@ fn method_not_allowed() -> Response {
 }
 
 /// The routes of the API.
-pub(crate) fn router(
-    engine: Engine,
-    fatal: Arc<Notify>,
-    hosts: HostCheck,
-    body: BodyLimits,
-    arrow: Arc<crate::door::arrow::Counts>,
-    graph: GraphSettings,
-    profiles: ProfileSettings,
-) -> Router {
+pub(crate) fn router(engine: Engine, fatal: Arc<Notify>, settings: ApiSettings) -> Router {
+    let ApiSettings {
+        hosts,
+        body,
+        arrow,
+        graph,
+        profiles,
+        access,
+        series,
+    } = settings;
     let guard_state = Arc::new(Guard {
         hosts,
         slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
@@ -271,6 +289,8 @@ pub(crate) fn router(
             arrow,
             graph: Arc::new(graph::GraphState::new(graph)),
             profiles: Arc::new(profiles),
+            access,
+            series,
         })
         .layer(from_fn_with_state(guard_state, guard))
 }
@@ -639,6 +659,13 @@ async fn stats(State(api): State<Api>) -> Response {
         body[name] = n.into();
     }
     for (name, n) in api.graph.fields() {
+        body[name] = n.into();
+    }
+    body["auth_refused_otlp"] = api.access.refused(Listener::Otlp).into();
+    body["auth_refused_api"] = api.access.refused(Listener::Api).into();
+    body["auth_refused_sql"] = api.access.refused(Listener::Sql).into();
+    body["tls_handshakes_failed"] = api.access.handshakes_failed().into();
+    for (name, n) in api.series.fields() {
         body[name] = n.into();
     }
     json_response(StatusCode::OK, &body)
@@ -1518,6 +1545,12 @@ mod tests {
                 shutdown: tokio::sync::watch::channel(false).1,
                 gate: Arc::new(Semaphore::new(1)),
             }),
+            access: Access::open_to_all(),
+            series: Arc::new(SeriesCap::new(
+                0,
+                None,
+                Arc::new(std::time::SystemTime::now),
+            )),
         };
         let slots = Arc::new(Semaphore::new(1));
         let slot: Slot = Arc::new(slots.clone().acquire_owned().await.unwrap());

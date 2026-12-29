@@ -10,6 +10,9 @@ rust-version.workspace = true
 
 [dependencies]
 nwdb-core = { path = "../core" }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
 
 [lints.rust]
 # The counting allocator implements `GlobalAlloc`, which is an unsafe trait.
