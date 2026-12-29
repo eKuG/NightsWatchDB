@@ -1,1 +1,1 @@
-{"searched_through_lsn":15,"spans":[]}
+{"searched_through_lsn":41,"spans":[{"end_ns":1767225631000600000,"name":"shapes-second-call","service_name":"shapes","span_id":"000000000000c203","start_ns":1767225631000500000,"trace_id":"0000000000000000000000000000c200"},{"end_ns":1767225601000600000,"name":"shapes-second-call","service_name":"shapes","span_id":"000000000000c103","start_ns":1767225601000500000,"trace_id":"0000000000000000000000000000c100"}]}

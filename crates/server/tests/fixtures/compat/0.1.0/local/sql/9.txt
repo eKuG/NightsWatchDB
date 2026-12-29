@@ -1,0 +1,9 @@
+agent	inuse_space	bytes	unknown	space	bytes	524288	40	23383
+billing	alloc_space	bytes	unknown	space	bytes	524288	40	25529
+billing	alloc_space	kilobytes	unknown	space	bytes	524288	40	23981
+billing	samples	count	additive	cpu	nanoseconds	10309278	40	27753
+inventory	samples	count	additive	cpu	nanoseconds	50000000	40	30130
+inventory	wall	nanoseconds	additive	wall	nanoseconds	10000000	40	16082
+orders	cpu	nanoseconds	additive	cpu	nanoseconds	10000000	80	46189
+shapes	bare	count	unknown			0	2	4
+shapes	shapes	count	unknown	wall	nanoseconds	1000	6	39

@@ -1,0 +1,5 @@
+0000000000000000000000000000000b	000000000000006f	2	{}	{}	NULL	NULL
+0000000000000000000000000000000b	0000000000000070	177	{"gen_ai.prompt":"the quick brown fox asks for a refund of the maple invoice","gen_ai.operation.name":"chat","gen_ai.request.model":"model-maple","gen_ai.usage.input_tokens":10}	,"gen_ai.operation.name":"chat","gen_ai.request.model":"model-maple","gen_ai.usage.input_tokens":10}	[{"time_ns":1767225601000000001,"name":"retry","attributes":{"attempt":2}}]	[{"trace_id":"0000000000000000000000000000000c","span_id":"0000000000000079","attributes":{}}]
+0000000000000000000000000000000c	0000000000000079	97	{"gen_ai.prompt":"[{\"role\":\"user\",\"content\":\"the rate\\nlimit was exceeded for maple\"}]"}	{"gen_ai.prompt":"[{\"role\":\"user\",\"content\":\"the rate\\nlimit was exceeded for maple\"}]"}	NULL	NULL
+0000000000000000000000000000000c	000000000000007a	58	{"gen_ai.prompt":"refund denied after the retry of maple"}	{"gen_ai.prompt":"refund denied after the retry of maple"}	NULL	NULL
+0000000000000000000000000000000d	0000000000000083	2	{}	{}	NULL	NULL

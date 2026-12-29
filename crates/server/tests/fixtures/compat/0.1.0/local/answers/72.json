@@ -1,0 +1,1 @@
+{"name":"compat.sent","kind":"sum","unit":"By","temporality":"delta","monotonic":true,"fn":"sum","step":300000000000,"from":1767232800000000000,"to":1767233100000000000,"by":[],"groups":[{"key":{},"series":1,"values":[7.55],"incompatible":[]}],"points_read":4}

@@ -1,0 +1,44 @@
+{"resourceMetrics":[
+ {"schemaUrl":"https://example.com/resource/1",
+  "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shapes"}},@all@],"droppedAttributesCount":1},
+  "scopeMetrics":[
+   {"schemaUrl":"https://example.com/scope/2",
+    "scope":{"name":"compat.shapes","version":"1.2.3","attributes":[@all@],"droppedAttributesCount":2},
+    "metrics":[
+     {"name":"compat.latency","unit":"ms","description":"a cumulative histogram",
+      "metadata":[{"key":"origin","value":{"stringValue":"compat"}}],
+      "histogram":{"aggregationTemporality":2,"dataPoints":[
+       {"startTimeUnixNano":"@since@000000000","timeUnixNano":"@s10@000000000","attributes":[@all@],
+        "count":"2@n@","sum":60.5,"min":0.5,"max":12.25,"explicitBounds":[1,2.5,10],"bucketCounts":["1@n@","4","5","1"],
+        "exemplars":[
+         {"timeUnixNano":"@s@500000000","asDouble":0.75,"traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@01",
+          "filteredAttributes":[@all@]},
+         {"timeUnixNano":"@s@600000000","asInt":"-3"}]},
+       {"startTimeUnixNano":"@since@000000000","timeUnixNano":"@s20@000000000","attributes":[@all@],
+        "count":"4@n@","sum":120.5,"min":0.25,"max":13.5,"explicitBounds":[1,2.5,10],"bucketCounts":["2@n@","8","10","2"]}]}},
+     {"name":"compat.size","unit":"By","description":"a delta exponential histogram",
+      "exponentialHistogram":{"aggregationTemporality":1,"dataPoints":[
+       {"startTimeUnixNano":"@s@000000000","timeUnixNano":"@s10@000000000","attributes":[@all@],
+        "count":"2@n@","sum":-1.5,"min":-8.5,"max":5.75,"scale":1,"zeroCount":"1@n@","zeroThreshold":0.001,
+        "positive":{"offset":-2,"bucketCounts":["1","2","0","3"]},"negative":{"offset":5,"bucketCounts":["4"]},
+        "exemplars":[{"timeUnixNano":"@s@700000000","asDouble":-8.5}]}]}},
+     {"name":"compat.duration","unit":"s","description":"a summary",
+      "summary":{"dataPoints":[
+       {"startTimeUnixNano":"@since@000000000","timeUnixNano":"@s10@000000000","attributes":[@all@],
+        "count":"1@n@","sum":7.75,"quantileValues":[{"quantile":0,"value":0.125},{"quantile":0.5,"value":0.5},{"quantile":0.99,"value":3.25}]}]}},
+     {"name":"compat.load","unit":"1","description":"a gauge of doubles",
+      "gauge":{"dataPoints":[
+       {"timeUnixNano":"@s10@000000000","asDouble":0.@n@,"attributes":[@all@],
+        "exemplars":[{"timeUnixNano":"@s@800000000","asInt":"1","filteredAttributes":[{"key":"exemplar.word","value":{"stringValue":"@word@"}}]}]},
+       {"timeUnixNano":"@s20@000000000","asDouble":-2.5e300,"attributes":[@all@]},
+       {"timeUnixNano":"@s20@000000000","flags":1,"attributes":[{"key":"state","value":{"stringValue":"gone"}}]}]}},
+     {"name":"compat.sent","unit":"By","description":"a delta sum of doubles",
+      "sum":{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":[
+       {"startTimeUnixNano":"@s@000000000","timeUnixNano":"@s10@000000000","asDouble":1.@n@25,"attributes":[@all@]},
+       {"startTimeUnixNano":"@s10@000000000","timeUnixNano":"@s20@000000000","asDouble":2.@n@5,"attributes":[@all@]}]}},
+     {"name":"compat.queue","unit":"{item}","description":"a sum that goes up and down",
+      "sum":{"aggregationTemporality":2,"dataPoints":[
+       {"startTimeUnixNano":"@since@000000000","timeUnixNano":"@s10@000000000","asInt":"-@n@","attributes":[@all@]}]}}
+    ]}
+  ]}
+]}

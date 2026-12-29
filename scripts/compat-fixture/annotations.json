@@ -1,0 +1,7 @@
+{"annotations":[
+ {"trace_id":"0000000000000000000000000000c@n@00","name":"quality","source":"judge","time_ns":@s@900000001,"value":0.25,"label":"fair","comment":"two lines about @word@\n\tthe second after a tab"},
+ {"trace_id":"0000000000000000000000000000c@n@00","span_id":"000000000000c@n@02","name":"relevance","time_ns":@s@900000002,"value":-3.5,"comment":"about one span"},
+ {"trace_id":"0000000000000000000000000000c@n@00","span_id":"000000000000c@n@02","name":"tone","source":"human","time_ns":@s@900000003,"label":"calm"},
+ {"trace_id":"0000000000000000000000000000c@n@00","name":"withdrawn","source":"human","time_ns":@s@900000004,"value":1,"label":"until it is deleted"},
+ {"trace_id":"0000000000000000000000000000c@n@00","name":"never written","source":"human","time_ns":@s@900000005,"delete":true}
+]}

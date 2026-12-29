@@ -1,0 +1,1 @@
+{"name":"compat.queue","kind":"sum","unit":"{item}","temporality":"cumulative","monotonic":false,"fn":"min","step":300000000000,"from":1767232800000000000,"to":1767233100000000000,"by":[],"groups":[{"key":{},"series":1,"values":[-4],"incompatible":[]}],"points_read":2}

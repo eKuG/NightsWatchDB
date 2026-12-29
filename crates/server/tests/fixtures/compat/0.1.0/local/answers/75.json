@@ -1,0 +1,1 @@
+{"exemplars":[{"series":"7d8f3e8901e0edc9f604ae716857c647","point_time":1767232811000000000,"time":1767232801800000000,"value":1,"attributes":{"exemplar.word":"birch"}},{"series":"7d8f3e8901e0edc9f604ae716857c647","point_time":1767232930000000000,"time":1767232920800000000,"value":1,"attributes":{"exemplar.word":"aspen"}}],"truncated":false}

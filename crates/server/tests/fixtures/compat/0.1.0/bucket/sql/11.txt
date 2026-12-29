@@ -1,0 +1,3 @@
+f2593492806f8b9416cf6ebd108e8d6d	compat.requests	7	2	t	{request}	NULL	NULL	checkout	compat	NULL	NULL	NULL	{"service.name":"checkout"}	{}	{"host":"b"}
+f2593492c2becd1a5d1890a49ccd0113	compat.temperature	5	0	f	Cel	NULL	NULL	checkout	compat	NULL	NULL	NULL	{"service.name":"checkout"}	{}	{"host":"a"}
+f2593492e2a91d2f02c5f1aaf50f5b18	compat.requests	7	2	t	{request}	NULL	NULL	checkout	compat	NULL	NULL	NULL	{"service.name":"checkout"}	{}	{"host":"a"}

@@ -1,0 +1,24 @@
+{"resourceLogs":[
+ {"schemaUrl":"https://example.com/resource/1",
+  "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shapes"}},@all@],"droppedAttributesCount":1},
+  "scopeLogs":[
+   {"schemaUrl":"https://example.com/scope/2",
+    "scope":{"name":"compat.shapes","version":"1.2.3","attributes":[@all@],"droppedAttributesCount":2},
+    "logRecords":[
+     {"timeUnixNano":"@s@000800001","observedTimeUnixNano":"@s@000800009","severityNumber":18,"severityText":"ERROR2",
+      "eventName":"shapes.every_kind","flags":1,"droppedAttributesCount":3,
+      "traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@01",
+      "body":{"kvlistValue":{"values":[
+       {"key":"message","value":{"stringValue":"a body of @word@ mentions the compass"}},@all@]}},
+      "attributes":[@all@]},
+     {"timeUnixNano":"@s@000800002","severityNumber":9,
+      "body":{"arrayValue":{"values":[{"stringValue":"a list of @word@ mentions the sextant"},{"intValue":"5"}]}}},
+     {"timeUnixNano":"@s@000800003","severityNumber":9,"body":{"intValue":"-@n@2"}},
+     {"timeUnixNano":"@s@000800004","severityNumber":9,"body":{"doubleValue":@n@.125}},
+     {"timeUnixNano":"@s@000800005","severityNumber":9,"body":{"boolValue":false}},
+     {"timeUnixNano":"@s@000800006","severityNumber":9,"body":{"bytesValue":"AAECf4D+/w=="}},
+     {"observedTimeUnixNano":"@s@000800007","severityText":"only observed","body":{"stringValue":"a record of @word@ without a time of its own"}},
+     {"timeUnixNano":"@s@000800008","eventName":"shapes.no_body"}
+    ]}
+  ]}
+]}

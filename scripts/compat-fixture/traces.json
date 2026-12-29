@@ -1,0 +1,52 @@
+{"resourceSpans":[
+ {"schemaUrl":"https://example.com/resource/1",
+  "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shapes"}},@all@],"droppedAttributesCount":1},
+  "scopeSpans":[
+   {"schemaUrl":"https://example.com/scope/2",
+    "scope":{"name":"compat.shapes","version":"1.2.3","attributes":[@all@],"droppedAttributesCount":2},
+    "spans":[
+     {"traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@01","name":"shapes-root","kind":2,
+      "traceState":"vendor=@word@","flags":257,
+      "startTimeUnixNano":"@s@000200000","endTimeUnixNano":"@s@900000000",
+      "status":{"code":2,"message":"every kind of value"},
+      "droppedAttributesCount":3,"droppedEventsCount":4,"droppedLinksCount":5,
+      "attributes":[@all@,
+       {"key":"gen_ai.provider.name","value":{"stringValue":"provider-@word@"}},
+       {"key":"gen_ai.operation.name","value":{"stringValue":"invoke_agent"}},
+       {"key":"gen_ai.request.model","value":{"stringValue":"model-@word@"}},
+       {"key":"gen_ai.response.model","value":{"stringValue":"model-@word@-001"}},
+       {"key":"gen_ai.usage.input_tokens","value":{"intValue":"30@n@"}},
+       {"key":"gen_ai.usage.output_tokens","value":{"intValue":"40@n@"}},
+       {"key":"gen_ai.conversation.id","value":{"stringValue":"conversation-@n@"}},
+       {"key":"session.id","value":{"stringValue":"session-@n@"}},
+       {"key":"user.id","value":{"stringValue":"user-@n@"}},
+       {"key":"gen_ai.agent.name","value":{"stringValue":"agent-@word@"}},
+       {"key":"gen_ai.tool.name","value":{"stringValue":"tool-@word@"}},
+       {"key":"error.type","value":{"stringValue":"timeout"}}],
+      "events":[
+       {"timeUnixNano":"@s@000200001","name":"every kind","droppedAttributesCount":6,"attributes":[@all@]},
+       {"timeUnixNano":"@s@000200002","name":"with text","attributes":[
+        {"key":"gen_ai.prompt","value":{"stringValue":"an event of @word@ mentions the lantern"}}]},
+       {"timeUnixNano":"@s@000200003","name":"bare"}],
+      "links":[
+       {"traceId":"0000000000000000000000000000c@n@99","spanId":"000000000000c@n@99","traceState":"linked=1","flags":1,
+        "droppedAttributesCount":7,"attributes":[@all@]},
+       {"traceId":"0000000000000000000000000000c@n@98","spanId":"000000000000c@n@98","attributes":[
+        {"key":"gen_ai.completion","value":{"stringValue":"a link of @word@ mentions the anchor"}}]}]},
+     {"traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@02","parentSpanId":"000000000000c@n@01",
+      "name":"shapes-first-call","kind":3,"startTimeUnixNano":"@s@000300000","endTimeUnixNano":"@s@000400000",
+      "attributes":[
+       {"key":"gen_ai.input.messages","value":{"stringValue":"[{\"role\":\"user\",\"content\":\"please open the harbour gate for @word@\"}]"}},
+       {"key":"gen_ai.output.messages","value":{"arrayValue":{"values":[{"kvlistValue":{"values":[
+        {"key":"role","value":{"stringValue":"assistant"}},
+        {"key":"content","value":{"stringValue":"the gate of @word@ is open now"}}]}}]}}}]},
+     {"traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@03","parentSpanId":"000000000000c@n@01",
+      "name":"shapes-second-call","kind":3,"startTimeUnixNano":"@s@000500000","endTimeUnixNano":"@s@000600000",
+      "attributes":[
+       {"key":"gen_ai.input.messages","value":{"stringValue":"[{\"role\":\"user\",\"content\":\"please open the harbour gate for @word@\"},{\"role\":\"assistant\",\"content\":\"the gate of @word@ is open now, says the keeper\"},{\"role\":\"user\",\"content\":\"thank you, caf\\u00e9 keeper\\nand good night\"}]"}}]}
+    ]},
+   {"spans":[
+     {"traceId":"0000000000000000000000000000c@n@00","spanId":"000000000000c@n@04","parentSpanId":"000000000000c@n@01",
+      "name":"shapes-without-a-scope","startTimeUnixNano":"@s@000700000"}]}
+  ]}
+]}

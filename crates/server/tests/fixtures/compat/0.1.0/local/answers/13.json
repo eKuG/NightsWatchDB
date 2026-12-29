@@ -1,1 +1,1 @@
-{"name":"compat.requests","kind":"sum","unit":"{request}","temporality":"cumulative","monotonic":true,"fn":"last","step":300000000000,"from":1767225600000000000,"to":1767225900000000000,"by":[],"groups":[{"key":{},"series":2,"values":[47],"incompatible":[]}],"points_read":8}
+{"logs":[],"searched_through_lsn":41}

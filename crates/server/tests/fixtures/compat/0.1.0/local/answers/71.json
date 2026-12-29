@@ -1,0 +1,1 @@
+{"name":"compat.load","kind":"gauge","unit":"1","fn":"max","step":300000000000,"from":1767232800000000000,"to":1767233100000000000,"by":["of.double"],"groups":[{"key":{"of.double":"0.1"},"series":1,"values":[0.4],"incompatible":[]}],"points_read":6}

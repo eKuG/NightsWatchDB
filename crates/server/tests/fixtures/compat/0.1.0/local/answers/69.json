@@ -1,0 +1,1 @@
+{"name":"compat.size","kind":"exponential_histogram","unit":"By","temporality":"delta","fn":"quantile","step":300000000000,"from":1767232800000000000,"to":1767233100000000000,"by":[],"groups":[{"key":{},"series":1,"values":[-8],"incompatible":[]}],"points_read":2}

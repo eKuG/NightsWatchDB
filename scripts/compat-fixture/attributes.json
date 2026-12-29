@@ -1,0 +1,16 @@
+{"key":"of.text","value":{"stringValue":"plain text"}},
+{"key":"of.empty.text","value":{"stringValue":""}},
+{"key":"of.true","value":{"boolValue":true}},
+{"key":"of.false","value":{"boolValue":false}},
+{"key":"of.int","value":{"intValue":"-9007199254740993"}},
+{"key":"of.double","value":{"doubleValue":0.1}},
+{"key":"of.large.double","value":{"doubleValue":-1.5e300}},
+{"key":"of.bytes","value":{"bytesValue":"AAECf4D+/w=="}},
+{"key":"of.array","value":{"arrayValue":{"values":[
+  {"stringValue":"first"},{"intValue":"2"},{"doubleValue":3.5},{"boolValue":true},{"bytesValue":"/w=="},
+  {"arrayValue":{"values":[{"stringValue":"inner"},{"intValue":"-1"}]}}]}}},
+{"key":"of.map","value":{"kvlistValue":{"values":[
+  {"key":"text","value":{"stringValue":"inner"}},
+  {"key":"list","value":{"arrayValue":{"values":[{"boolValue":false},{"doubleValue":0.25}]}}},
+  {"key":"map","value":{"kvlistValue":{"values":[{"key":"int","value":{"intValue":"7"}}]}}}]}}},
+{"key":"of.nothing","value":{}}

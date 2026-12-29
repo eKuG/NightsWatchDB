@@ -1,18 +1,23 @@
-first window: trace list|200|exact|/api/v1/traces?from=1767225600000000000&to=1767225900000000000
+first window: trace list|200|exact|/api/v1/traces?from=1767225600000000000&to=1767225900000000000&limit=1000
 first window: trace list of the service billing|200|exact|/api/v1/traces?from=1767225600000000000&to=1767225900000000000&service=billing
 first window: trace list of a service nobody has|200|exact|/api/v1/traces?from=1767225600000000000&to=1767225900000000000&service=nobody
+first window: tokens by model|200|exact|/api/v1/tokens?from=1767225600000000000&to=1767225900000000000
+first window: entity graph|200|exact|/api/v1/graph?from=1767225600000000000&to=1767225900000000000
+first window: entities|200|exact|/api/v1/entities?from=1767225600000000000&to=1767225900000000000
 first window: text search: refund|200|exact|/api/v1/search?q=refund&from=1767225600000000000&to=1767225900000000000
 first window: text search: a phrase over a line end|200|exact|/api/v1/search?q=%22rate+limit%22&from=1767225600000000000&to=1767225900000000000
 first window: text search: refund and not denied|200|exact|/api/v1/search?q=refund+-denied&from=1767225600000000000&to=1767225900000000000
 first window: text search: a word nobody wrote|200|exact|/api/v1/search?q=zzzznothing&from=1767225600000000000&to=1767225900000000000
-first window: log list|200|exact|/api/v1/logs?from=1767225600000000000&to=1767225900000000000
+first window: log list|200|exact|/api/v1/logs?from=1767225600000000000&to=1767225900000000000&limit=1000
 first window: log text search: disk|200|exact|/api/v1/logs?from=1767225600000000000&to=1767225900000000000&q=disk
 first window: log text search: a word nobody wrote|200|exact|/api/v1/logs?from=1767225600000000000&to=1767225900000000000&q=zzzznothing
 first window: metric names|200|window|/api/v1/metrics?from=1767225600000000000&to=1767225900000000000
-first window: metric series|200|window|/api/v1/metrics/series?name=compat.requests&from=1767225600000000000&to=1767225900000000000
+first window: metric series|200|exact|/api/v1/metrics/series?name=compat.requests&from=1767225600000000000&to=1767225900000000000
 first window: metric query|200|exact|/api/v1/metrics/query?name=compat.requests&from=1767225600000000000&to=1767225900000000000&step=300000000000&fn=last
 first window: metric query by host|200|exact|/api/v1/metrics/query?name=compat.requests&from=1767225600000000000&to=1767225900000000000&step=300000000000&fn=last&by=host
 first window: profile types|200|exact|/api/v1/profiles/types?from=1767225600000000000&to=1767225900000000000
 first window: profile flame graph: cpu|200|exact|/api/v1/profiles/flamegraph?from=1767225600000000000&to=1767225900000000000&type=cpu
-trace 11 by id, of the set|200|exact|/api/v1/traces/0000000000000000000000000000000b
+trace 11 by id, of the first set|200|exact|/api/v1/traces/0000000000000000000000000000000b
+trace 21 by id, of the second set|200|exact|/api/v1/traces/00000000000000000000000000000015
+trace 41 by id, of the log|200|exact|/api/v1/traces/00000000000000000000000000000029
 trace that does not exist|404|exact|/api/v1/traces/000000000000000000000000000003e7
