@@ -6,11 +6,16 @@
 //! the last 8 bytes of its id are kept. The sets are not stored: they start
 //! empty, and a replay of the log is not capped.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_select::filter::filter_record_batch;
-use nwdb_core::col;
+use nwdb_core::{col, say};
 use nwdb_otlp::DecodeStats;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -218,7 +223,7 @@ impl SeriesCap {
         state.refused += refused;
         drop(guard);
         if let Some(line) = line {
-            eprintln!("nightswatchdb: {line}");
+            say!("nightswatchdb: {line}");
         }
         (refused > 0).then_some((keep, refused))
     }

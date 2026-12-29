@@ -1,6 +1,11 @@
 //! Command-line and environment settings, parsed by hand: three options do
 //! not justify a parser crate.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -187,8 +192,12 @@ pub fn parse(
     let mut series = None;
     let mut series_per_metric = None;
     let mut args = args.into_iter().map(|a| {
-        a.into_string()
-            .map_err(|a| format!("argument {a:?} is not valid UTF-8"))
+        a.into_string().map_err(|a| {
+            format!(
+                "argument {} is not valid UTF-8",
+                shown(&a.to_string_lossy())
+            )
+        })
     });
     while let Some(arg) = args.next() {
         let arg = arg?;
@@ -235,7 +244,7 @@ pub fn parse(
             "--tls-key" => &mut tls_key,
             "--max-series" => &mut series,
             "--max-series-per-metric" => &mut series_per_metric,
-            _ => return Err(format!("unknown argument `{name}`")),
+            _ => return Err(format!("unknown argument {}", shown(&name))),
         };
         let value = match inline {
             Some(v) => v,
@@ -424,6 +433,15 @@ pub fn parse(
             .map(str::to_owned)
             .collect(),
     }))
+}
+
+/// How a message names an argument that is not understood: a flag without its
+/// value. Any other text may be a token in the wrong place and is not repeated.
+fn shown(arg: &str) -> String {
+    match arg.split('=').next() {
+        Some(flag) if flag.starts_with("--") => format!("`{flag}`"),
+        _ => "(its text is not shown, because it may be a token)".to_owned(),
+    }
 }
 
 /// A positive whole number followed by `s`, `m`, `h` or `d`, such as `7d`.
@@ -825,6 +843,30 @@ mod tests {
         // There is no flag, and its value is not repeated.
         for args in [&["--token", token][..], &[&format!("--token={token}")]] {
             assert_eq!(config(args, &[]).unwrap_err(), "unknown argument `--token`");
+        }
+    }
+
+    #[test]
+    fn an_argument_that_may_be_a_token_is_not_repeated() {
+        use std::os::unix::ffi::OsStringExt;
+        let hidden = "(its text is not shown, because it may be a token)";
+        for (arg, shown) in [
+            ("NWDB_TOKEN=secretvalue", hidden),
+            ("secretvalue", hidden),
+            ("-secretvalue", hidden),
+            ("", hidden),
+            ("--none", "`--none`"),
+            ("--none=secretvalue", "`--none`"),
+        ] {
+            assert_eq!(
+                config(&[arg], &[]).unwrap_err(),
+                format!("unknown argument {shown}")
+            );
+            let bad = OsString::from_vec([arg.as_bytes(), b"=\xff"].concat());
+            assert_eq!(
+                parse([bad], |_| None).unwrap_err(),
+                format!("argument {shown} is not valid UTF-8")
+            );
         }
     }
 

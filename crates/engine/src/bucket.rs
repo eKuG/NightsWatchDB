@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nwdb_core::{Error, PartFiles, PartKind, PartMeta, Result, part_dir_name};
+use nwdb_core::{Error, PartFiles, PartKind, PartMeta, Result, part_dir_name, say};
 use nwdb_manifest::{
     Edit, MAX_NEXT_PART_ID, Manifest, ManifestOptions, ManifestState, OpenMode, VersionFiles,
     has_part_dirs, highest_part_dir_id,
@@ -384,7 +384,7 @@ impl Tier {
                 && match self.remote.delete(&keys) {
                     Ok(()) => false,
                     Err(e) => {
-                        eprintln!(
+                        say!(
                             "deleting the objects of {} removed parts failed, a later pass \
                              retries: {e}",
                             ids.len()
@@ -606,7 +606,7 @@ pub(crate) fn sweep(remote: &dyn Remote, state: &ManifestState, claimed_next: u6
     let listed = match remote.list(PARTS_PREFIX) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("start-up sweep of the bucket skipped, could not list parts/: {e}");
+            say!("start-up sweep of the bucket skipped, could not list parts/: {e}");
             return;
         }
     };
@@ -620,7 +620,7 @@ pub(crate) fn sweep(remote: &dyn Remote, state: &ManifestState, claimed_next: u6
         .collect();
     for batch in doomed.chunks(DELETE_BATCH) {
         if let Err(e) = remote.delete(batch) {
-            eprintln!(
+            say!(
                 "start-up sweep of the bucket: deleting {} objects failed, the next start tries \
                  again: {e}",
                 batch.len()
@@ -734,7 +734,7 @@ impl Inner {
         let Some(remote) = self.remote() else { return };
         for batch in keys.chunks(DELETE_BATCH) {
             if let Err(e) = remote.delete(batch) {
-                eprintln!("could not delete the objects of a failed upload: {e}");
+                say!("could not delete the objects of a failed upload: {e}");
             }
         }
     }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
 use nwdb_core::{
     BatchLimits, DEFAULT_WINDOW_NS, Error, LogColumns, MetricColumns, PartKind, PayloadSplitter,
-    ProfileColumns, RecordDecoder, Result, SpanColumns, Table, TraceId, TraceSummary, col,
+    ProfileColumns, RecordDecoder, Result, SpanColumns, Table, TraceId, TraceSummary, col, say,
     table_of,
 };
 use nwdb_manifest::{
@@ -1212,7 +1212,7 @@ impl Engine {
             e => e,
         })?;
         if foreign_log {
-            eprintln!(
+            say!(
                 "starting a new log above position {flushed}: records the previous writer \
                  acknowledged after its last flush are not in the bucket and are lost"
             );
@@ -2259,8 +2259,34 @@ impl Inner {
             let end = Instant::now() + SHUTDOWN_DELETE_BUDGET;
             t.delete_released(&|| Instant::now() >= end);
         }
-        // Dropping the file releases the directory lock.
-        drop(lock(&self.lock_file).take());
+        // The directory lock is given back by name. Closing the file alone would
+        // leave it held for as long as a copy of the descriptor is open, and a
+        // child process that another thread is starting has one from its fork to
+        // its exec.
+        if let Some(file) = lock(&self.lock_file).take() {
+            let _ = file.unlock();
+        }
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy of the descriptor of the directory lock is what a child process
+    /// holds between its fork and its exec.
+    #[test]
+    fn a_shutdown_gives_the_directory_back_although_a_copy_of_its_lock_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Engine::open(EngineOptions::new(dir.path()), Vec::new());
+        let engine = open().unwrap();
+        let copy = lock(&engine.inner().lock_file)
+            .as_ref()
+            .unwrap()
+            .try_clone();
+        engine.shutdown().unwrap();
+        open().unwrap().shutdown().unwrap();
+        drop(copy.unwrap());
     }
 }

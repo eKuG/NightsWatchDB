@@ -19,6 +19,11 @@
 //! [`Snapshot::list_traces`] and [`Snapshot::aggregate_tokens`] until the parts
 //! are merged (see [`CompactionOptions`]); a merge keeps one copy.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 mod bucket;
 mod compaction;
 mod engine;

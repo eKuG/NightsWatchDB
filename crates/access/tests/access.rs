@@ -2,14 +2,20 @@
 
 use nwdb_access::{Access, Io, Listener, Refused, Right, Secret, Settings, TlsFiles, token_of};
 use nwdb_testkit::tls::{Certificate, certificate, connect};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
 use std::io::IoSlice;
 use std::net::SocketAddr;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::{ClientConfig, ProtocolVersion, RootCertStore, version};
 
 const ONE: &str = "one-0123456789abcdef0123456789abcdef";
 const TWO: &str = "two-0123456789abcdef0123456789abcdef";
@@ -47,6 +53,13 @@ fn passes(access: &Access, token: &str) -> Result<(), Refused> {
     access
         .check(Some(token.as_bytes()), Right::Read, Listener::Api, peer())
         .map(drop)
+}
+
+/// The compiler checks it.
+#[test]
+fn an_access_may_be_used_in_a_catch_unwind() {
+    fn check<T: UnwindSafe + RefUnwindSafe>() {}
+    check::<Access>();
 }
 
 #[test]
@@ -229,6 +242,13 @@ fn a_long_name_is_counted_and_not_shown() {
             "collector read {ONE}0\n{hidden} read {ONE}1\n{shown} read {ONE}2\n"
         )),
         format!("authentication on (3 credentials: collector, {shown} and 1 more), TLS off")
+    );
+    // Two credentials that share a name are two.
+    assert_eq!(
+        describe(format!(
+            "collector read {ONE}0\n{hidden} read {ONE}1\n{hidden} read {ONE}2\n"
+        )),
+        "authentication on (3 credentials: collector and 2 more), TLS off"
     );
     assert_eq!(
         describe(format!("{hidden} read {ONE}\n")),
@@ -437,26 +457,34 @@ fn checks_go_on_during_a_reload() {
     let access = open(&with_file(&path)).unwrap();
     file(dir.path(), format!("a read {ONE}\nb read {TWO}\n"));
     let done = AtomicBool::new(false);
+    let finished = AtomicU64::new(0);
     let checking = std::sync::Barrier::new(3);
-    let start = std::thread::scope(|s| {
+    let (took, between) = std::thread::scope(|s| {
         for _ in 0..2 {
             s.spawn(|| {
                 checking.wait();
                 while !done.load(Ordering::Relaxed) {
-                    let start = Instant::now();
                     assert_eq!(passes(&access, ONE), Ok(()));
-                    // Far under the 1 s the reload waits.
-                    assert!(start.elapsed() < Duration::from_millis(500));
+                    finished.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
         checking.wait();
         let start = Instant::now();
-        access.reload();
+        let reload = s.spawn(|| access.reload());
+        // Both looks fall into the second that the reload waits.
+        let [before, after] = [300, 400].map(|ms| {
+            std::thread::sleep(Duration::from_millis(ms));
+            finished.load(Ordering::Relaxed)
+        });
+        reload.join().unwrap();
         done.store(true, Ordering::Relaxed);
-        start
+        (start.elapsed(), after - before)
     });
-    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(took >= Duration::from_secs(1));
+    // If the reload held the credentials while it waits, no check would finish
+    // between the two looks.
+    assert!(between >= 100, "{between}");
     assert_eq!(passes(&access, TWO), Ok(()));
 }
 
@@ -550,10 +578,35 @@ async fn plain_bytes_fail_and_a_silent_client_ends_with_the_stop() {
         let stop = tokio::time::sleep(Duration::from_millis(100));
         let start = Instant::now();
         assert!(access.accept(sock, listener, stop).await.is_err());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        // Well before the 10 s after which it would end without the stop.
+        assert!(start.elapsed() < Duration::from_secs(5));
         // A stop is not a failed handshake.
         assert_eq!(access.handshakes_failed(), i);
     }
+}
+
+#[tokio::test]
+async fn a_client_that_offers_only_tls_1_2_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = certificate(dir.path(), "server");
+    let access = open(&tls_settings(&made)).unwrap();
+    let mut roots = RootCertStore::empty();
+    let cert = CertificateDer::from_pem_file(&made.cert).unwrap();
+    roots.add(cert).unwrap();
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&version::TLS12])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (client, sock) = pair().await;
+    let name = ServerName::try_from("localhost").unwrap();
+    let (server, client) = tokio::join!(
+        access.accept(sock, Listener::Api, std::future::pending()),
+        TlsConnector::from(Arc::new(config)).connect(name, client),
+    );
+    assert!(server.is_ok());
+    let spoken = client.unwrap().get_ref().1.protocol_version();
+    assert_eq!(spoken, Some(ProtocolVersion::TLSv1_2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -637,9 +690,11 @@ async fn a_vectored_write_arrives_whole_with_and_without_tls() {
         assert!(io.is_write_vectored());
         let mut slices = [IoSlice::new(&head), IoSlice::new(&body)];
         let mut left = &mut slices[..];
+        // The first call takes a part of the second slice too.
+        let mut more_than = head.len();
         while !left.is_empty() {
             let n = io.write_vectored(left).await.unwrap();
-            assert!(n > 0);
+            assert!(n > std::mem::take(&mut more_than), "{n}");
             IoSlice::advance_slices(&mut left, n);
         }
         io.shutdown().await.unwrap();

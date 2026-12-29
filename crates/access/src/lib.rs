@@ -7,20 +7,27 @@
 //! them are kept, and no message quotes a line of the credentials file or a
 //! configured path that could not be opened as a regular file.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 mod tls;
 mod tokens;
 
 pub use tls::Io;
 pub use tokens::token_of;
 
+use nwdb_core::{LineQueue, operator_lines};
 use rustix::fs::OFlags;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
@@ -50,6 +57,8 @@ const ORIGINS: [&str; 3] = [
 /// The files of a [`Reading`] that are taken or refused together: the
 /// credentials, and the certificate with its key.
 const PARTS: [Range<usize>; 2] = [0..1, 1..3];
+/// What the [`PARTS`] are called when they are taken.
+const PART_NAMES: [&str; 2] = ["the credentials file", "the certificate and key"];
 
 /// Text that must never be printed. `Debug` writes `Secret(..)`. No `Display`.
 #[derive(Clone, PartialEq, Eq)]
@@ -163,6 +172,10 @@ struct Part {
     unsettled: u32,
 }
 
+/// What waits between the two readings. The bounds keep [`Access`] usable in a
+/// `catch_unwind`.
+type Pause = Box<dyn Fn() + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
 /// What the tests of this crate replace.
 struct Hooks {
     /// The time between two passes of the thread.
@@ -170,9 +183,9 @@ struct Hooks {
     /// How long a client has for the TLS handshake.
     handshake: Duration,
     /// The wait between the two readings of a changed file.
-    pause: Box<dyn Fn() + Send + Sync>,
+    pause: Pause,
     /// Where the lines go.
-    out: Box<dyn Write + Send>,
+    lines: &'static LineQueue,
 }
 
 impl Default for Hooks {
@@ -181,7 +194,7 @@ impl Default for Hooks {
             every: RELOAD_EVERY,
             handshake: tls::HANDSHAKE,
             pause: Box::new(|| std::thread::sleep(SETTLE)),
-            out: Box::new(io::stderr()),
+            lines: operator_lines(),
         }
     }
 }
@@ -226,8 +239,8 @@ pub struct Access {
     /// Held for the whole of a reload, so that two do not run at once.
     parts: Mutex<[Part; 2]>,
     handshake: Duration,
-    pause: Box<dyn Fn() + Send + Sync>,
-    out: Mutex<Box<dyn Write + Send>>,
+    pause: Pause,
+    lines: &'static LineQueue,
     /// Alive as long as the thread that reads the files again.
     thread: Weak<()>,
 }
@@ -248,17 +261,15 @@ impl Access {
             parts: Mutex::default(),
             handshake: hooks.handshake,
             pause: hooks.pause,
-            out: Mutex::new(hooks.out),
+            lines: hooks.lines,
             thread: Weak::new(),
         }
     }
 
-    /// Writes one line. A write that fails is ignored: the reader of standard
-    /// error may be gone or its disk full, and neither may end the thread that
-    /// reads the files again or the task of a request.
+    /// Gives the operator one line. Neither the thread that reads the files
+    /// again nor the task of a request waits until it is written.
     fn say(&self, line: &str) {
-        let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = writeln!(out, "nightswatchdb: {line}");
+        self.lines.say(format_args!("nightswatchdb: {line}"));
     }
 
     /// No credentials and no TLS: everybody is served, as before.
@@ -350,8 +361,8 @@ impl Access {
     }
 
     /// One line for the start-up output: how many credentials, their names if
-    /// there are at most 10, and whether TLS is on. A name of 32 characters or
-    /// more is counted and not shown.
+    /// there are at most 10, and whether TLS is on. A credential whose name has
+    /// 32 characters or more is counted and its name not shown.
     pub fn describe(&self) -> String {
         let tls = if self.tls() { "on" } else { "off" };
         if !self.required() {
@@ -361,16 +372,18 @@ impl Access {
         let count = current.credentials.len();
         let mut list = format!("{count} credential{}", if count == 1 { "" } else { "s" });
         if count <= 10 {
-            let names = current.credentials.names();
-            let all = names.len();
-            let shown: Vec<&str> = names
-                .into_iter()
-                .filter(|n| n.len() < HIDDEN_NAME)
-                .collect();
+            let (mut shown, mut hidden) = (Vec::new(), 0);
+            for name in current.credentials.names() {
+                if name.len() >= HIDDEN_NAME {
+                    hidden += 1;
+                } else if !shown.contains(&name) {
+                    shown.push(name);
+                }
+            }
             if !shown.is_empty() {
                 list = format!("{list}: {}", shown.join(", "));
-                if shown.len() < all {
-                    list = format!("{list} and {} more", all - shown.len());
+                if hidden > 0 {
+                    list = format!("{list} and {hidden} more");
                 }
             }
         }
@@ -484,7 +497,7 @@ impl Access {
         (self.pause)();
         let second = read_files(&self.settings);
         let new = hashes(&second);
-        let mut taken = false;
+        let mut taken = Vec::new();
         for (i, part) in parts.iter_mut().enumerate() {
             if !changed[i] {
                 continue;
@@ -517,7 +530,7 @@ impl Access {
             match done {
                 Ok(()) => {
                     part.problem = None;
-                    taken = true;
+                    taken.push(PART_NAMES[i]);
                 }
                 Err(e) => {
                     if part.problem.as_ref() != Some(&e) {
@@ -527,9 +540,10 @@ impl Access {
                 }
             }
         }
-        if taken {
+        if !taken.is_empty() {
             self.say(&format!(
-                "read the credential and TLS files again: {}",
+                "read {} again: {}",
+                taken.join(" and "),
                 self.describe()
             ));
         }
@@ -563,12 +577,13 @@ fn read_files(settings: &Settings) -> Reading {
 /// The content of a regular file, or of a symbolic link to one. The file is
 /// opened without blocking, because opening a FIFO would wait for a writer,
 /// and what was opened is then looked at, so that nothing can be put in its
-/// place between the two.
+/// place between the two. A terminal that is opened does not become the
+/// controlling terminal of the server.
 fn read(origin: &str, what: &str, path: &Path) -> Result<Vec<u8>, String> {
     let unopened = |why: &dyn fmt::Display| format!("{origin} cannot be read: {why}");
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
         .open(path)
         .map_err(|e| unopened(&e))?;
     if !file.metadata().map_err(|e| unopened(&e))?.is_file() {
@@ -609,27 +624,23 @@ fn load_tls(settings: &Settings, reading: &Reading) -> Result<Option<tls::Config
 mod tests {
     use super::*;
     use nwdb_testkit::tls::certificate;
+    use std::io::Write;
     use std::path::PathBuf;
+    use tempfile::NamedTempFile;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     const ONE: &str = "one-0123456789abcdef0123456789abcdef";
     const TWO: &str = "two-0123456789abcdef0123456789abcdef";
 
-    /// Keeps what is written; with `fail` every write reports an error.
-    #[derive(Clone, Default)]
-    struct Lines {
-        text: Arc<Mutex<Vec<u8>>>,
-        fail: bool,
-    }
+    /// A writer that never finishes a write.
+    struct Stuck;
 
-    impl Write for Lines {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.fail {
-                return Err(io::ErrorKind::BrokenPipe.into());
+    impl Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            loop {
+                std::thread::park();
             }
-            self.text.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -637,9 +648,26 @@ mod tests {
         }
     }
 
+    fn queue(out: impl Write + Send + 'static) -> &'static LineQueue {
+        Box::leak(Box::new(LineQueue::new(Box::new(out))))
+    }
+
+    /// The lines of an [`Access`], kept in a file.
+    struct Lines {
+        file: NamedTempFile,
+        queue: &'static LineQueue,
+    }
+
     impl Lines {
+        fn new() -> Self {
+            let file = NamedTempFile::new().unwrap();
+            let queue = queue(file.reopen().unwrap());
+            Self { file, queue }
+        }
+
         fn text(&self) -> String {
-            String::from_utf8(self.text.lock().unwrap().clone()).unwrap()
+            assert!(self.queue.flush(Duration::from_secs(10)));
+            std::fs::read_to_string(self.file.path()).unwrap()
         }
 
         fn count(&self, part: &str) -> usize {
@@ -647,11 +675,12 @@ mod tests {
         }
     }
 
-    /// Hooks that keep the lines and do not wait between two readings.
-    fn hooks(lines: &Lines) -> Hooks {
+    /// Hooks that send the lines to `lines` and do not wait between two
+    /// readings.
+    fn hooks(lines: &'static LineQueue) -> Hooks {
         Hooks {
             pause: Box::new(|| ()),
-            out: Box::new(lines.clone()),
+            lines,
             ..Hooks::default()
         }
     }
@@ -674,30 +703,102 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_does_not_stop_a_reload() {
+    fn the_defaults_are_30_s_between_two_passes_and_10_s_for_a_handshake() {
+        let hooks = Hooks::default();
+        let seconds = Duration::from_secs;
+        assert_eq!((hooks.every, hooks.handshake), (seconds(30), seconds(10)));
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_written_does_not_stop_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file that is open for reading fails every write.
+        let failing = queue(std::fs::File::open(dir.path()).unwrap());
+        for lines in [failing, queue(Stuck)] {
+            let (path, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
+            let access = Access::open_with(&settings, hooks(lines)).unwrap();
+            // A file that is refused, then one that is taken: both give a line.
+            std::fs::write(&path, "a read short\n").unwrap();
+            access.reload();
+            std::fs::write(&path, format!("a read {TWO}\n")).unwrap();
+            access.reload();
+            assert_eq!(passes(&access, TWO), Ok(()));
+            // So does this refusal.
+            assert_eq!(passes(&access, ONE), Err(Refused::Unknown));
+        }
+    }
+
+    #[test]
+    fn the_first_refusal_gives_a_line() {
+        let settings = Settings {
+            token: Some(Secret::new(ONE.to_owned())),
+            ..Settings::default()
+        };
+        let lines = Lines::new();
+        let access = Access::open_with(&settings, hooks(lines.queue)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(passes(&access, TWO), Err(Refused::Unknown));
+        }
+        let line = "nightswatchdb: refused 1 request without a valid credential;";
+        assert_eq!(lines.count(line), 1, "{}", lines.text());
+        assert_eq!(lines.count("refused"), 1, "{}", lines.text());
+    }
+
+    #[test]
+    fn the_line_after_a_reload_names_what_was_taken() {
         let dir = tempfile::tempdir().unwrap();
         let (path, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
-        let lines = Lines {
-            fail: true,
-            ..Lines::default()
+        let [served, next, other] =
+            ["served", "next", "other"].map(|name| certificate(dir.path(), name));
+        let settings = Settings {
+            tls: Some(TlsFiles {
+                cert: served.cert.clone(),
+                key: served.key.clone(),
+            }),
+            ..settings
         };
-        let access = Access::open_with(&settings, hooks(&lines)).unwrap();
-        // A file that is refused, then one that is taken: both print.
-        std::fs::write(&path, "a read short\n").unwrap();
-        access.reload();
-        std::fs::write(&path, format!("a read {TWO}\n")).unwrap();
-        access.reload();
-        assert_eq!(passes(&access, TWO), Ok(()));
-        // The line about this refusal cannot be written either.
-        assert_eq!(passes(&access, ONE), Err(Refused::Unknown));
+        let lines = Lines::new();
+        let access = Access::open_with(&settings, hooks(lines.queue)).unwrap();
+        let name = |name: &str| std::fs::write(&path, format!("{name} read {ONE}\n")).unwrap();
+        let serve = |cert: &Path, key: &Path| {
+            std::fs::copy(cert, &served.cert).unwrap();
+            std::fs::copy(key, &served.key).unwrap();
+        };
+        let mut said = 0;
+        let mut taken = |what: &str, name: &str| {
+            access.reload();
+            said += 1;
+            let line = format!(
+                "nightswatchdb: read {what} again: authentication on (1 credential: {name}), \
+                 TLS on\n"
+            );
+            assert_eq!(lines.count(&line), 1, "{}", lines.text());
+            assert_eq!(
+                lines.count("nightswatchdb: read "),
+                said,
+                "{}",
+                lines.text()
+            );
+        };
+        name("b");
+        taken("the credentials file", "b");
+        serve(&next.cert, &next.key);
+        taken("the certificate and key", "b");
+        name("c");
+        serve(&other.cert, &other.key);
+        taken("the credentials file and the certificate and key", "c");
+        // A pair that does not fit is not taken.
+        name("d");
+        serve(&next.cert, &other.key);
+        taken("the credentials file", "d");
     }
 
     #[test]
     fn the_same_problem_is_printed_once() {
         let dir = tempfile::tempdir().unwrap();
         let (path, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
-        let lines = Lines::default();
-        let access = Access::open_with(&settings, hooks(&lines)).unwrap();
+        let lines = Lines::new();
+        let access = Access::open_with(&settings, hooks(lines.queue)).unwrap();
         std::fs::write(&path, "a read short\n").unwrap();
         for _ in 0..3 {
             access.reload();
@@ -715,10 +816,10 @@ mod tests {
     fn a_file_that_differs_between_two_readings_is_left_and_said_once() {
         let dir = tempfile::tempdir().unwrap();
         let (path, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
-        let lines = Lines::default();
+        let lines = Lines::new();
         let writes = AtomicU64::new(0);
         let file = path.clone();
-        let mut hooks = hooks(&lines);
+        let mut hooks = hooks(lines.queue);
         hooks.pause = Box::new(move || {
             let n = writes.fetch_add(1, Ordering::Relaxed);
             std::fs::write(&file, format!("a read {TWO}\n# {n}\n")).unwrap();
@@ -745,12 +846,12 @@ mod tests {
     fn a_thread_reads_the_files_again_and_ends_with_the_access() {
         let dir = tempfile::tempdir().unwrap();
         let (path, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
-        let mut hooks = hooks(&Lines::default());
+        // Nobody reads its lines, which it does not wait for.
+        let mut hooks = hooks(queue(Stuck));
         hooks.every = Duration::from_millis(10);
         let access = Access::open_with(&settings, hooks).unwrap();
         let alive = access.thread.clone();
         assert_eq!(alive.strong_count(), 1);
-        std::fs::write(&path, format!("a read {TWO}\n")).unwrap();
         let wait = |done: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !done() {
@@ -758,7 +859,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        wait(&|| passes(&access, TWO).is_ok());
+        for token in [TWO, ONE, TWO] {
+            std::fs::write(&path, format!("a read {token}\n")).unwrap();
+            wait(&|| passes(&access, token).is_ok());
+        }
         drop(access);
         wait(&|| alive.strong_count() == 0);
     }
@@ -788,14 +892,14 @@ mod tests {
             }),
             ..Settings::default()
         };
-        let lines = Lines::default();
-        let access = Access::open_with(&settings, hooks(&lines)).unwrap();
+        let lines = Lines::new();
+        let access = Access::open_with(&settings, hooks(lines.queue)).unwrap();
         assert!(access.settings.token.is_none() && access.required());
         // A new certificate is taken, and the token still passes.
         std::fs::copy(&next.cert, &made.cert).unwrap();
         std::fs::copy(&next.key, &made.key).unwrap();
         access.reload();
-        assert_eq!(lines.count("read the credential and TLS files again"), 1);
+        assert_eq!(lines.count("read the certificate and key again"), 1);
         assert_eq!(passes(&access, ONE), Ok(()));
     }
 
@@ -803,7 +907,7 @@ mod tests {
     fn a_token_over_512_bytes_is_refused_without_looking_it_up() {
         let dir = tempfile::tempdir().unwrap();
         let (_, settings) = credentials(dir.path(), &format!("a read {ONE}\n"));
-        let access = Access::open_with(&settings, hooks(&Lines::default())).unwrap();
+        let access = Access::open_with(&settings, hooks(Lines::new().queue)).unwrap();
         for (length, want) in [(512, Ok(())), (513, Err(Refused::Unknown))] {
             let token = "t".repeat(length);
             // Put there directly: no file can hold the longer one.
@@ -825,12 +929,13 @@ mod tests {
             }),
             ..settings
         };
-        for (mode, warned) in [(0o640, 0), (0o644, 1)] {
+        // Whatever others may do with it: read, write or run.
+        for (mode, warned) in [(0o640, 0), (0o644, 1), (0o642, 1), (0o641, 1)] {
             for file in [&path, &made.key] {
                 std::fs::set_permissions(file, PermissionsExt::from_mode(mode)).unwrap();
             }
-            let lines = Lines::default();
-            Access::open_with(&settings, hooks(&lines)).unwrap();
+            let lines = Lines::new();
+            Access::open_with(&settings, hooks(lines.queue)).unwrap();
             for (what, file) in [("credentials file", &path), ("key", &made.key)] {
                 let line = format!(
                     "nightswatchdb: {what} {} can be read by other users",
@@ -852,7 +957,7 @@ mod tests {
             }),
             ..Settings::default()
         };
-        let mut hooks = hooks(&Lines::default());
+        let mut hooks = hooks(Lines::new().queue);
         hooks.handshake = Duration::from_millis(100);
         let access = Access::open_with(&settings, hooks).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();

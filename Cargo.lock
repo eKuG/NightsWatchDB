@@ -2362,6 +2362,7 @@ name = "nwdb-access"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nwdb-core",
  "nwdb-testkit",
  "rustix",
  "rustls-pki-types",

@@ -32,6 +32,8 @@
 //!   [`summary_schema`]) and its batch form ([`SummaryBatchBuilder`],
 //!   [`SummaryColumns`]).
 //! - Two small helpers several crates need: [`put_varint`] and [`lock`].
+//! - The lines a server process writes for its operator ([`say!`],
+//!   [`operator_lines`]).
 //! - The metadata record that describes one immutable part ([`PartMeta`]).
 //! - The interface between ingest doors and the engine for replaying the
 //!   write-ahead log ([`RecordDecoder`]).
@@ -42,15 +44,23 @@
 //! # What does not belong here
 //!
 //! - File or network I/O, `async`, threads. Crates that touch the disk or the
-//!   network build on these types. The one piece of I/O here is the way to
+//!   network build on these types. There are two exceptions. One is the way to
 //!   read a part's files ([`ReadAt`], [`PartFiles`], [`DirFiles`]), so that
-//!   every part reader can be given a source other than a local file.
+//!   every part reader can be given a source other than a local file. The
+//!   other is the thread that writes the lines for the operator
+//!   ([`LineQueue`]): the crates that give one must share one queue, so that
+//!   the lines keep their order.
 //! - Protobuf or OTLP decoding. The raw columns of the span table hold OTLP
 //!   messages as bytes; core never parses them.
 //! - Parquet, the write-ahead log, the manifest, compaction policy, query
 //!   execution: each has its own crate.
 //! - Anything with only one user. A type moves here when a second crate needs
 //!   it.
+
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
 
 mod builder;
 mod columns;
@@ -59,6 +69,7 @@ mod error;
 mod hex;
 mod id;
 mod limits;
+mod lines;
 mod log;
 mod metric;
 mod origin;
@@ -79,6 +90,7 @@ pub use decoder::RecordDecoder;
 pub use error::{Error, Result};
 pub use id::{SpanId, TraceId};
 pub use limits::BatchLimits;
+pub use lines::{LineQueue, MAX_LINE, operator_lines};
 pub use log::{LogBatchBuilder, LogColumns, LogRecord, LogReserve};
 pub use metric::{
     MetricBatchBuilder, MetricColumns, MetricRecord, MetricReserve, metric_schema, points_schema,

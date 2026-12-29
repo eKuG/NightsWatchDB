@@ -1,48 +1,109 @@
 //! The `nightswatchdb` binary. See the README of this crate.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
+
 use nwdb_access::Access;
+use nwdb_core::{LineQueue, MAX_LINE, operator_lines, say};
 use nwdb_server::config::{Command, Config, HELP};
 use nwdb_server::{Server, ServerOptions};
+use std::backtrace::Backtrace;
+use std::fmt;
 use std::net::SocketAddr;
+use std::panic::PanicHookInfo;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
+/// How long the process waits at its end for the lines that are not written
+/// yet. Standard error that works needs far less; one that nobody reads must
+/// not hold the exit.
+const LAST_LINES: Duration = Duration::from_secs(2);
+
+/// Waits for the last lines when it is dropped.
+struct LastLines;
+
+impl Drop for LastLines {
+    fn drop(&mut self) {
+        operator_lines().flush(LAST_LINES);
+    }
+}
+
+/// Tells of a panic, much as the standard library does. Its own hook writes to
+/// standard error itself, and a thread that panics while nobody reads that
+/// would stay in the hook for good. The server goes on after a panic that it
+/// catches, for example one of the Parquet library in a damaged part.
+fn panicked(info: &PanicHookInfo<'_>) {
+    let lines = operator_lines();
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("<unnamed>");
+    // A panic can also end the process as soon as this returns, so the lines
+    // are waited for, but not behind others that nobody reads.
+    let mut wait = lines.flush(Duration::ZERO);
+    lines.say(format_args!("\nthread '{name}' {info}"));
+    wait = wait && lines.flush(LAST_LINES);
+    let rest = if std::env::var_os("RUST_BACKTRACE").is_some_and(|v| v != "0") {
+        format!("stack backtrace:\n{}", Backtrace::force_capture())
+    } else {
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace".to_owned()
+    };
+    // Line by line: a backtrace is longer than one line may be, and can have
+    // more of them than the queue takes.
+    let end = Instant::now() + LAST_LINES;
+    for line in rest.lines() {
+        lines.say(format_args!("{line}"));
+        wait = wait && lines.flush(end.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// Writes the answer to `--help` or `--version`, the only two texts for
+/// standard output.
+fn answer(text: fmt::Arguments<'_>) -> ExitCode {
+    static OUT: LazyLock<LineQueue> = LazyLock::new(|| LineQueue::new(Box::new(std::io::stdout())));
+    OUT.say(text);
+    OUT.flush(LAST_LINES);
+    ExitCode::SUCCESS
+}
+
+// The help text is given as one line.
+const _: () = assert!(HELP.len() <= MAX_LINE);
+
 fn main() -> ExitCode {
+    // The first value is dropped last: after the runtime, and also when this
+    // function panics.
+    let _last_lines = LastLines;
+    std::panic::set_hook(Box::new(panicked));
     let args = std::env::args_os().skip(1);
     let mut config = match nwdb_server::config::parse(args, |k| std::env::var_os(k)) {
         Ok(Command::Run(c)) => c,
-        Ok(Command::Help) => {
-            print!("{HELP}");
-            return ExitCode::SUCCESS;
-        }
+        Ok(Command::Help) => return answer(format_args!("{}", HELP.trim_end())),
         Ok(Command::Version) => {
-            println!("nightswatchdb {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            return answer(format_args!("nightswatchdb {}", env!("CARGO_PKG_VERSION")));
         }
         Err(e) => {
-            eprintln!("nightswatchdb: {e}\nTry --help.");
+            say!("nightswatchdb: {e}\nTry --help.");
             return ExitCode::from(2);
         }
     };
     if !cfg!(feature = "sql") && config.pg_addr.is_some() {
-        eprintln!(
-            "nightswatchdb: --pg-addr needs a build with the `sql` feature; this build has none"
-        );
+        say!("nightswatchdb: --pg-addr needs a build with the `sql` feature; this build has none");
         return ExitCode::from(2);
     }
     match start_rule(&config) {
-        Ok(Some(warning)) => eprintln!("nightswatchdb: {warning}"),
+        Ok(Some(warning)) => say!("nightswatchdb: {warning}"),
         Ok(None) => {}
         Err(e) => {
-            eprintln!("nightswatchdb: {e}");
+            say!("nightswatchdb: {e}");
             return ExitCode::from(2);
         }
     }
     let access = match Access::open(&config.access) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("nightswatchdb: {e}");
+            say!("nightswatchdb: {e}");
             return ExitCode::from(2);
         }
     };
@@ -54,7 +115,7 @@ fn main() -> ExitCode {
     {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("nightswatchdb: cannot start the runtime: {e}");
+            say!("nightswatchdb: cannot start the runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -212,7 +273,7 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     ) {
         (Ok(t), Ok(i)) => (t, i),
         _ => {
-            eprintln!("nightswatchdb: cannot install signal handlers");
+            say!("nightswatchdb: cannot install signal handlers");
             return ExitCode::FAILURE;
         }
     };
@@ -227,7 +288,7 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     options.engine.store = match nwdb_server::store::store_options(&config) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nightswatchdb: {e}");
+            say!("nightswatchdb: {e}");
             return ExitCode::from(2);
         }
     };
@@ -241,15 +302,15 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     if let Some(quiet) = config.compaction_quiet {
         options.engine.compaction.quiet = quiet;
     }
-    eprintln!("nightswatchdb: {}", nwdb_server::limits::raise_open_files());
-    eprintln!(
+    say!("nightswatchdb: {}", nwdb_server::limits::raise_open_files());
+    say!(
         "nightswatchdb {}: opening {}",
         env!("CARGO_PKG_VERSION"),
         config.data_dir.display()
     );
-    eprintln!("nightswatchdb: {}", access.describe());
+    say!("nightswatchdb: {}", access.describe());
     if let (Some(url), Some(store)) = (&config.object_store, &options.engine.store) {
-        eprintln!(
+        say!(
             "nightswatchdb: bucket mode on {}: at most {} bytes of parts on the local disk, \
              {} bytes of block cache{}",
             nwdb_server::store::redact_url(url),
@@ -273,9 +334,9 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
     let server = match started {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nightswatchdb: cannot start: {e}");
+            say!("nightswatchdb: cannot start: {e}");
             if e.to_string().contains("take_over") {
-                eprintln!(
+                say!(
                     "nightswatchdb: the bucket belongs to another writer. To take it over, \
                      stopping that writer at its next commit and losing what it \
                      acknowledged after its last flush, pass --take-over (or set \
@@ -283,21 +344,21 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
                 );
             }
             if e.to_string().contains("discard_local_log") {
-                eprintln!(
+                say!(
                     "nightswatchdb: this node was replaced by another writer. To delete its \
                      local log and parts and take the bucket back, pass --discard-local-log \
                      (a command-line flag only; no environment variable sets it)."
                 );
             }
             if e.to_string().contains("accept_lost_log") {
-                eprintln!(
+                say!(
                     "nightswatchdb: log files were lost. To start anyway and give up the \
                      records acknowledged since the last flush, pass --accept-lost-log \
                      (or set NWDB_ACCEPT_LOST_LOG=1)."
                 );
             }
             if e.to_string().to_lowercase().contains("too many open files") {
-                eprintln!(
+                say!(
                     "nightswatchdb: parts keep their files open (about 3 per metric part, \
                      8 per log part, 9 per span part). Raise the open-files limit of the \
                      process (`ulimit -n`, `LimitNOFILE=`, `--ulimit nofile=`) or shorten \
@@ -308,7 +369,7 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
         }
     };
     let s = server.engine().stats();
-    eprintln!(
+    say!(
         "recovered: {} parts, {} log records replayed, {} bytes buffered",
         s.parts,
         s.acked_lsn.saturating_sub(s.flushed_lsn),
@@ -319,7 +380,7 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
         .map(|a| pg::start(a, server.engine().clone(), access.clone()))
     {
         Some(Err(e)) => {
-            eprintln!("nightswatchdb: cannot start the PostgreSQL endpoint: {e}");
+            say!("nightswatchdb: cannot start the PostgreSQL endpoint: {e}");
             let _ = server.shutdown().await;
             return ExitCode::FAILURE;
         }
@@ -330,16 +391,16 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
         .as_ref()
         .map(|e| format!(", PostgreSQL on {}", e.addr))
         .unwrap_or_default();
-    eprintln!(
+    say!(
         "listening: OTLP gRPC on {}, HTTP API on {}{sql_note}",
         server.otlp_grpc_addr(),
         server.api_addr()
     );
 
     let fatal = tokio::select! {
-        _ = term.recv() => { eprintln!("SIGTERM received, shutting down"); false }
-        _ = int.recv() => { eprintln!("SIGINT received, shutting down"); false }
-        () = server.fatal() => { eprintln!("fatal engine error, shutting down"); true }
+        _ = term.recv() => { say!("SIGTERM received, shutting down"); false }
+        _ = int.recv() => { say!("SIGINT received, shutting down"); false }
+        () = server.fatal() => { say!("fatal engine error, shutting down"); true }
     };
     let mut failed = fatal;
     let fatal_error = if fatal {
@@ -364,21 +425,21 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
         _ = int.recv() => quit_now("second SIGINT received, exiting now"),
     };
     if let Err(e) = result {
-        eprintln!("error during shutdown: {e}");
+        say!("error during shutdown: {e}");
         failed = true;
     }
     if let Some(e) = fatal_error {
         // Last on purpose: this is what an operator reads first.
         if e.contains("another writer") {
-            eprintln!("nightswatchdb: another writer owns the bucket, stopping: {e}");
+            say!("nightswatchdb: another writer owns the bucket, stopping: {e}");
         } else {
-            eprintln!("nightswatchdb: stopped on a fatal engine error: {e}");
+            say!("nightswatchdb: stopped on a fatal engine error: {e}");
         }
     }
     if failed {
         ExitCode::FAILURE
     } else {
-        eprintln!("shut down cleanly");
+        say!("shut down cleanly");
         ExitCode::SUCCESS
     }
 }
@@ -386,7 +447,8 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
 /// Exits at once. Returning from `run` would wait for the engine's shutdown
 /// thread, which is what the sender of the signal does not want to wait for.
 fn quit_now(message: &str) -> ! {
-    eprintln!("{message}");
+    say!("{message}");
+    operator_lines().flush(LAST_LINES);
     std::process::exit(130)
 }
 

@@ -67,15 +67,9 @@ impl Credentials {
         self.0.len()
     }
 
-    /// The names, each once, in the order of the file.
-    pub(crate) fn names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = Vec::new();
-        for c in &self.0 {
-            if !names.contains(&c.name.as_str()) {
-                names.push(&c.name);
-            }
-        }
-        names
+    /// The name of each credential, in the order of the file.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|c| c.name.as_str())
     }
 
     /// The token of `NWDB_TOKEN`, with both rights.
