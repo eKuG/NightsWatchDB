@@ -1,21 +1,32 @@
 #!/bin/sh
-# End-to-end check of backup and restore as docs/BACKUP.md gives them: stop the
-# server, copy the data directory, compare checksums, start on the copy. It
-# builds the server and generator images, ingests a small hand-written set of
-# spans, logs, metric points and one annotation and a small profiles run of the
-# load generator, records the answers of fixed queries (HTTP API and psql), and
-# then checks that
-#   - a clean stop ends with exit code 0 and leaves a log without a record;
-#   - a copy of the volume has the checksums of the original, and a server on it
-#     starts with no flag, replays nothing and answers every query as recorded,
-#     and so does the original when it is started again;
+# End-to-end check of backup and restore. It runs the command blocks of
+# docs/BACKUP.md, which it takes from the page, so the page and what is tested
+# are one text: only the names of the container, the volumes and the image are
+# replaced, and the container that a block makes gets a name. It builds the
+# server and generator images, ingests a small hand-written set of spans, logs,
+# metric points and one annotation and a small profiles run of the load
+# generator, records the answers of fixed queries (HTTP API and psql), and then
+# checks that
+#   - the page's block for a container stops the server cleanly, copies its volume
+#     into a directory of the host and starts the server again; the page's block
+#     for the restore fills a new volume, and a server on it starts with no flag,
+#     replays nothing and answers every query as recorded, and so does the
+#     original;
+#   - the page's two blocks for a host do the same in a container that plays the
+#     host, where pidof stands in for pgrep, which the image does not have;
+#   - a stop that fails, or another container on the volume, ends the block with
+#     nothing copied;
 #   - a copy of a server that was killed with an acknowledged trace in its log
 #     starts with no flag, replays the log and answers as recorded before the
 #     kill;
 #   - a copy without wal/, without one part directory, with one Parquet file a
 #     byte short and without manifest/ is refused with exit code 1, a message
 #     that says why, and no change to the copy; the one without wal/ starts with
-#     --accept-lost-log and answers as recorded;
+#     --accept-lost-log and answers as recorded; a copy whose log ends too early
+#     is refused with no change outside wal/;
+#   - an empty directory, and an empty bucket, start as a new database whose
+#     statistics say so; a start deletes a part directory that the manifest does
+#     not name;
 #   - in bucket mode (a bucket that is a directory) copies of the bucket and of
 #     the data directory start with no flag and answer as recorded; a copy of the
 #     bucket with an empty data directory is refused without --take-over and
@@ -24,8 +35,8 @@
 # query about a trace that does not exist. Compaction is off in every server, so
 # that the parts do not change under the checks.
 #
-# Everything the script creates (containers, network, volumes) is removed on
-# exit; the images stay. See scripts/README.md.
+# Everything the script creates (containers, network, volumes, directory) is
+# removed on exit; the images stay. See scripts/README.md.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,6 +46,8 @@ PSQL_IMAGE=postgres:17-alpine
 COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.166.0
 NAME=nwdb-backup-$$
 COLL=$NAME-collector
+HOST=$NAME-host
+PAGE=$ROOT/docs/BACKUP.md
 DATA=/var/lib/nightswatchdb
 OUT=$(mktemp -d)
 
@@ -47,16 +60,53 @@ P2=$((T + 120000000000))
 SPAN_AT=$((T + 1000000000))
 TR="from=$T&to=$TE"
 
-cleanup() {
+# remove: the containers, volumes and network of this name; fails without a
+# network.
+remove() {
   ids=$(docker ps -aq --filter "name=$NAME-" 2>/dev/null || true)
   [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1 || true
-  docker network rm "$NAME" >/dev/null 2>&1 || true
   vols=$(docker volume ls -q --filter "name=$NAME-" 2>/dev/null || true)
   [ -z "$vols" ] || docker volume rm $vols >/dev/null 2>&1 || true
+  docker network rm "$NAME" >/dev/null 2>&1
+}
+cleanup() {
+  trap '' INT TERM HUP
+  remove || true
+  # On Linux the files of the backup belong to root and to the server's user.
+  [ ! -e "$OUT/backup" ] || docker run --rm --name "$NAME-rm" -v "$OUT":/out --entrypoint rm "$PSQL_IMAGE" \
+    -rf /out/backup >/dev/null 2>&1 || true
   rm -rf "$OUT"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+
+# named NAME: the full name of a container that is about to be created. The file
+# keeps it for settled.
+named() { echo "$NAME-$1" | tee "$OUT/last"; }
+
+# settled: removes what there is, and succeeds when nothing more will come. Docker
+# goes on creating a container or a network when its command is stopped. It lists
+# a container only when that is done but takes the name at the start, so once the
+# name of the last one can be had, none is on its way. A network has no such sign:
+# it has to have been there.
+settled() {
+  last=$(cat "$OUT/last" 2>/dev/null || true)
+  if remove; then net=0; else net=1; fi
+  case $last in
+    '') return 0 ;;
+    "$NAME") return "$net" ;;
+    *) docker create --name "$last" "$PSQL_IMAGE" >/dev/null 2>&1 ;;
+  esac
+}
+interrupted() {
+  trap '' INT TERM HUP
+  i=0
+  until settled || [ "$i" -ge 30 ]; do
+    i=$((i + 1))
+    sleep 1
+  done
+  exit 130
+}
+trap interrupted INT TERM HUP
 
 fail() {
   echo "FAIL: $*" >&2
@@ -64,10 +114,14 @@ fail() {
     echo "--- last log lines of $(docker inspect -f '{{.Name}}' "$c")" >&2
     docker logs --tail 8 "$c" >&2 2>&1 || true
   done
+  docker exec "$HOST" sh -c 'tail -n 8 /tmp/*.log' >&2 2>/dev/null || true
   exit 1
 }
 
 # --- helpers ---------------------------------------------------------------------
+
+# A server that accepts a request and never answers must not hold the run.
+curl() { command curl -m 60 "$@"; }
 
 N=0
 BAD=0
@@ -96,21 +150,21 @@ jnum() {
 
 # sq SERVER STATEMENT: the rows, joined with commas (NULL is an empty field).
 sq() {
-  r=$(docker run --rm --name "$NAME-psql" --network "$NAME" -e PGCONNECT_TIMEOUT=10 "$PSQL_IMAGE" \
+  r=$(docker run --rm --name "$(named psql)" --network "$NAME" -e PGCONNECT_TIMEOUT=10 "$PSQL_IMAGE" \
     psql -h "$1" -p 4322 -U any -d nwdb -X -A -t -v ON_ERROR_STOP=1 -c "$2") || fail "psql failed: $2"
   printf '%s' "$r" | tr '\n' ','
 }
 
 # up CONTAINER VOLUME ARGS...: a server on the volume, in bucket mode when STORE
-# names a volume that holds the bucket. A server that is expected to refuse to
+# names a volume that holds the bucket. CONTAINER begins with NAME. A server that is expected to refuse to
 # start is not waited for (see ready).
 STORE=
 up() {
   cn=$1
   vol=$2
   shift 2
-  docker run -d --name "$cn" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
-    -v "$vol":$DATA ${STORE:+-v "$STORE":/store} -p 127.0.0.1::4320 "$SERVER_IMAGE" \
+  docker run -d --name "$(named "${cn#"$NAME-"}")" --network "$NAME" --cpus 2 --memory 1g -e NWDB_NO_AUTH=1 \
+    -v "$vol":$DATA ${STORE:+-v "$STORE":/store} -p 127.0.0.1::4320 "$SERVER_ID" \
     --no-compaction ${STORE:+--object-store file:///store} "$@" >/dev/null
 }
 
@@ -160,25 +214,31 @@ wait_flushed() {
 
 # in_volume VOLUME COMMAND: runs a shell command as root, inside the volume.
 in_volume() {
-  docker run --rm --name "$NAME-helper" --user 0 --entrypoint sh -v "$1":/v -w /v "$SERVER_IMAGE" -ec "$2"
+  docker run --rm --name "$(named helper)" --user 0 --entrypoint sh -v "$1":/v -w /v "$SERVER_ID" -ec "$2"
 }
 
 # copy FROM TO: every file of one volume into another, which must be empty: the
 # files of two databases in one directory are not the backup of either.
 copy() {
-  docker run --rm --name "$NAME-helper" --user 0 --entrypoint sh -v "$1":/from:ro -v "$2":/to "$SERVER_IMAGE" \
+  docker run --rm --name "$(named helper)" --user 0 --entrypoint sh -v "$1":/from:ro -v "$2":/to "$SERVER_ID" \
     -ec '[ -z "$(ls -A /to)" ]; cp -a /from/. /to/' || fail "copying $1 to $2 failed, or $2 is not empty"
 }
 
 # sums VOLUME: the checksum of every file, sorted by name.
 sums() { in_volume "$1" 'find . -type f -exec sha256sum {} + | sort -k 2'; }
 
+# tree VOLUME: those, and the type, mode, owner and link target of everything.
+tree() {
+  sums "$1"
+  in_volume "$1" 'find . -printf "%y %m %U:%G %p %l\n" | sort'
+}
+
 # --- the data ----------------------------------------------------------------------
 
 # The server takes OTLP over gRPC only. A Collector takes JSON over HTTP from
 # curl and forwards it, unchanged and without a queue, to the server.
 start_collector() {
-  docker run -d --name "$COLL" --network "$NAME" -p 127.0.0.1::4318 "$COLLECTOR_IMAGE" --config "yaml:
+  docker run -d --name "$(named collector)" --network "$NAME" -p 127.0.0.1::4318 "$COLLECTOR_IMAGE" --config "yaml:
 receivers:
   otlp:
     protocols:
@@ -270,22 +330,27 @@ late_trace() {
 }
 late_traces() { for t in "$@"; do late_trace "$t"; done; }
 
+# annotate NAME: an annotation of trace 1 in the server at API. Its time is fixed,
+# so that it is the same on every server (the default is the time of the request).
+annotate() {
+  code=$(curl -sS -o "$OUT/reply" -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "{\"annotations\":[{\"trace_id\":\"$(printf '%032x' 1)\",\"name\":\"$1\",\"source\":\"judge\",\"time_ns\":$SPAN_AT,\"value\":0.9,\"label\":\"good\"}]}" \
+    "http://$API/api/v1/annotations") || fail "annotating failed"
+  [ "$code" = 200 ] || fail "annotating: status $code: $(cat "$OUT/reply")"
+  [ "$(has "$(cat "$OUT/reply")" '"accepted":1')" = yes ] || fail "annotating: $(cat "$OUT/reply")"
+}
+
 # load SERVER: all kinds of data in parts, and two more traces. Those are in the
 # buffer when load returns.
 load() {
   with_collector "$1" send_set1
   # The generator sends straight to the server. Its times start at T and its ids
   # come from its seed, so every server gets the same data.
-  docker run --rm --name "$NAME-gen" --network "$NAME" "$GEN_IMAGE" --profiles --profiles-requests 1 \
-    --profiles-samples 20 --profiles-bad=false --otlp-endpoint "$1:4317" >/dev/null 2>"$OUT/gen.err" ||
+  docker run --rm --name "$(named gen)" --network "$NAME" "$GEN_ID" --profiles --profiles-requests 1 \
+    --profiles-samples 20 --profiles-bad=false --start 2026-01-01T00:00:00Z --seed 1 \
+    --otlp-endpoint "$1:4317" >/dev/null 2>"$OUT/gen.err" ||
     { cat "$OUT/gen.err" >&2; fail "sending profiles failed"; }
-  # The annotation's time is fixed, so that it is the same on every server (the
-  # default is the time of the request).
-  code=$(curl -sS -o "$OUT/reply" -w '%{http_code}' -H 'Content-Type: application/json' \
-    -d "{\"annotations\":[{\"trace_id\":\"$(printf '%032x' 1)\",\"name\":\"quality\",\"source\":\"judge\",\"time_ns\":$SPAN_AT,\"value\":0.9,\"label\":\"good\"}]}" \
-    "http://$API/api/v1/annotations") || fail "annotating failed"
-  [ "$code" = 200 ] || fail "annotating: status $code: $(cat "$OUT/reply")"
-  [ "$(has "$(cat "$OUT/reply")" '"accepted":1')" = yes ] || fail "annotating: $(cat "$OUT/reply")"
+  annotate quality
   wait_flushed
   with_collector "$1" late_traces 4 5
 }
@@ -372,13 +437,15 @@ same_answers() {
   done
 }
 
-# full LABEL DIR: the recorded answers are about all the data that was sent, so
-# that equal answers are not equal because they are empty.
+# full LABEL DIR TRACES: the recorded answers are about all the data that was
+# sent, so that equal answers are not equal because they are empty.
 full() {
-  check "$1: the recorded trace list holds the five traces" "$(grep -o '"trace_id"' "$2/3" | wc -l | tr -d ' ')" 5
+  check "$1: the recorded trace list holds every trace" "$(grep -o '"trace_id"' "$2/3" | wc -l | tr -d ' ')" "$3"
   check "$1: the recorded search for refund finds two spans" "$(grep -o '"span_id"' "$2/7" | wc -l | tr -d ' ')" 2
+  check "$1: the recorded log list holds three records" "$(grep -o '"severity_text"' "$2/11" | wc -l | tr -d ' ')" 3
   check "$1: the recorded metric names are two" "$(grep -o '"name"' "$2/14" | wc -l | tr -d ' ')" 2
-  check "$1: the recorded flame graph has rows" "$(has "$(cat "$2/19")" '"rows":0,')" no
+  check "$1: the recorded flame graph has rows" "$(grep -c '"rows":[1-9]' "$2/19")" 1
+  [ -e "$2/101" ] || return 0
   check "$1: the recorded counts of spans, logs, points, annotations and profile samples" \
     "$(for f in 101 103 105 106 108; do tail -n 1 "$2/$f"; done | tr '\n' ' ')" '7 3 5 1 160 '
 }
@@ -401,13 +468,14 @@ starts() {
   rm -rf "$OUT/now"
   snapshot "$OUT/now" $sql
   same_answers "$what" "$rec" "$OUT/now"
+  check "$what: the statistics say that this is no new database" "$([ "$(jnum "$(stats)" acked_lsn)" -gt 0 ] && echo yes || echo no)" yes
 }
 
-# refused LABEL VOLUME STATE NEEDLE: a server on the volume says why it does not
-# start, exits, and leaves the files of the volume as they are.
+# refused LABEL VOLUME NEEDLE [DIR]: a server on the volume says why it does not
+# start, exits, and leaves the volume as it is, except for the files of DIR.
 refused() {
   srv=$NAME-server-refused
-  sums "$2" > "$OUT/before"
+  tree "$2" | grep -v " \./${4:-nothing}/" > "$OUT/before"
   up "$srv" "$2"
   i=0
   while [ "$(docker inspect -f '{{.State.Running}}' "$srv")" = true ] &&
@@ -421,8 +489,10 @@ refused() {
   check "$1: its last lines have: $3" "$(has "$(logs_tail "$srv" 3)" "$3")" yes
   check "$1: it never said it was listening" "$(has "$(docker logs "$srv" 2>&1)" 'listening:')" no
   docker rm -f -v "$srv" >/dev/null
-  sums "$2" > "$OUT/after"
-  check "$1: the refused start changed no file" "$(cmp -s "$OUT/before" "$OUT/after" && echo same || echo changed)" same
+  tree "$2" | grep -v " \./${4:-nothing}/" > "$OUT/after"
+  same=same
+  cmp -s "$OUT/before" "$OUT/after" || { same=changed; diff "$OUT/before" "$OUT/after" | head -n 6; }
+  check "$1: the refused start changed nothing${4:+ outside $4/}" "$same" same
 }
 
 # stopped LABEL CONTAINER VOLUME: a clean stop, and what it leaves.
@@ -442,35 +512,121 @@ copied() {
     "$(cmp -s "$OUT/from" "$OUT/to" && [ -s "$OUT/to" ] && echo equal || echo different)" equal
 }
 
+# --- the command blocks of the page ------------------------------------------------
+
+# block NAME [CONTAINER]: writes the block that follows the line
+# "<!-- block: NAME -->" of the page to a file. Its names, which are whole words,
+# become those of this run, and the container it makes gets a name, so that it can
+# be removed after an interrupt.
+block() {
+  w='[^-_./[:alnum:]]'
+  awk -v mark="<!-- block: $1 -->" '
+    $0 == mark { on = 1; next }
+    on == 1 && $0 == "```sh" { on = 2; next }
+    on == 2 && $0 == "```" { exit }
+    on == 2' "$PAGE" > "$OUT/page"
+  [ -s "$OUT/page" ] || fail "docs/BACKUP.md has no block \"$1\""
+  [ -n "${2:-}" ] || return 0
+  sed -E "s,(^|$w)nwdb($w|\$),\\1$2\\2,g; s,(^|$w)nwdb-data($w|\$),\\1$VA\\2,g
+    s,(^|$w)nwdb-restored($w|\$),\\1$VB\\2,g; s,(^|$w)nightswatchdb($w|\$),\\1$SERVER_ID\\2,g
+    s,docker run --rm ,&--name $(named page) ," "$OUT/page" > "$OUT/block"
+  # A name of the page that is still there would be a container or a volume of
+  # somebody else.
+  ! sed "s,$NAME,,g" "$OUT/block" | grep -E 'nwdb|nightswatchdb' || fail "a name in the block \"$1\" was not replaced"
+}
+
+# run_block NAME CONTAINER: runs such a block in the directory of this run and
+# keeps what it says.
+run_block() {
+  block "$1" "$2"
+  (cd "$OUT" && sh ./block) > "$OUT/said" 2>&1 || true
+  sed 's/^/  | /' "$OUT/said"
+}
+
+# on_host USER NAME: the same for a block for a host, as it is on the page.
+on_host() {
+  block "$2"
+  { echo 'pgrep() { pidof "$2"; }'; cat "$OUT/page"; } | docker exec -i -u "$1" "$HOST" sh > "$OUT/said" 2>&1 || true
+  sed 's/^/  | /' "$OUT/said"
+}
+
+# said TEXT: whether the block said that; said_line TEXT: as a whole line.
+said() { has "$(cat "$OUT/said")" "$1"; }
+said_line() { grep -q -x -e "$1" "$OUT/said" && echo yes || echo no; }
+
+# host_server DIR LOG: a server on the container that plays the host, as a process
+# of the server's user.
+host_server() {
+  docker exec -d -u 10001 "$HOST" sh -c 'exec nightswatchdb --data-dir "$1" --api-addr 0.0.0.0:4320 \
+    --no-compaction > "/tmp/$2" 2>&1' sh "$1" "$2"
+  ready "$HOST"
+}
+
 # --- start -------------------------------------------------------------------------
 
 echo "== building the server and generator images"
-docker build -q -t "$SERVER_IMAGE" "$ROOT" >/dev/null
-docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen" >/dev/null
-docker image inspect "$PSQL_IMAGE" >/dev/null 2>&1 || docker pull -q "$PSQL_IMAGE" >/dev/null
-docker image inspect "$COLLECTOR_IMAGE" >/dev/null 2>&1 || docker pull -q "$COLLECTOR_IMAGE" >/dev/null
+for i in "$PSQL_IMAGE" "$COLLECTOR_IMAGE"; do
+  docker image inspect "$i" >/dev/null 2>&1 || docker pull -q "$i" >/dev/null
+done
+# The images are run by id, so every container of a run comes from one build.
+# A build of another tree under the same tag during the run can still remove the
+# image (the containerd image store does that): run one tree's checks at a time.
+SERVER_ID=$(docker build -q -t "$SERVER_IMAGE" "$ROOT")
+GEN_ID=$(docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen")
+# A run that was killed could not remove its things, and its process id comes
+# back some day.
+remove || true
+echo "$NAME" > "$OUT/last"
 docker network create "$NAME" >/dev/null
+for b in "host backup" "host restore" "container backup" "container restore"; do block "$b"; done
+check "the page has no command block beside the four that are run here" "$(grep -c '^ *```' "$PAGE")" 8
 
-echo "== the original: ingest, flush, record, stop"
+echo "== the original: ingest, flush, record"
 S1=$NAME-server1
 VA=$NAME-a
+VB=$NAME-b
 up "$S1" "$VA"
 ready "$S1"
 load "$S1"
 snapshot "$OUT/rec1" "$S1"
-full "the original" "$OUT/rec1"
-stopped "the clean stop" "$S1" "$VA"
+full "the original" "$OUT/rec1" 5
 
-echo "== the copy, and the damaged copies made from it"
-VB=$NAME-b
-copied "the backup" "$VA" "$VB"
-for v in no-wal no-part short no-manifest; do
-  copy "$VB" "$NAME-$v"
+echo "== the page's backup of a container that cannot be stopped, and of a volume that another one has"
+docker run -d --init --name "$(named other)" --entrypoint sleep "$SERVER_ID" 600 >/dev/null
+for c in nobody other; do
+  run_block "container backup" "$NAME-$c"
+  check "the container $c: the block says that nothing was copied" "$(said 'nothing was copied')" yes
+  check "the container $c: it does not say that it copied" "$(said_line copied)" no
+  rmdir "$OUT/backup" || fail "the block copied something"
+done
+check "the original was running all the time" "$(state "$S1")" 'running 0'
+
+echo "== the page's backup and restore of a container"
+run_block "container backup" "$S1"
+check "the backup: the block says that it copied" "$(said_line copied)" yes
+check "the backup: the stop was clean" "$(said 'not a clean stop')" no
+check "the backup: the server said that it shut down cleanly" "$(docker logs "$S1" 2>&1 | grep -c -x 'shut down cleanly')" 1
+run_block "container restore" "$S1"
+check "the restore: the block says that it restored" "$(said_line restored)" yes
+sums "$VB" > "$OUT/to"
+LC_ALL=C sort -k 2 "$OUT/backup/SHA256SUMS" > "$OUT/from"
+check "the restore: the volume holds the files of the list and no other ($(wc -l < "$OUT/from" | tr -d ' ') files)" \
+  "$(cmp -s "$OUT/from" "$OUT/to" && [ -s "$OUT/to" ] && echo equal || echo different)" equal
+check "the restore: the log is one file of 20 bytes, which is no record" "$(in_volume "$VB" "find wal -type f -printf '%s '")" '20 '
+run_block "container restore" "$S1"
+check "the restore into a volume that is not empty: the block refuses" "$(said_line 'the volume is not empty')" yes
+check "the restore into a volume that is not empty: it does not say that it restored" "$(said_line restored)" no
+
+echo "== the damaged copies made from it"
+VH=$NAME-h
+for v in "$VH" "$NAME-no-wal" "$NAME-no-part" "$NAME-short" "$NAME-no-manifest" "$NAME-stranger"; do
+  copy "$VB" "$v"
 done
 in_volume "$NAME-no-wal" 'rm -r wal'
 in_volume "$NAME-no-part" 'rm -r "parts/$(ls parts | head -n 1)"'
 in_volume "$NAME-short" 'truncate -s -1 "$(find parts -name "*.parquet" | sort | head -n 1)"'
 in_volume "$NAME-no-manifest" 'rm -r manifest'
+in_volume "$NAME-stranger" 'cp -a "parts/$(ls parts | head -n 1)" parts/00000000000000009999'
 
 echo "== the restore"
 check "the restore: files that do not belong to the server's user" "$(in_volume "$VB" 'find . ! -uid 10001 | wc -l')" 0
@@ -479,8 +635,37 @@ starts "the restore" "$S2" "$VB" "$OUT/rec1"
 check "the restore: the log records replayed" "$(replayed "$S2")" 0
 docker rm -f -v "$S2" >/dev/null
 
-echo "== the original again"
-docker start "$S1" >/dev/null
+echo "== the page's backup and restore on a host"
+docker run -d --name "$(named host)" --network "$NAME" --cpus 2 --memory 1g --user 0 -e NWDB_NO_AUTH=1 \
+  -v "$VH":$DATA -p 127.0.0.1::4320 --entrypoint sleep "$SERVER_ID" infinity >/dev/null
+docker exec "$HOST" mkdir -m 1777 /backup
+host_server $DATA first.log
+# One record that is only in the log and in memory: a copy made before the server
+# has ended would hold it in its log.
+annotate late
+snapshot "$OUT/rec-host"
+full "the host" "$OUT/rec-host" 5
+on_host 65534 "host backup"
+check "a user who may not stop the server: the block says that nothing was copied" "$(said 'nothing was copied')" yes
+check "a user who may not stop the server: it does not say that it copied" "$(said_line copied)" no
+docker exec "$HOST" rmdir /backup/nwdb-1 || fail "the block copied something"
+ready "$HOST"
+on_host 0 "host backup"
+check "the backup on a host: the block says that it copied" "$(said_line copied)" yes
+check "the backup on a host: the server's last line" "$(docker exec "$HOST" tail -n 1 /tmp/first.log)" 'shut down cleanly'
+on_host 0 "host restore"
+check "the restore on a host: the block says that it restored" "$(said_line restored)" yes
+check "the restore on a host: files that do not belong to the server's user" \
+  "$(docker exec "$HOST" sh -c "find $DATA-restored ! -uid 10001 | wc -l")" 0
+host_server $DATA-restored second.log
+echo "  ($(docker exec "$HOST" grep '^recovered:' /tmp/second.log))"
+check "the restore on a host: no log record is replayed" \
+  "$(has "$(docker exec "$HOST" cat /tmp/second.log)" ' parts, 0 log records replayed')" yes
+snapshot "$OUT/now-host"
+same_answers "the restore on a host" "$OUT/rec-host" "$OUT/now-host"
+docker rm -f -v "$HOST" >/dev/null
+
+echo "== the original, which the block started again"
 ready "$S1"
 snapshot "$OUT/now1" "$S1"
 same_answers "the original, started again" "$OUT/rec1" "$OUT/now1"
@@ -495,12 +680,19 @@ docker kill -s KILL "$S1" >/dev/null
 docker wait "$S1" >/dev/null
 [ "$(jnum "$st" acked_lsn)" -gt "$(jnum "$st" flushed_lsn)" ] ||
   fail "the last trace was flushed before the kill, so this run cannot check a copy with a log; run it again: $st"
-check "the kill: the recorded trace list holds the new trace" "$(grep -o '"trace_id"' "$OUT/rec2/3" | wc -l | tr -d ' ')" 6
+full "the kill" "$OUT/rec2" 6
 check "the kill: the server did not stop by itself" "$(state "$S1")" 'exited 137'
 copied "the copy after the kill" "$VA" "$NAME-killed"
 S3=$NAME-server3
 starts "the copy after the kill" "$S3" "$NAME-killed" "$OUT/rec2"
+[ "$(replayed "$S3")" -ge 1 ] || echo "  (if the flush timer fired just before the kill, this run cannot check it; run it again)"
 check "the copy after the kill: at least one log record is replayed" "$([ "$(replayed "$S3")" -ge 1 ] && echo yes || echo no)" yes
+# The state after the next flush with the log from before it, whose last record is
+# cut: the log ends before what is in parts.
+docker stop -t 60 "$S3" >/dev/null
+copy "$NAME-killed" "$NAME-old-log"
+docker run --rm --name "$(named helper)" --user 0 --entrypoint sh -v "$VA":/from:ro -v "$NAME-old-log":/v -w /v "$SERVER_ID" \
+  -ec 'rm -r wal; cp -a /from/wal .; truncate -s -1 "$(find wal -type f | sort | tail -n 1)"'
 docker rm -f -v "$S3" "$S1" >/dev/null
 
 echo "== copies that must be refused"
@@ -511,6 +703,28 @@ docker rm -f -v "$S4" >/dev/null
 refused "a copy without one part directory" "$NAME-no-part" 'file is missing from the part'
 refused "a copy with a Parquet file one byte short" "$NAME-short" 'spans.parquet: file has'
 refused "a copy without manifest/" "$NAME-no-manifest" 'holds part directories but no manifest'
+log_bytes() { in_volume "$NAME-old-log" 'cat wal/* | wc -c'; }
+was=$(log_bytes)
+refused "a copy whose log ends too early" "$NAME-old-log" --accept-lost-log wal
+check "a copy whose log ends too early: the refused start cut the log, as the page says" \
+  "$([ "$(log_bytes)" -lt "$was" ] && echo yes || echo no)" yes
+
+echo "== starts that lose data and do not say so"
+S8=$NAME-server8
+up "$S8" "$NAME-stranger"
+ready "$S8"
+check "a part directory that the manifest does not name is deleted" "$(in_volume "$NAME-stranger" 'ls parts | grep -c 9999 || true')" 0
+docker rm -f -v "$S8" >/dev/null
+in_volume "$NAME-empty-store" 'chown 10001 .'
+for STORE in '' "$NAME-empty-store"; do
+  up "$S8" "$NAME-empty${STORE:+-node}" ${STORE:+--take-over}
+  ready "$S8"
+  what="an empty directory${STORE:+ and an empty bucket, with --take-over}"
+  check "$what: it starts and has recovered nothing" "$(docker logs "$S8" 2>&1 | grep '^recovered:')" \
+    'recovered: 0 parts, 0 log records replayed, 0 bytes buffered'
+  check "$what: the statistics say that nothing was ever stored" "$(jnum "$(stats)" acked_lsn)" 0
+  docker rm -f -v "$S8" >/dev/null
+done
 
 echo "== bucket mode, with a directory as the bucket"
 STORE=$NAME-store
@@ -520,7 +734,7 @@ up "$S5" "$NAME-node"
 ready "$S5"
 load "$S5"
 snapshot "$OUT/rec3" "$S5"
-full "bucket mode" "$OUT/rec3"
+full "bucket mode" "$OUT/rec3" 5
 stopped "bucket mode, the clean stop" "$S5" "$NAME-node"
 copied "the backup of the bucket" "$STORE" "$NAME-store2"
 copied "a second one" "$STORE" "$NAME-store3"
@@ -533,10 +747,10 @@ starts "bucket mode, the restore of both" "$S6" "$NAME-node2" "$OUT/rec3"
 docker rm -f -v "$S6" >/dev/null
 
 STORE=$NAME-store3
-sums "$STORE" > "$OUT/store"
+tree "$STORE" > "$OUT/store"
 docker volume create "$NAME-node3" >/dev/null
 refused "the bucket alone" "$NAME-node3" --take-over
-sums "$STORE" > "$OUT/store-after"
+tree "$STORE" > "$OUT/store-after"
 check "the bucket alone: the refused start changed nothing in the bucket" "$(cmp -s "$OUT/store" "$OUT/store-after" && echo same || echo changed)" same
 S7=$NAME-server7
 starts "the bucket alone, with --take-over" "$S7" "$NAME-node3" "$OUT/rec3" --take-over

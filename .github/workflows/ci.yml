@@ -122,9 +122,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: sh scripts/access-check.sh
 
-  # Builds the container image and runs the procedure of docs/BACKUP.md: a clean
-  # stop, a copy with equal checksums, a start on the copy with the same answers.
-  # Then the copies that must be refused, and bucket mode.
+  # Builds the container image and runs the command blocks of docs/BACKUP.md,
+  # taken from the page: stop, copy, compare, restore, for a container and, in a
+  # container that plays the host, for a server without one. The restored servers
+  # must give the same answers. Then the copies that must be refused, and bucket
+  # mode with a directory as the bucket.
   backup:
     runs-on: ubuntu-latest
     timeout-minutes: 45
