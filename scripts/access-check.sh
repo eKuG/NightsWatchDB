@@ -15,8 +15,10 @@
 # The certificates and the four tokens are made for each run, in a temporary
 # directory. No token is printed, and none is an argument of a command, because
 # everybody on a machine can list those: tokens go through files and the
-# environment. Everything the script creates (containers, network, directory)
-# is removed on exit; the images stay. See scripts/README.md.
+# environment. The environment of a container is part of its configuration, so
+# whoever may use Docker can read these tokens with `docker inspect` as long as
+# the container exists. Everything the script creates (containers, network,
+# directory) is removed on exit; the images stay. See scripts/README.md.
 set -eu
 umask 022
 
@@ -31,23 +33,47 @@ COLL=$NAME-collector
 OUT=$(mktemp -d)
 START=$(date +%s)
 
-cleanup() {
-  trap '' INT TERM HUP
+# remove: the containers and the network of this name; fails without a network.
+remove() {
   ids=$(docker ps -aq --filter "name=$NAME-" 2>/dev/null || true)
   [ -z "$ids" ] || docker rm -f -v $ids >/dev/null 2>&1 || true
-  docker network rm "$NAME" >/dev/null 2>&1 || true
+  docker network rm "$NAME" >/dev/null 2>&1
+}
+cleanup() {
+  trap '' INT TERM HUP
+  remove || true
   rm -rf "$OUT"
 }
 trap cleanup EXIT
-# Docker goes on creating a container when its command is stopped, so the
-# clean-up waits a little for it to show up.
-trap 'sleep 2; exit 130' INT TERM HUP
 
-# fail MESSAGE: ends the run with the last lines of the server's log, without
-# those that hold a token (part G looks for them).
+# named NAME: the full name of a container that is about to be created. The file
+# keeps it for settled.
+named() { echo "$NAME-$1" | tee "$OUT/last"; }
+
+# settled: removes what there is, and prints yes when nothing more will come.
+# Docker goes on creating a container or a network when its command is stopped.
+# It lists a container only when that is done but takes the name at the start, so
+# once the name of the last one can be had, none is on its way. A network has no
+# such sign: it has to have been there.
+settled() {
+  last=$(cat "$OUT/last" 2>/dev/null || true)
+  if remove; then net=yes; else net=no; fi
+  case $last in
+    '') echo yes ;;
+    "$NAME") echo "$net" ;;
+    *) docker create --name "$last" "$PSQL_IMAGE" >/dev/null 2>&1 && echo yes || echo no ;;
+  esac
+}
+trap 'trap "" INT TERM HUP; poll 30 yes settled >/dev/null; exit 130' INT TERM HUP
+
+# clean: its input without the lines that hold a token (part G looks for them).
+# What a client or the server wrote is printed through it.
+clean() { grep -v -F -f "$OUT/all-tokens" || true; }
+
+# fail MESSAGE: ends the run with the last lines of the server's log.
 fail() {
   echo "FAIL: $*" >&2
-  docker logs "$SERVER" 2>&1 | tail -n 20 | grep -v -F -f "$OUT/all-tokens" >&2 || true
+  docker logs "$SERVER" 2>&1 | tail -n 20 | clean >&2
   exit 1
 }
 
@@ -171,7 +197,7 @@ credential() { printf '%s %s %s\n' "$1" "$2" "$(token "$1")"; }
 # seen DIR: waits until a container reads the same content in DIR as the host.
 # Docker Desktop may share a new file late.
 seen() {
-  docker run --rm --name "$NAME-seen" -v "$OUT/$1":/seen:ro --entrypoint sh "$PSQL_IMAGE" -c '
+  docker run --rm --name "$(named seen)" -v "$OUT/$1":/seen:ro --entrypoint sh "$PSQL_IMAGE" -c '
     i=0
     until [ "$(cat /seen/* | cksum)" = "$1" ]; do
       i=$((i + 1))
@@ -189,7 +215,13 @@ for t in ingest read one two; do
   openssl rand -hex 32 >"$OUT/$t.token"
   printf 'Authorization: Bearer %s\n' "$(token "$t")" >"$OUT/$t.header"
 done
-cat "$OUT/ingest.token" "$OUT/read.token" "$OUT/one.token" "$OUT/two.token" >"$OUT/all-tokens"
+# What is looked for in logs: each token as it is and as Basic sends it, which is
+# how curl sends the one in read.basic.
+for t in ingest read one two; do
+  token "$t"
+  printf 'any:%s' "$(token "$t")" | openssl base64 -A
+  echo
+done >"$OUT/all-tokens"
 printf 'user = "any:%s"\n' "$(token read)" >"$OUT/read.basic"
 { credential ingest ingest && credential read read; } >"$OUT/common"
 { cat "$OUT/common" && credential one ingest,read; } >"$OUT/credentials.1"
@@ -227,9 +259,15 @@ echo "== building images"
 for i in "$PSQL_IMAGE" "$COLLECTOR_IMAGE"; do
   docker image inspect "$i" >/dev/null 2>&1 || docker pull -q "$i" >/dev/null
 done
-# The images are run by id: another build may move the tag during the run.
+# The images are run by id, so every container of a run comes from one build.
+# A build of another tree under the same tag during the run can still remove the
+# image (the containerd image store does that): run one tree's checks at a time.
 SERVER_ID=$(docker build -q -t "$SERVER_IMAGE" "$ROOT")
 GEN_ID=$(docker build -q -t "$GEN_IMAGE" "$ROOT/bench/tracegen")
+# A run that was killed could not remove its things, and its process id comes
+# back some day.
+remove || true
+echo "$NAME" >"$OUT/last"
 docker network create "$NAME" >/dev/null
 for d in server client bad; do seen "$d"; done
 START=$(date +%s)
@@ -242,7 +280,7 @@ part A "the start"
 # name that this part uses for its servers.
 start() {
   docker rm -f -v "$NAME-start" >/dev/null 2>&1 || true
-  docker run -d --name "$NAME-start" --network "$NAME" -v "$OUT/bad":/access:ro "$@" "$SERVER_ID" >/dev/null
+  docker run -d --name "$(named start)" --network "$NAME" -v "$OUT/bad":/access:ro "$@" "$SERVER_ID" >/dev/null
 }
 
 # said: the log of that server, kept for part G. says TEXT: whether it has TEXT.
@@ -265,12 +303,15 @@ check "the image alone: the message has \"--auth-file\"" "$(has "$SAID" --auth-f
 check "the image alone: the message has \"--no-auth\"" "$(has "$SAID" --no-auth)" yes
 refused "a file without a credential" "no credential in it" -e NWDB_AUTH_FILE=/access/empty
 refused "a short token" "the token must have 32 to 512" -e NWDB_AUTH_FILE=/access/short
-refused "the key of another certificate" "key /access/other.key" -e NWDB_AUTH_FILE=/access/credentials \
+# What the TLS library says about a key that does not belong to the certificate.
+MISMATCH="keys may not be consistent: KeyMismatch"
+refused "the key of another certificate" "key /access/other.key: $MISMATCH" -e NWDB_AUTH_FILE=/access/credentials \
   -e NWDB_TLS_CERT=/access/server.crt -e NWDB_TLS_KEY=/access/other.key
 
 start -e NWDB_NO_AUTH=1 -p 127.0.0.1::4320
 API=$(docker port "$NAME-start" 4320/tcp | head -n 1)
 check "NWDB_NO_AUTH=1: /healthz" "$(poll 60 200 code "http://$API/healthz")" 200
+check "NWDB_NO_AUTH=1: a request without a token" "$(code "http://$API/api/v1/stats")" 200
 check "NWDB_NO_AUTH=1: it says that it serves everybody" "$(poll 10 yes says "serving everybody")" yes
 
 (
@@ -286,7 +327,7 @@ check "NWDB_TOKEN: it says that there is no TLS" "$(poll 10 yes says "without TL
 docker rm -f -v "$NAME-start" >/dev/null
 
 part B "the HTTP API"
-docker run -d --name "$SERVER" --network "$NAME" --cpus 2 --memory 1g -v "$OUT/server":/access:ro \
+docker run -d --name "$(named server)" --network "$NAME" --cpus 2 --memory 1g -v "$OUT/server":/access:ro \
   -e NWDB_AUTH_FILE=/access/credentials -e NWDB_TLS_CERT=/access/server.crt -e NWDB_TLS_KEY=/access/server.key \
   -p 127.0.0.1::4317 -p 127.0.0.1::4320 "$SERVER_ID" >/dev/null
 API=$(docker port "$SERVER" 4320/tcp | head -n 1)
@@ -310,12 +351,12 @@ part C "a Collector"
 # because with a token that is refused the otelarrow exporter opens its streams
 # again and again without a pause, on as many CPUs as there are.
 collector() {
-  AC_TOKEN=$(token "$1") docker run -d --name "$COLL" --network "$NAME" --cpus 1 \
+  AC_TOKEN=$(token "$1") docker run -d --name "$(named collector)" --network "$NAME" --cpus 1 \
     -e AC_TOKEN -e AC_SERVER="$SERVER" -v "$OUT/client":/access:ro \
     -v "$ROOT/scripts/access-check/collector.yaml":/etc/collector.yaml:ro \
     "$COLLECTOR_IMAGE" --config /etc/collector.yaml >/dev/null
   [ "$(poll 60 yes logged "Everything is ready" "")" = yes ] || {
-    docker logs --tail 10 "$COLL" >&2
+    docker logs --tail 10 "$COLL" 2>&1 | clean >&2
     fail "the Collector did not become ready"
   }
 }
@@ -325,9 +366,9 @@ logged() { docker logs "$COLL" 2>&1 | grep -F -e "$1" | grep -q -F -e "$2" && ec
 
 # through PORT SEED: sends 100 traces to that receiver of the Collector.
 through() {
-  docker run --rm --name "$NAME-gen" --network "$NAME" "$GEN_ID" --topology --traces 100 --seed "$2" \
+  docker run --rm --name "$(named gen)" --network "$NAME" "$GEN_ID" --topology --traces 100 --seed "$2" \
     --otlp-endpoint "$COLL:$1" >"$OUT/gen.json" 2>"$OUT/gen.log" || {
-    cat "$OUT/gen.log" >&2
+    clean <"$OUT/gen.log" >&2
     fail "the generator could not send to the Collector"
   }
 }
@@ -354,7 +395,7 @@ check "the otlp exporter logs Unauthenticated" \
 # This exporter writes the status as its number.
 check "the otelarrow exporter logs status 16" \
   "$(poll 60 yes logged '"otelcol.component.id": "otelarrow"' '"code": 16')" yes
-echo "  ($(docker logs "$COLL" 2>&1 | grep "code = Unauthenticated" | head -n 1 | cut -c1-600))"
+echo "  ($(docker logs "$COLL" 2>&1 | grep "code = Unauthenticated" | clean | head -n 1 | cut -c1-600))"
 docker rm -f -v "$COLL" >/dev/null
 check "nothing arrived" "$(spans)" "$SENT"
 check "auth_refused_otlp counts" "$(poll 10 yes counted auth_refused_otlp 1)" yes
@@ -365,10 +406,10 @@ VERIFY="sslmode=verify-full sslrootcert=/access/ca.crt"
 # sql TOKEN SETTINGS: what psql prints, errors included, for a count of the
 # distinct spans. TOKEN is none for no password.
 sql() {
-  PGPASSWORD=$([ "$1" = none ] || token "$1") docker run --rm --name "$NAME-psql" --network "$NAME" \
+  PGPASSWORD=$([ "$1" = none ] || token "$1") docker run --rm --name "$(named psql)" --network "$NAME" \
     -v "$OUT/client":/access:ro -e PGPASSWORD -e PGCONNECT_TIMEOUT=10 "$PSQL_IMAGE" \
     psql "host=$SERVER port=4322 user=any dbname=nwdb $2" -w -X -A -t \
-    -c 'select count(distinct span_id) from spans' 2>&1 || true
+    -c 'select count(distinct span_id) from spans' 2>&1 | clean
 }
 
 # sql_refused LABEL TEXT TOKEN SETTINGS: psql does not get a count but TEXT.
@@ -383,16 +424,18 @@ sql_refused "without a password" "no password supplied" none "$VERIFY"
 sql_refused "with the token that may only send" "the credential does not have the read right" ingest "$VERIFY"
 sql_refused "with a wrong token" "password authentication failed" two "$VERIFY"
 sql_refused "with sslmode=disable" "this server accepts encrypted connections only" read "sslmode=disable"
+HANDSHAKES=$(jnum "$(get /api/v1/stats)" tls_handshakes_failed)
 sql_refused "with another authority" "certificate verify failed" read "sslmode=verify-full sslrootcert=/access/other.crt"
 check "auth_refused_sql counts" "$(poll 10 yes counted auth_refused_sql 2)" yes
-check "tls_handshakes_failed counts" "$(poll 10 yes counted tls_handshakes_failed 1)" yes
+check "tls_handshakes_failed counts that one" \
+  "$(poll 10 yes counted tls_handshakes_failed $((HANDSHAKES + 1)))" yes
 
 part F "rotation under load"
 
 # send NAME TOKEN SEED DURATION: a generator in the background that sends to
 # the server over TLS with this token, in real time.
 send() {
-  AC_TOKEN=$(token "$2") docker run -d --name "$NAME-gen-$1" --network "$NAME" -v "$OUT/client":/access:ro \
+  AC_TOKEN=$(token "$2") docker run -d --name "$(named "gen-$1")" --network "$NAME" -v "$OUT/client":/access:ro \
     -e AC_TOKEN "$GEN_ID" --topology --paced --trace-rate 2 --seed "$3" --duration "$4" \
     --otlp-endpoint "$SERVER:4317" --otlp-ca-file /access/ca.crt --otlp-token-env AC_TOKEN >/dev/null
 }
@@ -400,7 +443,7 @@ arriving() { [ "$(spans)" -gt "$SENT" ] && echo yes || echo no; }
 
 # A session of psql with token 1 that asks one question and is then left alone
 # until /tmp/go exists.
-PGPASSWORD=$(token one) docker run -d --name "$NAME-idle" --network "$NAME" -v "$OUT/client":/access:ro \
+PGPASSWORD=$(token one) docker run -d --name "$(named idle)" --network "$NAME" -v "$OUT/client":/access:ro \
   -e PGPASSWORD "$PSQL_IMAGE" sh -c '
     { echo "select 40 + 2;"; until [ -e /tmp/go ]; do sleep 1; done; echo "select 40 + 3;"; } |
       psql "$1" -w -X -A -t' sh "host=$SERVER port=4322 user=any dbname=nwdb $VERIFY" >/dev/null
@@ -418,7 +461,10 @@ put "$OUT/credentials.2" credentials
 check "token 2 is accepted within 45 s" "$(poll 45 200 code "$STATS" -H "@$OUT/two.header")" 200
 send second two 258 60s
 put "$OUT/second.crt" server.crt
-sleep 5
+# The server reads the files every 30 s. The key follows only when it has read
+# the new certificate with the old key.
+kept() { has "$(docker logs "$SERVER" 2>&1)" "server.key: $MISMATCH; what was read before stays in use"; }
+check "the new certificate with the old key is not taken" "$(poll 45 yes kept)" yes
 check "before the key follows, the API shows the old certificate" "$(shown 4320)" "$(serial first)"
 check "and answers" "$(code "$STATS" -H "@$OUT/two.header")" 200
 put "$OUT/second.key" server.key
@@ -429,7 +475,7 @@ echo "  (waiting for the generators, about four minutes)"
 for g in first second; do
   got=$(ended 600 "$NAME-gen-$g")
   check "the $g generator was accepted to its end" "$got" 0
-  [ "$got" = 0 ] || echo "  ($(docker logs "$NAME-gen-$g" 2>&1 | tail -n 1))"
+  [ "$got" = 0 ] || echo "  ($(docker logs "$NAME-gen-$g" 2>&1 | tail -n 1 | clean))"
   docker logs "$NAME-gen-$g" 2>/dev/null >"$OUT/gen.json"
   SENT=$((SENT + $(gen_spans)))
 done
@@ -454,7 +500,7 @@ docker logs "$SERVER" >>"$OUT/servers.log" 2>&1
 docker inspect -f '{{json .Args}}' "$SERVER" >"$OUT/args"
 found() { grep -c -F -f "$OUT/all-tokens" "$1" || true; }
 check "the search finds the four tokens where they are" "$(found "$OUT/credentials.2")" 4
-check "no token is in the logs of the servers" "$(found "$OUT/servers.log")" 0
+check "no token is in the logs of the servers, as it is or as Basic sends it" "$(found "$OUT/servers.log")" 0
 check "no token is in the arguments of the server" "$(found "$OUT/args")" 0
 
 echo "$(($(date +%s) - START)) s without the builds"

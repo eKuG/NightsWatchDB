@@ -36,7 +36,7 @@ EXPOSE 4317 4320 4322
 # the same: a client that reaches it by a name (a container name on a Docker
 # network) needs NWDB_API_ALLOWED_HOSTS; an IP address or localhost always
 # works. The SQL port (PostgreSQL protocol) has no such check; its password is
-# a token with the `read` right.
+# a token with the `read` right, and with NWDB_NO_AUTH=1 it asks for none.
 ENTRYPOINT ["nightswatchdb", \
     "--data-dir", "/var/lib/nightswatchdb", \
     "--otlp-grpc-addr", "0.0.0.0:4317", \

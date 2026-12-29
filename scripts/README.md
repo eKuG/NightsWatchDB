@@ -390,15 +390,18 @@ directory is mounted, not the files: only then does the container see a file tha
 was renamed over another one on the host. No token is printed, and none is an
 argument of a command, because everybody on a machine can list those: `curl` reads
 it from a file (`-H @file`, `-K file`), the other clients from the environment.
+Docker keeps the environment of a container in its configuration, so whoever may
+use Docker can read those tokens with `docker inspect` until the container is
+removed.
 
 The parts, by the letter in the output:
 
 - **A**, the start. The image without settings exits with code 2 and names
   `NWDB_TOKEN`, `--auth-file` and `--no-auth`. A credentials file without a
   credential, a token that is too short and the key of another certificate end the
-  start with code 2 as well. With `NWDB_NO_AUTH=1` the server answers and says that
-  it serves everybody; with `NWDB_TOKEN` and no certificate it says that there is
-  no TLS.
+  start with code 2 as well. With `NWDB_NO_AUTH=1` the server answers
+  `/api/v1/stats` without a token and says that it serves everybody; with
+  `NWDB_TOKEN` and no certificate it says that there is no TLS.
 - **B**, the HTTP API over TLS. `/healthz` needs no token. `/api/v1/stats` is 401
   without one, 403 with the token that may only send, and 200 with the one that may
   read, as a bearer token and as the password of Basic. `http://` gets no answer in
@@ -419,8 +422,9 @@ The parts, by the letter in the output:
 - **F**, rotation under load. A generator sends in real time with token 1. After
   10 s the credentials file is replaced by one with tokens 1 and 2; once token 2
   is accepted, a second generator starts with it. Then the certificate is replaced,
-  and its key 5 s later: in between the server goes on with the old pair, and
-  afterwards the API and the OTLP port show the new certificate. When both
+  and its key only when the server has said that it read the new certificate with
+  the old key and does not use them: in between the server goes on with the old
+  pair, and afterwards the API and the OTLP port show the new certificate. When both
   generators have ended, every span they sent is at the API. At last token 1 is
   taken out while a third generator sends with it and a session of `psql` that was
   opened with it is idle. The API refuses the token, the generator fails with
@@ -428,14 +432,17 @@ The parts, by the letter in the output:
   works. The server reads the files every 30 s; the script allows 45 s for a change
   and 90 s for the idle session.
 - **G**, leaks. None of the four tokens is in the log of a server or in the
-  arguments of the server's container.
+  arguments of the server's container, neither as it is nor in base64 as Basic
+  sends it.
 
 The run takes about 6 minutes after the images are built, most of it in part F,
 which waits for the generators to end. The output has one line per check,
 `ok: [part] ...` or `FAIL: [part] ...`; a wrong answer does not stop the run, and
 the script exits non-zero if any check failed. It ends with `OK: N checks`. On
 exit, also after an interrupt, it removes its containers, its network and its
-directory; the images stay.
+directory; the images stay. After an interrupt that can take some seconds, because
+Docker may still be creating a container. Only `kill -9` leaves things behind:
+everything whose name starts with `nwdb-access-`, and the directory.
 
 ```sh
 scripts/access-check.sh

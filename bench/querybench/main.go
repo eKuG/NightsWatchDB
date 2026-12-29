@@ -103,9 +103,12 @@ type client struct {
 // newClient makes the client for the server at addr, which keeps up to conc
 // idle connections. tokenEnv is the name of the environment variable that
 // holds a token to send with every request; caFile turns TLS on and is the only
-// certificate authority to trust. An empty one adds nothing.
+// certificate authority to trust. An empty one adds nothing. A redirect is not
+// followed, because bearer would send the token to wherever it leads; it counts
+// as an error like every status other than 200.
 func newClient(addr string, conc int, tokenEnv, caFile string) (*client, error) {
-	c := &client{base: "http://" + addr, http: &http.Client{Timeout: 5 * time.Minute}}
+	c := &client{base: "http://" + addr, http: &http.Client{Timeout: 5 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	tr := &http.Transport{MaxIdleConnsPerHost: conc}
 	c.http.Transport = tr
 	if caFile != "" {

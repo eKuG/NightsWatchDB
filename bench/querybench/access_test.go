@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,6 +96,51 @@ func TestServerOfAnotherAuthorityIsRefused(t *testing.T) {
 	srv.Close()
 	if err == nil || !strings.Contains(err.Error(), "unknown authority") || asked {
 		t.Errorf("the server was asked: %v, error: %v", asked, err)
+	}
+}
+
+// The certificate of the test server is for an IP address and example.com. The
+// client trusts it and still does not send a request to it by another name.
+func TestServerWithACertificateForAnotherNameIsRefused(t *testing.T) {
+	asked := false
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked = true }))
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := newClient("localhost:"+port, 1, "", writeCert(t, srv.Certificate().Raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.get("/api/v1/stats", nil)
+	srv.Close()
+	if name := (x509.HostnameError{}); !errors.As(err, &name) || asked {
+		t.Errorf("the server was asked: %v, error: %v", asked, err)
+	}
+}
+
+// A redirect to another host is an error, and that host gets no request, so
+// it does not get the token either.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	t.Setenv(tokenVar, rand.Text())
+	asked := 0
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { asked++ }))
+	srv := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	c, err := newClient(srv.Listener.Addr().String(), 1, tokenVar, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, getErr := c.get("/api/v1/stats", nil)
+	_, postErr := c.post("/api/v1/annotations", []byte(`{}`))
+	srv.Close()
+	other.Close()
+	for _, err := range []error{getErr, postErr} {
+		if err == nil || !strings.Contains(err.Error(), "status 307") {
+			t.Errorf("a redirect is not reported as an error: %v", err)
+		}
+	}
+	if asked != 0 {
+		t.Errorf("the other host got %d requests", asked)
 	}
 }
 
