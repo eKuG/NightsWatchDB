@@ -53,8 +53,8 @@ pub struct WireConfig {
     /// How long `serve` waits for connections to end after the stop signal, before it drops them.
     /// Default 5 s.
     pub drain: Duration,
-    /// How often the token of a session that waits for its client is checked again. Default 30 s.
-    /// Not a flag; tests shorten it.
+    /// How often the token of a session that waits for its client is checked again. Default 30 s, at
+    /// least 1 ms, at most a day. Not a flag; tests shorten it.
     #[doc(hidden)]
     pub recheck: Duration,
 }
@@ -232,7 +232,11 @@ pub async fn serve(
         max_message_bytes: config.max_message_bytes,
         max_statement_bytes: config.max_statement_bytes,
         startup_timeout: config.startup_timeout,
-        recheck: config.recheck,
+        // A timer cannot have a period of zero, one below its resolution would never rest, and one
+        // that is too long goes past the end of the clock.
+        recheck: config
+            .recheck
+            .clamp(Duration::from_millis(1), Duration::from_secs(86_400)),
         sessions: Arc::new(Semaphore::new(config.max_connections)),
         registry: Mutex::new(HashMap::new()),
         stored_share: config.max_stored_bytes / config.max_connections.max(1),

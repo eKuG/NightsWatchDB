@@ -5,8 +5,8 @@
 //! back after a large message), the output buffer (flushed once it
 //! holds `FLUSH_AT` bytes, so at most that plus one row), and one `RecordBatch` of the result being
 //! encoded. Nothing else of a result is held: the next batch is only pulled after the previous one is
-//! on the socket. With TLS a connection also holds the TLS library's buffers: at most 64 KiB of
-//! encrypted output, 16 KiB of decrypted input and the record that is arriving.
+//! on the socket. With TLS a connection also holds the TLS library's buffers: about 64 KiB of
+//! encrypted output, about 16 KiB of decrypted input and the record that is arriving.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -532,9 +532,10 @@ impl Conn {
 
     /// Write the output buffer. A client that does not read blocks the write; while it does, the server
     /// stopping ends it, and a suspended portal of this connection still loses its statement (and its
-    /// slot) at its deadline.
+    /// slot) at its deadline. A credential that is gone ends the session at the next tick, also when
+    /// the client is reading: answers have no deadline, so a client that reads a little now and then
+    /// could keep its session for ever.
     async fn flush(&mut self) -> Result<(), Ended> {
-        let mut unsent = None;
         loop {
             tokio::select! {
                 biased;
@@ -543,7 +544,7 @@ impl Conn {
                 e = expiry(&mut self.portals, &self.suspended), if self.suspended.is_some() => {
                     self.expire_suspended(e);
                 }
-                _ = tick(&mut self.recheck) => self.check_unread(&mut unsent)?,
+                _ = tick(&mut self.recheck) => self.still_allowed()?,
             }
         }
     }
@@ -707,8 +708,9 @@ impl Conn {
             })
     }
 
-    /// At a tick while a write waits: a session whose client has taken nothing since the tick
-    /// before ends if its credential is gone. A client that reads gets its answer to the end.
+    /// At a tick while rows wait to be written: a session whose client has taken nothing since the
+    /// tick before ends if its credential is gone. A client that reads gets its rows to the end, or
+    /// to the deadline of the statement.
     fn check_unread(&self, unsent: &mut Option<usize>) -> Result<(), Ended> {
         if unsent.replace(self.out.len()) == Some(self.out.len()) {
             self.still_allowed()?;
@@ -737,6 +739,11 @@ impl Conn {
                     )));
                 }
                 if self.buf.len() > len as usize {
+                    // A session never waits while its messages were read already and its answers go
+                    // out at once: a tick that is due is taken here too.
+                    if tick(&mut self.recheck).now_or_never().is_some() {
+                        self.still_allowed()?;
+                    }
                     if let Some(e) = self.refuse_text(len as usize) {
                         let tag = self.buf[0];
                         self.buf.advance(len as usize + 1);
@@ -979,6 +986,7 @@ impl Conn {
 
     /// A Query or Parse whose text was refused before decoding: what an error in that message does.
     async fn refused(&mut self, tag: u8, e: WireErr) -> Result<(), Ended> {
+        self.still_allowed()?;
         if self.skip {
             return Ok(());
         }
