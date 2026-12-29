@@ -235,6 +235,42 @@ than the compaction quiet period rewrites its whole 2-hour window each time:
 it arrives every 30 s. Cumulative increase, rate and quantile look back the
 larger of one step and 10 minutes for the previous point.
 
+## Installing
+
+Releases, from 0.1.0 on, come as binaries and as a container image.
+
+**Binaries** are on the
+[releases page](https://github.com/eKuG/NightsWatchDB/releases) for Linux
+x86_64 (`x86_64-unknown-linux-gnu`), Linux arm64 (`aarch64-unknown-linux-gnu`)
+and macOS on Apple silicon (`aarch64-apple-darwin`). The Linux binaries are
+built on Ubuntu 22.04 and need glibc 2.35 or newer.
+
+```sh
+base=https://github.com/eKuG/NightsWatchDB/releases/download/v0.1.0
+name=nightswatchdb-0.1.0-x86_64-unknown-linux-gnu   # or the one for your system
+curl -fLO "$base/$name.tar.gz" -fLO "$base/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS            # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+tar -xzf "$name.tar.gz"
+"./$name/nightswatchdb" --data-dir ./data
+```
+
+The macOS binary is not notarised. If a browser downloaded it and macOS refuses
+to start it, run `xattr -d com.apple.quarantine` on the file.
+
+**The image** is for `linux/amd64` and `linux/arm64`:
+
+```sh
+docker run -d --name nwdb \
+  -v nwdb-data:/var/lib/nightswatchdb \
+  -p 127.0.0.1:4317:4317 -p 127.0.0.1:4320:4320 -p 127.0.0.1:4322:4322 \
+  ghcr.io/ekug/nightswatchdb:0.1.0
+```
+
+4317 takes OTLP, 4320 is the HTTP API and 4322 is SQL. The data is in the
+volume.
+
+**From source**, see below.
+
 ## Running it
 
 ```sh

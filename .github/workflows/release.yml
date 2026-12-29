@@ -1,0 +1,225 @@
+# Builds the release files for a tag `vX.Y.Z` and publishes them: binaries,
+# SHA256SUMS, a container image and a GitHub release. Started by hand
+# (workflow_dispatch) it is a rehearsal: it builds the same files, keeps them
+# as workflow artifacts and publishes nothing. See docs/RELEASING.md.
+name: release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+# Each job asks for what it needs.
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # The tag has to name the version the binaries will report. A version
+      # with a suffix is refused: it would take over the image tag `latest`.
+      - name: Check the tag, the version and the changelog
+        id: version
+        run: |
+          set -eu
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if ! echo "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "the workspace version '$version' is not X.Y.Z" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
+            echo "pushed $GITHUB_REF, but the workspace version is $version" >&2
+            exit 1
+          fi
+          if ! awk -v v="$version" '$0 == "## " v || index($0, "## " v " ") == 1 {f = 1; next} /^## / {f = 0} f' CHANGELOG.md | grep -q '[^[:space:]]'; then
+            echo "CHANGELOG.md has no text under '## $version'" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-14
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the version and components.
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - run: cargo build --release --locked -p nightswatchdb
+      - name: Start the binary once
+        run: |
+          set -eu
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          if [ "$host" != "$TARGET" ]; then
+            echo "this runner builds for $host, not $TARGET" >&2
+            exit 1
+          fi
+          out=$(target/release/nightswatchdb --version)
+          echo "$out"
+          test "$out" = "nightswatchdb $VERSION"
+      - name: Pack
+        run: |
+          set -eu
+          name="nightswatchdb-$VERSION-$TARGET"
+          mkdir -p "dist/$name"
+          cp target/release/nightswatchdb LICENSE README.md "dist/$name/"
+          # Without this, tar on macOS may add `._` files.
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  checksums:
+    needs: [check, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Checksums and release text
+        run: |
+          set -eu
+          (cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          awk -v v="$VERSION" '$0 == "## " v || index($0, "## " v " ") == 1 {f = 1; next} /^## / {f = 0} f' CHANGELOG.md > dist/notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  # Built natively, one runner for each platform, and handed on as a file, so
+  # that the job that may write packages runs for a pushed tag only.
+  image:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, start once and save
+        run: |
+          set -eu
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            -t "nightswatchdb:$ARCH" .
+          out=$(docker run --rm "nightswatchdb:$ARCH" --version)
+          echo "$out"
+          test "$out" = "nightswatchdb $VERSION"
+          docker save -o image.tar "nightswatchdb:$ARCH"
+          gzip image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  publish-image:
+    needs: [check, checksums, image]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-amd64
+          path: amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-arm64
+          path: arm64
+      # Registry names are lower case; the owner's login need not be.
+      - name: Push both platforms and join them
+        run: |
+          set -eu
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/nightswatchdb"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            docker load -i "$arch/image.tar.gz"
+            docker tag "nightswatchdb:$arch" "$image:$VERSION-$arch"
+            docker push "$image:$VERSION-$arch"
+          done
+          docker buildx imagetools create -t "$image:$VERSION" -t "$image:latest" \
+            "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          docker buildx imagetools inspect "$image:$VERSION"
+
+  # Last, so that a release exists only when everything else worked.
+  release:
+    needs: [check, checksums, publish-image]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
+      - name: Create the release
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "v$VERSION" --notes-file dist/notes.md \
+            dist/*.tar.gz dist/SHA256SUMS

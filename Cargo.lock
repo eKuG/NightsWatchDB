@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "nightswatchdb"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "axum",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-engine"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-manifest"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "crc32c",
  "nwdb-core",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-otap"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-otlp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "nwdb-core",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-payload"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ahash",
  "crc32c",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-segment"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2464,11 +2464,11 @@ dependencies = [
 
 [[package]]
 name = "nwdb-semconv"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "nwdb-sql"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-store"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-select",
@@ -2512,14 +2512,14 @@ dependencies = [
 
 [[package]]
 name = "nwdb-testkit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "nwdb-core",
 ]
 
 [[package]]
 name = "nwdb-textindex"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "crc32c",
  "nwdb-core",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "nwdb-wal"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "crc32c",
  "nwdb-core",
