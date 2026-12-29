@@ -2363,6 +2363,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nwdb-testkit",
+ "rustix",
  "rustls-pki-types",
  "tempfile",
  "tokio",

@@ -52,6 +52,17 @@ impl Credentials {
         }
     }
 
+    /// One credential for any bytes, also ones no file may hold.
+    #[cfg(test)]
+    pub(crate) fn of_any(token: &[u8]) -> Self {
+        Self(vec![Credential {
+            name: "any".into(),
+            hash: hash(token),
+            ingest: true,
+            read: true,
+        }])
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -82,6 +93,11 @@ impl Credentials {
     /// and never quotes any of it.
     pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<Self, String> {
         let file = format!("credentials file {}", path.display());
+        if bytes.starts_with("\u{feff}".as_bytes()) {
+            return Err(format!(
+                "{file}: line 1: begins with a byte order mark; save the file without one"
+            ));
+        }
         let text = std::str::from_utf8(bytes).map_err(|e| {
             let line = 1 + bytes[..e.valid_up_to()]
                 .iter()

@@ -10,7 +10,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
     let args = std::env::args_os().skip(1);
-    let config = match nwdb_server::config::parse(args, |k| std::env::var_os(k)) {
+    let mut config = match nwdb_server::config::parse(args, |k| std::env::var_os(k)) {
         Ok(Command::Run(c)) => c,
         Ok(Command::Help) => {
             print!("{HELP}");
@@ -46,6 +46,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The token is not needed as text any more: `access` holds its hash.
+    config.access = Default::default();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

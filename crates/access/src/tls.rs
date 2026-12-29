@@ -15,7 +15,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::{self, ServerConfig, version};
 
 /// How long a client has for the handshake.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// The configurations of the listeners. They differ in ALPN only.
 pub(crate) struct Configs([Arc<ServerConfig>; 3]);
@@ -63,18 +63,17 @@ impl Configs {
     }
 }
 
-/// The handshake of one connection, at most [`HANDSHAKE`] long.
+/// The handshake of one connection, at most `limit` long.
 pub(crate) async fn handshake(
     config: Arc<ServerConfig>,
     sock: TcpStream,
     listener: Listener,
+    limit: Duration,
 ) -> io::Result<Io> {
     let accept = tokio_rustls::TlsAcceptor::from(config).accept(sock);
-    let stream = tokio::time::timeout(HANDSHAKE, accept)
-        .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake took too long")
-        })??;
+    let stream = tokio::time::timeout(limit, accept).await.map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake took too long")
+    })??;
     // A client that offers no ALPN at all gets through the handshake, and
     // gRPC needs HTTP/2.
     if listener == Listener::Otlp && stream.get_ref().1.alpn_protocol() != Some(b"h2") {

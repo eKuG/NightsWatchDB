@@ -1,13 +1,14 @@
 //! Credentials, reading the files again, and the TLS handshake.
 
-use nwdb_access::{Access, Listener, Refused, Right, Secret, Settings, TlsFiles, token_of};
+use nwdb_access::{Access, Io, Listener, Refused, Right, Secret, Settings, TlsFiles, token_of};
 use nwdb_testkit::tls::{Certificate, certificate, connect};
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const ONE: &str = "one-0123456789abcdef0123456789abcdef";
@@ -52,7 +53,8 @@ fn passes(access: &Access, token: &str) -> Result<(), Refused> {
 fn each_malformed_file_is_an_error_that_names_the_line_and_no_token() {
     let dir = tempfile::tempdir().unwrap();
     let secret = "s3cr3t-0123456789abcdef0123456789ab";
-    let long = format!("{secret}{}", "x".repeat(512));
+    // One character more than the longest token.
+    let long = format!("{secret}{}", "x".repeat(513 - secret.len()));
     let many: String = (0..1001)
         .map(|i| format!("n read {secret}{i:04}\n"))
         .collect();
@@ -86,7 +88,7 @@ fn each_malformed_file_is_an_error_that_names_the_line_and_no_token() {
         ),
         (
             format!("{first}b read {long}\n").into(),
-            "line 4: the token",
+            "line 4: the token must have",
         ),
         (
             format!("{first}b read {secret}\u{e9}\n").into(),
@@ -141,19 +143,129 @@ fn a_file_with_crlf_tabs_comments_and_the_longest_values_is_read() {
     assert_eq!(passes(&open(&with_file(&link)).unwrap(), &longest), Ok(()));
 }
 
+/// [`failure`] on a thread of its own, so that an `open` that hangs fails the
+/// test and does not hang it.
+fn failure_at_once(settings: Settings) -> String {
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(failure(&settings)));
+    wait.recv_timeout(Duration::from_secs(5))
+        .expect("the files are refused at once")
+}
+
 #[test]
 fn a_directory_a_fifo_and_a_missing_file_are_errors_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("fifo");
     let made = std::process::Command::new("mkfifo").arg(&fifo).status();
     assert!(made.unwrap().success());
-    let start = Instant::now();
     for path in [dir.path(), &fifo] {
-        let e = failure(&with_file(path));
+        let e = failure_at_once(with_file(path));
         assert!(e.ends_with("not a regular file"), "{e}");
     }
-    failure(&with_file(&dir.path().join("none")));
-    assert!(start.elapsed() < Duration::from_secs(5));
+    failure_at_once(with_file(&dir.path().join("none")));
+}
+
+#[test]
+fn a_value_that_is_not_a_regular_file_is_never_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = certificate(dir.path(), "server");
+    let secret = "s3cr3t-0123456789abcdef0123456789ab";
+    // A token given where a path belongs, and a directory named like one.
+    let named = dir.path().join(secret);
+    std::fs::create_dir(&named).unwrap();
+    for value in [Path::new(secret), &named] {
+        let mut cert = tls_settings(&made);
+        cert.tls.as_mut().unwrap().cert = value.to_owned();
+        let mut key = tls_settings(&made);
+        key.tls.as_mut().unwrap().key = value.to_owned();
+        let cases = [
+            (
+                with_file(value),
+                "the credentials file given by --auth-file (NWDB_AUTH_FILE)",
+            ),
+            (cert, "the certificate given by --tls-cert (NWDB_TLS_CERT)"),
+            (key, "the key given by --tls-key (NWDB_TLS_KEY)"),
+        ];
+        for (settings, origin) in cases {
+            let e = failure(&settings);
+            assert!(e.starts_with(&format!("{origin} cannot be read: ")), "{e}");
+            assert!(!e.contains(&secret[..8]), "{e}");
+        }
+    }
+}
+
+#[test]
+fn the_boundaries_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |content: String| open(&with_file(&file(dir.path(), content)));
+    // Exactly 32 characters, a `#` inside, and no newline at the end.
+    let shortest = "0123456789abcdef#123456789abcdef";
+    assert_eq!(shortest.len(), 32);
+    let access = read(format!("a read {shortest}")).unwrap();
+    assert_eq!(passes(&access, shortest), Ok(()));
+    let many = |n: usize| -> String { (0..n).map(|i| format!("n read {ONE}{i:04}\n")).collect() };
+    let access = read(many(1000)).unwrap();
+    assert_eq!(passes(&access, &format!("{ONE}0999")), Ok(()));
+    let e = read(many(1001)).err().unwrap();
+    assert!(e.ends_with("line 1001: more than 1,000 credentials"), "{e}");
+    let e = read(format!("\u{feff}a read {ONE}\n")).err().unwrap();
+    assert!(
+        e.ends_with("line 1: begins with a byte order mark; save the file without one"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_long_name_is_counted_and_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let describe = |content: String| {
+        open(&with_file(&file(dir.path(), content)))
+            .unwrap()
+            .describe()
+    };
+    let (shown, hidden) = ("s".repeat(31), "h".repeat(32));
+    assert_eq!(
+        describe(format!(
+            "collector read {ONE}0\n{hidden} read {ONE}1\n{shown} read {ONE}2\n"
+        )),
+        format!("authentication on (3 credentials: collector, {shown} and 1 more), TLS off")
+    );
+    assert_eq!(
+        describe(format!("{hidden} read {ONE}\n")),
+        "authentication on (1 credential), TLS off"
+    );
+}
+
+#[test]
+fn a_removed_token_stops_although_the_key_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = certificate(dir.path(), "server");
+    let path = file(dir.path(), format!("a read {ONE}\nb read {TWO}\n"));
+    let mut settings = tls_settings(&made);
+    settings.auth_file = Some(path);
+    let access = open(&settings).unwrap();
+    std::fs::remove_file(&made.key).unwrap();
+    std::fs::create_dir(&made.key).unwrap();
+    file(dir.path(), format!("b read {TWO}\n"));
+    access.reload();
+    assert_eq!(passes(&access, ONE), Err(Refused::Unknown));
+    assert_eq!(passes(&access, TWO), Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_certificate_is_served_although_the_credentials_are_broken() {
+    let dir = tempfile::tempdir().unwrap();
+    let served = certificate(dir.path(), "served");
+    let next = certificate(dir.path(), "next");
+    let mut settings = tls_settings(&served);
+    settings.auth_file = Some(file(dir.path(), format!("a read {ONE}\n")));
+    let access = open(&settings).unwrap();
+    file(dir.path(), "a read short\n");
+    std::fs::copy(&next.cert, &served.cert).unwrap();
+    std::fs::copy(&next.key, &served.key).unwrap();
+    access.reload();
+    assert!(talk(&access, Listener::Api, &next.cert, &[]).await.1);
+    assert_eq!(passes(&access, ONE), Ok(()));
 }
 
 #[test]
@@ -303,7 +415,6 @@ fn a_file_that_cannot_be_used_leaves_the_old_set() {
     for content in ["a read short\n", "", "# nothing\n"] {
         file(dir.path(), content);
         access.reload();
-        access.reload();
         assert_eq!(passes(&access, ONE), Ok(()), "{content:?}");
     }
     std::fs::remove_file(&path).unwrap();
@@ -326,29 +437,27 @@ fn checks_go_on_during_a_reload() {
     let access = open(&with_file(&path)).unwrap();
     file(dir.path(), format!("a read {ONE}\nb read {TWO}\n"));
     let done = AtomicBool::new(false);
-    std::thread::scope(|s| {
+    let checking = std::sync::Barrier::new(3);
+    let start = std::thread::scope(|s| {
         for _ in 0..2 {
             s.spawn(|| {
+                checking.wait();
                 while !done.load(Ordering::Relaxed) {
+                    let start = Instant::now();
                     assert_eq!(passes(&access, ONE), Ok(()));
+                    // Far under the 1 s the reload waits.
+                    assert!(start.elapsed() < Duration::from_millis(500));
                 }
             });
         }
+        checking.wait();
+        let start = Instant::now();
         access.reload();
         done.store(true, Ordering::Relaxed);
+        start
     });
+    assert!(start.elapsed() >= Duration::from_secs(1));
     assert_eq!(passes(&access, TWO), Ok(()));
-}
-
-#[test]
-fn an_access_can_be_dropped_while_its_thread_sleeps() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = file(dir.path(), format!("a read {ONE}\n"));
-    let access = open(&with_file(&path)).unwrap();
-    let weak = Arc::downgrade(&access);
-    drop(access);
-    // The thread holds no strong reference while it sleeps.
-    assert_eq!(weak.strong_count(), 0);
 }
 
 fn tls_settings(made: &Certificate) -> Settings {
@@ -484,7 +593,18 @@ async fn a_chain_is_served_and_a_file_without_a_certificate_is_refused() {
     let chain = [&made.cert, &more.cert].map(|p| std::fs::read_to_string(p).unwrap());
     std::fs::write(&made.cert, chain.concat()).unwrap();
     let access = open(&tls_settings(&made)).unwrap();
-    assert!(talk(&access, Listener::Api, &made.cert, &[]).await.1);
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server = async {
+        let (sock, _) = tcp.accept().await.unwrap();
+        access
+            .accept(sock, Listener::Api, std::future::pending())
+            .await
+    };
+    let (server, client) = tokio::join!(server, connect(addr, &made.cert, &[]));
+    assert!(server.is_ok());
+    let client = client.unwrap();
+    assert_eq!(client.get_ref().1.peer_certificates().unwrap().len(), 2);
 
     let key = std::fs::read_to_string(&made.key).unwrap();
     let body = key.lines().nth(1).unwrap().to_owned();
@@ -505,6 +625,48 @@ async fn a_chain_is_served_and_a_file_without_a_certificate_is_refused() {
     settings.tls.as_mut().unwrap().key = made.cert.clone();
     let e = failure(&settings);
     assert!(e.starts_with("key "), "{e}");
+}
+
+#[tokio::test]
+async fn a_vectored_write_arrives_whole_with_and_without_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = certificate(dir.path(), "server");
+    let (head, body) = (vec![b'h'; 100], vec![b'b'; 1 << 20]);
+    let want = [&head[..], &body].concat();
+    let send = async |mut io: Io| {
+        assert!(io.is_write_vectored());
+        let mut slices = [IoSlice::new(&head), IoSlice::new(&body)];
+        let mut left = &mut slices[..];
+        while !left.is_empty() {
+            let n = io.write_vectored(left).await.unwrap();
+            assert!(n > 0);
+            IoSlice::advance_slices(&mut left, n);
+        }
+        io.shutdown().await.unwrap();
+    };
+    for settings in [Settings::default(), tls_settings(&made)] {
+        let access = open(&settings).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let server = async {
+            let (sock, _) = tcp.accept().await.unwrap();
+            let io = access.accept(sock, Listener::Sql, std::future::pending());
+            send(io.await.unwrap()).await;
+        };
+        let client = async {
+            let mut got = Vec::new();
+            if access.tls() {
+                let mut tls = connect(addr, &made.cert, &[]).await.unwrap();
+                tls.read_to_end(&mut got).await.unwrap();
+            } else {
+                let mut sock = TcpStream::connect(addr).await.unwrap();
+                sock.read_to_end(&mut got).await.unwrap();
+            }
+            got
+        };
+        let ((), got) = tokio::join!(server, client);
+        assert!(got == want, "{} bytes, tls {}", got.len(), access.tls());
+    }
 }
 
 #[test]

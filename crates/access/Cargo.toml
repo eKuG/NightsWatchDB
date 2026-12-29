@@ -13,6 +13,7 @@ tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 aws-lc-rs.workspace = true
 tokio = { workspace = true, features = ["net", "time", "macros", "io-util"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 nwdb-testkit = { path = "../testkit" }
