@@ -2359,9 +2359,10 @@ impl Inner {
                     // the buffer does it too), or one that a refusal for the
                     // disk asks to flush.
                     if c.fatal.is_none() && (c.rotation_owed || !self.buffer_is_empty(&c)) {
-                        // `None`: too far away to represent, so the buffer is
-                        // never due by age (size, flush and shutdown still
-                        // flush it).
+                        // `due` is `None` when the time is too far away to
+                        // represent: the buffer is then never due by age
+                        // (size, a refusal for the disk, flush and shutdown
+                        // still flush it).
                         let due = match c.active_oldest {
                             Some(t) => t.checked_add(self.opts.flush_interval),
                             None => Some(now),

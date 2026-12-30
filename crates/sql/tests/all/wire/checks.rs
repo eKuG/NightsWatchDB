@@ -17,6 +17,7 @@ use tokio::runtime::Runtime;
 use super::alloc;
 use super::client::*;
 use super::fixtures::*;
+use crate::checks2::Raw;
 
 // ---- helpers ----
 
@@ -124,6 +125,11 @@ impl Drop for ChildServer {
     }
 }
 
+/// How long a child server lives when nothing ends it: as long as the longest limit of a test that
+/// starts one (1,200 s, in `shapes`). It starts after its test does, so the limit of the test always
+/// comes first, and a slow run never loses its server to this clock.
+const CHILD_LIFE: Duration = Duration::from_secs(1_200);
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "the server process of the tests that may end one; they start it themselves"]
 async fn server_in_a_child_process() {
@@ -132,7 +138,7 @@ async fn server_in_a_child_process() {
     }
     let srv = start().await;
     println!("listening on {}", srv.addr);
-    tokio::time::sleep(Duration::from_secs(300)).await;
+    tokio::time::sleep(CHILD_LIFE).await;
 }
 
 /// Start up on a raw socket and return the tags of what came back, up to ReadyForQuery or the end.
@@ -182,36 +188,71 @@ fn chain(term: &str, op: &str, n: usize) -> String {
     s
 }
 
+/// How long one long or deep statement may take to be answered. The slowest of them, a chain of 450
+/// `||` that runs, takes about 11 s in a debug build on a developer machine, and a slow shared machine
+/// needs several times that. The property is that the server lives and answers, not how fast.
+const ANSWER_LIMIT: Duration = Duration::from_secs(90);
+
+/// Sends one statement on a fresh session of the child server and gives the reply. Each step prints a
+/// line with its time as it completes, so that the output of a failed run shows how long the steps
+/// before it took; a step without a reply fails with its name and the state of the server process.
+async fn step(server: &mut ChildServer, what: &str, sql: &str, extended: bool) -> Reply {
+    let protocol = if extended { "extended" } else { "simple" };
+    let what = format!("{what} ({} bytes, {protocol} protocol)", sql.len());
+    let bytes = if extended {
+        [parse("", sql, &[]), sync()].concat()
+    } else {
+        q(sql)
+    };
+    let t = Instant::now();
+    let mut c = Raw::open(server.addr).await;
+    // The limit covers the sending too: a server that does not read can hold it.
+    let msgs = tokio::time::timeout(ANSWER_LIMIT, async {
+        c.send(&bytes).await;
+        c.reply(ANSWER_LIMIT).await
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(msgs) = msgs else {
+        let waited = t.elapsed();
+        // A process that is ending gets a moment to be gone.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let state = match server.ended() {
+            None => "still lives".to_string(),
+            Some(status) => format!("has ended: {status}"),
+        };
+        panic!("{what}: no reply after {waited:?}; the server process {state}");
+    };
+    let r = Reply { msgs };
+    eprintln!(
+        "{what}: {} {:?} in {:?}",
+        r.tags(),
+        r.errors().first(),
+        t.elapsed()
+    );
+    r
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_chain_of_operators_does_not_end_the_server_process() {
     limited(300, async {
         let mut ended = vec![];
         for (term, op) in [("1", "+"), ("'a'", "||"), ("true", " and ")] {
             let mut server = ChildServer::start();
-            let addr = server.addr;
             for n in [100, 300, 1_000, 3_000, 10_000, 100_000] {
                 let sql = chain(term, op, n);
-                let mut c = Client::connect(addr).await;
-                let t = Instant::now();
-                c.send_raw(&q(&sql)).await;
-                let r = c.until_ready_or_eof().await;
+                let what = format!("{n} terms `{term}{op}{term}...`");
+                step(&mut server, &what, &sql, false).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if let Some(status) = server.ended() {
-                    ended.push(format!(
-                        "{n} terms `{term}{op}{term}...` ({} bytes): {status}",
-                        sql.len()
-                    ));
+                    ended.push(format!("{what} ({} bytes): {status}", sql.len()));
                     break;
                 }
-                eprintln!(
-                    "chain {term}{op} x{n}: {} in {:?}, {:?}",
-                    r.tags(),
-                    t.elapsed(),
-                    r.errors().first()
-                );
             }
             if server.ended().is_none() {
-                assert_eq!(Client::connect(addr).await.col("select 1").await, ["1"]);
+                let r = step(&mut server, "the last statement", "select 1", false).await;
+                assert_eq!(r.first_column(), ["1"], "{:?}", r.errors());
             }
         }
         assert!(
@@ -1067,29 +1108,20 @@ fn deep_shapes(n: usize) -> Vec<(&'static str, String)> {
 async fn statements_nested_too_deeply_are_errors_and_the_server_process_lives() {
     limited(600, async {
         let mut server = ChildServer::start();
-        let addr = server.addr;
         let cap = 256 << 10;
-        let mut seen = vec![];
         for n in [600, 1_000, 5_000, 20_000, 100_000] {
             for (name, sql) in deep_shapes(n) {
                 if sql.len() > cap - 100 {
                     continue;
                 }
                 for extended in [false, true] {
-                    let mut c = Client::connect(addr).await;
-                    let r = if extended {
-                        c.send_all(&[parse("", &sql, &[]), sync()]).await;
-                        c.until_ready_or_eof().await
-                    } else {
-                        c.send_raw(&q(&sql)).await;
-                        c.until_ready_or_eof().await
-                    };
+                    let what = format!("{n} levels of {name}");
+                    let r = step(&mut server, &what, &sql, extended).await;
                     assert!(
                         server.ended().is_none(),
                         "{n} levels of {name} ({} bytes, extended {extended}) ended the server process",
                         sql.len()
                     );
-                    seen.push(format!("{name} {n} {extended}: {:?}", r.code()));
                     // Shapes the parser limits itself (nesting) may be reported by it as a syntax error
                     // (it backtracks over the limit in some places); the rest are refused as too complex.
                     let own = ["parentheses", "sub-selects", "derived tables", "function calls", "case", "minus", "not"];
@@ -1112,24 +1144,24 @@ async fn statements_nested_too_deeply_are_errors_and_the_server_process_lives() 
         for (name, term, op) in [("plus", "1", "+"), ("concat", "'a'", "||"), ("and", "true", " and ")] {
             let n = (cap - 100) / (term.len() + op.len());
             let sql = repeated("select ", term, op, n);
-            let mut c = Client::connect(addr).await;
-            c.send_raw(&q(&sql)).await;
-            let r = c.until_ready_or_eof().await;
+            let r = step(&mut server, &format!("{n} terms of {name}"), &sql, false).await;
             assert!(server.ended().is_none(), "{name}: {n} terms ended the process");
             assert_eq!(r.code().as_deref(), Some("54001"), "{name} {n}: {:?}", r.errors());
         }
         // Chains and nesting the engine can run still run.
-        for sql in [
-            repeated("select ", "1", "+", 450),
-            repeated("select ", "'a'", "||", 450),
-            repeated("select 1 where ", "true", " and ", 450),
-            format!("select {}1{}", "(".repeat(20), ")".repeat(20)),
-            format!("select {}1{}", "(select ".repeat(10), ")".repeat(10)),
+        for (what, sql) in [
+            ("450 terms of plus that run", repeated("select ", "1", "+", 450)),
+            ("450 terms of concat that run", repeated("select ", "'a'", "||", 450)),
+            ("450 terms of and that run", repeated("select 1 where ", "true", " and ", 450)),
+            ("20 parentheses that run", format!("select {}1{}", "(".repeat(20), ")".repeat(20))),
+            ("10 sub-selects that run", format!("select {}1{}", "(select ".repeat(10), ")".repeat(10))),
         ] {
-            assert_eq!(Client::connect(addr).await.col(&sql).await.len(), 1, "{sql}");
+            let r = step(&mut server, what, &sql, false).await;
+            assert!(r.errors().is_empty() && r.tags().ends_with('Z'), "{sql}: {} {:?}", r.tags(), r.errors());
+            assert_eq!(r.first_column().len(), 1, "{sql}");
         }
-        assert_eq!(Client::connect(addr).await.col("select 1").await, ["1"]);
-        eprintln!("{seen:#?}");
+        let r = step(&mut server, "the last statement", "select 1", false).await;
+        assert_eq!(r.first_column(), ["1"], "{:?}", r.errors());
     })
     .await;
 }
