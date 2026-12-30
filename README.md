@@ -30,17 +30,10 @@ store.
 >   to end the server with a SQL statement: SQL runs in the server's process.
 > - One writer for a data directory or a bucket, and no second copy of the log:
 >   with a bucket too, a lost disk takes what came after the last flush.
-> - Of the cloud stores only the Azure emulator has been run.
 > - A backup needs a stopped server.
-> - Retention is off by default, so the disk fills unless `--retention` is set.
-> - Data that the server refuses is lost unless the sender keeps it and sends it
->   again.
-> - A log record or a profile sample that is sent twice is stored twice.
-> - No check uses a real workload: the data is generated or made by hand, but for
->   two profile requests that were captured from a Collector.
 > - There is no PromQL.
-> - Before 1.0 a minor release may change flags and the HTTP and SQL interfaces.
-> - Older releases get no fixes, and no response time is promised.
+>
+> The rest is under [Known limits](#known-limits).
 
 It runs as one process. It takes traces, logs, metrics and profiles over OTLP
 gRPC, the first three also over OpenTelemetry Arrow (the Collector's `otelarrow`
@@ -787,6 +780,24 @@ Not promised:
   [changelog](CHANGELOG.md) says what an existing deployment notices.
 - Going back to an older release: it may refuse what a newer one wrote.
 - Data directories of the development tags before 0.1.0.
+
+## Known limits
+
+Besides the four points of the status block at the top:
+
+- Retention is off by default, so the disk fills unless `--retention` is set.
+- Data that the server refuses is lost unless the sender keeps it and sends it
+  again.
+- A log record or a profile sample that is sent twice is stored twice.
+- No check uses a real workload: the data is generated or made by hand, but for
+  two profile requests that were captured from a Collector.
+- Before 1.0 a minor release may change flags and the HTTP and SQL interfaces.
+- Older releases get no fixes, and no response time is promised.
+
+The limits of tokens and TLS are in the
+[server README](crates/server/README.md#known-limits-of-access), those of bucket
+mode under [Keeping the data in a bucket](#keeping-the-data-in-a-bucket), and
+those of a backup in [docs/BACKUP.md](docs/BACKUP.md).
 
 ## Building and testing
 
