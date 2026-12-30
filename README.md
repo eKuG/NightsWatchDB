@@ -4,10 +4,12 @@ A self-hosted database for OpenTelemetry data, built first for LLM and agent
 traces. One binary, written in Rust, storing data on a local disk or an object
 store.
 
-> **Status.** A small project with one maintainer. Release 0.1.0 has no tokens, no
-> TLS and no check of the free disk space; they came after it.
+> **Status.** A small project with one maintainer. The newest release, 0.1.0, has
+> none of the first three points below (the promise about stored data, tokens and
+> TLS, the check of the free disk space): they are on the main branch and come
+> with the next release.
 >
-> What holds, and what shows it:
+> What holds on the main branch, and what shows it:
 >
 > - **Stored data stays readable from 0.1.0 on.** A test opens small directories
 >   that 0.1.0 wrote ([Compatibility](#compatibility)).
@@ -18,8 +20,9 @@ store.
 >   disk. If another program fills the disk faster than the server notices, it
 >   still ends ([A full disk](#a-full-disk)).
 > - **A backup and restore procedure**, whose commands a script runs.
-> - On every push CI runs the tests and end-to-end checks: of these points, of
->   `kill -9`, bucket mode, the entity graph, profiles and renamed names.
+> - The [CI workflow](.github/workflows/ci.yml) runs the tests and end-to-end
+>   checks on every push: of these points, of `kill -9`, bucket mode, the entity
+>   graph, profiles and renamed names.
 >
 > What does not hold:
 >
@@ -29,6 +32,12 @@ store.
 >   with a bucket too, a lost disk takes what came after the last flush.
 > - Of the cloud stores only the Azure emulator has been run.
 > - A backup needs a stopped server.
+> - Retention is off by default, so the disk fills unless `--retention` is set.
+> - Data that the server refuses is lost unless the sender keeps it and sends it
+>   again.
+> - A log record or a profile sample that is sent twice is stored twice.
+> - No check uses a real workload: the data is generated or made by hand, but for
+>   two profile requests that were captured from a Collector.
 > - There is no PromQL.
 > - Before 1.0 a minor release may change flags and the HTTP and SQL interfaces.
 > - Older releases get no fixes, and no response time is promised.
@@ -41,9 +50,10 @@ afterwards, list and search logs, query metrics (last, min, max, avg, sum, count
 increase, rate and quantile over time buckets, grouped by up to three attributes)
 with their exemplars, who calls whom, and flame graphs of profiles. A second
 listener speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and
-Grafana can run SQL over all of it. Parts are merged in the background and
-retention removes old data. What works today, step by step, is in
-[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md).
+Grafana can run SQL over all of it. Parts are merged in the background, and old
+data is removed if `--retention` is set. What each checkpoint of the build added,
+up to checkpoint 15, is in [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md); the limits
+it lists are those of each checkpoint's time.
 
 ## Why another database
 
@@ -109,7 +119,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
 | `docs/BACKUP.md` | How to back up a server and restore it |
-| `docs/CHECKPOINTS.md` | The build plan and current state |
+| `docs/CHECKPOINTS.md` | How it was built, checkpoint by checkpoint, up to checkpoint 15 |
 | `docs/benchmarks/` | Measured results |
 | `CHANGELOG.md` | What changes from one release to the next, and what an existing deployment notices |
 
@@ -530,19 +540,28 @@ The details, the refusals and the measurements are in
 ### A full disk
 
 The server does not take new data while the file system of its data directory is
-short of space, and goes on answering queries. It keeps a floor free, 1 GiB by
-default, so that what it has accepted can still be written out. `--min-free-bytes`
-(`NWDB_MIN_FREE_BYTES`) sets another floor, and `0` turns the check off. When
-there is space again it takes data without a restart. What a sender sees, the
-numbers to watch and what the floor does not cover are in the
+short of space, and goes on answering queries. A request is refused while less is
+free than a floor, 1 GiB by default, and twice the bytes that are accepted and in
+no part yet, so that what was accepted can still be written out. Calculated from
+the default limits, a full buffer of 512 MiB needs 2 GiB free. With less than
+that, down to the floor, the server still takes data, in smaller steps: when it
+refuses a request for what is buffered it flushes at once, which makes more and
+smaller parts. Nothing is removed to make room, and old data is removed only if
+`--retention` is set.
+
+`--min-free-bytes` (`NWDB_MIN_FREE_BYTES`) sets another floor, and `0` turns the
+check off. A floor far below the default is not safe. When there is space again
+the server takes data without a restart. Why a low floor is not safe, what a
+sender sees, the numbers to watch and what the floor does not cover are in the
 [server README](crates/server/README.md#a-full-disk).
 
 ### Backup and restore
 
-A backup is a copy of the data directory of a stopped server. The commands for a
-server on a host and for a container with a volume are in
-[docs/BACKUP.md](docs/BACKUP.md), with what a start on a damaged copy refuses and
-what it does not notice. A copy of a running server is not supported yet.
+A backup is a copy of the data directory of a stopped server, and in bucket mode
+of the bucket's prefix as well. The commands for a server on a host and for a
+container with a volume are in [docs/BACKUP.md](docs/BACKUP.md), with what a start
+on a damaged copy refuses and what it does not notice. A copy of a running server
+is not supported yet.
 
 ### Sending with OpenTelemetry Arrow
 
@@ -742,9 +761,11 @@ The repository keeps what the published image of 0.1.0 wrote: two small data
 directories and two small buckets, with the answers it gave over HTTP and SQL. In
 the ordinary test run every build opens copies of them, compares the answers,
 writes new data, merges it with the old where the parts are on the local disk,
-starts again, compares once more and expires all of it. They hold spans, logs,
-metric points of every kind, profiles and annotations, and two of them also hold
-records that were only in the log when the server died. Each release adds its own.
+starts again, compares once more and expires all of it. Together they hold spans,
+logs, metric points, profiles and annotations. One data directory has every kind
+of metric point and of attribute value, the other three have a sum and a gauge,
+and two of the four never received a profile. Two also hold records that were only
+in the log when the server died. Each release adds its own.
 [What release 0.1.0 wrote](crates/server/tests/fixtures/compat/0.1.0/README.md)
 is the full list.
 
@@ -756,8 +777,9 @@ Not yet in that test, so nothing shows it:
   takes to open;
 - a real cloud bucket: both buckets are directories behind `file://`;
 - a big-endian machine;
-- a few stored fields of a profile that no answer shows, so a wrong reading of
-  them would not be noticed.
+- the stored fields of a profile that no answer shows, such as the address of a
+  frame, the range of its mapping and the schema URLs (the page named above lists
+  them all), so a wrong reading of them would not be noticed.
 
 Not promised:
 

@@ -5,7 +5,7 @@ its tests pass in a Linux container, it has been through an independent
 review, and it is committed, tagged `checkpoint-NN` and pushed.
 
 ```
-Progress  [██████████████░░]  14 of 16 checkpoints
+Progress  [████████████████]  16 of 16 checkpoints
 ```
 
 | # | Checkpoint | State |

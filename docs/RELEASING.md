@@ -9,7 +9,12 @@ everything.
 1. Set `version` under `[workspace.package]` in `Cargo.toml` and run
    `cargo metadata --format-version 1 > /dev/null` to bring `Cargo.lock` along.
 2. Add the section `## X.Y.Z` to `CHANGELOG.md`. It becomes the text of the
-   release. Update the version in the install commands of the README.
+   release. Update the version in the install commands of the README. Bring up to
+   date the sentences that say what the newest release does not have, so that they
+   do not go false: the first paragraph of the README's status block, the
+   paragraph below the README's command for the published image, and the
+   paragraph about release 0.1.0 under "Supported versions" in
+   [SECURITY.md](../SECURITY.md).
 3. Merge to `main` and see that CI passes.
 4. Rehearse: in the repository's Actions tab, run the `release` workflow by
    hand (`workflow_dispatch`), or `gh workflow run release.yml --ref main`. The
@@ -28,10 +33,12 @@ everything.
 
    The first command writes `crates/server/tests/fixtures/compat/X.Y.Z/`. Look at
    the README in it: it names the published image by its digest and the commit it
-   was built from. Commit the directory to `main` when the test passes. It is made
-   from the published image and not from a build of the tree, so that it holds what
-   users' servers write, and it is therefore not in the tag of its own release.
-   Every release does this. Such a directory is written once and never again.
+   was built from. Commit the directory to `main` when the test passes, and say in
+   the commit message on which platform the image ran, which the README does not. It
+   is made from the published image and not from a build of the tree, so that it
+   holds what users' servers write, and it is therefore not in the tag of its own
+   release. Every release does this. Such a directory is written once and never
+   again.
 
 ## What the workflow does
 

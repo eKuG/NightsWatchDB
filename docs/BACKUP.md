@@ -11,8 +11,8 @@ is listed below. A copy of a running server is not supported yet: it may be
 refused when it is restored.
 
 `scripts/backup-check.sh` runs the four command blocks of this page, which it
-takes from the page, and the refusals, on every change. The two blocks for a
-host run in a container that plays the host.
+takes from the page, and the refusals. CI runs the script on every push. The two
+blocks for a host run in a container that plays the host.
 
 ## A directory on a host
 
