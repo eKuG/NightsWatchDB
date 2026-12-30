@@ -1,0 +1,8 @@
+== start-load
+ZO_INGEST_ALLOWED_UPTO=87600
+ZO_TELEMETRY=false
+ZO_WAL_FSYNC_DISABLED=false
+ZO_COMPACT_INTERVAL=86400
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+["/openobserve"]

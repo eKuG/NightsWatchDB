@@ -1,0 +1,42 @@
+-- open_trace (the first of 51 requests)
+GET /api/v1/traces/ecec5817a02b558f7d716433ac99088e
+
+-- list_service (the first of 12 requests)
+GET /api/v1/traces?from=1767225605385344089&to=1767280552755271590&limit=50&service=ops-agent
+
+-- list_error_model (the first of 8 requests)
+GET /api/v1/traces?from=1767225605385344089&to=1767280552755271590&limit=50&error=true&model=gpt-4o
+
+-- tokens_by_model (the first of 1 requests)
+GET /api/v1/tokens?from=1767225605385344089&to=1767280552755271590
+
+-- search_word (the first of 51 requests)
+GET /api/v1/search?from=1767225605385344089&to=1767280552755271590&limit=50&q=domains
+
+-- search_phrase (the first of 51 requests)
+GET /api/v1/search?from=1767225605385344089&to=1767280552755271590&limit=50&q=%22accepts+exception%22
+
+-- search_id (the first of 51 requests)
+GET /api/v1/search?from=1767225605385344089&to=1767280552755271590&limit=50&q=981d9aade632
+
+-- open_trace_sql (the first of 51 requests)
+SELECT * FROM spans WHERE trace_id = 'ecec5817a02b558f7d716433ac99088e'
+
+-- list_service_sql (the first of 12 requests)
+SELECT trace_id, start_ns FROM traces WHERE root_service = 'ops-agent' ORDER BY start_ns DESC LIMIT 50
+
+-- list_error_model_sql (the first of 8 requests)
+SELECT trace_id, start_ns FROM traces WHERE error AND array_has(models, 'gpt-4o') ORDER BY start_ns DESC LIMIT 50
+
+-- tokens_by_model_sql (the first of 1 requests)
+SELECT request_model AS model, count(*) AS n, sum(input_tokens) AS i, sum(output_tokens) AS o FROM spans WHERE request_model IS NOT NULL GROUP BY request_model
+
+-- search_word_sql (the first of 51 requests)
+SELECT trace_id, span_id, start_ns FROM spans WHERE regexp_like(attr(attrs, 'gen_ai.input.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.output.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.system_instructions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.definitions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.arguments'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.result'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:domains)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY start_ns DESC LIMIT 50
+
+-- search_phrase_sql (the first of 51 requests)
+SELECT trace_id, span_id, start_ns FROM spans WHERE regexp_like(attr(attrs, 'gen_ai.input.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.output.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.system_instructions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.definitions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.arguments'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.result'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:accepts)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:exception)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY start_ns DESC LIMIT 50
+
+-- search_id_sql (the first of 51 requests)
+SELECT trace_id, span_id, start_ns FROM spans WHERE regexp_like(attr(attrs, 'gen_ai.input.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.output.messages'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.system_instructions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.definitions'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.arguments'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') OR regexp_like(attr(attrs, 'gen_ai.tool.call.result'), '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:981d9aade632)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY start_ns DESC LIMIT 50
+

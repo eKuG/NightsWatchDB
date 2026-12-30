@@ -1,0 +1,8 @@
+       table_name        |   region_id   | level | files |  bytes   | index_bytes |   rows   
+-------------------------+---------------+-------+-------+----------+-------------+----------
+ events                  | 4445291151360 |     0 |     1 |    11451 |             |       24
+ greptime_physical_table | 4398046511104 |     0 |     1 |   326827 |         685 |    10408
+ greptime_physical_table | 4398046511104 |     1 |     4 | 97195778 |       20848 | 14977112
+ greptime_physical_table | 4398063288320 |     0 |     1 |     6543 |             |      124
+(4 rows)
+

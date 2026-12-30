@@ -1,0 +1,13 @@
+run 2026-12-30T08:29:44Z store=nwdb set=logs run=default size=full inflight=1 n=50 quiet=60
+generator flags: --seed 1  --no-content --spans 30000 --window 24h --logs-per-span 2 --service-logs 5000000
+image: nwdb-xg-nwdb:test sha256:fa4f3a8d69b3ff7c805dae77e2d83d9133cfc69cfcbd1d47964aa610dc2a1d5b
+helper image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+docker 29.9.3 arm64
+14 CPUs, 41986441216 bytes in the VM
+commit: 98ccf2208abaa04a2f15eca36a1a27cb1a6c149c
+host: Darwin arm64, Apple M4 Pro 14 51539607552 27.3
+power: Now drawing from 'AC Power'
+host load at the start: load averages: 3.63 2.81 2.80
+request file: 1442846433 697649285 (cksum, bytes)
+expected answers: 3c027c2039338cd2c05011e44ac859c44cffee9e1c00acecfd2be9d80c6ef5b8 (sha256)
+host load at the end: load averages: 1.77 1.70 1.89

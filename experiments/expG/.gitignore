@@ -1,0 +1,11 @@
+results-small/
+__pycache__/
+# written by a full run and not kept in the repository, see SPEC.md, "The published results"
+results/expected/
+results/**/generator-summary.json
+results/**/replies.jsonl.gz
+results/**/plans.txt.gz
+results/**/store.log.gz
+results/**/store-error-lines.txt
+results/**/tables.txt
+results/**/*.stderr

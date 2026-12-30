@@ -1,0 +1,40 @@
+           table_name            |   region_id   | level | files |  bytes   | index_bytes |  rows  
+---------------------------------+---------------+-------+-------+----------+-------------+--------
+ events                          | 4410931412992 |     0 |     1 |    10530 |             |      8
+ opentelemetry_traces            | 4398046511104 |     0 |     2 |  3383764 |       12099 |  72175
+ opentelemetry_traces            | 4398046511104 |     1 |     2 | 25303110 |       80850 | 549073
+ opentelemetry_traces            | 4398046511105 |     0 |     2 |  3478955 |       11332 |  74194
+ opentelemetry_traces            | 4398046511105 |     1 |     2 | 25365700 |       82263 | 550684
+ opentelemetry_traces            | 4398046511106 |     0 |     2 |  2070154 |        7282 |  43126
+ opentelemetry_traces            | 4398046511106 |     1 |     2 | 26785935 |       85514 | 582396
+ opentelemetry_traces            | 4398046511107 |     0 |     2 |  4283543 |       14381 |  90997
+ opentelemetry_traces            | 4398046511107 |     1 |     2 | 24820968 |       79926 | 538205
+ opentelemetry_traces            | 4398046511108 |     0 |     3 |  3770476 |       12976 |  79971
+ opentelemetry_traces            | 4398046511108 |     1 |     2 | 25002377 |       80697 | 542151
+ opentelemetry_traces            | 4398046511109 |     0 |     1 |  2851567 |        9962 |  60556
+ opentelemetry_traces            | 4398046511109 |     1 |     2 | 25954426 |       83054 | 563685
+ opentelemetry_traces            | 4398046511110 |     0 |     1 |  2367582 |        7816 |  49779
+ opentelemetry_traces            | 4398046511110 |     1 |     2 | 26644405 |       85259 | 578797
+ opentelemetry_traces            | 4398046511111 |     0 |     2 |  4026569 |       13354 |  85746
+ opentelemetry_traces            | 4398046511111 |     1 |     2 | 25226755 |       81232 | 547830
+ opentelemetry_traces            | 4398046511112 |     0 |     2 |  4553868 |       15504 |  96454
+ opentelemetry_traces            | 4398046511112 |     1 |     2 | 24942386 |       77935 | 541905
+ opentelemetry_traces            | 4398046511113 |     0 |     1 |  1803236 |        6054 |  37721
+ opentelemetry_traces            | 4398046511113 |     1 |     2 | 26603406 |       86567 | 576982
+ opentelemetry_traces            | 4398046511114 |     0 |     1 |  2984765 |        9546 |  64062
+ opentelemetry_traces            | 4398046511114 |     1 |     2 | 26168765 |       82568 | 569223
+ opentelemetry_traces            | 4398046511115 |     0 |     3 |  4573985 |       15876 |  96702
+ opentelemetry_traces            | 4398046511115 |     1 |     2 | 24302516 |       78860 | 526113
+ opentelemetry_traces            | 4398046511116 |     0 |     1 |  2158584 |        7048 |  45505
+ opentelemetry_traces            | 4398046511116 |     1 |     2 | 25896977 |       84977 | 561784
+ opentelemetry_traces            | 4398046511117 |     0 |     3 |  5047689 |       17641 | 106695
+ opentelemetry_traces            | 4398046511117 |     1 |     2 | 23894060 |       76703 | 518597
+ opentelemetry_traces            | 4398046511118 |     0 |     1 |  2475362 |        8424 |  52361
+ opentelemetry_traces            | 4398046511118 |     1 |     2 | 26089755 |       84210 | 566186
+ opentelemetry_traces            | 4398046511119 |     0 |     1 |  2882314 |        9159 |  61524
+ opentelemetry_traces            | 4398046511119 |     1 |     2 | 26193845 |       83853 | 568860
+ opentelemetry_traces_operations | 4406636445696 |     0 |     2 |    15706 |             |    960
+ opentelemetry_traces_operations | 4406636445696 |     1 |     2 |    15705 |             |    960
+ opentelemetry_traces_services   | 4402341478400 |     0 |     1 |     3269 |             |     12
+(36 rows)
+

@@ -1,0 +1,92 @@
+files under wal/ after the load: 38
+flush request: true
+files under wal/ after the flush request: 42
+== all files in storage, before any merge
+streams 16, not walked to their last hour 16, merge jobs open 0, done 0, hours with more than one file 11, replaced files waiting for deletion 0
+default/metrics/gen_ai_client_operation_duration_bucket	25 files, 0 of them indexed metrics	172800 records	104430981 bytes of text	379123 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_count	25 files, 0 of them indexed metrics	11520 records	6831775 bytes of text	196198 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_exemplars	25 files, 0 of them indexed metrics	21903 records	14542000 bytes of text	945000 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_max	25 files, 0 of them indexed metrics	11519 records	6783310 bytes of text	164290 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_min	25 files, 0 of them indexed metrics	11519 records	6801264 bytes of text	166237 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_sum	25 files, 0 of them indexed metrics	11520 records	6925826 bytes of text	261192 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_bucket	25 files, 0 of them indexed metrics	345600 records	216631935 bytes of text	538827 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_count	25 files, 0 of them indexed metrics	23040 records	14157470 bytes of text	214587 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_exemplars	25 files, 0 of them indexed metrics	43806 records	30063292 bytes of text	1461255 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_max	25 files, 0 of them indexed metrics	23038 records	14122104 bytes of text	180259 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_min	25 files, 0 of them indexed metrics	23038 records	14066274 bytes of text	178092 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/gen_ai_client_token_usage_sum	25 files, 0 of them indexed metrics	23040 records	14192000 bytes of text	277991 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/system_cpu_time	31 files, 0 of them indexed metrics	9216000 records	5756548231 bytes of text	76883605 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/system_filesystem_usage	27 files, 0 of them indexed metrics	2304000 records	1316382479 bytes of text	18688444 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/system_memory_usage	26 files, 0 of them indexed metrics	1152000 records	591055732 bytes of text	10185684 bytes stored	0 bytes of text index	0 bytes of metric index
+default/metrics/system_network_io	27 files, 0 of them indexed metrics	1728000 records	1120282814 bytes of text	21766021 bytes stored	0 bytes of text index	0 bytes of metric index
+== after the merge
+streams 16, not walked to their last hour 0, merge jobs open 0, done 400, hours with more than one file 0, replaced files waiting for deletion 0
+default/metrics/gen_ai_client_operation_duration_bucket	25 files, 25 of them indexed metrics	172800 records	104430981 bytes of text	379123 bytes stored	0 bytes of text index	750142 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_count	25 files, 25 of them indexed metrics	11520 records	6831775 bytes of text	196198 bytes stored	0 bytes of text index	134017 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_exemplars	25 files, 25 of them indexed metrics	21903 records	14542000 bytes of text	945000 bytes stored	0 bytes of text index	214612 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_max	25 files, 25 of them indexed metrics	11519 records	6783310 bytes of text	164290 bytes stored	0 bytes of text index	123988 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_min	25 files, 25 of them indexed metrics	11519 records	6801264 bytes of text	166237 bytes stored	0 bytes of text index	125573 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_sum	25 files, 25 of them indexed metrics	11520 records	6925826 bytes of text	261192 bytes stored	0 bytes of text index	196567 bytes of metric index
+default/metrics/gen_ai_client_token_usage_bucket	25 files, 25 of them indexed metrics	345600 records	216631935 bytes of text	538827 bytes stored	0 bytes of text index	1488900 bytes of metric index
+default/metrics/gen_ai_client_token_usage_count	25 files, 25 of them indexed metrics	23040 records	14157470 bytes of text	214587 bytes stored	0 bytes of text index	189216 bytes of metric index
+default/metrics/gen_ai_client_token_usage_exemplars	25 files, 25 of them indexed metrics	43806 records	30063292 bytes of text	1461255 bytes stored	0 bytes of text index	333767 bytes of metric index
+default/metrics/gen_ai_client_token_usage_max	25 files, 25 of them indexed metrics	23038 records	14122104 bytes of text	180259 bytes stored	0 bytes of text index	170955 bytes of metric index
+default/metrics/gen_ai_client_token_usage_min	25 files, 25 of them indexed metrics	23038 records	14066274 bytes of text	178092 bytes stored	0 bytes of text index	169863 bytes of metric index
+default/metrics/gen_ai_client_token_usage_sum	25 files, 25 of them indexed metrics	23040 records	14192000 bytes of text	277991 bytes stored	0 bytes of text index	223119 bytes of metric index
+default/metrics/system_cpu_time	25 files, 25 of them indexed metrics	9216000 records	5756548231 bytes of text	75687480 bytes stored	0 bytes of text index	54891288 bytes of metric index
+default/metrics/system_filesystem_usage	25 files, 25 of them indexed metrics	2304000 records	1316382479 bytes of text	18544179 bytes stored	0 bytes of text index	12973910 bytes of metric index
+default/metrics/system_memory_usage	25 files, 25 of them indexed metrics	1152000 records	591055732 bytes of text	10149084 bytes stored	0 bytes of text index	7172067 bytes of metric index
+default/metrics/system_network_io	25 files, 25 of them indexed metrics	1728000 records	1120282814 bytes of text	21692698 bytes stored	0 bytes of text index	12307314 bytes of metric index
+== when the disk was measured
+streams 16, not walked to their last hour 0, merge jobs open 0, done 400, hours with more than one file 0, replaced files waiting for deletion 0
+default/metrics/gen_ai_client_operation_duration_bucket	25 files, 25 of them indexed metrics	172800 records	104430981 bytes of text	379123 bytes stored	0 bytes of text index	750142 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_count	25 files, 25 of them indexed metrics	11520 records	6831775 bytes of text	196198 bytes stored	0 bytes of text index	134017 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_exemplars	25 files, 25 of them indexed metrics	21903 records	14542000 bytes of text	945000 bytes stored	0 bytes of text index	214612 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_max	25 files, 25 of them indexed metrics	11519 records	6783310 bytes of text	164290 bytes stored	0 bytes of text index	123988 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_min	25 files, 25 of them indexed metrics	11519 records	6801264 bytes of text	166237 bytes stored	0 bytes of text index	125573 bytes of metric index
+default/metrics/gen_ai_client_operation_duration_sum	25 files, 25 of them indexed metrics	11520 records	6925826 bytes of text	261192 bytes stored	0 bytes of text index	196567 bytes of metric index
+default/metrics/gen_ai_client_token_usage_bucket	25 files, 25 of them indexed metrics	345600 records	216631935 bytes of text	538827 bytes stored	0 bytes of text index	1488900 bytes of metric index
+default/metrics/gen_ai_client_token_usage_count	25 files, 25 of them indexed metrics	23040 records	14157470 bytes of text	214587 bytes stored	0 bytes of text index	189216 bytes of metric index
+default/metrics/gen_ai_client_token_usage_exemplars	25 files, 25 of them indexed metrics	43806 records	30063292 bytes of text	1461255 bytes stored	0 bytes of text index	333767 bytes of metric index
+default/metrics/gen_ai_client_token_usage_max	25 files, 25 of them indexed metrics	23038 records	14122104 bytes of text	180259 bytes stored	0 bytes of text index	170955 bytes of metric index
+default/metrics/gen_ai_client_token_usage_min	25 files, 25 of them indexed metrics	23038 records	14066274 bytes of text	178092 bytes stored	0 bytes of text index	169863 bytes of metric index
+default/metrics/gen_ai_client_token_usage_sum	25 files, 25 of them indexed metrics	23040 records	14192000 bytes of text	277991 bytes stored	0 bytes of text index	223119 bytes of metric index
+default/metrics/system_cpu_time	25 files, 25 of them indexed metrics	9216000 records	5756548231 bytes of text	75687480 bytes stored	0 bytes of text index	54891288 bytes of metric index
+default/metrics/system_filesystem_usage	25 files, 25 of them indexed metrics	2304000 records	1316382479 bytes of text	18544179 bytes stored	0 bytes of text index	12973910 bytes of metric index
+default/metrics/system_memory_usage	25 files, 25 of them indexed metrics	1152000 records	591055732 bytes of text	10149084 bytes stored	0 bytes of text index	7172067 bytes of metric index
+default/metrics/system_network_io	25 files, 25 of them indexed metrics	1728000 records	1120282814 bytes of text	21692698 bytes stored	0 bytes of text index	12307314 bytes of metric index
+files under wal/: 0
+files on the disk:
+files/_meta/logs/usage	1 files	12461 bytes
+files/default/metrics/gen_ai_client_operation_duration_bucket	25 files	379123 bytes
+files/default/metrics/gen_ai_client_operation_duration_count	25 files	196198 bytes
+files/default/metrics/gen_ai_client_operation_duration_exemplars	25 files	945000 bytes
+files/default/metrics/gen_ai_client_operation_duration_max	25 files	164290 bytes
+files/default/metrics/gen_ai_client_operation_duration_min	25 files	166237 bytes
+files/default/metrics/gen_ai_client_operation_duration_sum	25 files	261192 bytes
+files/default/metrics/gen_ai_client_token_usage_bucket	25 files	538827 bytes
+files/default/metrics/gen_ai_client_token_usage_count	25 files	214587 bytes
+files/default/metrics/gen_ai_client_token_usage_exemplars	25 files	1461255 bytes
+files/default/metrics/gen_ai_client_token_usage_max	25 files	180259 bytes
+files/default/metrics/gen_ai_client_token_usage_min	25 files	178092 bytes
+files/default/metrics/gen_ai_client_token_usage_sum	25 files	277991 bytes
+files/default/metrics/system_cpu_time	25 files	75687480 bytes
+files/default/metrics/system_filesystem_usage	25 files	18544179 bytes
+files/default/metrics/system_memory_usage	25 files	10149084 bytes
+files/default/metrics/system_network_io	25 files	21692698 bytes
+files/default/mindex/gen_ai_client_operation_duration_bucket	25 files	750142 bytes
+files/default/mindex/gen_ai_client_operation_duration_count	25 files	134017 bytes
+files/default/mindex/gen_ai_client_operation_duration_exemplars	25 files	214612 bytes
+files/default/mindex/gen_ai_client_operation_duration_max	25 files	123988 bytes
+files/default/mindex/gen_ai_client_operation_duration_min	25 files	125573 bytes
+files/default/mindex/gen_ai_client_operation_duration_sum	25 files	196567 bytes
+files/default/mindex/gen_ai_client_token_usage_bucket	25 files	1488900 bytes
+files/default/mindex/gen_ai_client_token_usage_count	25 files	189216 bytes
+files/default/mindex/gen_ai_client_token_usage_exemplars	25 files	333767 bytes
+files/default/mindex/gen_ai_client_token_usage_max	25 files	170955 bytes
+files/default/mindex/gen_ai_client_token_usage_min	25 files	169863 bytes
+files/default/mindex/gen_ai_client_token_usage_sum	25 files	223119 bytes
+files/default/mindex/system_cpu_time	25 files	54891288 bytes
+files/default/mindex/system_filesystem_usage	25 files	12973910 bytes
+files/default/mindex/system_memory_usage	25 files	7172067 bytes
+files/default/mindex/system_network_io	25 files	12307314 bytes

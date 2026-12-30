@@ -1,0 +1,1 @@
+{"transport":"http","signal":"logs","inflight":1,"requests":2531,"bytes_uncompressed":697639161,"max_request_bytes":277765,"seconds":23.33652901,"client_cpu_seconds":9.01578,"failed_requests":0,"partially_refused_requests":0,"refused_items":0,"accepted_with_a_message":0}

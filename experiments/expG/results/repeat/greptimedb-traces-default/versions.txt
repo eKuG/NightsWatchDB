@@ -1,0 +1,13 @@
+run 2026-12-30T17:46:35Z store=greptimedb set=traces run=default size=full inflight=1 n=50 quiet=60
+generator flags: --seed 1  --bytes 8GB
+image: greptime/greptimedb:v1.3.3@sha256:efabd0fb50c5986afb2b17a16e8fc96b5fc2236ce2d8886217377696f4cd665e sha256:efabd0fb50c5986afb2b17a16e8fc96b5fc2236ce2d8886217377696f4cd665e
+helper image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+docker 29.9.3 arm64
+14 CPUs, 41986441216 bytes in the VM
+commit: 98ccf2208abaa04a2f15eca36a1a27cb1a6c149c
+host: Darwin arm64, Apple M4 Pro 14 51539607552 27.3
+power: Now drawing from 'AC Power'
+host load at the start: load averages: 2.56 2.73 3.41
+request file: 938665241 8018129217 (cksum, bytes)
+expected answers: ce2dcf5c0f0fa76efa1cc81d79de2a66cb63025f79630e0f0f5bb3a96e3123d2 (sha256)
+host load at the end: load averages: 13.49 7.68 5.03

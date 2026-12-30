@@ -65,6 +65,12 @@ jobs:
         working-directory: bench/compare
       - run: go test ./...
         working-directory: bench/compare
+      # The tool of the comparison with two other stores needs the modules of the
+      # load generator, at the same versions.
+      - run: go vet ./...
+        working-directory: experiments/expG/tools
+      - run: go test ./...
+        working-directory: experiments/expG/tools
 
   # Builds the container image, loads generated traces over OTLP and checks
   # the data after a kill -9 and after a clean stop.

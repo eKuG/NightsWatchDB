@@ -1,0 +1,15 @@
+OpenObserve 1.3.0, small traces set. The first run of open_trace differed in one
+column: the input messages of a tool span.
+
+expected  312e73fdc59902ca|1767251952626123|1767251952692432|execute_tool web_search|workflow-runner|0|0|0:cbf29ce484222325   (no input messages: 0 bytes)
+got       312e73fdc59902ca|1767251952626123|1767251952692432|execute_tool web_search|workflow-runner|0|0|147:8e1319776c92b936
+
+Asked again of a freshly loaded store:
+
+select operation_name, gen_ai_operation_name, gen_ai_input_messages, gen_ai_output_messages,
+       gen_ai_tool_call_arguments, gen_ai_tool_call_result
+from "default" where span_id='312e73fdc59902ca'
+
+gen_ai_input_messages and gen_ai_tool_call_arguments hold the same text, and
+gen_ai_output_messages and gen_ai_tool_call_result hold the same text. The span
+was sent with the two tool attributes only.

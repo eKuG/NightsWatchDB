@@ -1,0 +1,271 @@
+enable_telemetry = false
+auto_create_table = true
+experimental_metric_export = false
+max_in_flight_write_bytes = "0KiB"
+write_bytes_exhausted_policy = "wait"
+init_regions_in_background = false
+init_regions_parallelism = 16
+max_concurrent_queries = 0
+concurrent_query_limiter_timeout = "100ms"
+heartbeat_env_vars = []
+
+[http]
+addr = "0.0.0.0:4000"
+timeout = "0s"
+body_limit = "64MiB"
+cors_allowed_origins = []
+enable_cors = true
+enable_api_server = false
+api_server_addr = "127.0.0.1:4006"
+
+[grpc]
+bind_addr = "0.0.0.0:4001"
+server_addr = "172.20.0.3:4001"
+max_recv_message_size = "512MiB"
+max_send_message_size = "512MiB"
+flight_compression = "arrow_ipc"
+runtime_size = 8
+http2_keep_alive_interval = "10s"
+http2_keep_alive_timeout = "3s"
+
+[grpc.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
+
+[mysql]
+enable = true
+addr = "0.0.0.0:4002"
+runtime_size = 2
+keep_alive = "0s"
+prepared_stmt_cache_size = 10000
+
+[mysql.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
+
+[postgres]
+enable = true
+addr = "0.0.0.0:4003"
+runtime_size = 2
+keep_alive = "0s"
+
+[postgres.tls]
+mode = "disable"
+cert_path = ""
+key_path = ""
+ca_cert_path = ""
+watch = false
+
+[opentsdb]
+enable = true
+
+[influxdb]
+enable = true
+default_merge_mode = "last_non_null"
+
+[pending_rows_batcher]
+protocols = []
+pending_rows_flush_interval = "0s"
+max_batch_rows = 100000
+max_concurrent_flushes = 256
+worker_channel_capacity = 65536
+max_inflight_requests = 3000
+flow_notification_queue_capacity = 1024
+
+[jaeger]
+enable = true
+
+[otlp]
+enable = true
+trace_ingest_chunk_size = 512
+experimental_enable_resource_info = false
+
+[prom_store]
+enable = true
+with_metric_engine = true
+prom_validation_mode = "strict"
+pending_rows_flush_interval = "0s"
+max_batch_rows = 100000
+max_concurrent_flushes = 256
+worker_channel_capacity = 65536
+max_inflight_requests = 3000
+flow_notification_queue_capacity = 1024
+
+[wal]
+provider = "raft_engine"
+file_size = "128MiB"
+purge_threshold = "1GiB"
+purge_interval = "1m"
+read_batch_size = 128
+sync_write = false
+enable_log_recycle = true
+prefill_log_files = false
+recovery_parallelism = 2
+
+[storage]
+data_home = "./greptimedb_data"
+type = "File"
+providers = []
+
+[metadata_store]
+file_size = "64MiB"
+purge_threshold = "256MiB"
+purge_interval = "1m"
+
+[procedure]
+max_retry_times = 3
+retry_delay = "500ms"
+max_running_procedures = 128
+
+[flow]
+num_workers = 1
+
+[flow.batching_mode]
+query_timeout = "10m"
+slow_query_threshold = "1m"
+experimental_min_refresh_duration = "5s"
+grpc_conn_timeout = "5s"
+experimental_flight_do_get_timeout = "10s"
+experimental_grpc_max_retries = 3
+experimental_frontend_scan_timeout = "30s"
+experimental_max_filter_num_per_query = 20
+experimental_time_window_merge_threshold = 3
+experimental_enable_incremental_read = false
+read_preference = "Leader"
+
+[logging]
+dir = "./greptimedb_data/logs"
+log_format = "text"
+max_log_files = 720
+max_log_dir_size = "0KiB"
+append_stdout = true
+enable_file_logging = true
+enable_otlp_tracing = false
+enable_per_region_metrics = false
+
+[[region_engine]]
+
+[region_engine.mito]
+num_workers = 1
+worker_channel_size = 128
+worker_request_batch_size = 64
+manifest_checkpoint_distance = 10
+experimental_manifest_keep_removed_file_count = 256
+experimental_manifest_keep_removed_file_ttl = "1h"
+compress_manifest = false
+max_background_index_builds = 1
+experimental_enable_series_index = false
+experimental_series_index_max_size = "5GiB"
+experimental_enable_range_index = false
+experimental_series_index_maintenance_interval = "5m"
+experimental_series_index_bucket_width = "5days"
+max_background_flushes = 1
+max_background_compactions = 1
+max_background_purges = 2
+experimental_compaction_memory_limit = "unlimited"
+experimental_compaction_on_exhausted = "wait"
+auto_flush_interval = "10m"
+global_write_buffer_size = "512MiB"
+global_write_buffer_reject_size = "1GiB"
+default_region_write_buffer_size = "0KiB"
+sst_meta_cache_size = "512MiB"
+vector_cache_size = "256MiB"
+page_cache_size = "512MiB"
+selector_result_cache_size = "256MiB"
+range_result_cache_size = "256MiB"
+prefilter_result_cache_size = "128MiB"
+enable_write_cache = false
+write_cache_path = ""
+write_cache_size = "5GiB"
+preload_index_cache = true
+index_cache_percent = 20
+enable_refill_cache_on_read = true
+manifest_cache_size = "256MiB"
+sst_write_buffer_size = "8MiB"
+max_concurrent_scan_files = 384
+allow_stale_entries = false
+scan_memory_limit = "25%"
+scan_memory_mode = "basic"
+scan_memory_on_exhausted = "fail"
+min_compaction_interval = "0s"
+schedule_compaction_after_edit = true
+default_flat_format = true
+experimental_series_scan_v2 = false
+
+[region_engine.mito.index]
+aux_path = ""
+staging_size = "2GiB"
+staging_ttl = "7days"
+build_mode = "sync"
+write_buffer_size = "8MiB"
+metadata_cache_size = "64MiB"
+content_cache_size = "128MiB"
+content_cache_page_size = "64KiB"
+result_cache_size = "128MiB"
+
+[region_engine.mito.inverted_index]
+create_on_flush = "auto"
+create_on_compaction = "auto"
+apply_on_query = "auto"
+mem_threshold_on_create = "auto"
+
+[region_engine.mito.fulltext_index]
+create_on_flush = "auto"
+create_on_compaction = "auto"
+apply_on_query = "auto"
+mem_threshold_on_create = "auto"
+compress = true
+
+[region_engine.mito.bloom_filter_index]
+create_on_flush = "auto"
+create_on_compaction = "auto"
+apply_on_query = "auto"
+mem_threshold_on_create = "auto"
+
+[region_engine.mito.gc]
+enable = false
+lingering_time = "1h"
+unknown_file_lingering_time = "1day"
+max_concurrent_lister_per_gc_job = 32
+max_concurrent_gc_job = 4
+
+[[region_engine]]
+
+[region_engine.file]
+
+[tracing]
+
+[slow_query]
+enable = true
+record_type = "system_table"
+threshold = "30s"
+sample_ratio = 1.0
+ttl = "2months 29days 2h 52m 48s"
+
+[query]
+parallelism = 0
+allow_query_fallback = false
+memory_pool_size = "unlimited"
+experimental_spill_mode = "default"
+experimental_spill_max_temp_directory_size = "1GiB"
+experimental_spill_compression = "uncompressed"
+experimental_memory_pool_policy = "greedy"
+remote_allowed_hosts = []
+allow_server_credentials = true
+
+[memory]
+enable_heap_profiling = true
+
+[pipeline]
+cache_ttl = "10s"
+allow_vrl_host_access = false
+ignore_errors = false
+
+[event_recorder]
+ttl = "2months 29days 2h 52m 48s"

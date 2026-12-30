@@ -1,0 +1,24 @@
+files under wal/ after the load: 11
+flush request: true
+files under wal/ after the flush request: 28
+== all files in storage, before any merge
+streams 1, not walked to their last hour 1, merge jobs open 0, done 0, hours with more than one file 15, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235880 bytes stored	412841 bytes of text index	0 bytes of metric index
+default/traces/default	41 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	798201211 bytes stored	1551623 bytes of text index	0 bytes of metric index
+== after the merge
+streams 1, not walked to their last hour 0, merge jobs open 0, done 16, hours with more than one file 0, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235880 bytes stored	412841 bytes of text index	0 bytes of metric index
+default/traces/default	16 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	853092302 bytes stored	1313556 bytes of text index	0 bytes of metric index
+== when the disk was measured
+streams 1, not walked to their last hour 0, merge jobs open 0, done 16, hours with more than one file 0, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235880 bytes stored	412841 bytes of text index	0 bytes of metric index
+default/traces/default	16 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	853092302 bytes stored	1313556 bytes of text index	0 bytes of metric index
+files under wal/: 0
+files on the disk:
+files/_meta/index/usage_logs	1 files	4941 bytes
+files/_meta/logs/usage	2 files	15440 bytes
+files/default/bloom/default_traces	16 files	267792 bytes
+files/default/index/default_traces	16 files	1313556 bytes
+files/default/index/trace_time_index_default_metadata	16 files	412841 bytes
+files/default/metadata/trace_time_index_default	16 files	235880 bytes
+files/default/traces/default	16 files	853092302 bytes

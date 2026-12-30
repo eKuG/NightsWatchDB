@@ -1,0 +1,11 @@
+1778024	.
+4	./copy
+197412	./data
+197408	./data/greptime
+12	./index_intermediate
+4	./index_intermediate/staging
+4	./index_intermediate/tmp
+1056	./logs
+2060	./metadata
+4	./tmp
+1577472	./wal

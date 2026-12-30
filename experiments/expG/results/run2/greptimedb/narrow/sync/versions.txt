@@ -1,0 +1,12 @@
+run 2026-12-30T11:47:30Z store=greptimedb set=narrow run=sync size=full inflight=1 n=50 quiet=60
+generator flags: --seed 1  --no-content --spans 10000000
+image: greptime/greptimedb:v1.3.3@sha256:efabd0fb50c5986afb2b17a16e8fc96b5fc2236ce2d8886217377696f4cd665e sha256:efabd0fb50c5986afb2b17a16e8fc96b5fc2236ce2d8886217377696f4cd665e
+helper image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+docker 29.9.3 arm64
+14 CPUs, 41986441216 bytes in the VM
+commit: 98ccf2208abaa04a2f15eca36a1a27cb1a6c149c
+host: Darwin arm64, Apple M4 Pro 14 51539607552 27.3
+power: Now drawing from 'Battery Power'
+host load at the start: load averages: 1.90 1.80 1.96
+request file: 2998432698 3622025986 (cksum, bytes)
+expected answers: 30f1a1d190cc1cad43275da7131e82a94b2f2dbf80e194a4ab1f6684977b3f80 (sha256)

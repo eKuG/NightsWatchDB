@@ -1,0 +1,24 @@
+-- open_trace (the first of 51 requests)
+GET /api/v1/traces/05876e4eadb0f1b89e725ea7c67515fe
+
+-- list_service (the first of 12 requests)
+GET /api/v1/traces?from=1767225600077548954&to=1767312399451599708&limit=50&service=docs-qa
+
+-- list_error_model (the first of 8 requests)
+GET /api/v1/traces?from=1767225600077548954&to=1767312399451599708&limit=50&error=true&model=gpt-4o
+
+-- tokens_by_model (the first of 1 requests)
+GET /api/v1/tokens?from=1767225600077548954&to=1767312399451599708
+
+-- open_trace_sql (the first of 51 requests)
+SELECT * FROM spans WHERE trace_id = '05876e4eadb0f1b89e725ea7c67515fe'
+
+-- list_service_sql (the first of 12 requests)
+SELECT trace_id, start_ns FROM traces WHERE root_service = 'docs-qa' ORDER BY start_ns DESC LIMIT 50
+
+-- list_error_model_sql (the first of 8 requests)
+SELECT trace_id, start_ns FROM traces WHERE error AND array_has(models, 'gpt-4o') ORDER BY start_ns DESC LIMIT 50
+
+-- tokens_by_model_sql (the first of 1 requests)
+SELECT request_model AS model, count(*) AS n, sum(input_tokens) AS i, sum(output_tokens) AS o FROM spans WHERE request_model IS NOT NULL GROUP BY request_model
+

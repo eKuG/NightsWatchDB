@@ -1,0 +1,19 @@
+files under wal/ after the load: 85
+flush request: true
+files under wal/ after the flush request: 100
+== all files in storage, before any merge
+streams 1, not walked to their last hour 1, merge jobs open 0, done 0, hours with more than one file 25, replaced files waiting for deletion 0
+default/logs/default	50 files, 0 of them indexed metrics	5060388 records	2147380223 bytes of text	50791823 bytes stored	40553214 bytes of text index	0 bytes of metric index
+== after the merge
+streams 1, not walked to their last hour 0, merge jobs open 0, done 25, hours with more than one file 0, replaced files waiting for deletion 0
+default/logs/default	25 files, 0 of them indexed metrics	5060388 records	2147380223 bytes of text	51868577 bytes stored	51807622 bytes of text index	0 bytes of metric index
+== when the disk was measured
+streams 1, not walked to their last hour 0, merge jobs open 0, done 25, hours with more than one file 0, replaced files waiting for deletion 0
+default/logs/default	25 files, 0 of them indexed metrics	5060388 records	2147380223 bytes of text	51868577 bytes stored	51807622 bytes of text index	0 bytes of metric index
+files under wal/: 0
+files on the disk:
+files/_meta/index/usage_logs	1 files	4954 bytes
+files/_meta/logs/usage	3 files	21476 bytes
+files/default/bloom/default_logs	25 files	6293880 bytes
+files/default/index/default_logs	25 files	51807622 bytes
+files/default/logs/default	25 files	51868577 bytes

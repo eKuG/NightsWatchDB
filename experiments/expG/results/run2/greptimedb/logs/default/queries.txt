@@ -1,0 +1,24 @@
+-- logs_newest (the first of 1 requests)
+SELECT * FROM opentelemetry_logs ORDER BY timestamp DESC LIMIT 100
+
+-- logs_service (the first of 17 requests)
+SELECT * FROM opentelemetry_logs WHERE service_name = 'auth-gateway' ORDER BY timestamp DESC LIMIT 100
+
+-- logs_errors (the first of 1 requests)
+SELECT * FROM opentelemetry_logs WHERE severity_number >= 17 ORDER BY timestamp DESC LIMIT 100
+
+-- logs_trace (the first of 51 requests)
+SELECT * FROM opentelemetry_logs WHERE trace_id = 'f41268b761a9ec8027b5b8228be4cf5f' ORDER BY timestamp DESC LIMIT 100
+
+-- logs_word (the first of 51 requests)
+SELECT * FROM opentelemetry_logs WHERE lower(body) @@ 'execute' ORDER BY timestamp DESC LIMIT 100
+
+-- logs_phrase (the first of 51 requests)
+SELECT * FROM opentelemetry_logs WHERE lower(body) @@ 'auth client' ORDER BY timestamp DESC LIMIT 100
+
+-- logs_id (the first of 51 requests)
+SELECT * FROM opentelemetry_logs WHERE lower(body) @@ '745528' ORDER BY timestamp DESC LIMIT 100
+
+-- logs_page10 (the first of 1 requests)
+SELECT * FROM opentelemetry_logs WHERE timestamp < to_timestamp_micros(1767311997338000) ORDER BY timestamp DESC LIMIT 100
+

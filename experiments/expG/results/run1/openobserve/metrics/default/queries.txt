@@ -1,0 +1,27 @@
+-- metrics_list (the first of 1 requests)
+GET /api/default/streams?type=metrics
+
+-- metrics_series (the first of 1 requests)
+POST /api/default/_search?type=metrics {"query":{"end_time":1767313473648297,"from":0,"size":100000,"sql":"SELECT DISTINCT gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, gen_ai_token_type FROM gen_ai_client_token_usage_count","start_time":1767225660290434}}
+
+-- metrics_last (the first of 51 requests)
+POST /api/default/_search?type=metrics {"query":{"end_time":1767303420000001,"from":0,"size":100000,"sql":"SELECT b, sum(v) AS v FROM (SELECT (_timestamp - 1767299820000000 - 1) / 60000000 AS b, value AS v, row_number() OVER (PARTITION BY host_name, state, (_timestamp - 1767299820000000 - 1) / 60000000 ORDER BY _timestamp DESC) AS rn FROM system_memory_usage WHERE _timestamp \u003e 1767299820000000 AND _timestamp \u003c= 1767303420000000) x WHERE rn = 1 GROUP BY b","start_time":1767299820000000}}
+
+-- metrics_rate (the first of 51 requests)
+POST /api/default/_search?type=metrics {"query":{"end_time":1767241080000001,"from":0,"size":100000,"sql":"SELECT host_name, (t - 1767237480000000 - 1) / 60000000 AS b, sum(CASE WHEN v \u003c p THEN v ELSE v - p END) / 60 AS v FROM (SELECT host_name, device, network_io_direction, _timestamp AS t, value AS v, lag(value) OVER (PARTITION BY host_name, device, network_io_direction ORDER BY _timestamp) AS p FROM system_network_io WHERE cloud_region = 'us-east-1' AND _timestamp \u003e 1767236880000000 AND _timestamp \u003c= 1767241080000000) x WHERE t \u003e 1767237480000000 AND p IS NOT NULL GROUP BY host_name, (t - 1767237480000000 - 1) / 60000000","start_time":1767236880000000}}
+
+-- metrics_quantile (the first of 51 requests)
+POST /api/default/_search?type=metrics {"query":{"end_time":1767281820000001,"from":0,"size":100000,"sql":"SELECT gen_ai_request_model AS m, (t - 1767278220000000 - 1) / 60000000 AS b, le, sum(CASE WHEN v \u003c p THEN v ELSE v - p END) AS c FROM (SELECT gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le, _timestamp AS t, value AS v, lag(value) OVER (PARTITION BY gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le ORDER BY _timestamp) AS p FROM gen_ai_client_operation_duration_bucket WHERE _timestamp \u003e 1767277620000000 AND _timestamp \u003c= 1767281820000000) x WHERE t \u003e 1767278220000000 AND p IS NOT NULL GROUP BY gen_ai_request_model, (t - 1767278220000000 - 1) / 60000000, le","start_time":1767277620000000}}
+
+-- metrics_exemplars (the first of 51 requests)
+POST /api/default/_search?type=metrics {"query":{"end_time":1767283620000001,"from":0,"size":100000,"sql":"SELECT exemplars FROM gen_ai_client_operation_duration_exemplars WHERE _timestamp \u003e 1767283320000000 AND _timestamp \u003c= 1767283620000000 LIMIT 100","start_time":1767283320000000}}
+
+-- metrics_last_promql (the first of 51 requests)
+GET /api/default/prometheus/api/v1/query_range?end=1767303420&query=sum%28last_over_time%28system_memory_usage%5B1m%5D%29%29&start=1767299880&step=60s
+
+-- metrics_rate_promql (the first of 51 requests)
+GET /api/default/prometheus/api/v1/query_range?end=1767241080&query=sum+by+%28host_name%29+%28rate%28system_network_io%7Bcloud_region%3D%22us-east-1%22%7D%5B2m%5D%29%29&start=1767237540&step=60s
+
+-- metrics_quantile_promql (the first of 51 requests)
+GET /api/default/prometheus/api/v1/query_range?end=1767281820&query=histogram_quantile%280.99%2C+sum+by+%28gen_ai_request_model%2C+le%29+%28rate%28gen_ai_client_operation_duration_bucket%5B2m%5D%29%29%29&start=1767278280&step=60s
+

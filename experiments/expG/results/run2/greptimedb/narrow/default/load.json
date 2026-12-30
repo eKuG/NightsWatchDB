@@ -1,0 +1,5 @@
+{"store":"greptimedb","set":"narrow","run":"default","size":"full","n":50,"inflight":1,"items":10000039,
+ "expected_sha256":"30f1a1d190cc1cad43275da7131e82a94b2f2dbf80e194a4ab1f6684977b3f80","request_file_cksum":"2998432698 3622025986",
+ "load_only":0,"count_polls":1,"count_s":0.12,
+ "restart_ready_s":0.61,"restart_count_s":0.11,"restart_count_polls":1,
+ "note":""}

@@ -1,0 +1,12 @@
+-- open_trace (the first of 51 requests)
+SELECT * FROM opentelemetry_traces WHERE trace_id = '05876e4eadb0f1b89e725ea7c67515fe'
+
+-- list_service (the first of 12 requests)
+SELECT trace_id, timestamp FROM opentelemetry_traces WHERE parent_span_id IS NULL AND service_name = 'docs-qa' ORDER BY timestamp DESC LIMIT 50
+
+-- list_error_model (the first of 8 requests)
+SELECT trace_id, min(timestamp) AS s FROM opentelemetry_traces GROUP BY trace_id HAVING sum(CASE WHEN span_status_code = 'STATUS_CODE_ERROR' THEN 1 ELSE 0 END) > 0 AND sum(CASE WHEN "span_attributes.gen_ai.request.model" = 'gpt-4o' THEN 1 ELSE 0 END) > 0 ORDER BY s DESC LIMIT 50
+
+-- tokens_by_model (the first of 1 requests)
+SELECT "span_attributes.gen_ai.request.model" AS model, count(*) AS n, sum("span_attributes.gen_ai.usage.input_tokens") AS i, sum("span_attributes.gen_ai.usage.output_tokens") AS o FROM opentelemetry_traces WHERE "span_attributes.gen_ai.request.model" IS NOT NULL GROUP BY "span_attributes.gen_ai.request.model"
+

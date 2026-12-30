@@ -1,0 +1,48 @@
+-- logs_newest (the first of 1 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100
+
+-- logs_service (the first of 17 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&service=auth-gateway
+
+-- logs_errors (the first of 1 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&severity_min=17
+
+-- logs_trace (the first of 51 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&trace_id=f41268b761a9ec8027b5b8228be4cf5f
+
+-- logs_word (the first of 51 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&q=execute
+
+-- logs_phrase (the first of 51 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&q=%22auth+client%22
+
+-- logs_id (the first of 51 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&q=745528
+
+-- logs_page10 (the first of 1 requests)
+GET /api/v1/logs?from=1767225600000000000&to=1767314626544714530&limit=100&before=
+
+-- logs_newest_sql (the first of 1 requests)
+SELECT * FROM logs ORDER BY time_ns DESC LIMIT 100
+
+-- logs_service_sql (the first of 17 requests)
+SELECT * FROM logs WHERE service_name = 'auth-gateway' ORDER BY time_ns DESC LIMIT 100
+
+-- logs_errors_sql (the first of 1 requests)
+SELECT * FROM logs WHERE severity_number >= 17 ORDER BY time_ns DESC LIMIT 100
+
+-- logs_trace_sql (the first of 51 requests)
+SELECT * FROM logs WHERE trace_id = 'f41268b761a9ec8027b5b8228be4cf5f' ORDER BY time_ns DESC LIMIT 100
+
+-- logs_word_sql (the first of 51 requests)
+SELECT * FROM logs WHERE regexp_like(body, '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:execute)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY time_ns DESC LIMIT 100
+
+-- logs_phrase_sql (the first of 51 requests)
+SELECT * FROM logs WHERE regexp_like(body, '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:auth)([\x00-/:-@\[\]-`{-\x7f]|\\([^u]|u[0-9a-fA-F]{4}))+(?i:client)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY time_ns DESC LIMIT 100
+
+-- logs_id_sql (the first of 51 requests)
+SELECT * FROM logs WHERE regexp_like(body, '(^|[\x00-/:-@\[\]-`{-\x7f]|(^|[^\\])(\\\\)*\\([^u]|u[0-9a-fA-F]{4}))(?i:745528)($|[\x00-/:-@\[-`{-\x7f])') ORDER BY time_ns DESC LIMIT 100
+
+-- logs_page10_sql (the first of 1 requests)
+SELECT * FROM logs WHERE time_ns < 1767311997338000000 ORDER BY time_ns DESC LIMIT 100
+

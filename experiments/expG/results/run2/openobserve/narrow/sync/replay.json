@@ -1,0 +1,1 @@
+{"transport":"grpc","signal":"traces","inflight":1,"requests":19532,"bytes_uncompressed":3621947858,"max_request_bytes":205120,"seconds":212.919855514,"client_cpu_seconds":22.779082,"failed_requests":0,"partially_refused_requests":0,"refused_items":0,"accepted_with_a_message":0}

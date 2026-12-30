@@ -1,0 +1,12 @@
+-- open_trace (the first of 51 requests)
+POST /api/default/_search?type=traces {"query":{"end_time":1767312399451600,"from":0,"size":10000,"sql":"SELECT * FROM \"default\" WHERE trace_id = '05876e4eadb0f1b89e725ea7c67515fe'","start_time":1767225600077548}}
+
+-- list_service (the first of 12 requests)
+POST /api/default/_search?type=traces {"query":{"end_time":1767312399451600,"from":0,"size":50,"sql":"SELECT trace_id, _timestamp FROM \"default\" WHERE reference_parent_span_id IS NULL AND service_name = 'docs-qa' ORDER BY _timestamp DESC LIMIT 50","start_time":1767225600077548}}
+
+-- list_error_model (the first of 8 requests)
+POST /api/default/_search?type=traces {"query":{"end_time":1767312399451600,"from":0,"size":50,"sql":"SELECT trace_id, min(_timestamp) AS s FROM \"default\" GROUP BY trace_id HAVING sum(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) \u003e 0 AND sum(CASE WHEN gen_ai_request_model = 'gpt-4o' THEN 1 ELSE 0 END) \u003e 0 ORDER BY s DESC LIMIT 50","start_time":1767225600077548}}
+
+-- tokens_by_model (the first of 1 requests)
+POST /api/default/_search?type=traces {"query":{"end_time":1767312399451600,"from":0,"size":10000,"sql":"SELECT gen_ai_request_model AS model, count(*) AS n, sum(gen_ai_usage_input_tokens) AS i, sum(gen_ai_usage_output_tokens) AS o FROM \"default\" WHERE gen_ai_request_model IS NOT NULL GROUP BY gen_ai_request_model","start_time":1767225600077548}}
+

@@ -1012,7 +1012,7 @@ is 11% under the second checkpoint 9 run and 2% under the first.
 
 #### SQL latencies
 
-There is no harness for SQL. These numbers were taken by hand: one run of a
+The benchmark script has no SQL. These numbers were taken by hand: one run of a
 hand-made procedure, not the benchmark script. The server image that the `d2`
 run built (a release build, no debug), limited to 2 CPUs and 4 GB, on a
 private Docker network with no published port and a fresh volume, was loaded
@@ -1248,3 +1248,15 @@ scripts/bench-doors.sh --dataset l1 --runs 3 --rate 100000 --out docs/benchmarks
 scripts/bench-doors.sh --dataset m1 --runs 3 --rate 60000 --out docs/benchmarks/server
 BENCH_CORPUS_DIR=<corpus> scripts/bench-doors.sh --dataset d2 --runs 3 --rate 25000 --doors otlp --otlp-compression zstd --out docs/benchmarks/server
 ```
+
+### Comparison with GreptimeDB and OpenObserve
+
+On 2026-12-30 release 0.1.0 was measured beside GreptimeDB 1.3.3 and OpenObserve 1.3.0,
+on the data of `d1`, `d2`, `l1` and `m1`, one signal at a time and twice. This was done
+with a harness of its own, `experiments/expG`, which also asks this database in SQL.
+What a reader decides by, and where this database is behind, is in the
+[README](../../README.md#compared-with-greptimedb-and-openobserve); every table is in
+[RESULTS.md](../../experiments/expG/results/RESULTS.md) and the method in
+[SPEC.md](../../experiments/expG/SPEC.md). Its figures and those above are not
+comparable: the client, the number of requests, and what is counted as memory and as
+disk differ.

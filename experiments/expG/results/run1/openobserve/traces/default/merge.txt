@@ -1,0 +1,23 @@
+files under wal/ after the load: 11
+flush request: true
+files under wal/ after the flush request: 28
+== all files in storage, before any merge
+streams 1, not walked to their last hour 1, merge jobs open 0, done 0, hours with more than one file 15, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235871 bytes stored	412837 bytes of text index	0 bytes of metric index
+default/traces/default	41 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	798200812 bytes stored	1551633 bytes of text index	0 bytes of metric index
+== after the merge
+streams 1, not walked to their last hour 0, merge jobs open 0, done 16, hours with more than one file 0, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235871 bytes stored	412837 bytes of text index	0 bytes of metric index
+default/traces/default	16 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	853091744 bytes stored	1313456 bytes of text index	0 bytes of metric index
+== when the disk was measured
+streams 1, not walked to their last hour 0, merge jobs open 0, done 16, hours with more than one file 0, replaced files waiting for deletion 0
+default/metadata/trace_time_index_default	16 files, 0 of them indexed metrics	5150 records	1374936 bytes of text	235871 bytes stored	412837 bytes of text index	0 bytes of metric index
+default/traces/default	16 files, 0 of them indexed metrics	91419 records	8812747920 bytes of text	853091744 bytes stored	1313456 bytes of text index	0 bytes of metric index
+files under wal/: 0
+files on the disk:
+files/_meta/logs/usage	1 files	6111 bytes
+files/default/bloom/default_traces	16 files	267792 bytes
+files/default/index/default_traces	16 files	1313456 bytes
+files/default/index/trace_time_index_default_metadata	16 files	412837 bytes
+files/default/metadata/trace_time_index_default	16 files	235871 bytes
+files/default/traces/default	16 files	853091744 bytes

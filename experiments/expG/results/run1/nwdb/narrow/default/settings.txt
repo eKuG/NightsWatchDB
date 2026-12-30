@@ -1,0 +1,4 @@
+== start-load
+NWDB_API_ALLOWED_HOSTS=nwdb-xg-store
+== start-query
+NWDB_API_ALLOWED_HOSTS=nwdb-xg-store

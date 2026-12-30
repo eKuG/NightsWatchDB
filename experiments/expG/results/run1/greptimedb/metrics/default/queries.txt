@@ -1,0 +1,30 @@
+-- metrics_list (the first of 1 requests)
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND engine = 'metric' AND table_name <> 'greptime_physical_table'
+
+-- metrics_series (the first of 1 requests)
+SELECT DISTINCT gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, gen_ai_token_type FROM gen_ai_client_token_usage_count
+
+-- metrics_last (the first of 51 requests)
+SELECT b, sum(v) AS v FROM (SELECT (CAST(greptime_timestamp AS BIGINT) - 1767299820000 - 1) / 60000 AS b, greptime_value AS v, row_number() OVER (PARTITION BY host_name, state, (CAST(greptime_timestamp AS BIGINT) - 1767299820000 - 1) / 60000 ORDER BY CAST(greptime_timestamp AS BIGINT) DESC) AS rn FROM system_memory_usage_bytes WHERE greptime_timestamp > to_timestamp_millis(1767299820000) AND greptime_timestamp <= to_timestamp_millis(1767303420000)) x WHERE rn = 1 GROUP BY b
+
+-- metrics_rate (the first of 51 requests)
+SELECT host_name, (t - 1767237480000 - 1) / 60000 AS b, sum(CASE WHEN v < p THEN v ELSE v - p END) / 60 AS v FROM (SELECT host_name, device, network_io_direction, CAST(greptime_timestamp AS BIGINT) AS t, greptime_value AS v, lag(greptime_value) OVER (PARTITION BY host_name, device, network_io_direction ORDER BY CAST(greptime_timestamp AS BIGINT)) AS p FROM system_network_io_bytes_total WHERE cloud_region = 'us-east-1' AND greptime_timestamp > to_timestamp_millis(1767236880000) AND greptime_timestamp <= to_timestamp_millis(1767241080000)) x WHERE t > 1767237480000 AND p IS NOT NULL GROUP BY host_name, (t - 1767237480000 - 1) / 60000
+
+-- metrics_quantile (the first of 51 requests)
+SELECT gen_ai_request_model AS m, (t - 1767278220000 - 1) / 60000 AS b, le, sum(CASE WHEN v < p THEN v ELSE v - p END) AS c FROM (SELECT gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le, CAST(greptime_timestamp AS BIGINT) AS t, greptime_value AS v, lag(greptime_value) OVER (PARTITION BY gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le ORDER BY CAST(greptime_timestamp AS BIGINT)) AS p FROM gen_ai_client_operation_duration_seconds_bucket WHERE greptime_timestamp > to_timestamp_millis(1767277620000) AND greptime_timestamp <= to_timestamp_millis(1767281820000)) x WHERE t > 1767278220000 AND p IS NOT NULL GROUP BY gen_ai_request_model, (t - 1767278220000 - 1) / 60000, le
+
+-- metrics_exemplars
+not expressible: the OTLP metrics mapping keeps no exemplars: no table or column of the loaded data holds them
+
+-- metrics_last_range (the first of 51 requests)
+SELECT (CAST(ts AS BIGINT) - 1767299820000 - 1) / 60000 AS b, sum(v) AS v FROM (SELECT greptime_timestamp AS ts, host_name, state, last_value(greptime_value) RANGE '1m' AS v FROM system_memory_usage_bytes WHERE greptime_timestamp > to_timestamp_millis(1767299820000) AND greptime_timestamp <= to_timestamp_millis(1767303420000) ALIGN '1m' TO '2026-01-01T20:37:00.001+00:00' BY (host_name, state)) x GROUP BY ts
+
+-- metrics_last_promql (the first of 51 requests)
+GET /v1/prometheus/api/v1/query_range?end=1767303420&query=sum%28last_over_time%28system_memory_usage_bytes%5B1m%5D%29%29&start=1767299880&step=60s
+
+-- metrics_rate_promql (the first of 51 requests)
+GET /v1/prometheus/api/v1/query_range?end=1767241080&query=sum+by+%28host_name%29+%28rate%28system_network_io_bytes_total%7Bcloud_region%3D%22us-east-1%22%7D%5B2m%5D%29%29&start=1767237540&step=60s
+
+-- metrics_quantile_promql (the first of 51 requests)
+GET /v1/prometheus/api/v1/query_range?end=1767281820&query=histogram_quantile%280.99%2C+sum+by+%28gen_ai_request_model%2C+le%29+%28rate%28gen_ai_client_operation_duration_seconds_bucket%5B2m%5D%29%29%29&start=1767278280&step=60s
+

@@ -1,0 +1,4 @@
+== start-load
+GREPTIMEDB_STANDALONE__ENABLE_TELEMETRY=false
+GREPTIMEDB_STANDALONE__WAL__SYNC_WRITE=true
+["standalone","start","--http-addr","0.0.0.0:4000","--grpc-bind-addr","0.0.0.0:4001","--mysql-addr","0.0.0.0:4002","--postgres-addr","0.0.0.0:4003"]

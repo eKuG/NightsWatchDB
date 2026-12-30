@@ -1,0 +1,30 @@
+-- logs_newest (the first of 1 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_service (the first of 17 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE service_name = 'auth-gateway' ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_errors (the first of 1 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE severity_number \u003e= 17 ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_trace (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE trace_id = 'f41268b761a9ec8027b5b8228be4cf5f' ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_word (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE match_all('execute') ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_phrase (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE match_all('auth client') AND re_match(body, '(^|[\\x00-/:-@\\[\\]-`{-\\x7f]|(^|[^\\\\])(\\\\\\\\)*\\\\([^u]|u[0-9a-fA-F]{4}))(?i:auth)([\\x00-/:-@\\[\\]-`{-\\x7f]|\\\\([^u]|u[0-9a-fA-F]{4}))+(?i:client)($|[\\x00-/:-@\\[-`{-\\x7f])') ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_id (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE match_all('745528') ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_page10 (the first of 1 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767311997338000,"from":0,"size":100,"sql":"SELECT * FROM \"default\" ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_word_regex (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE re_match(body, '(^|[\\x00-/:-@\\[\\]-`{-\\x7f]|(^|[^\\\\])(\\\\\\\\)*\\\\([^u]|u[0-9a-fA-F]{4}))(?i:execute)($|[\\x00-/:-@\\[-`{-\\x7f])') ORDER BY _timestamp DESC","start_time":1767225600000000}}
+
+-- logs_phrase_regex (the first of 51 requests)
+POST /api/default/_search?type=logs {"query":{"end_time":1767314626544715,"from":0,"size":100,"sql":"SELECT * FROM \"default\" WHERE re_match(body, '(^|[\\x00-/:-@\\[\\]-`{-\\x7f]|(^|[^\\\\])(\\\\\\\\)*\\\\([^u]|u[0-9a-fA-F]{4}))(?i:auth)([\\x00-/:-@\\[\\]-`{-\\x7f]|\\\\([^u]|u[0-9a-fA-F]{4}))+(?i:client)($|[\\x00-/:-@\\[-`{-\\x7f])') ORDER BY _timestamp DESC","start_time":1767225600000000}}
+

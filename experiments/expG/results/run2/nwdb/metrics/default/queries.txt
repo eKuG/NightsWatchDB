@@ -1,0 +1,36 @@
+-- metrics_list (the first of 1 requests)
+GET /api/v1/metrics?from=1767225660290434020&to=1767313473648296492&limit=1000
+
+-- metrics_series (the first of 1 requests)
+GET /api/v1/metrics/series?name=gen_ai.client.token.usage&from=1767225660290434020&to=1767313473648296492&limit=1000
+
+-- metrics_last (the first of 51 requests)
+GET /api/v1/metrics/query?name=system.memory.usage&fn=last&step=60000000000&from=1767299820000000000&to=1767303420000000000
+
+-- metrics_rate (the first of 51 requests)
+GET /api/v1/metrics/query?name=system.network.io&fn=rate&by=host.name&attr.cloud.region=us-east-1&step=60000000000&from=1767237480000000000&to=1767241080000000000
+
+-- metrics_quantile (the first of 51 requests)
+GET /api/v1/metrics/query?name=gen_ai.client.operation.duration&fn=quantile&q=0.99&by=gen_ai.request.model&step=60000000000&from=1767278220000000000&to=1767281820000000000
+
+-- metrics_exemplars (the first of 51 requests)
+GET /api/v1/metrics/exemplars?name=gen_ai.client.operation.duration&limit=100&from=1767283320000000000&to=1767283620000000000
+
+-- metrics_list_sql (the first of 1 requests)
+SELECT DISTINCT name FROM metric_series ORDER BY name
+
+-- metrics_series_sql (the first of 1 requests)
+SELECT DISTINCT attr(s.attrs, 'gen_ai.operation.name') AS gen_ai_operation_name, attr(s.attrs, 'gen_ai.request.model') AS gen_ai_request_model, attr(s.attrs, 'gen_ai.response.model') AS gen_ai_response_model, attr(s.attrs, 'gen_ai.token.type') AS gen_ai_token_type FROM metric_series s WHERE name = 'gen_ai.client.token.usage'
+
+-- metrics_last_sql (the first of 51 requests)
+SELECT b, sum(v) AS v FROM (SELECT (time_ns - 1767299820000000000 - 1) / 60000000000 AS b, value AS v, row_number() OVER (PARTITION BY host_name, state, (time_ns - 1767299820000000000 - 1) / 60000000000 ORDER BY time_ns DESC) AS rn FROM (SELECT attr(s.resource, 'host.name') AS host_name, attr(s.attrs, 'state') AS state, p.time_ns, coalesce(p.double_value, CAST(p.int_value AS double precision)) AS value FROM metric_points p JOIN metric_series s ON p.series_id = s.series_id WHERE s.name = 'system.memory.usage') m WHERE time_ns > 1767299820000000000 AND time_ns <= 1767303420000000000) x WHERE rn = 1 GROUP BY b
+
+-- metrics_rate_sql (the first of 51 requests)
+SELECT host_name, (t - 1767237480000000000 - 1) / 60000000000 AS b, sum(CASE WHEN v < p THEN v ELSE v - p END) / 60 AS v FROM (SELECT host_name, device, network_io_direction, time_ns AS t, value AS v, lag(value) OVER (PARTITION BY host_name, device, network_io_direction ORDER BY time_ns) AS p FROM (SELECT attr(s.resource, 'host.name') AS host_name, attr(s.resource, 'cloud.region') AS cloud_region, attr(s.attrs, 'device') AS device, attr(s.attrs, 'network.io.direction') AS network_io_direction, p.time_ns, coalesce(p.double_value, CAST(p.int_value AS double precision)) AS value FROM metric_points p JOIN metric_series s ON p.series_id = s.series_id WHERE s.name = 'system.network.io') m WHERE cloud_region = 'us-east-1' AND time_ns > 1767236880000000000 AND time_ns <= 1767241080000000000) x WHERE t > 1767237480000000000 AND p IS NOT NULL GROUP BY host_name, (t - 1767237480000000000 - 1) / 60000000000
+
+-- metrics_quantile_sql (the first of 51 requests)
+SELECT gen_ai_request_model AS m, (t - 1767278220000000000 - 1) / 60000000000 AS b, le, sum(CASE WHEN v < p THEN v ELSE v - p END) AS c FROM (SELECT gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le, time_ns AS t, value AS v, lag(value) OVER (PARTITION BY gen_ai_operation_name, gen_ai_request_model, gen_ai_response_model, le ORDER BY time_ns) AS p FROM (SELECT attr(s.attrs, 'gen_ai.operation.name') AS gen_ai_operation_name, attr(s.attrs, 'gen_ai.request.model') AS gen_ai_request_model, attr(s.attrs, 'gen_ai.response.model') AS gen_ai_response_model, p.time_ns, unnest(p.bounds) AS le, unnest(p.bucket_counts) AS value FROM metric_points p JOIN metric_series s ON p.series_id = s.series_id WHERE s.name = 'gen_ai.client.operation.duration') m WHERE time_ns > 1767277620000000000 AND time_ns <= 1767281820000000000) x WHERE t > 1767278220000000000 AND p IS NOT NULL GROUP BY gen_ai_request_model, (t - 1767278220000000000 - 1) / 60000000000, le
+
+-- metrics_exemplars_sql (the first of 51 requests)
+SELECT p.exemplars FROM metric_points p JOIN metric_series s ON p.series_id = s.series_id WHERE s.name = 'gen_ai.client.operation.duration' AND p.exemplars <> '[]' AND p.time_ns > 1767283320000000000 AND p.time_ns <= 1767283620000000000 LIMIT 100
+

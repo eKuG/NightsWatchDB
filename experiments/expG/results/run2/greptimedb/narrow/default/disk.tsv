@@ -1,0 +1,11 @@
+2027428	.
+4	./copy
+453620	./data
+453616	./data/greptime
+12	./index_intermediate
+4	./index_intermediate/staging
+4	./index_intermediate/tmp
+800	./logs
+2060	./metadata
+4	./tmp
+1570924	./wal

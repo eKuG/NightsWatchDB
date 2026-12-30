@@ -1,0 +1,5 @@
+{"store":"nwdb","set":"metrics","run":"default","size":"full","n":50,"inflight":1,"items":14434560,
+ "expected_sha256":"8c8593c54e18710bd5936a26af25f1dd5fde054ca76a5fe0fccd5bd692954a85","request_file_cksum":"1998417227 1079070255",
+ "load_only":0,"count_polls":1,"count_s":3.23,
+ "restart_ready_s":0.20,"restart_count_s":2.23,"restart_count_polls":1,
+ "note":""}

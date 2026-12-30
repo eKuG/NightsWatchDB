@@ -109,7 +109,7 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 | `scripts/` | Test, end-to-end and benchmark scripts |
 | `bench/tracegen` | Deterministic generator of agent-shaped OTLP traces, and of logs and metrics beside them; a topology profile and a profiles mode, each with a truth file of what it sent |
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
-| `experiments/` | The experiments that tested the design, with their specs and raw results |
+| `experiments/` | The experiments that tested the design and the comparisons with other stores, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
 | `docs/BACKUP.md` | How to back up a server and restore it |
 | `docs/CHECKPOINTS.md` | How it was built, checkpoint by checkpoint, up to checkpoint 15 |
@@ -148,7 +148,7 @@ and was measured on another day, and the server is measured over HTTP. A
 schema tuned for these queries would do much better than the baseline here.
 The SQL rows were timed by hand with `psql` (`\timing`, 20 runs after one
 discarded, one session per statement, the same 2 CPU and 4 GB limit, 1.5
-million metric points loaded beside the spans); there is no SQL harness yet.
+million metric points loaded beside the spans); the benchmark script has no SQL.
 
 Logs, on 5.06 million generated log records (697.6 MB of OTLP requests, 30,000
 spans beside them), the same machine and profile. Two other systems were
@@ -255,6 +255,206 @@ than the compaction quiet period rewrites its whole 2-hour window each time:
 316 bytes rewritten per byte of late data arriving every 90 s, against 1.5 when
 it arrives every 30 s. Cumulative increase, rate and quantile look back the
 larger of one step and 10 minutes for the previous point.
+
+## Compared with GreptimeDB and OpenObserve
+
+On 2026-12-30 the same generated OTLP requests were loaded into release 0.1.0 of
+this database, GreptimeDB 1.3.3 and OpenObserve 1.3.0 (its open source edition), the
+newest stable releases of the two on that day. Each store ran alone, as one node held to
+2 CPUs and 4 GiB, with its documented single-node defaults except for the
+[settings that SPEC.md lists](experiments/expG/SPEC.md#settings). Two of those bear on
+the figures most directly: GreptimeDB was told to keep every resource attribute of a
+metric as a label, which is more than the queries need (a narrower header exists), and
+OpenObserve was kept from merging files during the load. Then each store was started
+again and asked the same questions, this database over its HTTP API and the other two in
+SQL, and every answer was checked against one computed from the requests (by the store's
+own rule where its text search or PromQL follows another one). All of it was done twice.
+
+In the tables `a / b` is the first and the second run:
+
+- **Load** is the time until every request was acknowledged, sent one at a time, so it
+  is not an ingest rate. This database syncs its log before it acknowledges and the
+  other two by default do not, so a row has them with that sync.
+- **CPU** is for the load and the storage work after it. The harness started that work
+  sooner in OpenObserve than it starts by itself.
+- **Memory** is the peak of the process's own (anonymous) memory, without the file
+  cache. The other two size their caches from the limit, so this is what they use when
+  given 4 GiB, not the least they need.
+- **Disk** is the data directory without write-ahead logs once that work was done. That
+  favours GreptimeDB, which keeps log files for reuse: with them its directory has
+  1742.2 / 1735.3, 1981.1 / 1979.1, 290.2 / 290.2 and 545.8 / 545.4 MiB for the four
+  data sets, in the order of the tables.
+- **Query times** are medians.
+
+**Traces with long message text**, 91,419 spans of about 90 KB. By default the other two
+have no text index on message columns. The harness had them scan with a regular
+expression that follows this database's rule for a word. OpenObserve's own substring
+search also finds a word inside longer ones, and it was not timed here. The last two
+columns are with their text index turned on and asked through the store's own search
+function, so in the searches they differ from the scan in more than the index.
+GreptimeDB's index was built after the load, so it is not in the load time, and each of
+its searches is six searches, one for each column, joined with `UNION`.
+
+| | NightsWatchDB 0.1.0 | GreptimeDB 1.3.3 | OpenObserve 1.3.0 | GreptimeDB, text index | OpenObserve, text index |
+|---|---|---|---|---|---|
+| Load, s | 93.15 / 94.36 | 100.93 / 113.72* | 103.68 / 105.51 | 99.01 / 101.80 | 108.74 / 108.82 |
+| ... with the log synced | always | 103.85 / 105.77 | 106.72 / 106.38 | not run | not run |
+| CPU, s | 24.4 / 24.8 | 32.2 / 38.0* | 51.4 / 53.4 | 65.5 / 68.1 | 139.9 / 140.8 |
+| Memory, MiB | 444 / 444 | 947 / 956* | 2313 / 2583 | 1010 / 917 | 3146 / 3567 |
+| Disk, MiB | 84.7 / 84.7 | 193.4 / 194.8 | 823.7 / 823.7 | 193.7 / 198.3 | 898.9 / 911.2 |
+| Open a trace, ms | 1.7 / 1.7 | 4.8 / 6.1* | 10.1 / 9.7 | 4.8 / 5.0 | 10.1 / 10.6 |
+| Newest 50 traces of a service, ms | 0.7 / 0.7 | 10.7 / 14.5* | 5.5 / 5.3 | 11.0 / 11.0 | 5.2 / 5.4 |
+| Token totals by model, ms | 3.3 / 3.2 | 11.1 / 14.5* | 6.1 / 5.8 | 11.1 / 11.2 | 6.0 / 6.4 |
+| Search for a word, ms | 0.5 / 0.4 | 807.7 / 853.5* | 707.8 / 709.3 | 3083.6 / 3460.2 | 2.8 / 3.2 |
+| Search for a phrase, ms | 9.8 / 10.0 | 1066.4 / 1139.0* | 6757.4 / 6735.0 | 4644.5 / 4765.4 | 1482.6 / 1535.8 |
+| Search for a rare id, ms | 0.3 / 0.3 | 1058.6 / 1106.3* | 7330.8 / 7352.6 | 195.7 / 207.5 | 4.4 / 4.6 |
+
+\* The host was busier during this run of GreptimeDB; its first figure is the fairer one.
+Disk has no mark: it differs by 1.4 MiB between the runs. The load of the traces alone,
+repeated later the same day, took 101.85 s (see below).
+
+**Narrow spans**, 10,000,039 of them without message text.
+
+| | NightsWatchDB 0.1.0 | GreptimeDB 1.3.3 | OpenObserve 1.3.0 |
+|---|---|---|---|
+| Load, s | 268.12 / 247.81 | 134.05 / 154.29* | 202.90 / 198.71 |
+| ... with the log synced | always | 221.12 / 221.78 | 213.91 / 212.92 |
+| CPU, s | 51.0 / 48.1 | 144.1 / 164.9* | 243.1 / 241.3 |
+| Memory, MiB | 510 / 519 | 1037 / 1151* | 1168 / 1116 |
+| Disk, MiB | 413.3 / 413.3 | 445.0 / 445.0 | 891.0 / 891.0 |
+| Open a trace, ms | 0.6 / 0.6 | 7.1 / 8.1* | 10.5 / 10.5 |
+| Newest 50 traces of a service, ms | 0.5 / 0.5 | 38.8 / 44.0* | 8.4 / 8.5 |
+| Newest 50 traces with an error and one model, ms | 1.1 / 1.2 | 230.2 / 262.3* | 158.7 / 153.9 |
+| Token totals by model, ms | 277.0 / 290.6 | 319.8 / 340.7* | 100.9 / 99.9 |
+
+\* The host was busier during this run of GreptimeDB; its first figure is the fairer one.
+Disk has no mark: it is the same in both runs.
+
+**Logs**, 5,060,388 records. All three have a text index on log bodies by default.
+
+| | NightsWatchDB 0.1.0 | GreptimeDB 1.3.3 | OpenObserve 1.3.0 |
+|---|---|---|---|
+| Load, s | 32.29 / 32.79 | 22.78 / 23.98* | 16.90 / 16.89 |
+| ... with the log synced | always | 23.06 / 23.34 | 17.94 / 17.98 |
+| CPU, s | 12.8 / 12.9 | 35.1 / 36.8* | 32.1 / 29.3 |
+| Memory, MiB | 429 / 432 | 1258 / 1239* | 770 / 817 |
+| Disk, MiB | 163.7 / 163.7 | 96.1 / 96.1 | 112.9 / 112.8 |
+| Newest 100, ms | 0.5 / 0.5 | 9.8 / 11.8* | 0.5 / 0.6 from its result cache, 2.9 / 3.0 without |
+| Newest 100 of a service, ms | 5.8 / 5.7 | 4.5 / 5.2* | 4.6 / 4.6 |
+| Newest 100 errors, ms | 1.6 / 1.6 | 30.3 / 35.1* | 0.6 / 0.5 from its result cache, 3.9 / 3.9 without |
+| Search for a word, ms | 8.9 / 8.9 | 18.3 / 19.5* | 5.5 / 5.7 |
+| Search for a phrase, ms | 13.5 / 13.6 | 253.9 / 253.4* | 12.2 / 12.3 |
+| Search for a rare id, ms | 1.9 / 1.9 | 13.7 / 15.7* | 7.5 / 7.8 |
+
+\* The host was busier during this run of GreptimeDB; its first figure is the fairer one.
+Disk has no mark: it is the same in both runs.
+
+**Metrics**, 14,434,560 points. The PromQL rows ask the same question through the
+other two's Prometheus-compatible API. A PromQL rate follows a slightly different rule.
+
+| | NightsWatchDB 0.1.0 | GreptimeDB 1.3.3 | OpenObserve 1.3.0 |
+|---|---|---|---|
+| Load, s | 97.39 / 98.71 | 47.41 / 46.80 | 32.01 / 31.86 |
+| ... with the log synced | always | 48.42 / 49.11 | no setting found |
+| CPU, s | 27.2 / 27.7 | 50.8 / 50.4 | 52.7 / 54.3* |
+| Memory, MiB | 416 / 406 | 743 / 688 | 1398 / 1293 |
+| Disk, MiB | 39.6 / 39.6 | 95.7 / 95.3 | 225.4 / 225.4 |
+| Series of a metric, ms | 2.3 / 2.3 | 0.9 / 0.9 | 2.9 / 3.8* |
+| Last value over an hour, ms | 5.8 / 5.8 | 42.9 / 43.8 | 27.5 / 32.1* |
+| ... in PromQL | has no PromQL | 8.8 / 8.8 | 3.7 / 4.6* |
+| Rate by host over an hour, ms | 7.1 / 7.5 | 9.8 / 10.7 | 8.1 / 9.7* |
+| ... in PromQL | has no PromQL | 10.1 / 9.9 | 2.0 / 2.8* |
+| 0.99 quantile by model over an hour, ms | 0.9 / 1.0 | 7.0 / 6.8 | 8.6 / 10.1* |
+| ... in PromQL | has no PromQL | 5.6 / 5.9 | 1.4 / 2.1* |
+
+\* The host was busier while OpenObserve settled after the load and answered the queries
+the second time; its first figure is the fairer one.
+
+### Where this database is behind or does not answer
+
+- **Loading narrow spans, logs and metrics** takes the longest of the three: 268.12 /
+  247.81 s for the spans, where GreptimeDB takes 134.05 / 154.29\*, and 32.29 / 32.79 s
+  for the logs and 97.39 / 98.71 s for the metrics, where OpenObserve takes 16.90 /
+  16.89 and 32.01 / 31.86. The sync of the log explains a part of it for the spans:
+  with their logs synced too the other two take 221.12 / 221.78 and 213.91 / 212.92 s
+  there. For logs, and for metrics in GreptimeDB, it adds at most a few seconds to their
+  load; for OpenObserve's metrics there is no such run.
+- **Counting all metric points**, which the harness asks once after the load and once
+  after the restart, takes 3.2 / 3.2 s and 2.22 / 2.23 s, against 0.4 / 0.3 and 0.34 /
+  0.34 s in GreptimeDB and 0.6 / 0.4 and 0.2 / 0.24\* s in OpenObserve.
+- **Logs take more disk** than in both others: 163.7 / 163.7 MiB against 96.1 / 96.1 in
+  GreptimeDB and 112.9 / 112.8 in OpenObserve.
+- **On most of these questions SQL is far slower than the HTTP API**, and slower than
+  the SQL of the other two. A search of message text takes 43 to 47 seconds, because
+  SQL does not use the word index and reads every message. Every logs query takes about
+  4 seconds, and the metrics queries take 62.1 to 343.1 ms. Opening the largest trace in
+  SQL ends with an error: it needs more than the limit of 64 MiB of state.
+
+  | Median ms | HTTP API | SQL | GreptimeDB, SQL | OpenObserve, SQL |
+  |---|---|---|---|---|
+  | Message text: a word | 0.5 / 0.4 | 42871.8 / 43276.7 | 807.7 / 853.5* | 707.8 / 709.3 |
+  | Message text: a phrase | 9.8 / 10.0 | 43865.3 / 44241.1 | 1066.4 / 1139.0* | 6757.4 / 6735.0 |
+  | Message text: a rare id | 0.3 / 0.3 | 46887.1 / 46314.5 | 1058.6 / 1106.3* | 7330.8 / 7352.6 |
+  | Traces with long text: open one, the largest among them | 1.7 / 1.7 | no answer | 4.8 / 6.1* | 10.1 / 9.7 |
+  | Narrow spans: newest 50 traces of a service | 0.5 / 0.5 | 176.4 / 173.8 | 38.8 / 44.0* | 8.4 / 8.5 |
+  | Narrow spans: token totals by model | 277.0 / 290.6 | 102.2 / 95.2 | 319.8 / 340.7* | 100.9 / 99.9 |
+  | Logs: newest 100 | 0.5 / 0.5 | 3920.1 / 3860.1 | 9.8 / 11.8* | 0.5 / 0.6 from its result cache, 2.9 / 3.0 without |
+  | Logs: a word | 8.9 / 8.9 | 4035.8 / 4085.8 | 18.3 / 19.5* | 5.5 / 5.7 |
+  | Metrics: last value over an hour | 5.8 / 5.8 | 325.5 / 318.4 | 42.9 / 43.8 | 27.5 / 32.1* |
+  | Metrics: rate by host over an hour | 7.1 / 7.5 | 324.5 / 343.1 | 9.8 / 10.7 | 8.1 / 9.7* |
+
+- **Token totals over many spans**: 277.0 / 290.6 ms for the ten million narrow spans,
+  against 100.9 / 99.9 in OpenObserve.
+- **Some queries of logs**: OpenObserve finds a word in 5.5 / 5.7 ms and a phrase in
+  12.2 / 12.3, this database in 8.9 / 8.9 and 13.5 / 13.6. Both others list the newest
+  records of a service faster. OpenObserve repeats the newest 100 errors from its result
+  cache in 0.6 / 0.5, where this database takes 1.6 / 1.6.
+- **The greatest times of logs queries**: a word takes up to 31.8 / 31.2 ms and a phrase
+  up to 22.3 / 22.3, against 10.3 / 10.3 and 14.4 / 14.5 in OpenObserve and 200.5 /
+  214.8\* and 269.5 / 272.9\* in GreptimeDB. The newest records of a service take up to
+  18.2 / 18.5, against 10.7 / 12.8\* in GreptimeDB and 7.0 / 6.6 in OpenObserve, and the
+  logs of one trace up to 5.3 / 5.2, against 4.0 / 5.1\* and 4.8 / 4.7.
+- **Some queries of metrics**: GreptimeDB lists the series of a metric in 0.9 / 0.9 ms,
+  this database in 2.3 / 2.3. OpenObserve answers the last value and the rate faster
+  through PromQL (3.7 / 4.6\* and 2.0 / 2.8\* ms) than this database through its API
+  (5.8 / 5.8 and 7.1 / 7.5).
+- **The largest trace**: the slowest of the 50 traces that were opened took 161.3 /
+  166.4 ms, against 38.9 / 58.5\* in GreptimeDB and 422.4 / 400.9 in OpenObserve.
+- **What no number shows**: this database has no PromQL, no clustering, no dashboards,
+  no alerting and no users. Each of these is in at least one of the other two. Release
+  0.1.0 has no authentication either.
+
+**Read these numbers with care.** They come from one laptop (arm64) inside Docker's
+Linux virtual machine, with 2 CPUs and 4 GiB for each store, generated data, one node and
+one request at a time. They compare defaults for one workload and are not a ranking. Only
+release 0.1.0 of this database was measured, not the current tree.
+
+- The client ran on the same machine without a limit and is most of the load time of the
+  traces: the same requests into a sink that only acknowledges take 75.20 s over HTTP,
+  which GreptimeDB got, and 75.93 s over gRPC, which this database and OpenObserve got.
+- Queries ran with a warm file cache, which the 4 GiB do not bound.
+- Some differences are of design and not of speed at the same work. This database always
+  builds a word index over message text, and it keeps a row for each trace and lists
+  traces from it. The SQL that the other two were sent finds traces among the spans.
+  Their own trace interfaces were not used, nor the stream of trace times that
+  OpenObserve keeps, so the rows that list or open traces say nothing
+  about those.
+- The default text index of GreptimeDB is a Bloom filter for each 10,240 rows. With spans
+  of about 90 KB one filter covers most of a file, so it helps only for a rare word. The
+  finer filters (`granularity`) and the other index backend (`tantivy`) that its
+  documentation offers were not tried and could change its figures.
+- Most runs were on battery power. The host was busier while GreptimeDB's default sets
+  of traces, narrow spans and logs ran the second time, and while OpenObserve settled
+  and answered the queries of metrics the second time: these are the figures with \*.
+  GreptimeDB's load of the traces, repeated alone later the same day on mains power,
+  with a load average of 2.6 at its start, took 101.85 s. That repeat is not in the
+  tables; [its files](experiments/expG/results/repeat/greptimedb-traces-default) are
+  kept.
+
+All tables, with the least and the greatest query times, are in
+[RESULTS.md](experiments/expG/results/RESULTS.md); the method, every setting, the state of
+the machine and the sources for what is said here about the other two are in
+[SPEC.md](experiments/expG/SPEC.md).
 
 ## Installing
 

@@ -1,0 +1,41 @@
+== start-load
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+ZO_INGEST_ALLOWED_UPTO=87600
+ZO_TELEMETRY=false
+ZO_FEATURE_FULLTEXT_EXTRA_FIELDS=gen_ai_input_messages,gen_ai_output_messages,gen_ai_system_instructions,gen_ai_tool_definitions,gen_ai_tool_call_arguments,gen_ai_tool_call_result
+ZO_COMPACT_INTERVAL=86400
+["/openobserve"]
+== start-move
+ZO_TELEMETRY=false
+ZO_FEATURE_FULLTEXT_EXTRA_FIELDS=gen_ai_input_messages,gen_ai_output_messages,gen_ai_system_instructions,gen_ai_tool_definitions,gen_ai_tool_call_arguments,gen_ai_tool_call_result
+ZO_COMPACT_INTERVAL=86400
+ZO_MAX_FILE_RETENTION_TIME=10
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+ZO_INGEST_ALLOWED_UPTO=87600
+["/openobserve"]
+== start-merge
+ZO_INGEST_ALLOWED_UPTO=87600
+ZO_TELEMETRY=false
+ZO_FEATURE_FULLTEXT_EXTRA_FIELDS=gen_ai_input_messages,gen_ai_output_messages,gen_ai_system_instructions,gen_ai_tool_definitions,gen_ai_tool_call_arguments,gen_ai_tool_call_result
+ZO_COMPACT_INTERVAL=2
+ZO_COMPACT_DELETE_FILES_DELAY_MINUTES=1
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+["/openobserve"]
+== start-rest
+ZO_COMPACT_INTERVAL=86400
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+ZO_INGEST_ALLOWED_UPTO=87600
+ZO_TELEMETRY=false
+ZO_FEATURE_FULLTEXT_EXTRA_FIELDS=gen_ai_input_messages,gen_ai_output_messages,gen_ai_system_instructions,gen_ai_tool_definitions,gen_ai_tool_call_arguments,gen_ai_tool_call_result
+["/openobserve"]
+== start-query
+ZO_DATA_DIR=/data
+ZO_ROOT_USER_EMAIL=root@example.com
+ZO_INGEST_ALLOWED_UPTO=87600
+ZO_TELEMETRY=false
+ZO_FEATURE_FULLTEXT_EXTRA_FIELDS=gen_ai_input_messages,gen_ai_output_messages,gen_ai_system_instructions,gen_ai_tool_definitions,gen_ai_tool_call_arguments,gen_ai_tool_call_result
+["/openobserve"]

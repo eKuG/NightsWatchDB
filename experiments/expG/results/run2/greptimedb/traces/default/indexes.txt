@@ -1,0 +1,30 @@
+              Table              | Non_unique |  Key_name  | Seq_in_index | Column_name  | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression 
+---------------------------------+------------+------------+--------------+--------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------
+ opentelemetry_traces_operations |          0 | PRIMARY    |            1 | service_name | A         |             |          |        | YES  | PRIMARY    |         |               | YES     | 
+ opentelemetry_traces_operations |          0 | PRIMARY    |            2 | span_name    | A         |             |          |        | YES  | PRIMARY    |         |               | YES     | 
+ opentelemetry_traces_operations |          0 | PRIMARY    |            3 | span_kind    | A         |             |          |        | YES  | PRIMARY    |         |               | YES     | 
+ opentelemetry_traces_operations |          1 | TIME INDEX |            1 | timestamp    | A         |             |          |        |      | TIME       |         |               | YES     | 
+(4 rows)
+
+             Table             | Non_unique |  Key_name  | Seq_in_index | Column_name  | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression 
+-------------------------------+------------+------------+--------------+--------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------
+ opentelemetry_traces_services |          0 | PRIMARY    |            1 | service_name | A         |             |          |        | YES  | PRIMARY    |         |               | YES     | 
+ opentelemetry_traces_services |          1 | TIME INDEX |            1 | timestamp    | A         |             |          |        |      | TIME       |         |               | YES     | 
+(2 rows)
+
+        Table         | Non_unique |           Key_name            | Seq_in_index |  Column_name   | Collation | Cardinality | Sub_part | Packed | Null | Index_type | Comment | Index_comment | Visible | Expression 
+----------------------+------------+-------------------------------+--------------+----------------+-----------+-------------+----------+--------+------+------------+---------+---------------+---------+------------
+ opentelemetry_traces |          0 | PRIMARY                       |            1 | service_name   | A         |             |          |        | YES  | PRIMARY    |         |               | YES     | 
+ opentelemetry_traces |          1 | SKIPPING_INDEX_parent_span_id |            1 | parent_span_id | A         |             |          |        | YES  | SKIPPING   |         |               | YES     | 
+ opentelemetry_traces |          1 | SKIPPING_INDEX_service_name   |            1 | service_name   | A         |             |          |        | YES  | SKIPPING   |         |               | YES     | 
+ opentelemetry_traces |          1 | SKIPPING_INDEX_trace_id       |            1 | trace_id       | A         |             |          |        | YES  | SKIPPING   |         |               | YES     | 
+ opentelemetry_traces |          1 | TIME INDEX                    |            1 | timestamp      | A         |             |          |        |      | TIME       |         |               | YES     | 
+(5 rows)
+
+      table_name      |  index_type  |  target_json  | files | bytes 
+----------------------+--------------+---------------+-------+-------
+ opentelemetry_traces | bloom_filter | {"column":13} |    85 |  7385
+ opentelemetry_traces | bloom_filter | {"column":3}  |    85 | 11059
+ opentelemetry_traces | bloom_filter | {"column":4}  |    85 | 11061
+(3 rows)
+

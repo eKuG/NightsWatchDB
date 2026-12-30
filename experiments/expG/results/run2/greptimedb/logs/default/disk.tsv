@@ -1,0 +1,11 @@
+297212	.
+4	./copy
+96344	./data
+96340	./data/greptime
+12	./index_intermediate
+4	./index_intermediate/staging
+4	./index_intermediate/tmp
+84	./logs
+2060	./metadata
+4	./tmp
+198700	./wal

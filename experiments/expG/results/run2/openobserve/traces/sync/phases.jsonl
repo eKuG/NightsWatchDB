@@ -1,0 +1,3 @@
+{"phase":"start-load","wall_s":3.10,"cpu_us":858130,"nr_throttled":0,"throttled_us":0,"oom_kill":0,"written_bytes":20484096,"write_requests":117,"cgroup_peak_so_far":217489408,"other_containers":0,"host_load":"{ 1.70 2.21 2.21 }"}
+{"phase":"start-work-load","wall_s":9.54,"cpu_us":834716,"nr_throttled":0,"throttled_us":0,"oom_kill":0,"written_bytes":0,"write_requests":0,"cgroup_peak_so_far":396763136,"other_containers":0,"host_load":"{ 1.60 2.17 2.20 }"}
+{"phase":"load","wall_s":108.08,"cpu_us":39868151,"nr_throttled":0,"throttled_us":0,"oom_kill":0,"written_bytes":2942402560,"write_requests":11312,"cgroup_peak_so_far":3003080704,"other_containers":0,"host_load":"{ 1.42 1.98 2.12 }"}

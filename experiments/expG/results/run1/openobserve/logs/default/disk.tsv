@@ -1,0 +1,13 @@
+173780	.
+4	./cache
+7516	./db
+58092	./mmdb
+8	./openobserve
+4	./openobserve/cache
+108068	./stream
+108064	./stream/files
+4	./tmp
+84	./wal
+52	./wal/files
+24	./wal/logs
+4	./wal/pack

@@ -1,0 +1,5 @@
+       table_name        |  index_type  |      target_json      | files | bytes 
+-------------------------+--------------+-----------------------+-------+-------
+ greptime_physical_table | bloom_filter | {"column":2147483652} |     5 | 20779
+(1 row)
+
