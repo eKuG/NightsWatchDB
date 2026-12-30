@@ -14,6 +14,8 @@ use http::Request;
 use http_body_util::{BodyExt, Full};
 use nwdb_server::Server;
 use serde_json::json;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,8 +26,8 @@ const HEAP: &[u8] =
     include_bytes!("../../otlp/tests/fixtures/profiles/collector-0.166.0-pprof-heap.bin");
 
 const FLOOR: u64 = 1_000_000;
-/// The refusal at one byte below the floor.
-const LOW: &str = "unavailable: 999999 bytes are free in the data directory, the floor is 1000000";
+/// Enough for the floor and for whatever a test sends.
+const ROOM: u64 = 1 << 40;
 const T: Duration = Duration::from_secs(20);
 
 struct Floored {
@@ -35,10 +37,10 @@ struct Floored {
 }
 
 impl Floored {
-    /// A server whose disk has as much free as the floor asks for.
+    /// A server whose disk has room.
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let free = Arc::new(AtomicU64::new(FLOOR));
+        let free = Arc::new(AtomicU64::new(ROOM));
         let mut o = common::opts(dir.path());
         o.budget_wait = Duration::from_millis(200);
         o.engine.min_free_bytes = FLOOR;
@@ -56,6 +58,19 @@ impl Floored {
     async fn set(&self, free: u64) {
         self.free.store(free, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    /// Sets the free bytes to one less than a request needs now, and gives the
+    /// refusal that follows.
+    async fn set_low(&self) -> String {
+        let buffered = self.server.engine().stats().buffered_bytes as u64;
+        let needed = FLOOR + 2 * buffered;
+        self.set(needed - 1).await;
+        format!(
+            "unavailable: {} bytes are free in the data directory, {needed} are needed: the \
+             floor of 1000000 and 2 times the {buffered} that are buffered",
+            needed - 1
+        )
     }
 
     /// One export: the gRPC status and its message.
@@ -91,13 +106,13 @@ async fn exports_of_every_signal_are_refused_below_the_floor_and_stored_above_it
         (OTLP_METRICS, first("metrics-gauge-sum")),
         (PROFILES, HEAP.to_vec()),
     ];
-    s.set(FLOOR - 1).await;
+    let low = s.set_low().await;
     for (path, payload) in &requests {
         let got = s.export(path, payload).await;
-        assert_eq!(got, (UNAVAILABLE, LOW.to_owned()), "{path}");
+        assert_eq!(got, (UNAVAILABLE, low.clone()), "{path}");
     }
     assert_eq!(s.server.engine().stats().records_ingested, 0);
-    s.set(FLOOR).await;
+    s.set(ROOM).await;
     for (path, payload) in &requests {
         assert_eq!(s.export(path, payload).await, (OK, String::new()), "{path}");
     }
@@ -112,12 +127,16 @@ async fn an_arrow_batch_below_the_floor_gets_unavailable_and_the_stream_goes_on(
     let ids = case.ids();
     let mut send = connect(s.server.otlp_grpc_addr()).await;
     let mut stream = Arrow::open(&mut send, case.arrow_path(), None).await;
-    for (n, free, code) in [(0, FLOOR, OK), (1, FLOOR - 1, UNAVAILABLE), (2, FLOOR, OK)] {
-        s.set(free).await;
+    for (n, code) in [(0, OK), (1, UNAVAILABLE), (2, OK)] {
+        s.set(ROOM).await;
+        let text = match code {
+            OK => String::new(),
+            _ => s.set_low().await,
+        };
         stream.send(&case.messages[n]);
         let st = stream.status(T).await;
         assert_eq!((st.batch_id, st.status_code), (ids[n], code), "{st:?}");
-        assert_eq!(st.status_message.contains(LOW), code != OK, "{st:?}");
+        assert!(st.status_message.contains(&text), "{st:?}");
     }
     stream.end();
     let (more, end) = stream.finish(T).await;
@@ -140,12 +159,15 @@ async fn below_the_floor_an_annotation_gets_503_and_reads_and_health_go_on() {
     let stored = http(api, "GET", &view, "").await;
     assert_eq!(stored.status, 200);
     let v = stats(&s.server).await;
-    assert_eq!(v["disk_free_bytes"], FLOOR);
-    assert_eq!(v["min_free_bytes"], FLOOR);
+    // The number that a request is compared with: the floor and the reserve.
+    let needed = FLOOR + 2 * v["buffered_bytes"].as_u64().unwrap();
+    assert!(needed > FLOOR);
+    assert_eq!(v["disk_free_bytes"], ROOM);
+    assert_eq!(v["min_free_bytes"], needed);
     assert_eq!(v["ingest_refused_disk"], 0);
     assert_eq!(v["flush_failures"], 0);
 
-    s.set(FLOOR - 1).await;
+    let low = s.set_low().await;
     let body = json!({"annotations": [
         {"trace_id": id, "name": "quality", "source": "test", "value": 1.0}
     ]});
@@ -157,31 +179,78 @@ async fn below_the_floor_an_annotation_gets_503_and_reads_and_health_go_on() {
     };
     let refused = annotate().await;
     assert_eq!(refused.status, 503);
-    assert_eq!(refused.error(), LOW);
+    assert_eq!(refused.error(), low);
     let health = http(api, "GET", "/healthz", "").await;
     assert_eq!((health.status, &health.body[..]), (200, &b"ok"[..]));
     let read = http(api, "GET", &view, "").await;
     assert_eq!((read.status, read.body), (200, stored.body));
     let v = stats(&s.server).await;
-    assert_eq!(v["disk_free_bytes"], FLOOR - 1);
+    assert_eq!(v["disk_free_bytes"], needed - 1);
+    assert_eq!(v["min_free_bytes"], needed);
     assert_eq!(v["ingest_refused_disk"], 1);
     assert_eq!(v["fatal"], false);
     assert_eq!(v["last_error"], json!(null));
 
-    s.set(FLOOR).await;
+    s.set(needed).await;
     assert_eq!(annotate().await.status, 200);
     s.server.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn without_the_check_the_fields_are_null_and_zero() {
+async fn without_the_check_the_bytes_are_null() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(common::opts(dir.path())).await.unwrap();
     let v = stats(&server).await;
-    // A key that is missing would read as null too.
-    assert!(v.as_object().unwrap().contains_key("disk_free_bytes"));
-    assert_eq!(v["disk_free_bytes"], json!(null));
-    assert_eq!(v["min_free_bytes"], 0);
+    for key in ["disk_free_bytes", "min_free_bytes"] {
+        // A key that is missing would read as null too.
+        assert!(v.as_object().unwrap().contains_key(key), "{key}");
+        assert_eq!(v[key], json!(null), "{key}");
+    }
     assert_eq!(v["ingest_refused_disk"], 0);
     server.shutdown().await.unwrap();
+}
+
+/// The binary, whose disk has less free than the floor from the beginning or no
+/// floor at all: what it says of that until it listens.
+#[test]
+fn a_start_below_the_floor_says_once_how_the_floor_is_set() {
+    let said = |floor: &str| -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nightswatchdb"))
+            .args(["--otlp-grpc-addr", "127.0.0.1:0"])
+            .args(["--api-addr", "127.0.0.1:0", "--pg-addr", ""])
+            .args(["--min-free-bytes", floor, "--data-dir"])
+            .arg(dir.path())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut said = Vec::new();
+        let listens = loop {
+            match lines.next() {
+                Some(Ok(l)) if l.starts_with("listening: ") => break true,
+                Some(Ok(l)) => said.push(l.replace(dir.path().to_str().unwrap(), "DIR")),
+                _ => break false,
+            }
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(listens, "{said:?}");
+        said.retain(|l| l.contains("disk") || l.contains("floor"));
+        said
+    };
+    assert_eq!(said("0"), [""; 0]);
+    let said = said(&u64::MAX.to_string());
+    let [line] = &said[..] else {
+        panic!("{said:?}");
+    };
+    let start = "nightswatchdb: low on disk space: ";
+    let (free, rest) = line.strip_prefix(start).unwrap().split_once(' ').unwrap();
+    assert!(free.parse::<u64>().unwrap() > 0, "{line}");
+    assert_eq!(
+        rest,
+        "bytes are free in DIR, the floor is 18446744073709551615; new data is refused until \
+         space is back. The floor is set with --min-free-bytes or NWDB_MIN_FREE_BYTES; 0 turns \
+         the check off"
+    );
 }

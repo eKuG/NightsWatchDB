@@ -13,13 +13,17 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 const MACOS_CAP: u64 = 10_240;
 
 /// The bytes the process may still write to the file system that holds `dir`,
-/// without what is kept back for root.
+/// without what is kept back for root. An error if the file system reports no
+/// size, as one without a limit does: its free space is unknown and not zero.
 pub fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     // `rustix` takes a `Path`, and turns its errors into `std` ones, only with
     // its feature `std`, which this crate does not ask for.
     let dir = CString::new(dir.as_os_str().as_bytes())?;
     let s =
         statvfs(dir.as_c_str()).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    if s.f_blocks == 0 {
+        return Err(std::io::Error::other("the file system reports no size"));
+    }
     Ok(s.f_bavail.saturating_mul(s.f_frsize))
 }
 
@@ -76,6 +80,13 @@ mod tests {
         assert_eq!(missing.kind(), ErrorKind::NotFound);
         let zero = free_bytes(Path::new("a\0b")).unwrap_err();
         assert_eq!(zero.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn free_bytes_of_a_file_system_without_a_size_are_unknown() {
+        let unknown = free_bytes(Path::new("/proc")).unwrap_err();
+        assert_eq!(unknown.to_string(), "the file system reports no size");
     }
 
     #[test]

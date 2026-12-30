@@ -384,6 +384,16 @@ async fn run(config: Config, access: Arc<Access>) -> ExitCode {
         s.acked_lsn.saturating_sub(s.flushed_lsn),
         s.buffered_bytes
     );
+    // The engine tells only of what changes later, and knows no flags.
+    let floor = config.min_free_bytes;
+    if let Some(free) = s.disk_free_bytes.filter(|&n| n < floor) {
+        say!(
+            "nightswatchdb: low on disk space: {free} bytes are free in {}, the floor is {floor}; \
+             new data is refused until space is back. The floor is set with --min-free-bytes or \
+             NWDB_MIN_FREE_BYTES; 0 turns the check off",
+            config.data_dir.display()
+        );
+    }
     let endpoint = match config
         .pg_addr
         .map(|a| pg::start(a, server.engine().clone(), access.clone()))

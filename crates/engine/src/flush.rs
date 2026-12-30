@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use nwdb_core::{
@@ -28,12 +29,17 @@ use nwdb_store::PartSet;
 
 use crate::engine::{
     AnnBuf, Inner, LiveAnnotationPart, LiveLogPart, LiveMetricPart, LivePart, LiveProfilePart,
-    LogBuf, MetricBuf, ProfileBuf, Stage, WindowKey, annotation_windows, rebuilt, run_hook,
-    window_order,
+    LogBuf, MetricBuf, ProfileBuf, RETRY_DELAY, Stage, WindowKey, annotation_windows, rebuilt,
+    run_hook, window_order,
 };
 use crate::lock;
 use crate::rows::group_traces;
 use crate::split::{change_parts, gallop};
+
+/// The error of a flush that gives up before its commit because what it decided
+/// may be out of date. The next attempt decides again: nothing failed.
+const STARTS_OVER: &str =
+    "retention removed parts while the flush was placing annotations; it is retried";
 
 /// A reader and, in bucket mode, the sources it reads through.
 type Opened<R> = (R, Option<Arc<PartSet>>);
@@ -296,11 +302,15 @@ impl Inner {
                 let mut c = lock(&self.core);
                 c.flushing = false;
                 c.last_error = Some(e.to_string());
-                c.flush_failures += 1;
-                c.flush_failures_in_a_row += 1;
+                let failed = !matches!(&e, Error::Unavailable(why) if why == STARTS_OVER);
+                if failed {
+                    c.flush_failures += 1;
+                    c.flush_failures_in_a_row += 1;
+                }
                 // A fatal failure is not tried again; whoever runs the engine
                 // names it when the process stops.
-                let tell = c.flush_failures_in_a_row == 1 && !matches!(e, Error::Fatal(_));
+                let tell =
+                    failed && c.flush_failures_in_a_row == 1 && !matches!(e, Error::Fatal(_));
                 if matches!(e, Error::Fatal(_)) {
                     // The frozen buffer stays visible: the data is in it, and
                     // may or may not be in a part.
@@ -312,7 +322,7 @@ impl Inner {
                     batches.extend(c.vis.active.iter().cloned());
                     // The age clock restarts; the flusher's retry delay keeps
                     // a persistent failure from spinning.
-                    c.active_oldest.get_or_insert_with(std::time::Instant::now);
+                    c.active_oldest.get_or_insert_with(Instant::now);
                     c.vis.active = Arc::new(batches);
                     c.vis.frozen = None;
                     let mut anns: Vec<_> = ann_frozen.as_ref().clone();
@@ -358,10 +368,12 @@ impl Inner {
     ///
     /// The data is in parts either way. If the new file cannot be created the
     /// log keeps writing to the current one: the error is recorded and
-    /// returned, and the next flush tries again. If syncing the current file
-    /// fails the log is poisoned: the engine is put in the fatal state at
-    /// once and the error is returned. A failed trim is only recorded, and
-    /// the next flush tries it again.
+    /// returned, and the next flush tries again, or the flusher every
+    /// [`RETRY_DELAY`] while the buffer is empty: below the floor of free space
+    /// nothing fills it, and the old file may be what takes the space. If
+    /// syncing the current file fails the log is poisoned: the engine is put in
+    /// the fatal state at once and the error is returned. A failed trim is only
+    /// recorded, and the next flush tries it again.
     fn rotate_and_trim_log(&self) -> Result<()> {
         let flushed = lock(&self.core).flushed_lsn;
         let wal = self.wal.read().unwrap_or_else(|e| e.into_inner());
@@ -370,13 +382,26 @@ impl Inner {
         };
         let mut rotated = Ok(());
         match wal.rotate() {
-            Ok(_) => self.stage_after_commit(Stage::LogRotated),
+            Ok(_) => {
+                lock(&self.core).rotation_owed = false;
+                self.stage_after_commit(Stage::LogRotated);
+            }
             Err(e) => {
                 let mut c = lock(&self.core);
                 c.last_error = Some(format!("rotating the log failed: {e}"));
                 if matches!(e, Error::Fatal(_)) {
                     self.set_fatal_locked(&mut c, e.to_string());
                     return Err(e);
+                }
+                let tell = !std::mem::replace(&mut c.rotation_owed, true);
+                c.retry_after = Some(Instant::now() + RETRY_DELAY);
+                self.flusher_cv.notify_all();
+                drop(c);
+                if tell {
+                    say!(
+                        "a new log file could not be made after a flush; the old one keeps its \
+                         disk space until it can, which is tried again: {e}"
+                    );
                 }
                 rotated = Err(e);
             }
@@ -734,9 +759,7 @@ impl Inner {
             // replacement changes the epoch under this gate, so nothing can
             // move it between this check and the commit.
             if !ann_frozen.is_empty() && lock(&self.core).retention_epoch != decided_at {
-                return Err(Error::unavailable(
-                    "retention removed parts while the flush was placing annotations; it is retried",
-                ));
+                return Err(Error::unavailable(STARTS_OVER));
             }
             self.manifest.commit(Edit {
                 add: metas

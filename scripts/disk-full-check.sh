@@ -3,26 +3,31 @@
 # the server on a memory file system of 256 MiB, under a shell loop that starts
 # it again when it exits, so that it can be stopped and started on the same
 # files. One trace at a time goes through a Collector without queue and retry;
-# it is acknowledged when the Collector answers 200. The two parts:
-#   1  the floor (--min-free-bytes at 128 MiB). The server's own log brings the
-#      disk to the floor: ingest is refused and the server goes on. What is
-#      buffered is still written into a part. Below the floor every trace is
-#      refused, an annotation gets 503, /healthz stays 200, a stored trace is
-#      read, and the statistics and a line on standard error say why. When there
-#      is space again, traces are acknowledged without a restart. After a clean
-#      stop and a start every acknowledged trace is there and no refused one.
+# it is acknowledged when the Collector answers 200. The three parts:
+#   1  the floor (--min-free-bytes at 128 MiB). The server's own data brings the
+#      disk near the floor: ingest is refused before it is reached, and the
+#      server goes on. Then another file takes the disk below the floor. What is
+#      buffered is still written into a part. Every trace is refused, an
+#      annotation gets 503, /healthz stays 200, a stored trace is read, and the
+#      statistics and a line on standard error say why. When there is space
+#      again, traces are acknowledged without a restart. After a clean stop and a
+#      start every acknowledged trace is there and no refused one.
 #   2  filled from outside, with the floor off. Another file takes the last
 #      byte: the server exits with code 1 and names the cause, and nothing sent
 #      after that is acknowledged. When there is space again, the next start
 #      needs no flag, and every trace that was acknowledged is there.
+#   3  text that does not compress. The buffer is filled until a trace is
+#      refused, and flushed: the floor is still free.
 #
-# The sizes of part 1. What is taken before the first refusal is the free space
-# at the start minus the floor, about 64 MiB, and the flush that follows writes
-# it a second time, as parts, before the log is trimmed. So its parts must fit
-# into the floor. One request takes 1,048,700 bytes in the log and 510,000 in a
-# part (du, 40 requests in one flush), so the parts take about 32 MiB of the 128.
-# With random text, which does not compress, it is 1,745,000 in a part, more than
-# in the log: the index of such text is larger than the text.
+# The sizes. One request takes 1,048,700 bytes in the log and 510,000 in a part
+# (du, 40 requests in one flush). With random text, which does not compress, it is
+# 1,745,000 in a part, more than in the log: the index of such text is larger than
+# the text. The server refuses a request when less is free than the floor and
+# twice what is buffered. So of the 64 MiB that parts 1 and 3 leave above the
+# floor, each request takes 1 MiB in the log and asks for about 2 more, and the
+# first refusal comes after about 21. In part 3 their parts take about 37 MiB.
+# Without what is asked for the buffer 64 requests would be taken, whose parts
+# take 106 MiB: 86 of the 128 MiB would be left after the flush.
 #
 # Everything the script creates (containers, network) is removed on exit; the
 # images stay. See scripts/README.md.
@@ -38,6 +43,7 @@ OUT=$(mktemp -d)
 MIB=1048576
 DISK=$((256 * MIB))
 FLOOR=$((128 * MIB))
+BALLAST=$((64 * MIB))
 # The time of every span: 2026-01-01T00:00:01Z.
 SPAN_AT=1767225601000000000
 
@@ -149,15 +155,21 @@ free() { inside 'df -B1 --output=avail /disk | tail -n 1 | tr -d " "'; }
 # space_line: the last line that says that ingest stopped or came back.
 space_line() { said | grep -e '^low on disk space' -e '^disk space is back' | tail -n 1; }
 
+# numbers: its input with every number as #.
+numbers() { tr '0-9' '#' | tr -s '#'; }
+
 stats() { curl -fsS "http://$API/api/v1/stats" || fail "GET stats failed"; }
 
-# wait_flushed: nothing is buffered any more. There is no way to ask the server
-# for a flush: it is due 30 s after the first buffered record.
+# wait_flushed: nothing is buffered any more, and the log is trimmed, which
+# comes a moment later: it is one file with a header of 20 bytes. From then on
+# the server moves the free space no more. There is no way to ask it for a flush:
+# one is due 30 s after the first buffered record.
 wait_flushed() {
   i=0
   while :; do
     st=$(stats)
-    [ "$(jnum "$st" buffered_bytes)" = 0 ] && break
+    [ "$(jnum "$st" buffered_bytes)" = 0 ] &&
+      [ "$(inside 'cat /disk/data/wal/* 2>/dev/null | wc -c')" -eq 20 ] && break
     i=$((i + 1))
     [ "$i" -le 150 ] || fail "nothing was flushed within 150 s: $st"
     sleep 1
@@ -196,10 +208,24 @@ service:
   done
 }
 
-# request: one trace of one span with 1 MiB of text that no other request has
-# (the same text twice is stored once), words of five digits. Its trace id is the
-# number of the request. It is acknowledged when the Collector answers 200 with
-# no partial success; the numbers are kept in two lists.
+# text: 1 MiB that no other request has (the same text twice is stored once).
+# With TEXT=words it is words of five digits, with TEXT=random it does not
+# compress.
+TEXT=words
+text() {
+  if [ "$TEXT" = random ]; then
+    head -c 786432 /dev/urandom | base64 | tr -d '\n'
+  else
+    awk -v seed="$LAST" 'BEGIN {
+      srand(seed)
+      while (n < 1048576) { word = sprintf("w%05d ", rand() * 100000); n += length(word); printf "%s", word }
+    }'
+  fi
+}
+
+# request: one trace of one span with that text. Its trace id is the number of
+# the request. It is acknowledged when the Collector answers 200 with no partial
+# success; the numbers are kept in two lists.
 LAST=0
 ACKED=
 REFUSED=
@@ -208,10 +234,7 @@ request() {
   {
     printf '{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"%032x","spanId":"%016x","name":"request","kind":1,"startTimeUnixNano":"%s","endTimeUnixNano":"%s","attributes":[{"key":"gen_ai.prompt","value":{"stringValue":"' \
       "$LAST" "$LAST" "$SPAN_AT" "$SPAN_AT"
-    awk -v seed="$LAST" 'BEGIN {
-      srand(seed)
-      while (n < 1048576) { word = sprintf("w%05d ", rand() * 100000); n += length(word); printf "%s", word }
-    }'
+    text
     printf '"}}]}]}]}]}'
   } >"$OUT/body"
   code=$(curl -s -o "$OUT/reply" -w '%{http_code}' -m 60 -H 'Content-Type: application/json' \
@@ -232,6 +255,22 @@ requests() {
   while [ "$i" -lt "$1" ]; do
     i=$((i + 1))
     if request; then TAKEN=$((TAKEN + 1)); fi
+  done
+}
+
+# fill: sends requests until one is refused while those before it are buffered
+# and no flush runs, so that the next flush is theirs. If a timed flush came in
+# between, there is room for more. FILLED is how many were acknowledged.
+fill() {
+  FILLED=0
+  while :; do
+    [ "$LAST" -lt 400 ] || fail "400 requests were sent and none was refused with others buffered"
+    if request; then
+      FILLED=$((FILLED + 1))
+      continue
+    fi
+    st=$(stats)
+    [ "$(jnum "$st" buffered_bytes)" = 0 ] || [ "$(has "$st" '"flushing":false')" = no ] || break
   done
 }
 
@@ -269,29 +308,38 @@ START=$(date +%s)
 echo "== 1: the floor"
 up "$NAME-server-1" "$FLOOR"
 start_collector
-inside "head -c $((64 * MIB)) /dev/zero >/disk/ballast"
+inside "head -c $BALLAST /dev/zero >/disk/ballast"
 echo "free at the start: $(free) bytes, the floor is $FLOOR"
 
-while request; do
-  [ "$LAST" -lt 200 ] || fail "200 requests were acknowledged and none was refused"
+# The second file takes the disk below the floor while the requests before the
+# refusal are buffered. A timed flush can come before that: then once more.
+while :; do
+  fill
+  answer="$code $(cat "$OUT/reply")"
+  AVAIL=$(free)
+  inside "head -c $((AVAIL - FLOOR + 32 * MIB)) /dev/zero >/disk/ballast2"
+  BELOW=$(free)
+  st=$(stats)
+  [ "$(jnum "$st" buffered_bytes)" = 0 ] || [ "$(has "$st" '"flushing":false')" = no ] || break
+  inside 'rm -f /disk/ballast2'
 done
-TAKEN=$((LAST - 1))
-echo "$TAKEN requests were acknowledged, then one was answered: $code $(cat "$OUT/reply")"
-check "at least 30 requests are acknowledged before the first refusal" "$(holds "$TAKEN" -ge 30)" yes
+FLUSHES=$(jnum "$st" flushes)
+set -- $ACKED
+echo "$# requests were acknowledged, then one was answered: $answer"
+check "at least 15 requests are acknowledged before a refusal" "$(holds $# -ge 15)" yes
+check "it comes before the disk is at the floor" "$(holds "$AVAIL" -gt "$FLOOR")" yes
 check "the server has not exited" "$(exits)" 0
 
+# Below the floor nothing is taken, so one flush writes everything. Its parts are
+# smaller than its log was, by less than the 32 MiB.
 wait_flushed
-check "what was buffered is flushed below the floor" "$(holds "$(jnum "$st" flushes)" -ge 1)" yes
-check "no flush failed" "$(jnum "$st" flush_failures)" 0
-
-# The parts are smaller than the log was, so there is more free than the floor
-# again. Nothing is buffered now, so nothing but this file moves the free space.
-LOW=$((FLOOR - 16 * MIB))
 AVAIL=$(free)
 echo "free after the flush: $AVAIL bytes"
-[ "$AVAIL" -le "$LOW" ] || inside "head -c $((AVAIL - LOW)) /dev/zero >/disk/ballast2"
-# A reading of the free space is used for 100 ms.
-sleep 1
+check "the disk is below the floor before the flush" "$(holds "$BELOW" -lt "$FLOOR")" yes
+check "and after it" "$(holds "$AVAIL" -lt "$FLOOR")" yes
+check "what was buffered is flushed there, in one flush" "$(jnum "$st" flushes)" $((FLUSHES + 1))
+check "no flush failed" "$(jnum "$st" flush_failures)" 0
+
 requests 5
 check "acknowledged of 5 requests below the floor" "$TAKEN" 0
 
@@ -310,7 +358,7 @@ check "disk_free_bytes is below min_free_bytes" "$(holds "${now:-0}" -lt "$(jnum
 check "min_free_bytes is the floor" "$(jnum "$st" min_free_bytes)" "$FLOOR"
 # The Collector does not send a refused request again.
 set -- $REFUSED
-check "ingest_refused_disk counts the first refusal and the 5" "$(jnum "$st" ingest_refused_disk) of $#" "6 of 6"
+check "ingest_refused_disk counts every request that was refused" "$(jnum "$st" ingest_refused_disk)" $#
 check "the engine is not in its fatal state" "$(has "$st" '"fatal":false')" yes
 
 check "/healthz" "$(curl -s -w ' %{http_code}' "http://$API/healthz")" "ok 200"
@@ -319,11 +367,11 @@ code=$(curl -s -o "$OUT/reply" -w '%{http_code}' -H 'Content-Type: application/j
   -d "{\"annotations\":[{\"trace_id\":\"$(printf '%032x' 1)\",\"name\":\"quality\",\"value\":1}]}" \
   "http://$API/api/v1/annotations") || true
 check "an annotation of that trace" "$code" 503
-check "its error text has both numbers" \
-  "$(tr '0-9' '#' <"$OUT/reply" | tr -s '#')" \
-  '{"error":"unavailable: # bytes are free in the data directory, the floor is #"}'
-check "standard error says that ingest stopped" "$(has "$(space_line)" "low on disk space: ")" yes
+check "its error text has the numbers" "$(numbers <"$OUT/reply")" \
+  '{"error":"unavailable: # bytes are free in the data directory, # are needed: the floor of # and # times the # that are buffered"}'
 echo "the line: $(space_line)"
+check "standard error says that ingest stopped" "$(space_line | numbers)" \
+  "low on disk space: # bytes are free in /disk/data, the floor is #; new data is refused until space is back"
 
 inside 'rm -f /disk/ballast /disk/ballast2'
 back=$(($(date +%s) + 20))
@@ -332,7 +380,8 @@ until request; do
   sleep 1
 done
 check "a request is acknowledged within 20 s when there is space again" "$(has "$ACKED " " $LAST ")" yes
-check "standard error says that ingest is back" "$(has "$(space_line)" "disk space is back: ")" yes
+check "standard error says that ingest is back" "$(space_line | numbers)" \
+  "disk space is back: # bytes are free in /disk/data, the floor is #; new data is accepted again"
 check "without a restart" "$(exits)" 0
 
 inside 'kill -TERM "$(cat /tmp/server.pid)"'
@@ -349,10 +398,22 @@ echo "== 2: filled from outside, with the floor off ($(($(date +%s) - START)) s)
 ACKED=
 up "$NAME-server-2" 0
 start_collector
-requests 5
+# The disk has to be full before a timed flush begins, 30 s after the first
+# request: one that is under way would trim the log and give space back. After
+# that a flush finds no space and gives none. On a slow machine, once more.
+tries=0
+while :; do
+  tries=$((tries + 1))
+  first=$(date +%s)
+  requests 5
+  inside 'cat /dev/zero >/disk/fill 2>/dev/null || true'
+  [ $(($(date +%s) - first)) -ge 28 ] || break
+  [ "$tries" -lt 5 ] || fail "5 requests and the file that fills the disk took 28 s or more"
+  inside 'rm -f /disk/fill'
+  wait_flushed
+done
 check "acknowledged of 5 requests" "$TAKEN" 5
 BEFORE=$ACKED
-inside 'cat /dev/zero >/disk/fill 2>/dev/null || true'
 check "free bytes on the disk that was filled" "$(free)" 0
 # After the failed write the server needs up to a second to notice it and up to
 # five to close its listeners.
@@ -369,8 +430,9 @@ echo "--- the last lines of the server that stopped"
 tail -n 10 "$OUT/stopped"
 echo "---"
 check "the server exits" "$(tail -n 1 "$OUT/stopped")" "server exited with code 1"
-check "it names the cause" "$(has "$(cat "$OUT/stopped")" "No space left on device")" yes
-check "and that it cannot go on" "$(has "$(cat "$OUT/stopped")" "stopped on a fatal engine error")" yes
+cause=$(tail -n 2 "$OUT/stopped" | head -n 1)
+check "its last line says that it cannot go on" "$(has "$cause" "nightswatchdb: stopped on a fatal engine error: ")" yes
+check "and names the cause" "$(has "$cause" "No space left on device")" yes
 
 inside 'rm -f /disk/fill'
 ready
@@ -380,6 +442,27 @@ check "acknowledged traces that are missing" "$(answers 200 $BEFORE)" none
 start_collector
 requests 1
 check "acknowledged of 1 request" "$TAKEN" 1
+docker rm -f -v "$SERVER" >/dev/null
+
+# --- 3: text that does not compress ------------------------------------------------
+
+echo "== 3: text that does not compress ($(($(date +%s) - START)) s)"
+TEXT=random
+up "$NAME-server-3" "$FLOOR"
+start_collector
+inside "head -c $BALLAST /dev/zero >/disk/ballast"
+START_FREE=$(free)
+fill
+echo "$FILLED requests were acknowledged, then one was answered: $code $(cat "$OUT/reply")"
+check "requests are acknowledged before a refusal" "$(holds "$FILLED" -ge 1)" yes
+wait_flushed
+AVAIL=$(free)
+echo "free before the requests: $START_FREE bytes, after their flush: $AVAIL"
+check "the parts take more than the text" "$(holds $((START_FREE - AVAIL)) -gt $((FILLED * MIB)))" yes
+check "the floor is free after the flush" "$(holds "$AVAIL" -ge "$FLOOR")" yes
+check "no flush failed" "$(jnum "$st" flush_failures)" 0
+requests 1
+check "acknowledged of 1 request after the flush" "$TAKEN" 1
 
 echo "$(($(date +%s) - START)) s without the build"
 [ "$BAD" = 0 ] || {

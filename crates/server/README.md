@@ -766,11 +766,31 @@ the data directory has less than `--min-free-bytes` free (1 GiB by default; `0`
 turns the check off), every export, Arrow batch and annotation is refused with
 `UNAVAILABLE` (503 on the API), which a Collector sends again. Nothing is
 acknowledged that is not on disk. Queries go on, what is in memory is still
-written out, retention still removes expired data, and merges wait until there
-is room for their output. Ingest comes back by itself when space does.
-`/api/v1/stats` shows `disk_free_bytes`, `min_free_bytes`, `ingest_refused_disk`
-and `flush_failures`, and one line on standard error says when ingest stops and
-when it is taken again. `/healthz` stays `ok`: the server is healthy for reads.
+written out, and retention still removes expired data. Ingest comes back by
+itself when space does. `/healthz` stays `ok`: the server is healthy for reads.
+
+What is in memory has to be written out too, so more than the floor must be free
+while something is: twice its bytes in addition. The floor is then still free
+after the flush. With little more than the floor free the server takes data while
+there is little in memory, refuses it as that grows, and takes it again after the
+next flush, at most about 30 seconds later. At most 512 MiB are in memory, so
+while 2 GiB are free nothing is refused for this reason with the default floor.
+
+A merge does not start while less is free than the floor and the bytes of the
+parts it reads. A merge that is running goes on, and what it writes can bring the
+free space below the floor. A merge or a flush that fails for lack of space is
+tried again and ends nothing.
+
+`/api/v1/stats` shows `disk_free_bytes`, and `min_free_bytes`, which is what a
+request needs now: the floor and the addition for what is in memory. Both are
+null while the check is off. `ingest_refused_disk` and `flush_failures` count.
+The text of a refusal has the same numbers. On standard error one line says that
+the free space fell below the floor and one that it is back, which is when a
+sixteenth more than the floor is free, so that a disk that stays near the floor
+does not give two lines for every flush. A server that starts with less than the
+floor says so in one line, with the name of the flag. Data that is refused above
+the floor, because of what is in memory, is seen in the refusals and the
+statistics only.
 
 The floor is a margin, not a reservation. If another program takes the last
 space faster than the server can notice, or the check is off, a write of the log
@@ -782,6 +802,20 @@ for one flush if the records waiting in the log fill the buffer of 256 MiB. With
 less free than the floor from the beginning the server starts too, and says
 among its first lines that it takes no data.
 `scripts/disk-full-check.sh` runs both cases on a small disk.
+
+Known limits:
+
+- Only the file system of the data directory is watched. If `wal/` or `parts/` in
+  it is another mount or a link to one, the space there is not.
+- In bucket mode the parts kept on the local disk, up to `--local-bytes` (20 GiB
+  by default), are not removed to keep the floor free. On a disk of less than
+  about 21 GiB they grow until ingest is refused, and it stays refused until the
+  server is started with a lower `--local-bytes`.
+- An Arrow batch that is stored as several requests can be cut when the free
+  space falls below what is needed. The sender then sends the whole batch again,
+  so the requests that were stored before the cut can be stored twice.
+- A file system that reports no size, such as a memory file system without a
+  limit, cannot be checked: the check is off there, and one line says so.
 
 ## The OTLP door
 

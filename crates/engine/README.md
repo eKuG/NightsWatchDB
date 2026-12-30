@@ -37,17 +37,29 @@ engine.shutdown()?;
 
 Besides the room in the buffer (`max_buffered_bytes`) and in the log
 (`max_wal_pending_bytes`), step 1 looks at the free space of the disk when
-`EngineOptions::free_bytes` gives it: while it is below `min_free_bytes` a
-request is refused with `Unavailable`, nothing changes, and
-`ingest_refused_disk` counts it. Reads, flushes, the trim of the log, retention
-and shutdown go on below the floor, a merge waits for room (see Known limits),
-and requests are taken again as soon as there is space. The function is called
+`EngineOptions::free_bytes` gives it. A request needs the floor,
+`min_free_bytes`, and twice the bytes of everything that was accepted and is not
+in a part yet (waiting for the log, in the buffer, being flushed: the number
+that `max_buffered_bytes` bounds), so that the flush of it leaves the floor
+free. With less it is refused with `Unavailable`, nothing changes, and
+`ingest_refused_disk` counts it. The text of the refusal has all the numbers,
+and `EngineStats::min_free_bytes` is the sum that a request is compared with now,
+not the option. So with little more than the floor free, requests are taken
+while the buffer is small, refused as it grows, and taken again after the flush.
+Reads, flushes, the trim of the log, retention and shutdown go on below the
+floor, a merge does not start without room (see Known limits), and requests are
+taken again as soon as there is space. The function is called
 at most every 100 ms, by an admission, by a merge that is about to start, at the
 start of a maintenance pass and once by `open`, on the thread that needs the
 number; whoever comes while it runs uses the number before. A reading that fails
 makes the number unknown, which holds nothing back. A line on standard error
-says when the free space falls below the floor and when it is back, when it
-cannot be read, and when a flush fails for the first time and works again.
+says when the free space falls below the floor and when it is back, which is a
+sixteenth of the floor above it, so that a disk that stays near the floor does
+not give a line for every flush. A reading that fails in between does not end
+the pair. `open` says nothing when the space is low already: the caller reads
+`disk_free_bytes`, and the server says it with the name of its flag. Other lines
+say when the free space cannot be read, when a flush fails for the first time
+and works again, and when the log could not start a new file after a flush.
 
 ### Annotations
 
@@ -969,7 +981,10 @@ for queries or for a flush's writing of parts.
      writing to the current file, whose records are intact, nothing is
      poisoned, and ingest goes on. The flush returns the error (it is not
      `Fatal`), the trim still runs, and the next flush tries the rotation
-     again.
+     again. While the buffer is empty the flusher tries it every second: below
+     the floor of free space no request comes that would lead to a flush, and
+     the old file may be what takes the space. A line on standard error says so
+     once until it works.
    - If syncing the current file fails, that is a failed sync like any other:
      the log is poisoned and the engine is in the fatal state at once, not at
      the next ingest, and the flush returns `Fatal`. A restart recovers from
@@ -2564,21 +2579,33 @@ lists of the parts a flush writes have the budgets
   small late part more rarely than `quiet` is rewritten whole each time.
 - The output of a merge, up to `max_input_bytes` of data, is written while its
   inputs are still on disk, so a merge needs that much space in addition. With
-  `min_free_bytes` set it is not started until the floor and the bytes of its
-  inputs are free. An output that is larger than its inputs is possible in
-  principle and was not measured. A merge that has to wait counts as a failed
-  one: its window is tried again after 30 seconds, then after 60, up to 32
-  minutes, and after space is back it can still wait that long. Without the
-  check a full disk makes the merge fail (the window backs off and is tried
-  again) and also fails log appends, which is `Fatal` for the log.
+  `min_free_bytes` set it does not start while less is free than the floor and
+  the bytes of its inputs. That is looked at once: a merge that is running goes
+  on, and what it writes beside the requests that are taken meanwhile can bring
+  the free space below the floor. A merge or a flush that then fails for lack of
+  space is tried again and ends nothing. An output that is larger than its
+  inputs is possible in principle and was not measured. A merge that has to wait
+  counts as a failed one: its window is tried again after 30 seconds, then after
+  60, up to 32 minutes, and after space is back it can still wait that long.
+  Without the check a full disk makes the merge fail (the window backs off and is
+  tried again) and also fails log appends, which is `Fatal` for the log.
 - `min_free_bytes` is a margin, not a reservation. Another writer that takes the
   space faster than the 100 ms between two readings, or a floor that is too low,
   still makes a write of the log fail, which is `Fatal`; nothing acknowledged is
-  lost. What has to fit into the floor is one flush of everything buffered, whose
-  records are in the log until it is committed. How many bytes a flush writes has
-  no bound in the code: for text of words it was 0.47 of the bytes the buffer
-  counted, for random text, which does not compress, 1.61 (40 requests of 1 MiB
-  each; more than half of it is the text index).
+  lost. The reserve above the floor is for one flush of everything accepted,
+  whose records are in the log until it is committed. How many bytes a flush
+  writes has no bound in the code: for text of words it was 0.47 of the bytes the
+  buffer counted, for random text, which does not compress, 1.61 (40 requests of
+  1 MiB each; more than half of it is the text index). The reserve is 2 for each
+  byte. Not measured: a buffer that is spread over very many time windows, each
+  of which gets a part with its own files. The floor itself is what remains for
+  the rest: the records that still wait for the log (at most
+  `max_wal_pending_bytes`, and what passes that limit together), the request that
+  is admitted, which its own check does not count, and what was written since the
+  reading.
+- A buffer that is to fill up to `max_buffered_bytes` needs twice that free above
+  the floor: with the defaults, 1 GiB. With less it is flushed at its age, and
+  requests are refused until then.
 - Below the floor a flush that does not fit is tried again when its buffer is a
   `flush_interval` old, or every second with a full buffer, and writes until the
   disk is full each time. What a failed attempt wrote is removed.

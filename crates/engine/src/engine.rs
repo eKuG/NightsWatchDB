@@ -45,7 +45,7 @@ const SHUTDOWN_DELETE_BUDGET: Duration = Duration::from_secs(5);
 
 /// How long the background flusher waits after a failed flush before it tries
 /// again. An explicit [`Engine::flush`] is never delayed by it.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// How long the maintenance thread sleeps between passes when nothing wakes
 /// it earlier.
@@ -54,6 +54,12 @@ const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
 /// How long a reading of [`EngineOptions::free_bytes`] is used before the next
 /// caller that needs the number asks again.
 const FREE_READING_AGE: Duration = Duration::from_millis(100);
+
+/// The bytes that must be free above the floor for each byte that is buffered
+/// and not in a part yet, so that the flush leaves the floor free. A flush
+/// wrote up to 1.61 bytes for each (text that does not compress, see the
+/// README, "Known limits").
+const FLUSH_RESERVE: u64 = 2;
 
 /// The tag of a log record that holds annotations: `[0xA1]` followed by
 /// `nwdb_segment::encode_batch`. [`Engine::open`] refuses a door decoder
@@ -224,11 +230,15 @@ pub struct EngineOptions {
     /// part is uploaded before it is committed, and start-up claims the bucket
     /// (see the README, "Bucket mode"). Default `None`.
     pub store: Option<StoreOptions>,
-    /// While [`free_bytes`](Self::free_bytes) gives fewer bytes than this,
-    /// [`Engine::ingest`] and [`Engine::annotate`] return `Unavailable`, and a
-    /// merge waits until there is room for its inputs a second time above it.
-    /// Reads, flushes and retention go on. 0 turns the check off. Default 0;
-    /// the server sets 1 GiB.
+    /// The floor. While [`free_bytes`](Self::free_bytes) gives fewer bytes than
+    /// this and twice what is buffered and not in a part yet,
+    /// [`Engine::ingest`] and [`Engine::annotate`] return `Unavailable`. A
+    /// merge does not start until there is room for its inputs a second time
+    /// above the floor. Reads, flushes and retention go on. A line on standard
+    /// error says when the number falls below the floor and when it is back,
+    /// but not that it is below when the engine opens: that is in
+    /// [`EngineStats::disk_free_bytes`]. 0 turns the check off. Default 0; the
+    /// server sets 1 GiB.
     pub min_free_bytes: u64,
     /// Gives the free bytes of the file system that holds `data_dir`. It is
     /// called at most every 100 ms, on the thread that needs the number, so it
@@ -514,12 +524,16 @@ pub struct EngineStats {
     /// check is off or the last reading failed. Never measured for the
     /// statistics.
     pub disk_free_bytes: Option<u64>,
-    /// [`EngineOptions::min_free_bytes`] as set.
-    pub min_free_bytes: u64,
+    /// The free bytes a request needs now: [`EngineOptions::min_free_bytes`]
+    /// and twice what is buffered and not in a part yet. `None` while the check
+    /// is off.
+    pub min_free_bytes: Option<u64>,
     /// Requests refused because fewer bytes than that were free, since the
     /// engine was opened. A request that is offered again counts again.
     pub ingest_refused_disk: u64,
-    /// Flushes that failed before their commit since the engine was opened.
+    /// Flushes that failed before their commit since the engine was opened. One
+    /// that starts over because retention removed parts meanwhile is not
+    /// counted.
     pub flush_failures: u64,
 }
 
@@ -718,6 +732,9 @@ pub(crate) struct Core {
     pub flush_failures: u64,
     /// Those of `flush_failures` since the last flush that worked.
     pub flush_failures_in_a_row: u64,
+    /// The new log file after a flush could not be made, so the old one keeps
+    /// records that are in parts. The flusher tries again.
+    pub rotation_owed: bool,
     pub refused_disk: u64,
     pub annotations_written: u64,
     pub annotations_dropped: u64,
@@ -744,6 +761,9 @@ struct FreeReading {
     at: Option<Instant>,
     /// A thread is calling the function now.
     measuring: bool,
+    /// The number fell below the floor and is not back yet. A reading that
+    /// fails does not change it.
+    low: bool,
 }
 
 /// What one log record holds.
@@ -1415,6 +1435,7 @@ impl Engine {
                 flushes: 0,
                 flush_failures: 0,
                 flush_failures_in_a_row: 0,
+                rotation_owed: false,
                 refused_disk: 0,
                 annotations_written: 0,
                 annotations_dropped: 0,
@@ -1940,7 +1961,7 @@ impl Engine {
             merging: c.compaction.merging,
             last_compaction_error: c.compaction.last_error.clone(),
             disk_free_bytes,
-            min_free_bytes: self.inner().opts.min_free_bytes,
+            min_free_bytes: self.inner().measurement().map(|_| self.inner().needed(&c)),
             ingest_refused_disk: c.refused_disk,
             flush_failures: c.flush_failures,
         }
@@ -1990,16 +2011,34 @@ impl Inner {
         self.flusher_cv.notify_all();
     }
 
+    /// The function that gives the free bytes. `None` while the check is off.
+    fn measurement(&self) -> Option<&FreeBytes> {
+        let on = self.opts.min_free_bytes > 0;
+        self.opts.free_bytes.as_ref().filter(|_| on)
+    }
+
+    /// Bytes of memory of what was accepted and is not in a part yet.
+    fn unflushed(&self, c: &Core) -> usize {
+        c.active_bytes + c.frozen_bytes + c.inflight_bytes
+    }
+
+    /// The free bytes with which a request is accepted: the floor and the
+    /// reserve for the flush of what was accepted before it.
+    fn needed(&self, c: &Core) -> u64 {
+        let reserve = FLUSH_RESERVE.saturating_mul(self.unflushed(c) as u64);
+        self.opts.min_free_bytes.saturating_add(reserve)
+    }
+
     /// The free bytes of the data directory's file system, or `None` while the
     /// check is off or the number is unknown. Calls the function when the last
     /// reading is too old, unless another thread is calling it: the old number
     /// is used then, so a slow function holds up one caller and not all.
     ///
     /// Never call it with the core lock held: it calls the function and prints
-    /// a line when the answer to "is there room" changes.
+    /// a line when the number crosses the floor.
     pub(crate) fn free_space(&self) -> Option<u64> {
         let floor = self.opts.min_free_bytes;
-        let measure = self.opts.free_bytes.as_ref().filter(|_| floor > 0)?;
+        let measure = self.measurement()?;
         {
             let mut r = lock(&self.free);
             if r.measuring || r.at.is_some_and(|at| at.elapsed() <= FREE_READING_AGE) {
@@ -2010,32 +2049,36 @@ impl Inner {
         let reading = catch_unwind(AssertUnwindSafe(|| measure()))
             .unwrap_or_else(|_| Err(std::io::Error::other("the measurement panicked")));
         let free = reading.as_ref().ok().copied();
-        let before = {
+        let (before, low) = {
             let mut r = lock(&self.free);
-            std::mem::replace(
-                &mut *r,
-                FreeReading {
-                    free,
-                    at: Some(Instant::now()),
-                    measuring: false,
-                },
-            )
+            // Space is back a sixteenth above the floor, so that a disk that
+            // stays near it does not give a line for every flush.
+            let enough = floor.saturating_add(if r.low { floor / 16 } else { 0 });
+            let low = free.map_or(r.low, |n| n < enough);
+            let now = FreeReading {
+                free,
+                at: Some(Instant::now()),
+                measuring: false,
+                low,
+            };
+            (std::mem::replace(&mut *r, now), low)
         };
-        let was_low = before.free.is_some_and(|n| n < floor);
+        let dir = self.opts.data_dir.display();
         match reading {
-            Ok(free) if free < floor && !was_low => say!(
-                "low on disk space: {free} bytes are free in the data directory, the floor is \
-                 {floor}; new data is refused until space is back"
+            // Not for the first reading, which `open` makes: whoever opens the
+            // engine knows how the floor was set and can say that too.
+            Ok(free) if low && !before.low && before.at.is_some() => say!(
+                "low on disk space: {free} bytes are free in {dir}, the floor is {floor}; new \
+                 data is refused until space is back"
             ),
-            Ok(free) if free >= floor && was_low => say!(
-                "disk space is back: {free} bytes are free in the data directory; new data is \
-                 accepted again"
+            Ok(free) if !low && before.low => say!(
+                "disk space is back: {free} bytes are free in {dir}, the floor is {floor}; new \
+                 data is accepted again"
             ),
             // The one before did not fail: it gave a number, or was not there.
-            Err(e) if before.free.is_some() || before.at.is_none() => say!(
-                "the free space of the data directory cannot be read ({e}); the check is off \
-                 until it can"
-            ),
+            Err(e) if before.free.is_some() || before.at.is_none() => {
+                say!("the free space of {dir} cannot be read ({e}); the check is off until it can")
+            }
             _ => {}
         }
         free
@@ -2056,14 +2099,16 @@ impl Inner {
         if c.closing {
             return Err(Error::unavailable("the engine is shutting down"));
         }
-        let floor = self.opts.min_free_bytes;
-        if let Some(free) = free.filter(|&n| n < floor) {
+        let used = self.unflushed(&c);
+        let needed = self.needed(&c);
+        if let Some(free) = free.filter(|&n| n < needed) {
             c.refused_disk += 1;
+            let floor = self.opts.min_free_bytes;
             return Err(Error::unavailable(format!(
-                "{free} bytes are free in the data directory, the floor is {floor}"
+                "{free} bytes are free in the data directory, {needed} are needed: the floor of \
+                 {floor} and {FLUSH_RESERVE} times the {used} that are buffered"
             )));
         }
-        let used = c.active_bytes + c.frozen_bytes + c.inflight_bytes;
         if used > 0 && used + bytes > self.opts.max_buffered_bytes {
             return Err(Error::unavailable(format!(
                 "{used} bytes are buffered, the limit is {}",
@@ -2285,7 +2330,8 @@ impl Inner {
         }
     }
 
-    /// Flushes when the buffer is full or old.
+    /// Flushes when the buffer is full or old, and when only the log is left to
+    /// be trimmed.
     fn flusher_loop(self: Arc<Self>) {
         loop {
             {
@@ -2296,7 +2342,10 @@ impl Inner {
                     }
                     let now = Instant::now();
                     let mut wake: Option<Instant> = None;
-                    if c.fatal.is_none() && !self.buffer_is_empty(&c) {
+                    // With an empty buffer, which has no age, a rotation of the
+                    // log that is owed is due at once. A flush of what is in
+                    // the buffer does it too.
+                    if c.fatal.is_none() && (c.rotation_owed || !self.buffer_is_empty(&c)) {
                         // `None`: too far away to represent, so the buffer is
                         // never due by age (size, flush and shutdown still
                         // flush it).
