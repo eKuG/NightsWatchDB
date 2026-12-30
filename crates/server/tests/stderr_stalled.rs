@@ -36,6 +36,8 @@ fn binary() -> Command {
             command.env_remove(name);
         }
     }
+    // The test must not depend on the free space of the machine.
+    command.env("NWDB_MIN_FREE_BYTES", "0");
     command
 }
 

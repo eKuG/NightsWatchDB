@@ -460,6 +460,8 @@ async fn a_200_survives_kill_9() {
             ])
             .arg("--data-dir")
             .arg(dir)
+            // The test must not depend on the free space of the machine.
+            .env("NWDB_MIN_FREE_BYTES", "0")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

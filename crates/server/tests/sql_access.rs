@@ -37,6 +37,8 @@ fn start(dir: &std::path::Path) -> (Guard, SocketAddr, SocketAddr, Receiver<Stri
         .arg("--data-dir")
         .arg(dir)
         .env("NWDB_TOKEN", TOKEN)
+        // The test must not depend on the free space of the machine.
+        .env("NWDB_MIN_FREE_BYTES", "0")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

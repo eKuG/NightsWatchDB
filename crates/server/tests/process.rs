@@ -13,13 +13,21 @@ mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nightswatchdb");
 
+/// The binary without a floor for the free disk space: a test must not depend
+/// on the free space of the machine.
+fn binary() -> Command {
+    let mut command = Command::new(BIN);
+    command.env("NWDB_MIN_FREE_BYTES", "0");
+    command
+}
+
 fn not_utf8() -> OsString {
     OsString::from_vec(vec![b'x', 0xff, 0xfe])
 }
 
 #[test]
 fn an_argument_that_is_not_utf8_is_a_usage_error() {
-    let out = Command::new(BIN).arg(not_utf8()).output().unwrap();
+    let out = binary().arg(not_utf8()).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("UTF-8"));
 }
@@ -27,7 +35,7 @@ fn an_argument_that_is_not_utf8_is_a_usage_error() {
 #[test]
 fn an_environment_variable_that_is_not_utf8_is_a_usage_error() {
     for var in ["NWDB_DATA_DIR", "NWDB_API_ADDR", "NWDB_API_ALLOWED_HOSTS"] {
-        let out = Command::new(BIN).env(var, not_utf8()).output().unwrap();
+        let out = binary().env(var, not_utf8()).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{var}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(var), "{var}: {err}");
@@ -35,7 +43,7 @@ fn an_environment_variable_that_is_not_utf8_is_a_usage_error() {
 }
 
 fn start(dir: &std::path::Path) -> (Child, std::net::SocketAddr) {
-    let mut child = Command::new(BIN)
+    let mut child = binary()
         .args([
             "--otlp-grpc-addr",
             "127.0.0.1:0",
@@ -190,7 +198,7 @@ async fn load(door: std::net::SocketAddr) {
 fn start_opening(
     dir: &std::path::Path,
 ) -> (Child, std::io::Lines<BufReader<std::process::ChildStderr>>) {
-    let mut child = Command::new(BIN)
+    let mut child = binary()
         .args([
             "--otlp-grpc-addr",
             "127.0.0.1:0",

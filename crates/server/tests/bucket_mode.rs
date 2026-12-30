@@ -11,6 +11,14 @@ use std::sync::Arc;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nightswatchdb");
 
+/// The binary without a floor for the free disk space: a test must not depend
+/// on the free space of the machine.
+fn binary() -> Command {
+    let mut command = Command::new(BIN);
+    command.env("NWDB_MIN_FREE_BYTES", "0");
+    command
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stats_show_bucket_requests_only_in_bucket_mode() {
     let local = tempfile::tempdir().unwrap();
@@ -54,7 +62,7 @@ async fn stats_show_bucket_requests_only_in_bucket_mode() {
 #[test]
 fn the_start_line_names_the_bucket_without_its_query_string() {
     let (data, bucket) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut child = Command::new(BIN)
+    let mut child = binary()
         .args([
             "--otlp-grpc-addr",
             "127.0.0.1:0",
@@ -105,7 +113,7 @@ fn bucket_options_without_a_bucket_stop_the_start() {
         &["--local-bytes", "1"],
         &["--store-cache-bytes", "1"],
     ] {
-        let out = Command::new(BIN).args(args).output().unwrap();
+        let out = binary().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("needs --object-store"), "{args:?}: {err}");
@@ -115,7 +123,7 @@ fn bucket_options_without_a_bucket_stop_the_start() {
 #[cfg(not(feature = "object-store"))]
 #[test]
 fn a_cloud_url_names_the_missing_feature() {
-    let out = Command::new(BIN)
+    let out = binary()
         .args(["--object-store", "az://box/p"])
         .output()
         .unwrap();

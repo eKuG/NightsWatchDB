@@ -378,6 +378,8 @@ mod sql {
             .arg("--no-compaction")
             .arg("--data-dir")
             .arg(data)
+            // The test must not depend on the free space of the machine.
+            .env("NWDB_MIN_FREE_BYTES", "0")
             .stderr(Stdio::piped());
         if let Some(store) = store {
             command.arg(format!("--object-store=file://{}", store.display()));

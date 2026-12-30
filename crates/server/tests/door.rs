@@ -618,9 +618,12 @@ async fn a_lost_log_is_refused_unless_accepted() {
         "",
         "--data-dir",
     ];
+    // No floor in both starts: the test must not depend on the free space of
+    // the machine.
     let refused = Command::new(bin)
         .args(args)
         .arg(dir.path())
+        .env("NWDB_MIN_FREE_BYTES", "0")
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(1));
@@ -632,6 +635,7 @@ async fn a_lost_log_is_refused_unless_accepted() {
         .args(args)
         .arg(dir.path())
         .arg("--accept-lost-log")
+        .env("NWDB_MIN_FREE_BYTES", "0")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();

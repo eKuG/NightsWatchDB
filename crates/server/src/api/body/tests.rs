@@ -444,14 +444,32 @@ async fn a_stalled_body_frees_its_slot() {
 
 /// 64 bodies of the largest size, all waiting for their last byte at the
 /// same time: the heap of the process grows by about 64 times the limit and
-/// not by a copy more. The allocator counts the whole test binary, so other
-/// tests running at the same time add to the figure; the allowance is large
-/// enough for them and far below the one more copy this would catch.
+/// not by a copy more. The allocator counts the whole process, so this test
+/// runs itself again as a process in which no other test runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_maximum_size_bodies_stay_within_the_limit_times_the_slots() {
+    const NAME: &str =
+        "api::body::tests::concurrent_maximum_size_bodies_stay_within_the_limit_times_the_slots";
+    const ALONE: &str = "NWDB_TEST_BODY_HEAP_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        eprintln!("{said}");
+        // A name that matches no test would succeed too.
+        assert!(out.status.success() && said.contains("1 passed"));
+        return;
+    }
     const LIMIT: usize = 1 << 20;
-    // What 64 open connections hold besides the bodies (hyper's read buffers
-    // were about 360 KiB each when measured), and the other tests.
+    // What 64 open connections hold besides the bodies: 640 KiB each. Nearly
+    // all of it is hyper's read buffer, which grows when the server falls
+    // behind the sender. 33 MiB was the most in 240 measurements, two thirds
+    // of them with more busy threads than processors. One more copy of the
+    // bodies would be 64 MiB.
     const ALLOWANCE: isize = 40 << 20;
     let (server, addr, _dir) = start(LIMIT, Duration::from_secs(120)).await;
     for use_chunks in [false, true] {

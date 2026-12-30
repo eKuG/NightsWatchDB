@@ -36,6 +36,8 @@ fn start(dir: &std::path::Path) -> (Guard, SocketAddr, SocketAddr) {
         .args(["--pg-addr", "127.0.0.1:0"])
         .arg("--data-dir")
         .arg(dir)
+        // The test must not depend on the free space of the machine.
+        .env("NWDB_MIN_FREE_BYTES", "0")
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
