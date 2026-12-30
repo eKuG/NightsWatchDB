@@ -12,13 +12,14 @@ use bytes::Bytes;
 use common::{connect, http, http_body};
 use http::Request;
 use http_body_util::{BodyExt, Full};
+use nwdb_engine::Stage;
 use nwdb_server::Server;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const PROFILES: &str =
     "/opentelemetry.proto.collector.profiles.v1development.ProfilesService/Export";
@@ -33,6 +34,9 @@ const T: Duration = Duration::from_secs(20);
 struct Floored {
     server: Server,
     free: Arc<AtomicU64>,
+    /// While this is true a flush waits once it has frozen the buffer. A refusal
+    /// starts one, and what a request needs stays the same until it is over.
+    held: Arc<AtomicBool>,
     _dir: tempfile::TempDir,
 }
 
@@ -46,16 +50,29 @@ impl Floored {
         o.engine.min_free_bytes = FLOOR;
         let number = free.clone();
         o.engine.free_bytes = Some(Arc::new(move || Ok(number.load(Ordering::SeqCst))));
+        let held = Arc::new(AtomicBool::new(false));
+        let hold = held.clone();
+        o.engine.stage_hook = Some(Arc::new(move |stage| {
+            // For a minute at most, so that a test that fails ends too.
+            let end = Instant::now() + Duration::from_secs(60);
+            while stage == Stage::FlushFrozen && hold.load(Ordering::SeqCst) && Instant::now() < end
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }));
         Floored {
             server: Server::start(o).await.unwrap(),
             free,
+            held,
             _dir: dir,
         }
     }
 
     /// Sets the free bytes and waits until the engine no longer uses the old
-    /// number: a reading is kept for 100 ms.
+    /// number: a reading is kept for 100 ms. Flushes go on only with [`ROOM`].
     async fn set(&self, free: u64) {
+        self.held.store(free != ROOM, Ordering::SeqCst);
         self.free.store(free, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -193,6 +210,7 @@ async fn below_the_floor_an_annotation_gets_503_and_reads_and_health_go_on() {
 
     s.set(needed).await;
     assert_eq!(annotate().await.status, 200);
+    s.set(ROOM).await;
     s.server.shutdown().await.unwrap();
 }
 

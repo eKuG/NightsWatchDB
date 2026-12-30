@@ -232,7 +232,8 @@ pub struct EngineOptions {
     pub store: Option<StoreOptions>,
     /// The floor. While [`free_bytes`](Self::free_bytes) gives fewer bytes than
     /// this and twice what is buffered and not in a part yet,
-    /// [`Engine::ingest`] and [`Engine::annotate`] return `Unavailable`. A
+    /// [`Engine::ingest`] and [`Engine::annotate`] return `Unavailable`, and
+    /// the active buffer is flushed without waiting for its size or its age. A
     /// merge does not start until there is room for its inputs a second time
     /// above the floor. Reads, flushes and retention go on. A line on standard
     /// error says when the number falls below the floor and when it is back,
@@ -525,8 +526,9 @@ pub struct EngineStats {
     /// statistics.
     pub disk_free_bytes: Option<u64>,
     /// The free bytes a request needs now: [`EngineOptions::min_free_bytes`]
-    /// and twice what is buffered and not in a part yet. `None` while the check
-    /// is off.
+    /// and twice what was accepted and is not in a part yet, which is
+    /// `buffered_bytes` and the requests that wait for the log. `None` only
+    /// while the check is turned off, not while a reading fails.
     pub min_free_bytes: Option<u64>,
     /// Requests refused because fewer bytes than that were free, since the
     /// engine was opened. A request that is offered again counts again.
@@ -714,6 +716,8 @@ pub(crate) struct Core {
     pub stop_flusher: bool,
     pub vis: Visible,
     pub active_bytes: usize,
+    /// When the age of the active buffer began. `None` with something in it: a
+    /// request was refused for the disk, and a flush is due at once.
     pub active_oldest: Option<Instant>,
     pub frozen_bytes: usize,
     /// Bytes of batches of requests accepted but not yet in the buffer.
@@ -2069,7 +2073,7 @@ impl Inner {
             // engine knows how the floor was set and can say that too.
             Ok(free) if low && !before.low && before.at.is_some() => say!(
                 "low on disk space: {free} bytes are free in {dir}, the floor is {floor}; new \
-                 data is refused until space is back"
+                 data is refused while less than the floor is free"
             ),
             Ok(free) if !low && before.low => say!(
                 "disk space is back: {free} bytes are free in {dir}, the floor is {floor}; new \
@@ -2085,8 +2089,9 @@ impl Inner {
     }
 
     /// The admission check of every request that is logged: refuses with
-    /// `Fatal` or `Unavailable` and changes nothing, or counts the request as
-    /// in flight. `bytes` is the request's memory size as the buffer will
+    /// `Fatal` or `Unavailable` and changes nothing (but a refusal for the disk
+    /// makes a flush of the active buffer due), or counts the request as in
+    /// flight. `bytes` is the request's memory size as the buffer will
     /// count it and `record_len` the bytes of its log record, not counting the
     /// tag. `wal` is the log, read-locked by the caller.
     fn admit(&self, wal: &Wal, bytes: usize, record_len: usize) -> Result<()> {
@@ -2103,6 +2108,13 @@ impl Inner {
         let needed = self.needed(&c);
         if let Some(free) = free.filter(|&n| n < needed) {
             c.refused_disk += 1;
+            // A flush lowers what a request needs, so the buffer is due now and
+            // not at its age. Refusals in a row ask once: the age is gone then,
+            // and a flush that fails gives it back. While one runs nobody asks:
+            // it may be enough.
+            if !c.flushing && c.active_oldest.take().is_some() {
+                self.flusher_cv.notify_all();
+            }
             let floor = self.opts.min_free_bytes;
             return Err(Error::unavailable(format!(
                 "{free} bytes are free in the data directory, {needed} are needed: the floor of \
@@ -2330,8 +2342,8 @@ impl Inner {
         }
     }
 
-    /// Flushes when the buffer is full or old, and when only the log is left to
-    /// be trimmed.
+    /// Flushes when the buffer is full or old, when a request was refused for
+    /// the disk, and when only the log is left to be trimmed.
     fn flusher_loop(self: Arc<Self>) {
         loop {
             {
@@ -2342,9 +2354,10 @@ impl Inner {
                     }
                     let now = Instant::now();
                     let mut wake: Option<Instant> = None;
-                    // With an empty buffer, which has no age, a rotation of the
-                    // log that is owed is due at once. A flush of what is in
-                    // the buffer does it too.
+                    // Without an age it is due at once: an empty buffer with a
+                    // rotation of the log that is owed (a flush of what is in
+                    // the buffer does it too), or one that a refusal for the
+                    // disk asks to flush.
                     if c.fatal.is_none() && (c.rotation_owed || !self.buffer_is_empty(&c)) {
                         // `None`: too far away to represent, so the buffer is
                         // never due by age (size, flush and shutdown still

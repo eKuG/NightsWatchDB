@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use nwdb_core::{Error, operator_lines};
 use nwdb_engine::{Engine, EngineOptions, Stage};
+use rand::distr::Alphanumeric;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -57,6 +58,39 @@ impl Disk {
     }
 }
 
+/// What a flush meets once it has frozen the buffer, and how many came there.
+#[derive(Clone, Default)]
+struct Flushes {
+    /// It waits while this is true, for a minute at most, so that a test that
+    /// fails meanwhile ends too.
+    held: Arc<AtomicBool>,
+    /// Then it fails if this is true.
+    fail: Arc<AtomicBool>,
+    began: Arc<AtomicU64>,
+}
+
+impl Flushes {
+    fn of(o: &mut EngineOptions) -> Self {
+        let flushes = Flushes::default();
+        let f = flushes.clone();
+        o.stage_hook = Some(Arc::new(move |stage| {
+            if stage != Stage::FlushFrozen {
+                return Ok(());
+            }
+            f.began.fetch_add(1, Ordering::SeqCst);
+            let end = Instant::now() + Duration::from_secs(60);
+            while f.held.load(Ordering::SeqCst) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if f.fail.load(Ordering::SeqCst) {
+                return Err(Error::other("injected failure"));
+            }
+            Ok(())
+        }));
+        flushes
+    }
+}
+
 /// The text of the `Unavailable` that `r` must be.
 #[track_caller]
 fn unavailable<T: std::fmt::Debug>(r: nwdb_core::Result<T>) -> String {
@@ -99,11 +133,10 @@ fn lines(name: &str, run: impl FnOnce(&Path)) -> Vec<String> {
     said.lines().map(|l| l.replace(dir, "DIR")).collect()
 }
 
-/// `len` bytes that do not compress.
+/// `len` letters and digits at random, which hardly compress.
 fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut bytes = vec![0; len];
-    StdRng::seed_from_u64(seed).fill(&mut bytes[..]);
-    bytes
+    let random = StdRng::seed_from_u64(seed).sample_iter(Alphanumeric);
+    random.take(len).collect()
 }
 
 /// Bytes of the files under `dir`. A file that goes meanwhile counts for none.
@@ -128,7 +161,12 @@ fn first_pass(e: &Engine) {
 fn below_the_floor_a_request_and_an_annotation_are_refused_and_change_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let disk = Disk::new(FLOOR);
-    let e = open(disk.on(opts(dir.path()), FLOOR));
+    let mut o = disk.on(opts(dir.path()), FLOOR);
+    // The first refusal starts a flush. What a request needs stays the same
+    // until the flush is over.
+    let flushes = Flushes::of(&mut o);
+    flushes.held.store(true, Ordering::SeqCst);
+    let e = open(o);
     ingest(&e, &one(1)).unwrap();
     let before = e.stats();
     let buffered = before.buffered_bytes as u64;
@@ -170,6 +208,76 @@ fn below_the_floor_a_request_and_an_annotation_are_refused_and_change_nothing() 
 
     disk.set(needed);
     ingest(&e, &one(2)).unwrap();
+    flushes.held.store(false, Ordering::SeqCst);
+    e.shutdown().unwrap();
+}
+
+/// The number does not change and nothing else would flush for an hour: the
+/// refused request does, and the next one needs less.
+#[test]
+fn a_request_refused_for_what_is_buffered_starts_its_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Disk::new(FLOOR);
+    let e = open(disk.on(opts(dir.path()), FLOOR));
+    ingest(&e, &one(1)).unwrap();
+    disk.set(e.stats().min_free_bytes.unwrap() - 1);
+    assert_eq!(e.stats().flushes, 0);
+    unavailable(ingest(&e, &one(2)));
+    nwdb_testkit::wait_for("the flush", Duration::from_secs(20), || {
+        e.stats().flushes == 1
+    });
+    ingest(&e, &one(2)).unwrap();
+    e.shutdown().unwrap();
+}
+
+/// Refusals in a row ask for one flush. While it runs they ask for no other,
+/// also when there is new data, and when every flush fails there is one attempt
+/// a second.
+#[test]
+fn many_refusals_make_few_attempts_to_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Disk::new(FLOOR);
+    let mut o = disk.on(opts(dir.path()), FLOOR);
+    let flushes = Flushes::of(&mut o);
+    let began = || flushes.began.load(Ordering::SeqCst);
+    let e = open(o);
+    let refuse = || unavailable(ingest(&e, &one(9)));
+
+    flushes.held.store(true, Ordering::SeqCst);
+    ingest(&e, &one(1)).unwrap();
+    refuse();
+    nwdb_testkit::wait_for("a flush", Duration::from_secs(20), || began() == 1);
+    disk.set(ROOM);
+    ingest(&e, &one(2)).unwrap();
+    disk.set(FLOOR);
+    for _ in 0..1_000 {
+        refuse();
+    }
+    flushes.held.store(false, Ordering::SeqCst);
+    nwdb_testkit::wait_for("its end", Duration::from_secs(20), || {
+        e.stats().flushes == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(began(), 1);
+    assert!(e.stats().buffered_bytes > 0);
+
+    flushes.fail.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(3_500) {
+        refuse();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let attempts = began() - 1;
+    let most = start.elapsed().as_secs() + 1;
+    assert!(
+        (2..=most).contains(&attempts),
+        "{attempts} attempts, at most {most}"
+    );
+
+    flushes.fail.store(false, Ordering::SeqCst);
+    nwdb_testkit::wait_for("room", Duration::from_secs(20), || {
+        ingest(&e, &one(3)).is_ok()
+    });
     e.shutdown().unwrap();
 }
 
@@ -226,18 +334,17 @@ fn a_request_needs_twice_its_bytes_until_it_is_in_a_part() {
 }
 
 /// A disk with a little more than the floor, which only the data directory
-/// fills, with data that does not compress. Requests are taken while the buffer
-/// is small and refused before the disk is at the floor; the flush, whose parts
-/// are written while the log still has the same data, leaves the floor free;
-/// then requests are taken again.
+/// fills, with text whose parts are larger than what it takes in the buffer.
+/// Requests are taken while the buffer is small. The first that is refused
+/// starts the flush, whose parts are written while the log still has the same
+/// data: the floor stays free. Then requests are taken again.
 #[test]
 fn a_flush_of_what_was_taken_leaves_the_floor_free() {
-    const SIZE: u64 = 3 * FLOOR;
+    const SIZE: u64 = 15 * FLOOR;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_owned();
     let free = move || SIZE.saturating_sub(tree_bytes(&data));
     let mut o = opts(dir.path());
-    o.splitter = None;
     o.min_free_bytes = FLOOR;
     let measure = free.clone();
     o.free_bytes = Some(Arc::new(move || Ok(measure())));
@@ -250,31 +357,35 @@ fn a_flush_of_what_was_taken_leaves_the_floor_free() {
         Ok(())
     }));
     let e = open(o);
-    // One request at a time, each with a reading of its own.
+    // One request at a time, each with a reading of its own: how many were
+    // taken, and what they are in the buffer.
     let mut sent = 0;
     let mut taken_until_refused = || {
         for taken in 0..100 {
             std::thread::sleep(Duration::from_millis(110));
             sent += 1;
             let mut span = one(sent);
-            span[0].attrs = noise(sent as u64, 50_000);
+            span[0].attrs = noise(sent as u64, 200_000);
+            let buffered = e.stats().buffered_bytes as u64;
             match ingest(&e, &span) {
                 Ok(()) => {}
-                Err(Error::Unavailable(_)) => return taken,
+                Err(Error::Unavailable(_)) => return (taken, buffered),
                 Err(other) => panic!("{other}"),
             }
         }
         panic!("nothing was refused");
     };
-    let first = taken_until_refused();
-    assert!(first >= 5, "{first} requests were taken");
-    let refused_at = free();
-    assert!(refused_at > FLOOR, "{refused_at} bytes are free");
-    e.flush().unwrap();
+    let (first, buffered) = taken_until_refused();
+    assert!(first >= 10, "{first} requests were taken");
+    nwdb_testkit::wait_for("their flush", Duration::from_secs(20), || {
+        e.stats().flushes == 1
+    });
+    // Or a reserve of the buffer's own size would be enough here too.
+    let parts = parts_bytes(dir.path());
+    assert!(4 * parts > 5 * buffered, "{parts} bytes for {buffered}");
     let left = at_commit.load(Ordering::SeqCst);
-    assert!(left < refused_at && left >= FLOOR, "{left} bytes were free");
-    assert!(free() >= FLOOR);
-    let second = taken_until_refused();
+    assert!(left >= FLOOR, "{left} bytes were free");
+    let (second, _) = taken_until_refused();
     assert!(second >= 1 && second < first, "{second} after {first}");
     let s = e.stats();
     assert_eq!((s.ingest_refused_disk, s.flush_failures), (2, 0));
@@ -301,10 +412,10 @@ fn below_the_floor_reads_a_flush_and_the_shutdown_work() {
     ingest(&e, &one(1)).unwrap();
 
     disk.set(0);
-    unavailable(ingest(&e, &one(9)));
     let mut m = Model::default();
     m.add(&one(1));
     m.check(&e, "from the buffer");
+    unavailable(ingest(&e, &one(9)));
     e.flush().unwrap();
     assert_eq!((e.stats().parts, e.stats().buffered_bytes), (1, 0));
     assert_eq!(wal_bytes(dir.path()), 20, "the log holds only a header");
@@ -315,7 +426,6 @@ fn below_the_floor_reads_a_flush_and_the_shutdown_work() {
     ingest(&e, &one(2)).unwrap();
     m.add(&one(2));
     disk.set(0);
-    unavailable(ingest(&e, &one(9)));
     e.shutdown().unwrap();
     assert_eq!(wal_bytes(dir.path()), 20);
 
@@ -760,7 +870,7 @@ fn the_lines_name_a_crossing_once_and_outlast_a_reading_that_fails() {
     let back = "disk space is back: 1062500 bytes are free in DIR, the floor is 1000000; new data \
                 is accepted again";
     let low = "low on disk space: 999999 bytes are free in DIR, the floor is 1000000; new data is \
-               refused until space is back";
+               refused while less than the floor is free";
     let unknown = "the free space of DIR cannot be read (injected failure); the check is off \
                    until it can";
     assert_eq!(told, [back, low, unknown, back, unknown]);

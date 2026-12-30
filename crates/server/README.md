@@ -771,10 +771,13 @@ itself when space does. `/healthz` stays `ok`: the server is healthy for reads.
 
 What is in memory has to be written out too, so more than the floor must be free
 while something is: twice its bytes in addition. The floor is then still free
-after the flush. With little more than the floor free the server takes data while
-there is little in memory, refuses it as that grows, and takes it again after the
-next flush, at most about 30 seconds later. At most 512 MiB are in memory, so
-while 2 GiB are free nothing is refused for this reason with the default floor.
+after the flush, except that a large request taken into an empty memory, and what
+waits for the log when that is full, can each take a part of it. A request that is
+refused while something is in memory starts a flush, and data is taken again as
+soon as that is over. So between the floor and that sum the server takes data in
+smaller steps, and writes more and smaller parts while the disk is that full. With
+the default limits up to 512 MiB are in memory, so up to 2 GiB must be free for a
+full buffer, and while they are nothing is refused for this reason.
 
 A merge does not start while less is free than the floor and the bytes of the
 parts it reads. A merge that is running goes on, and what it writes can bring the
@@ -782,12 +785,15 @@ free space below the floor. A merge or a flush that fails for lack of space is
 tried again and ends nothing.
 
 `/api/v1/stats` shows `disk_free_bytes`, and `min_free_bytes`, which is what a
-request needs now: the floor and the addition for what is in memory. Both are
-null while the check is off. `ingest_refused_disk` and `flush_failures` count.
+request needs now: the floor and the addition for what is in memory.
+`disk_free_bytes` is null while the check is off or the space cannot be read,
+`min_free_bytes` only while the check is turned off with `0`.
+`ingest_refused_disk` and `flush_failures` count.
 The text of a refusal has the same numbers. On standard error one line says that
 the free space fell below the floor and one that it is back, which is when a
 sixteenth more than the floor is free, so that a disk that stays near the floor
-does not give two lines for every flush. A server that starts with less than the
+does not give two lines for every flush. Data is taken again before that second
+line, as soon as the floor is free. A server that starts with less than the
 floor says so in one line, with the name of the flag. Data that is refused above
 the floor, because of what is in memory, is seen in the refusals and the
 statistics only.
@@ -803,6 +809,13 @@ less free than the floor from the beginning the server starts too, and says
 among its first lines that it takes no data.
 `scripts/disk-full-check.sh` runs both cases on a small disk.
 
+The floor itself has to cover what the check does not count. For text that does
+not compress that is up to about 170 MiB for the request that is being taken (one
+of 64 MiB, its record and its part) and up to about 300 MiB for what waits for the
+log. A floor below 512 MiB does not cover both with the default limits: a write of
+the log can then fail as above, or a flush can fail for lack of space again and
+again while nothing is taken, until retention or somebody frees some.
+
 Known limits:
 
 - Only the file system of the data directory is watched. If `wal/` or `parts/` in
@@ -816,6 +829,11 @@ Known limits:
   so the requests that were stored before the cut can be stored twice.
 - A file system that reports no size, such as a memory file system without a
   limit, cannot be checked: the check is off there, and one line says so.
+- Old log files that cannot be removed after a flush are tried again only by the
+  next flush, which does not come while nothing is taken, and if only the sync of
+  the directory after a removal fails, no more of them are removed until a restart.
+- A server that is stopped while it cannot make a new log file says so and exits
+  with code 1, although nothing is lost and the next start needs no flag.
 
 ## The OTLP door
 
@@ -1360,7 +1378,8 @@ their samples), and for the disk (see "A full disk") `disk_free_bytes` (the
 bytes that were free in the data directory when the server last looked, some
 seconds ago at most while nothing is sent; null while the check is off or the
 number cannot be read), `min_free_bytes` (the free bytes a request needs now:
-the floor and twice what is buffered; null while the check is off),
+the floor and twice the sum of `buffered_bytes` and what waits for the log; null
+only while the check is turned off),
 `ingest_refused_disk` (requests refused because less was free, since the start;
 an Arrow batch that waits is refused several times) and `flush_failures`
 (flushes that failed since the start), and

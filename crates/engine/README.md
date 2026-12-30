@@ -29,8 +29,8 @@ engine.shutdown()?;
    visible before it is durable, and an acknowledged sender can read its own
    write. A record the log failed gets the log's error (`Fatal`).
 4. The flusher thread writes the buffer into parts when it reaches
-   `buffer_bytes`, or when its oldest data is `flush_interval` old; `flush()`
-   does it on demand. The maintenance thread removes parts that retention has
+   `buffer_bytes`, when its oldest data is `flush_interval` old, or when a request
+   was refused for the disk (see below); `flush()` does it on demand. The maintenance thread removes parts that retention has
    expired (see Retention) and merges the parts of a window (see Compaction).
 5. After a crash `open` loads the manifest, opens the parts and replays the log
    from the position the manifest records through the registered decoders.
@@ -44,8 +44,14 @@ that `max_buffered_bytes` bounds), so that the flush of it leaves the floor
 free. With less it is refused with `Unavailable`, nothing changes, and
 `ingest_refused_disk` counts it. The text of the refusal has all the numbers,
 and `EngineStats::min_free_bytes` is the sum that a request is compared with now,
-not the option. So with little more than the floor free, requests are taken
-while the buffer is small, refused as it grows, and taken again after the flush.
+not the option (also while a reading fails). A request that is refused for the disk
+while something is in the active buffer makes a flush due at once, as a full buffer
+does. Refusals in a row ask for one flush, those that come while a flush runs ask
+for none, and a flush that failed is not tried again for a second, however many
+are refused meanwhile. So with little more than the floor free, requests are taken
+while the buffer is small, refused as it grows, and taken again when that flush is
+over: in smaller steps, which give more and smaller parts than the size and the
+age of the buffer do.
 Reads, flushes, the trim of the log, retention and shutdown go on below the
 floor, a merge does not start without room (see Known limits), and requests are
 taken again as soon as there is space. The function is called
@@ -2602,13 +2608,19 @@ lists of the parts a flush writes have the budgets
   the rest: the records that still wait for the log (at most
   `max_wal_pending_bytes`, and what passes that limit together), the request that
   is admitted, which its own check does not count, and what was written since the
-  reading.
+  reading. With the ratios of random text (0.97 in the log and 1.61 in a part) that
+  is up to 170 MiB for a request of 64 MiB, and 0.58 for each byte that waits for
+  the log, 297 MiB if `max_buffered_bytes` of 512 MiB wait. A floor that does not
+  cover both brings back the failed write of the log, or a flush that fails for
+  lack of space every second in which a request is refused, and nothing is admitted
+  until retention or somebody frees space.
 - A buffer that is to fill up to `max_buffered_bytes` needs twice that free above
-  the floor: with the defaults, 1 GiB. With less it is flushed at its age, and
-  requests are refused until then.
+  the floor: with the defaults, 1 GiB. With less it is flushed when a request is
+  refused for it, and requests are refused until that flush is over.
 - Below the floor a flush that does not fit is tried again when its buffer is a
-  `flush_interval` old, or every second with a full buffer, and writes until the
-  disk is full each time. What a failed attempt wrote is removed.
+  `flush_interval` old, or every second with a full buffer or while requests are
+  refused, and writes until the disk is full each time. What a failed attempt
+  wrote is removed.
 - A start needs room for one manifest version when a crash left a part directory
   behind, and room for a flush when the records in the log fill the buffer. With
   less it fails, and works when there is space.
