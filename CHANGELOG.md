@@ -1,13 +1,16 @@
 # Changelog
 
 What changes from one release of NightsWatchDB to the next. Versions follow
-semantic versioning. Before 1.0, a minor version may change formats and flags.
+semantic versioning. Before 1.0, a minor version may change flags and the HTTP and
+SQL interfaces. Stored data stays readable from 0.1.0 on (see Compatibility in the
+README).
 
 ## Unreleased
 
 What an existing deployment notices:
 
 - **The container image does not start without credentials.** It listens on every interface of the container, so every `docker run` of the documents of 0.1.0 now ends with exit code 2. Set `NWDB_NO_AUTH=1` to serve everybody as before, or give credentials (`NWDB_AUTH_FILE` or `NWDB_TOKEN`). The same holds for the binary with an address that is not on loopback; `--no-auth` is the flag. The binary with its default addresses starts as before.
+- **A data directory with less than 1 GiB free stops taking data at the upgrade.** The server starts and answers queries, but it refuses exports, Arrow batches and annotations while the file system of the data directory has less than 1 GiB free, and says so on standard error. With little more than that it can refuse data for a time. Free some space, or set a lower floor with `--min-free-bytes` (`NWDB_MIN_FREE_BYTES`); `0` turns the check off.
 - **The cap on metric series is on by default.** The server stores the points of at most 1,000,000 series over two periods of two hours, and of at most a quarter of them for one metric name. Points of further new series are not stored; the sender is told with a partial success, and `metric_points_over_series_cap` in `/api/v1/stats` counts them. `--max-series 0` turns the cap off.
 - **The head of an API request has at most 128 KiB.** A larger one is answered with 431. Before, the limit was about 408 KiB.
 - **Lines on standard error can be lost.** They go through a queue of 256 lines, so that nobody who is slow to read them holds the server. Lost lines are counted (`operator_lines_dropped`). A line is cut at 8 KiB.
@@ -18,6 +21,9 @@ New:
 - **TLS** on all three listeners with one certificate (`--tls-cert`, `--tls-key`).
 - **Changes without a restart.** The credentials file, the certificate and the key are read again every 30 seconds. A removed token ends open streams, sessions and connections as well; the README of the server gives the times.
 - **Limits for connections without a valid token.** With credentials, a connection to the OTLP port or the API is closed after 10 seconds without an accepted request, and only a part of the places can be taken by such connections.
+- **Compatibility.** Every release opens a data directory or a bucket that any earlier release back to 0.1.0 wrote, with no flag for it and no migration step. The repository keeps small ones that 0.1.0 wrote, with its answers, and the test run opens copies of them with every build. Going back to an older release is not promised.
+- **A full disk.** The server refuses new data before its disk is full, goes on answering queries, and takes data again without a restart when there is space. Before, it wrote until a write of the log failed and then ended with exit code 1. That can still happen when another program fills the disk faster than the server notices, or with the check off. New in `/api/v1/stats`: `disk_free_bytes`, `min_free_bytes`, `ingest_refused_disk` and `flush_failures`.
+- **Backup and restore.** `docs/BACKUP.md` has the commands for a stopped server, on a host and in a container, and says what a start on a damaged copy refuses and what it does not notice. A copy of a running server is not supported yet.
 - **Limits known.** A `read` token reads everything that is stored and may be able to end the server process with a SQL statement. No users, no rights for one service or table, no client certificates, no SCRAM, and no encryption of what is stored.
 
 ## 0.1.0

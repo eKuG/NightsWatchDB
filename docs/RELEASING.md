@@ -18,6 +18,20 @@ everything.
    artifacts and publishes nothing. Download `release-files` and try a binary.
 5. Add the date to the changelog heading (`## X.Y.Z - YYYY-MM-DD`), commit, and
    tag that commit: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
+6. When the image is published, keep what this release writes, so that every later
+   build is tested on it (decisions 97 to 102 in [DESIGN.md](DESIGN.md)):
+
+   ```sh
+   sh scripts/compat-fixture.sh X.Y.Z ghcr.io/<owner>/nightswatchdb:X.Y.Z
+   scripts/test.sh --test compat
+   ```
+
+   The first command writes `crates/server/tests/fixtures/compat/X.Y.Z/`. Look at
+   the README in it: it names the published image by its digest and the commit it
+   was built from. Commit the directory to `main` when the test passes. It is made
+   from the published image and not from a build of the tree, so that it holds what
+   users' servers write, and it is therefore not in the tag of its own release.
+   Every release does this. Such a directory is written once and never again.
 
 ## What the workflow does
 

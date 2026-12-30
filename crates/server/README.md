@@ -1359,7 +1359,8 @@ profiles `profiles_buffered` (samples in the memory buffers), `profile_parts`,
 their samples), and for the disk (see "A full disk") `disk_free_bytes` (the
 bytes that were free in the data directory when the server last looked, some
 seconds ago at most while nothing is sent; null while the check is off or the
-number cannot be read), `min_free_bytes` (the floor, 0 for none),
+number cannot be read), `min_free_bytes` (the free bytes a request needs now:
+the floor and twice what is buffered; null while the check is off),
 `ingest_refused_disk` (requests refused because less was free, since the start;
 an Arrow batch that waits is refused several times) and `flush_failures`
 (flushes that failed since the start), and

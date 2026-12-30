@@ -20,9 +20,9 @@ Please do not include real telemetry or real credentials.
 
 ## What to expect
 
-The project is in early development and has no fixed response time. You get an
-answer in the private report. When a report is confirmed, the fix is published in a
-release, and the changelog says what was wrong.
+This is a small project with one maintainer, and it has no fixed response time. You
+get an answer in the private report. When a report is confirmed, the fix is
+published in a release, and the changelog says what was wrong.
 
 ## What counts
 

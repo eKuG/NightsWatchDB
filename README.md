@@ -4,34 +4,46 @@ A self-hosted database for OpenTelemetry data, built first for LLM and agent
 traces. One binary, written in Rust, storing data on a local disk or an object
 store.
 
-> **Status: early development.** The design has been tested with throwaway
-> experiments and the engine is being built in checkpoints. Today it runs as a
-> single process that accepts traces, logs, metrics and profiles over OTLP gRPC,
-> the first three also over OpenTelemetry
-> Arrow (the Collector's `otelarrow` exporter) and
-> answers over HTTP: open a trace, list traces, token totals and full-text
-> search of message text, attach scores and annotations to traces afterwards,
-> list and search logs, and query metrics (last, min, max, avg, sum, count,
-> increase, rate and quantile over time buckets, grouped by up to three
-> attributes) with their exemplars. Repeated text is stored once, parts are
-> merged in the background and retention removes old data. A second listener
-> speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and Grafana
-> can run SQL over all of it. Names that OpenTelemetry renamed find each other at
-> query time (SQL `attr()` and the metric routes), one way where the new name is
-> wider; stored data and values are not changed (see checkpoint 12). With
-> `--object-store` the manifest and the parts live in a bucket (checkpoint 13;
-> only the Azure emulator has been run). Two read routes answer which services,
-> hosts, databases, queues, models, agents and tools were seen in a time range
-> and who calls whom; they are derived from the stored spans on each request
-> (checkpoint 14). Profiles (the development version of OTLP profiles) are read
-> as sample types, flame graphs (also of one trace or span) and a SQL table
-> (checkpoint 15). Clients show who they are with tokens that may write, read or
-> both, and all three listeners speak TLS when a certificate is given. On an
-> address that other machines can reach the server does not start without
-> credentials, unless it is told to serve everybody. It is not ready for
-> production: whoever may use SQL may be able to end the server process, and
-> there is no PromQL (metrics are queried
-> through SQL). See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md) for what works today.
+> **Status.** A small project with one maintainer. Release 0.1.0 has no tokens, no
+> TLS and no check of the free disk space; they came after it.
+>
+> What holds, and what shows it:
+>
+> - **Stored data stays readable from 0.1.0 on.** A test opens small directories
+>   that 0.1.0 wrote ([Compatibility](#compatibility)).
+> - **Tokens and TLS** on all three ports, checked with a Collector, `curl` and
+>   `psql`. Without credentials the server starts on loopback addresses only,
+>   unless it is told to serve everybody.
+> - **Too little disk space stops ingest and not the server**, checked on a small
+>   disk. If another program fills the disk faster than the server notices, it
+>   still ends ([A full disk](#a-full-disk)).
+> - **A backup and restore procedure**, whose commands a script runs.
+> - On every push CI runs the tests and end-to-end checks: of these points, of
+>   `kill -9`, bucket mode, the entity graph, profiles and renamed names.
+>
+> What does not hold:
+>
+> - A `read` token reads everything, prompts included, and its holder may be able
+>   to end the server with a SQL statement: SQL runs in the server's process.
+> - One writer for a data directory or a bucket, and no second copy of the log:
+>   with a bucket too, a lost disk takes what came after the last flush.
+> - Of the cloud stores only the Azure emulator has been run.
+> - A backup needs a stopped server.
+> - There is no PromQL.
+> - Before 1.0 a minor release may change flags and the HTTP and SQL interfaces.
+> - Older releases get no fixes, and no response time is promised.
+
+It runs as one process. It takes traces, logs, metrics and profiles over OTLP
+gRPC, the first three also over OpenTelemetry Arrow (the Collector's `otelarrow`
+exporter), and answers over HTTP: open a trace, list traces, token totals and
+full-text search of message text, attach scores and annotations to traces
+afterwards, list and search logs, query metrics (last, min, max, avg, sum, count,
+increase, rate and quantile over time buckets, grouped by up to three attributes)
+with their exemplars, who calls whom, and flame graphs of profiles. A second
+listener speaks the PostgreSQL wire protocol, read-only, so `psql`, DBeaver and
+Grafana can run SQL over all of it. Parts are merged in the background and
+retention removes old data. What works today, step by step, is in
+[docs/CHECKPOINTS.md](docs/CHECKPOINTS.md).
 
 ## Why another database
 
@@ -96,8 +108,10 @@ caveats are in [docs/benchmarks](docs/benchmarks/README.md).
 | `bench/corpusprep` | Fetches public agent-trajectory datasets used as text |
 | `experiments/` | The experiments that tested the design, with their specs and raw results |
 | `docs/DESIGN.md` | The design and the reasoning behind each choice |
+| `docs/BACKUP.md` | How to back up a server and restore it |
 | `docs/CHECKPOINTS.md` | The build plan and current state |
 | `docs/benchmarks/` | Measured results |
+| `CHANGELOG.md` | What changes from one release to the next, and what an existing deployment notices |
 
 ## What the server measures today
 
@@ -513,6 +527,23 @@ The details, the refusals and the measurements are in
 [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), checkpoint 13, and the flags in the
 [server README](crates/server/README.md).
 
+### A full disk
+
+The server does not take new data while the file system of its data directory is
+short of space, and goes on answering queries. It keeps a floor free, 1 GiB by
+default, so that what it has accepted can still be written out. `--min-free-bytes`
+(`NWDB_MIN_FREE_BYTES`) sets another floor, and `0` turns the check off. When
+there is space again it takes data without a restart. What a sender sees, the
+numbers to watch and what the floor does not cover are in the
+[server README](crates/server/README.md#a-full-disk).
+
+### Backup and restore
+
+A backup is a copy of the data directory of a stopped server. The commands for a
+server on a host and for a container with a volume are in
+[docs/BACKUP.md](docs/BACKUP.md), with what a start on a damaged copy refuses and
+what it does not notice. A copy of a running server is not supported yet.
+
 ### Sending with OpenTelemetry Arrow
 
 The same port serves the OpenTelemetry Arrow streaming methods. A Collector
@@ -701,6 +732,40 @@ trust, or turn the endpoint off. The
 endpoint is read-only: nothing can be written through it. Limits, differences from the HTTP API and known gaps are in
 [the SQL README](crates/sql/README.md).
 
+## Compatibility
+
+Stored data stays readable. Every release opens a data directory or a bucket that
+any earlier release back to 0.1.0 wrote, with no flag for it and no migration
+step, answers what the earlier release answered and goes on writing to it.
+
+The repository keeps what the published image of 0.1.0 wrote: two small data
+directories and two small buckets, with the answers it gave over HTTP and SQL. In
+the ordinary test run every build opens copies of them, compares the answers,
+writes new data, merges it with the old where the parts are on the local disk,
+starts again, compares once more and expires all of it. They hold spans, logs,
+metric points of every kind, profiles and annotations, and two of them also hold
+records that were only in the log when the server died. Each release adds its own.
+[What release 0.1.0 wrote](crates/server/tests/fixtures/compat/0.1.0/README.md)
+is the full list.
+
+Not yet in that test, so nothing shows it:
+
+- a log of more than one file (a file ends at 256 MiB) and a Parquet file of more
+  than one row group;
+- a large directory: these are small, and say nothing about the time a large one
+  takes to open;
+- a real cloud bucket: both buckets are directories behind `file://`;
+- a big-endian machine;
+- a few stored fields of a profile that no answer shows, so a wrong reading of
+  them would not be noticed.
+
+Not promised:
+
+- Before 1.0, a minor release may change flags and the HTTP and SQL interfaces. The
+  [changelog](CHANGELOG.md) says what an existing deployment notices.
+- Going back to an older release: it may refuse what a newer one wrote.
+- Data directories of the development tags before 0.1.0.
+
 ## Building and testing
 
 The engine is developed and tested in Docker so results match a Linux
@@ -713,6 +778,9 @@ scripts/bench.sh   # measure a dataset on a fixed resource profile
 scripts/graph-check.sh   # check the graph routes against the generator's truth file
 scripts/profiles-check.sh   # check profiles against the generator's truth file
 scripts/access-check.sh   # check tokens and TLS with a Collector, curl and psql
+scripts/backup-check.sh   # run the commands of docs/BACKUP.md and compare the answers
+scripts/disk-full-check.sh   # fill the disk of a server and check what it still takes and keeps
+scripts/compat-fixture.sh X.Y.Z IMAGE   # for a new release: keep what its image writes
 ```
 
 ## Security

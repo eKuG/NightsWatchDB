@@ -448,6 +448,141 @@ everything whose name starts with `nwdb-access-`, and the directory.
 scripts/access-check.sh
 ```
 
+## compat-fixture.sh
+
+Writes the kept directories of a release, which `crates/server/tests/compat.rs`
+opens with every later build. It is run by hand when a release is published (see
+`docs/RELEASING.md`), not in CI. It needs Docker, `curl` and the published server
+image of the release, which it uses as it is; it builds only the load generator.
+
+```sh
+sh scripts/compat-fixture.sh X.Y.Z ghcr.io/<owner>/nightswatchdb:X.Y.Z   # VERSION IMAGE
+```
+
+The result is the new directory `crates/server/tests/fixtures/compat/VERSION/`. All
+its data has fixed times in January 2026. It holds:
+
+- `local/`: a data directory with one time window merged into one part of each
+  kind, a second window with one unmerged part of each kind, and a log with
+  records of each kind that are in no part. The log ends in the middle of a
+  record: the server runs with a limit on the size of a file and dies while it
+  writes;
+- `bucket/`: a bucket that is a directory, with one merged part of each kind, and
+  the data directory of its server, which has these parts too and records of each
+  kind in its log. The server was killed with `SIGKILL`;
+- `local-plain/` and `bucket-plain/`: the same two for an installation that never
+  received a profile, stopped cleanly;
+- `README.md`: the digest of the image, the commit it was built from, what the data
+  has and what it does not have.
+
+In each are the requests that the release was asked (`queries.txt`) with its answers
+as it sent them (`answers/`), and SQL statements (`sql.txt`) with their rows
+(`sql/`). For the requests whose answer changes when the log is written to parts,
+which only text searches may do, the later answer is kept too. The load generator
+and hand-written requests make the data. The files in `scripts/compat-fixture/`
+are templates for what the generator does not make: every type of attribute
+value, every kind of metric point, every field of a profile, annotations on spans
+and deletes.
+
+The script refuses a version that is there already and an image that prints another
+version. It checks what each answer must hold, and the number of parts and of log
+records. It fails if the version takes more than 2 MiB, which the test asserts as
+well. Some steps have to be faster than the flush timer of 30 s; if they are not,
+the script says so and is run again. It takes about five minutes. On exit it
+removes its containers, network, volumes and the image of the generator, and when
+it fails it leaves nothing in the repository. It ends by saying that
+`scripts/test.sh --test compat` is to be run before the directory is committed.
+
+## disk-full-check.sh
+
+Checks what the server does when its disk fills up. It builds the server image
+(`nightswatchdb:e2e`) as `e2e.sh` does it and needs Docker. The server runs on a
+memory file system of 256 MiB inside its container, under a shell loop that
+starts it again when it exits, so it can be stopped and started on the same
+files. One trace at a time goes through a Collector without queue and retry, and
+counts as acknowledged when the Collector answers 200 with no partial success.
+Compaction is off.
+
+- **The floor** (`--min-free-bytes` at 128 MiB). Traces are sent until one is
+  refused: the server has not exited. What is buffered is still written into a
+  part. With less than the floor free every trace is refused, an annotation gets
+  503, `/healthz` stays 200, a stored trace is read, and the statistics and a line
+  on standard error say why. When space is back traces are acknowledged without a
+  restart. After a clean stop and a start every acknowledged trace is there and no
+  refused one.
+- **Filled from outside, with the floor off** (`--min-free-bytes 0`). Another
+  file takes the last byte. The server exits with code 1 and names the cause, and
+  nothing sent after that was acknowledged. When space is back the next start
+  needs no flag, and every trace that was acknowledged is there.
+- **Text that does not compress.** The parts of such text are larger than its
+  log records. The buffer is filled until a trace is refused, and flushed: the
+  floor is still free afterwards, because a request is refused while less is
+  free than the floor and twice what is buffered.
+
+It sends traces only. Output and exit code are as for `bucket-check.sh`; it ends
+with `OK: N checks`. On exit it removes its containers and its network; the images
+stay.
+
+```sh
+scripts/disk-full-check.sh
+```
+
+## backup-check.sh
+
+Runs the four command blocks of `docs/BACKUP.md`, which it takes from the page,
+and the copies that a start must refuse. It builds the images `nightswatchdb:e2e`
+and `nwdb-tracegen:e2e` as `bucket-check.sh` does it, needs Docker, and sends the
+same kinds of data: spans, logs, metric points, an annotation and a small profiles
+run. It records the answers of 19 HTTP requests and 10 SQL statements, and a
+server on a copy has to give the same ones.
+
+A block of the page stands after a line `<!-- block: NAME -->`. The script puts the
+names of its own container, volumes and image in the place of the page's, gives the
+container that a block makes a name, and changes nothing else. A block on the page
+without such a line fails the run.
+
+- **The blocks for a container.** The first one stops the running server, copies its
+  volume into a directory of the host with a list of checksums, and starts the server
+  again. The second one fills a new volume from it, whose files are those of the list
+  and no other. A server on that volume starts with no flag for it, replays nothing
+  and gives every recorded answer, and so does the original. The first block copies
+  nothing when the stop fails or when another container has the volume, and the
+  second one copies nothing into a volume that is not empty.
+- **The blocks for a host** run in a container that plays the host, in which the
+  server is an ordinary process of its user. `pidof` stands in for `pgrep`, which the
+  image does not have; the rest is as on the page. The server on the restored
+  directory gives the HTTP answers recorded before the stop. A user who may not stop
+  the server gets no copy.
+- **A server that is killed** with `SIGKILL` right after a trace was acknowledged. A
+  server on a copy of its volume replays the log and gives the HTTP answers recorded
+  just before the kill. If the flush timer of 30 s was faster than the kill, the
+  script says so and fails; run it again.
+- **Copies that are refused**: without `wal/`, without one part directory, with one
+  Parquet file a byte short and without `manifest/`. Each start exits with code 1 and
+  the message the page gives, and changes no file, directory, link, owner or mode.
+  With `--accept-lost-log` the copy without `wal/` starts and gives every recorded
+  answer. A copy whose log ends too early is refused as well; that start cuts the
+  damaged last record of the log and changes nothing outside `wal/`.
+- **Starts that say nothing.** An empty directory, and an empty bucket with
+  `--take-over`, start as a new database: `recovered: 0 parts` and `"acked_lsn":0`. A
+  start deletes a part directory that the manifest does not name.
+- **Bucket mode** with a directory as the bucket (`file:///store`): a server on
+  copies of the bucket and of the data directory gives every recorded answer. On a
+  copy of the bucket with an empty data directory it is refused without
+  `--take-over` and gives every recorded answer with it.
+
+Compaction is off in every server, so the parts do not change between checks. What
+the blocks print and the last lines of every refused start are in the output. The run
+takes about two minutes after the images are built. Output and exit code are as
+for `bucket-check.sh`; it ends with `OK: N checks`. On exit, also after an interrupt,
+it removes its containers, network, volumes and directory; the images stay. After
+`kill -9` everything whose name starts with `nwdb-backup-` stays until a later run
+has the same process id, and the directory stays for good.
+
+```sh
+scripts/backup-check.sh
+```
+
 ## bench.sh
 
 Benchmarks the server image: one dataset on one resource profile.

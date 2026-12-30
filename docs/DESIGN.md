@@ -251,6 +251,66 @@ windows.
 | 94 | Refusals are counted for each listener, and failed handshakes, in `nwdb-access`, and `/api/v1/stats` prints them (`auth_refused_otlp`, `auth_refused_api`, `auth_refused_sql`, `tls_handshakes_failed`). At most one line a minute tells of refusals, with the last address. Every line to the operator goes through one queue of 256 lines with a thread of its own (`nwdb-core`); a line that finds it full is dropped and counted (`operator_lines_dropped`) | A write to standard error blocks when nobody reads the pipe, and a request, or the thread that reads the files again, must not wait for it. Cost: a line can be lost. |
 | 95 | The cap is not applied when the log is replayed | A replay that refused a point would lose acknowledged data. Cost: after a crash, points can appear that were refused in a request of which other points were stored. |
 | 96 | **Not built.** SQL runs in a child process of the same binary, started and restarted by the server. The child has the connections of the PostgreSQL clients, the parser, the planner and the operators, under a limit on its memory. The server keeps the engine and hands out snapshots and scans over a local socket | Only a process boundary closes the class of statements that end the server (see the open items). The interface `Source` / `Table` names no type of the SQL library and is already the only thing SQL reads through. |
+| 97 | From 0.1.0 on, every release opens a data directory or a bucket that any earlier release back to 0.1.0 wrote, with no flag for it and no migration step, gives the same answers, goes on writing to it, merges it and expires it. One direction only: going back to an older release is not promised, and the tags before 0.1.0 are not covered | An upgrade needs this much. A migration at the start would need time and free space in proportion to the data and could fail half-way on a full disk; a promise from 1.0 only would come too late. |
+| 98 | A format change keeps the old reader. The format that changes gets a new version (or record tag), its check accepts every version the build has a reader for, and the reader is chosen by the version in the manifest entry. No start rewrites a part: a merge reads any readable version and writes the current one | The engine already reads the version from the manifest before it opens a file, and the manifest already reads six versions. Dropping old readers after some releases would make "any earlier release" false. |
+| 99 | What has no version marker is frozen by a list (see "What a format change is"). An update of `parquet`, `arrow-*`, `zstd`, `crc32c`, `twox-hash` or `serde_json` counts as such a change until the kept directories pass with it | These are the ways a format changes while no version constant does. Unit tests pin some of them, but no start checks the series id or how text is cut into words, so only a kept directory with recorded answers shows what a change does to stored data. |
+| 100 | Each release keeps two small data directories and two small buckets in `crates/server/tests/fixtures/compat/<version>/`, written by the published image of the release (`scripts/compat-fixture.sh`): one of each with merged parts of every kind and a log that a dead server left, one of each from an installation that never received a profile, whose manifest has an older version. At most 2 MiB a release; 0.1.0 has 1.4 | A file whose version bytes a test overwrote is not what a release wrote. Fetching old binaries in CI would need the network and every old binary for ever. An archive would hide changes from a diff. |
+| 101 | The expected answers are the old release's own: the script records its answers over HTTP and the rows it gives for SQL statements, and the test requires the same. A key that a later release adds to an answer is allowed only when a list in the test names it. An answer is changed by hand only for a fault of the release that wrote it, with the reason beside it | Answers of the build under test would prove nothing. A key that was allowed because it is new would also hide an old part that is read wrong, for example an absent value read as an empty one. |
+| 102 | One test file in the ordinary run (`crates/server/tests/compat.rs`) opens a copy of every kept directory, compares, writes new data into the same windows, merges where the parts are on the local disk, starts again and expires it, comparing the HTTP answers at each step; SQL is compared when the copy is opened and after that new start. It is a test of the server, not of the engine | Engine tests register test decoders and cannot replay a log a release wrote. CI runs it on x86_64, and it was run on arm64. |
+| 103 | A floor of free space is checked at the one admission point of the engine. While less is free than `--min-free-bytes` (1 GiB by default, 0 turns the check off) and twice the bytes that are accepted and in no part yet, exports, Arrow batches and annotations are refused as unavailable and nothing changes; reads go on | One place covers all three write paths. The records of what is buffered stay in the log until its parts are committed, so the floor must hold after the flush and not only before it. The worst flush measured wrote 1.61 bytes for each buffered byte (random text), hence twice; what a flush writes has no bound in the code. The floor itself is for the records that still wait for the log. A share of the disk was rejected, and so was a floor that covers the largest merge. |
+| 104 | The engine is given the measurement of free space as it is given the clock: a function in its options. It keeps the last reading for 100 ms; the statistics show that number and never measure. A reading that fails refuses nothing | The engine stays free of system calls and a test can say how full the disk is. At most ten calls a second whatever the load. |
+| 105 | A merge does not start while less is free than the floor and the bytes of its inputs. One that is running goes on, and what it writes can take the free space below the floor. A flush, the trim of the log, retention and deletions do not wait. A flush or a merge that fails for lack of space is tried again and ends nothing. A new log file that could not be made after a flush is tried again too, also while no data is admitted | Without it a merge could take the last gigabytes while ingest is still admitted. A flush is what lets the log be trimmed, and retention frees whole parts for the price of one small file. |
+| 106 | A failed write or sync of the log still ends the process. The promise is that the server stops taking data while less than the floor is free, not that it survives a disk that another program fills between two readings | What was acknowledged is in the log, and once there is space the next start needs no flag. Making the log survive the error is a change where a fault loses acknowledged data, and it would not cover an error that arrives at a sync. |
+| 107 | The operator sees it: `disk_free_bytes`, `min_free_bytes`, `ingest_refused_disk` and `flush_failures` in the statistics, one line when the free space falls below the floor and one when it is back, one for the first failed flush of a run and one for the first that works again. A start below the floor says so. `/healthz` stays `ok` | `/healthz` is what a load balancer or a restart rule asks. A server that answers reads must not be restarted for refusing writes. |
+| 108 | The floor is tested with an injected measurement in the engine and the server, and `scripts/disk-full-check.sh` runs the image on a memory file system of a fixed size | No seam of the engine fails a write in the middle of a local file. Only a small file system shows the real error and what was acknowledged when it came. |
+| 109 | The backup that is promised is a stopped server and a whole copy: stop with SIGTERM, wait until the process has ended, copy, compare checksums, start again. In bucket mode it is the bucket's prefix, copied while the server is stopped, and the data directory | By the order in which files are written and removed such a copy is always complete, and it needs no code. |
+| 110 | A copy of a running server is "not supported yet", and the document says why. No route, pause or checkpoint is built for it | The files are read at different moments, so the restore may be refused, and nobody can tell before. A checkpoint by hard links is the better design and is not needed for the first promise. |
+| 111 | `scripts/backup-check.sh` takes the four command blocks of `docs/BACKUP.md` from the page and runs them: load every signal, record the answers, back up, restore, compare every answer. Then a copy of a server that was killed, the copies that a start must refuse, the starts that say nothing, and a bucket that is a directory | Trusting a store means having restored it once. A script with commands of its own would not show that those of the page work. |
+
+## What a format change is
+
+Data that a release wrote has to stay readable by every later one (decisions 97
+to 102). A change to the bytes of a stored file, to the name of a file or an
+object key, or to a fact of the table below is a format change. The release that
+makes one follows these rules:
+
+1. The format that changes gets a new value of its version constant or, in the
+   log, a new record tag.
+2. The check that compares a found version with that constant accepts every
+   version the build has a reader for, as the manifest's check does, and the
+   reader is chosen by the version in the manifest entry.
+3. Parts are never rewritten in place and no start migrates. A merge reads any
+   readable version and writes the current one; retention removes the rest.
+4. Record tags are only added. A tag keeps a decoder that accepts every request
+   it ever accepted.
+5. A new field of the manifest has a default. The manifest gets a new
+   `format_version` only when an older build must refuse the file.
+6. The release adds its kept directories like every other (see
+   [RELEASING.md](RELEASING.md)).
+
+The five kinds of parts and the log are still at the version that 0.1.0 wrote, and
+each check accepts that one version only. The first change of one of them has to
+change its check too.
+
+These facts have no version marker. Unit tests pin some of them (the ids of
+series, frames and stacks, and the bytes of most kinds of parts for fixed inputs).
+What a change does to data that is stored already, the kept directories show:
+
+| Fact | Where | What a change would do |
+|---|---|---|
+| Names of files and directories, and their 20-digit numbers | the engine, the manifest and the log | old files are not found: refused as missing |
+| The body of a log record: the OTLP request as received, decoded again at replay | `crates/engine/src/engine.rs` | a stricter decoder refuses the start; one that derives another value changes what replayed data says |
+| The series id, a hash over a canonical identity | `crates/otlp/src/metrics.rs` | one series goes on under two ids, with no error |
+| The ids of profile frames and stacks | `crates/core/src/profile/frame.rs` | noticed only when a merge verifies an old part |
+| Which text is indexed, and how it is cut into words | `crates/textindex/src/tokenizer.rs`, `crates/segment/src/text.rs` | old parts answer a search by the old rule, new parts by the new one |
+| The row order of `summary.parquet` and `logs.parquet`, which readers rely on | the writers of `crates/segment` | wrong lists, with no error |
+| The order of the fields in the hand-written headers and footers | `crates/segment`, `crates/payload`, `crates/textindex` | refused as damage, or read wrong |
+| The names of the manifest's JSON fields | `crates/core/src/part.rs`, `crates/manifest/src/state.rs` | a renamed field with a default reads as the default |
+| Limits a reader enforces, such as the length of a block | the readers of `crates/segment` | a lower limit turns valid old files into damaged ones |
+| What the Parquet library returns: the Arrow types of the columns, the offset index | `crates/segment/src/reader.rs` | an update that changes it refuses every old part |
+
+Compression, encodings and window widths may change freely: each file and each
+manifest entry records its own.
 
 ## Crate layers
 
@@ -295,6 +355,24 @@ series is in the binary, and the queue for the lines to the operator is in
 
 ## Open items
 
+- Compatibility (decisions 97 to 102) goes one way. An older build refuses a newer
+  manifest, part or record tag, but it replaces a log file of a newer version
+  that holds only a header, and going back is not tested. The kept directories
+  have one log file each and no Parquet file of more than one row group. They are
+  small and intact, so they say nothing about the time a large directory takes to
+  open or about damage. Their buckets are directories, nothing reads them on a
+  big-endian machine, and a few stored fields of a profile are in no recorded
+  answer.
+- The floor of free space (decisions 103 to 108) is a margin and not a
+  reservation. Below it a flush that does not fit is tried again and writes until
+  the disk is full each time, and a merge that was held back can wait up to 32
+  minutes after space is back. Only the file system of the data directory is
+  watched, inodes are not counted, bucket mode does not evict local parts sooner,
+  and a server that is started with no byte free can fail to start.
+- Backup (decisions 109 to 111) needs a stopped server, which is down for as long
+  as the copy takes. No command verifies a directory in full: a copy is trusted
+  by the checksums taken when it was made. A restore needs the same release or a
+  later one. A real bucket and the provider's copy tool were not run.
 - The summary is ordered by time only, so "newest traces for one service" is
   slower than it should be.
 - The OTel-Arrow door decodes a batch to OTLP and decodes that again, so it
